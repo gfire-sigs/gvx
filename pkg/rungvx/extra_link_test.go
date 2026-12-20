@@ -75,7 +75,7 @@ func TestParseExtraLinkNICFlagRunAndRestore(t *testing.T) {
 }
 
 func TestDialExtraLinkSocketsPartialFailureClosesPrior(t *testing.T) {
-	dir := t.TempDir()
+	dir := shortSocketDir(t)
 	goodSock := filepath.Join(dir, "good.sock")
 	ln, err := net.Listen("unix", goodSock)
 	if err != nil {

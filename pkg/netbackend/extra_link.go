@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 
 	"z.gfire.dev/gvx/pkg/gvx/tuning"
 	"z.gfire.dev/gvx/pkg/tcpip"
@@ -168,7 +169,7 @@ func (l *PacketLink) AttachExtraNIC(s *stack.Stack, saved *Eth0Config, log *slog
 		return 0, err
 	}
 	if saved != nil {
-		if err := saved.applyToNIC(s, nicID, l.nicName, tcpip.AddressWithPrefix{}); err != nil && log != nil {
+		if err := saved.applyToNIC(s, nicID, l.nicName, netip.Prefix{}); err != nil && log != nil {
 			log.Warn("netbackend: reapply saved extra link settings", "nic", l.nicName, "error", err)
 		}
 	}

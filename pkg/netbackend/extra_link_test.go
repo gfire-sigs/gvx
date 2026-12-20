@@ -170,14 +170,30 @@ func TestExtraPacketLinkAlongsideNATAndPolicyAndDisconnect(t *testing.T) {
 	pl, nicID, hostConn := mustAttachExtraLink(t, guestStack, nf, "gvx0", 60000)
 	defer func() { _ = hostConn.Close() }()
 
+	assertInitialExtraLinkState(t, guestStack, nicID, "gvx0", 60000)
+	v4Prefix := netip.MustParsePrefix("10.88.0.2/24")
+	v6Prefix := netip.MustParsePrefix("fd88::2/64")
+	mustConfigureDualStackExtraNIC(t, guestStack, nicID, v4Prefix, v6Prefix)
+
+	verifyExtraLinkUDPv4AndV6(t, guestStack, hostConn, v4Prefix.Addr(), v6Prefix.Addr())
+
+	_ = hostConn.Close()
+	if err := pl.Close(); err != nil {
+		t.Fatalf("pl.Close: %v", err)
+	}
+	assertSharedStackAliveAfterExtraClose(t, guestStack)
+}
+
+func assertInitialExtraLinkState(t *testing.T, guestStack *stack.Stack, nicID tcpip.NICID, name string, mtu uint32) {
+	t.Helper()
 	info := guestStack.NICInfo()[nicID]
-	if info.Name != "gvx0" || info.MTU != 60000 || len(info.ProtocolAddresses) != 0 {
-		t.Fatalf("gvx0 initial info = (name=%q, mtu=%d, addrs=%v)", info.Name, info.MTU, info.ProtocolAddresses)
+	if info.Name != name || info.MTU != mtu || len(info.ProtocolAddresses) != 0 {
+		t.Fatalf("%s initial info = (name=%q, mtu=%d, addrs=%v)", name, info.Name, info.MTU, info.ProtocolAddresses)
 	}
 	sawDefaultEth0 := false
 	for _, r := range guestStack.GetRouteTable() {
 		if r.NIC == nicID {
-			t.Fatalf("unexpected initial route on gvx0: %+v", r)
+			t.Fatalf("unexpected initial route on %s: %+v", name, r)
 		}
 		if r.NIC == Eth0NICID && r.Destination == header.IPv4EmptySubnet {
 			sawDefaultEth0 = true
@@ -186,24 +202,22 @@ func TestExtraPacketLinkAlongsideNATAndPolicyAndDisconnect(t *testing.T) {
 	if !sawDefaultEth0 {
 		t.Fatal("default IPv4 route missing on eth0")
 	}
+}
 
-	v4Prefix := netip.MustParsePrefix("10.88.0.2/24")
-	v6Prefix := netip.MustParsePrefix("fd88::2/64")
+func mustConfigureDualStackExtraNIC(t *testing.T, guestStack *stack.Stack, nicID tcpip.NICID, v4Prefix, v6Prefix netip.Prefix) {
+	t.Helper()
 	if err := guestStack.AddProtocolAddress(nicID, tcpip.ProtocolAddress{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: v4Prefix}, stack.AddressProperties{}); err != nil {
 		t.Fatalf("add v4: %s", err)
 	}
 	if err := guestStack.AddProtocolAddress(nicID, tcpip.ProtocolAddress{Protocol: ipv6.ProtocolNumber, AddressWithPrefix: v6Prefix}, stack.AddressProperties{}); err != nil {
 		t.Fatalf("add v6: %s", err)
 	}
-	guestStack.AddRoute(tcpip.Route{Destination: netip.MustParsePrefix("10.88.0.0/24"), NIC: nicID})
-	guestStack.AddRoute(tcpip.Route{Destination: netip.MustParsePrefix("fd88::/64"), NIC: nicID})
+	guestStack.AddRoute(tcpip.Route{Destination: v4Prefix.Masked(), NIC: nicID})
+	guestStack.AddRoute(tcpip.Route{Destination: v6Prefix.Masked(), NIC: nicID})
+}
 
-	verifyExtraLinkUDPv4AndV6(t, guestStack, hostConn, v4Prefix.Addr(), v6Prefix.Addr())
-
-	_ = hostConn.Close()
-	if err := pl.Close(); err != nil {
-		t.Fatalf("pl.Close: %v", err)
-	}
+func assertSharedStackAliveAfterExtraClose(t *testing.T, guestStack *stack.Stack) {
+	t.Helper()
 	if _, ok := guestStack.NICInfo()[Eth0NICID]; !ok {
 		t.Fatal("eth0 disappeared after extra link Close")
 	}
@@ -222,9 +236,7 @@ func verifyExtraLinkUDPv4AndV6(t *testing.T, guestStack *stack.Stack, hostConn n
 	var wg sync.WaitGroup
 	bigPayload := bytes.Repeat([]byte("A"), 4096)
 	v4Err := make(chan error, 1)
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		_ = hostConn.SetDeadline(time.Now().Add(3 * time.Second))
 		frame, err := readRawFrameErr(hostConn)
 		if err != nil {
@@ -237,7 +249,7 @@ func verifyExtraLinkUDPv4AndV6(t *testing.T, guestStack *stack.Stack, hostConn n
 		}
 		reply := buildUDPv4Packet([4]byte{10, 88, 0, 3}, [4]byte{10, 88, 0, 2}, 6000, 5000, []byte("pong-v4"))
 		v4Err <- writeRawFrameErr(hostConn, reply)
-	}()
+	})
 	u4, err := gonet.DialUDP(guestStack, &tcpip.FullAddress{Addr: v4Addr, Port: 5000}, &tcpip.FullAddress{Addr: netip.MustParseAddr("10.88.0.3"), Port: 6000}, ipv4.ProtocolNumber)
 	if err != nil {
 		t.Fatalf("DialUDP v4: %v", err)
@@ -258,9 +270,7 @@ func verifyExtraLinkUDPv4AndV6(t *testing.T, guestStack *stack.Stack, hostConn n
 	wg.Wait()
 
 	v6Err := make(chan error, 1)
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		_ = hostConn.SetDeadline(time.Now().Add(3 * time.Second))
 		if _, err := readRawFrameErr(hostConn); err != nil {
 			v6Err <- err
@@ -268,7 +278,7 @@ func verifyExtraLinkUDPv4AndV6(t *testing.T, guestStack *stack.Stack, hostConn n
 		}
 		reply := buildUDPv6Packet(netip.MustParseAddr("fd88::3").As16(), v6Addr.As16(), 6001, 5001, []byte("pong-v6"))
 		v6Err <- writeRawFrameErr(hostConn, reply)
-	}()
+	})
 	u6, err := gonet.DialUDP(guestStack, &tcpip.FullAddress{Addr: v6Addr, Port: 5001}, &tcpip.FullAddress{Addr: netip.MustParseAddr("fd88::3"), Port: 6001}, ipv6.ProtocolNumber)
 	if err != nil {
 		t.Fatalf("DialUDP v6: %v", err)
@@ -327,21 +337,17 @@ func TestExtraPacketLinkConcurrentSandboxes(t *testing.T) {
 		{st1, hc1, [4]byte{10, 90, 0, 2}, [4]byte{10, 90, 0, 3}, "sb1"},
 		{st2, hc2, [4]byte{10, 91, 0, 2}, [4]byte{10, 91, 0, 3}, "sb2"},
 	} {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			_ = tc.hc.SetDeadline(time.Now().Add(3 * time.Second))
 			var peerWG sync.WaitGroup
 			peerErr := make(chan error, 1)
-			peerWG.Add(1)
-			go func() {
-				defer peerWG.Done()
+			peerWG.Go(func() {
 				if _, rErr := readRawFrameErr(tc.hc); rErr != nil {
 					peerErr <- rErr
 					return
 				}
 				peerErr <- writeRawFrameErr(tc.hc, buildUDPv4Packet(tc.dst, tc.src, 7000, 7000, []byte(tc.tag)))
-			}()
+			})
 			c, dErr := gonet.DialUDP(tc.st, &tcpip.FullAddress{Addr: netip.AddrFrom4(tc.src), Port: 7000}, &tcpip.FullAddress{Addr: netip.AddrFrom4(tc.dst), Port: 7000}, ipv4.ProtocolNumber)
 			if dErr != nil {
 				t.Errorf("DialUDP %s: %v", tc.tag, dErr)
@@ -361,7 +367,7 @@ func TestExtraPacketLinkConcurrentSandboxes(t *testing.T) {
 				t.Errorf("%s peer error: %v", tc.tag, pErr)
 			}
 			peerWG.Wait()
-		}()
+		})
 	}
 	wg.Wait()
 }
@@ -394,55 +400,48 @@ func TestExtraPacketLinkSaveRestoreReorderedNICIDs(t *testing.T) {
 	if !ok0 || !ok1 || saved0.NICID != uint32(id0) || saved1.NICID != uint32(id1) {
 		t.Fatalf("SnapshotNICConfig = (%+v/%v, %+v/%v)", saved0, ok0, saved1, ok1)
 	}
-	st1.SetRemoveConf(true)
-	st1.Pause()
-	var buf bytes.Buffer
-	if _, err := state.Save(context.Background(), &buf, st1); err != nil {
-		t.Fatalf("state.Save: %v", err)
-	}
-	st1.Resume()
+	saved := saveAndReloadStack(t, st1)
 	_ = nf1.ResumeAfterSave()
 	_ = pl0.ResumeAfterSave()
 	_ = pl1.ResumeAfterSave()
+	defer saved.Destroy()
 
-	var restored stack.Stack
-	if _, err := state.Load(context.Background(), &buf, &restored); err != nil {
+	verifyReorderedExtraLinkRestore(t, saved, saved0, saved1, id0, id1)
+}
+
+func saveAndReloadStack(t *testing.T, st *stack.Stack) *stack.Stack {
+	t.Helper()
+	st.SetRemoveConf(true)
+	st.Pause()
+	var buf bytes.Buffer
+	if _, err := state.Save(context.Background(), &buf, st); err != nil {
+		t.Fatalf("state.Save: %v", err)
+	}
+	st.Resume()
+	restored := new(stack.Stack)
+	if _, err := state.Load(context.Background(), &buf, restored); err != nil {
 		t.Fatalf("state.Load: %v", err)
 	}
+	return restored
+}
+
+func verifyReorderedExtraLinkRestore(t *testing.T, restored *stack.Stack, saved0, saved1 Eth0Config, id0, id1 tcpip.NICID) {
+	t.Helper()
 	tmpStack, nfR, err := NewNATStack(NATConfig{})
 	if err != nil {
-		restored.Destroy()
 		t.Fatalf("NewNATStack restore: %v", err)
 	}
 	defer func() {
 		_ = nfR.Close()
 		tmpStack.Destroy()
-		restored.Destroy()
 	}()
+	plR1, hcR1 := newTestExtraLink(t, "gvx1")
+	plR0, hcR0 := newTestExtraLink(t, "gvx0")
+	plR2, hcR2 := newTestExtraLink(t, "gvx2")
+	defer closeLinksAndPeers(plR1, hcR1, plR0, hcR0, plR2, hcR2)
 
-	// Restore in reversed order ([gvx1, gvx0]) and add a brand-new gvx2.
-	newLink := func(name string) (*PacketLink, net.Conn) {
-		gc, hc := net.Pipe()
-		pl, lErr := NewExtraPacketLink(ExtraPacketLinkConfig{Name: name, Conn: gc, MTU: 1500})
-		if lErr != nil {
-			_ = hc.Close()
-			t.Fatalf("NewExtraPacketLink(%s): %v", name, lErr)
-		}
-		return pl, hc
-	}
-	plR1, hcR1 := newLink("gvx1")
-	plR0, hcR0 := newLink("gvx0")
-	plR2, hcR2 := newLink("gvx2")
-	defer func() {
-		_ = hcR1.Close()
-		_ = hcR0.Close()
-		_ = hcR2.Close()
-		_ = plR1.Close()
-		_ = plR0.Close()
-		_ = plR2.Close()
-	}()
 	var gotID1, gotID0, gotID2 tcpip.NICID
-	err = nfR.AttachRestoredStackWithHook(&restored, nil, func(s *stack.Stack, log *slog.Logger) error {
+	err = nfR.AttachRestoredStackWithHook(restored, nil, func(s *stack.Stack, log *slog.Logger) error {
 		AdvanceNICIDPast(s, max(saved0.NICID, saved1.NICID))
 		var aErr error
 		if gotID1, aErr = plR1.AttachExtraNIC(s, &saved1, log); aErr != nil {
@@ -457,29 +456,55 @@ func TestExtraPacketLinkSaveRestoreReorderedNICIDs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AttachRestoredStackWithHook: %v", err)
 	}
-	if err := plR1.StartLoops(); err != nil {
-		t.Fatalf("plR1.StartLoops: %v", err)
-	}
-	if err := plR0.StartLoops(); err != nil {
-		t.Fatalf("plR0.StartLoops: %v", err)
-	}
-	if err := plR2.StartLoops(); err != nil {
-		t.Fatalf("plR2.StartLoops: %v", err)
-	}
+	mustStartLoops(t, plR1, plR0, plR2)
 	if gotID0 != id0 || gotID1 != id1 || gotID2 <= max(id0, id1) {
 		t.Fatalf("restored NIC IDs = (gvx0=%d want %d, gvx1=%d want %d, gvx2=%d want >%d)", gotID0, id0, gotID1, id1, gotID2, max(id0, id1))
 	}
 	if restored.NICInfo()[gotID0].MTU != 9000 || restored.NICInfo()[gotID1].MTU != 4000 {
 		t.Fatalf("restored MTUs = (%d, %d), want (9000, 4000)", restored.NICInfo()[gotID0].MTU, restored.NICInfo()[gotID1].MTU)
 	}
+	assertRestoredExtraRoutes(t, restored, gotID0, gotID1)
+}
+
+func newTestExtraLink(t *testing.T, name string) (*PacketLink, net.Conn) {
+	t.Helper()
+	gc, hc := net.Pipe()
+	pl, err := NewExtraPacketLink(ExtraPacketLinkConfig{Name: name, Conn: gc, MTU: 1500})
+	if err != nil {
+		_ = hc.Close()
+		t.Fatalf("NewExtraPacketLink(%s): %v", name, err)
+	}
+	return pl, hc
+}
+
+func closeLinksAndPeers(pl1 *PacketLink, hc1 net.Conn, pl0 *PacketLink, hc0 net.Conn, pl2 *PacketLink, hc2 net.Conn) {
+	_ = hc1.Close()
+	_ = hc0.Close()
+	_ = hc2.Close()
+	_ = pl1.Close()
+	_ = pl0.Close()
+	_ = pl2.Close()
+}
+
+func mustStartLoops(t *testing.T, links ...*PacketLink) {
+	t.Helper()
+	for _, pl := range links {
+		if err := pl.StartLoops(); err != nil {
+			t.Fatalf("%s.StartLoops: %v", pl.NICName(), err)
+		}
+	}
+}
+
+func assertRestoredExtraRoutes(t *testing.T, restored *stack.Stack, id0, id1 tcpip.NICID) {
+	t.Helper()
 	var sawEth0, sawR0, sawR1 bool
 	for _, r := range restored.GetRouteTable() {
 		switch {
 		case r.NIC == Eth0NICID && r.Destination == header.IPv4EmptySubnet:
 			sawEth0 = true
-		case r.NIC == gotID0 && r.Destination == netip.MustParsePrefix("10.90.0.0/24"):
+		case r.NIC == id0 && r.Destination == netip.MustParsePrefix("10.90.0.0/24"):
 			sawR0 = true
-		case r.NIC == gotID1 && r.Destination == netip.MustParsePrefix("fd90::/64"):
+		case r.NIC == id1 && r.Destination == netip.MustParsePrefix("fd90::/64"):
 			sawR1 = true
 		}
 	}

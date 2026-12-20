@@ -28,7 +28,6 @@ import (
 	"z.gfire.dev/gvx/pkg/gvx"
 	"z.gfire.dev/gvx/pkg/gvx/control"
 	"z.gfire.dev/gvx/pkg/gvx/tuning"
-	"z.gfire.dev/gvx/pkg/netbackend"
 )
 
 // multiStringFlag collects a repeatable flag and splits each value at commas.
@@ -655,8 +654,8 @@ func (f *sandboxFlagValues) parseExtraLinks(netMode gvx.NetworkMode) ([]extraLin
 	if netMode != "" && netMode != gvx.NetModeNAT {
 		return nil, fmt.Errorf("--link-nic requires -net=nat")
 	}
-	if len(f.linkNICSpecs) > netbackend.MaxExtraLinks {
-		return nil, fmt.Errorf("--link-nic: %d entries exceed limit %d", len(f.linkNICSpecs), netbackend.MaxExtraLinks)
+	if len(f.linkNICSpecs) > gvx.MaxExtraLinks {
+		return nil, fmt.Errorf("--link-nic: %d entries exceed limit %d", len(f.linkNICSpecs), gvx.MaxExtraLinks)
 	}
 	seenNames := make(map[string]struct{}, len(f.linkNICSpecs))
 	out := make([]extraLinkSpec, 0, len(f.linkNICSpecs))
@@ -689,7 +688,7 @@ func parseExtraLinkSpec(raw string) (extraLinkSpec, error) {
 	if spec.name == "" {
 		return extraLinkSpec{}, fmt.Errorf("--link-nic %q: missing required name=NAME", raw)
 	}
-	if err := netbackend.ValidateExtraLinkName(spec.name); err != nil {
+	if err := gvx.ValidateExtraLinkName(spec.name); err != nil {
 		return extraLinkSpec{}, fmt.Errorf("--link-nic %q: %w", raw, err)
 	}
 	if spec.socket == "" {
@@ -716,8 +715,8 @@ func applyExtraLinkField(raw string, field kvspec.Field, seen map[string]bool, s
 		}
 	case "mtu":
 		v, err := strconv.ParseUint(strings.TrimSpace(field.Value), 10, 32)
-		if err != nil || uint32(v) < netbackend.PacketLinkMinMTU || uint32(v) > netbackend.PacketLinkMaxMTU {
-			return fmt.Errorf("--link-nic %q: invalid mtu %q (want %d..%d)", raw, field.Value, netbackend.PacketLinkMinMTU, netbackend.PacketLinkMaxMTU)
+		if err != nil || uint32(v) < gvx.PacketLinkMinMTU || uint32(v) > gvx.PacketLinkMaxMTU {
+			return fmt.Errorf("--link-nic %q: invalid mtu %q (want %d..%d)", raw, field.Value, gvx.PacketLinkMinMTU, gvx.PacketLinkMaxMTU)
 		}
 		spec.mtu = uint32(v)
 	default:

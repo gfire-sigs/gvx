@@ -46,8 +46,10 @@ func TestConfigNormalizeExtraLinksValidation(t *testing.T) {
 	tooMany := make([]LinkNIC, netbackend.MaxExtraLinks+1)
 	for i := range tooMany {
 		a, b := net.Pipe()
-		defer a.Close()
-		defer b.Close()
+		t.Cleanup(func() {
+			_ = a.Close()
+			_ = b.Close()
+		})
 		tooMany[i] = LinkNIC{Name: "gvx" + string(rune('a'+i)), Conn: a}
 	}
 

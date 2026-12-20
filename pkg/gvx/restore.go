@@ -84,7 +84,9 @@ func (r restoreNetworkArgs) ConfigureNetwork(st inet.Stack) error {
 	restored := nsStack.Stack
 	switch r.sb.cfg.NetworkMode {
 	case NetModeNAT:
-		return r.configureNATRestore(restored)
+		if err := r.configureNATRestore(restored); err != nil {
+			return err
+		}
 	case NetModeWireGuard:
 		if r.sb.wgEndpoint == nil {
 			return errors.New("gvx: WireGuard endpoint is nil during restore")

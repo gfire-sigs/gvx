@@ -225,52 +225,62 @@ func main() {
 	return out
 }
 
+func readExtraLinkProbeFrame(conn net.Conn, wantPayload []byte, wantDst netip.Addr) (header.IPv4, header.UDP, error) {
+	var hdr [4]byte
+	for {
+		if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+			return nil, nil, fmt.Errorf("read frame hdr: %w", err)
+		}
+		n := binary.BigEndian.Uint32(hdr[:])
+		if n == 0 || n > 65535 {
+			return nil, nil, fmt.Errorf("invalid frame length %d", n)
+		}
+		frame := make([]byte, n)
+		if _, err := io.ReadFull(conn, frame); err != nil {
+			return nil, nil, fmt.Errorf("read frame body: %w", err)
+		}
+		ip, uh, matched, err := parseExtraLinkProbePacket(frame, wantPayload, wantDst)
+		if err != nil {
+			return nil, nil, err
+		}
+		if matched {
+			return ip, uh, nil
+		}
+	}
+}
+
+func parseExtraLinkProbePacket(frame, wantPayload []byte, wantDst netip.Addr) (header.IPv4, header.UDP, bool, error) {
+	if header.IPVersion(frame) != header.IPv4Version {
+		return nil, nil, false, nil
+	}
+	ip := header.IPv4(frame)
+	if !ip.IsValid(len(frame)) || ip.Protocol() != uint8(header.UDPProtocolNumber) || ip.DestinationAddress() != wantDst {
+		return nil, nil, false, nil
+	}
+	ipPayload := ip.Payload()
+	if len(ipPayload) < header.UDPMinimumSize {
+		return nil, nil, false, nil
+	}
+	uh := header.UDP(ipPayload)
+	if uh.DestinationPort() != 7000 || len(uh.Payload()) != len(wantPayload) {
+		return nil, nil, false, nil
+	}
+	if !bytes.Equal(uh.Payload(), wantPayload) {
+		return nil, nil, false, fmt.Errorf("unexpected UDP payload bytes")
+	}
+	return ip, uh, true, nil
+}
+
 func startExtraLinkPong(t *testing.T, conn net.Conn, holdOpen <-chan struct{}) <-chan error {
 	t.Helper()
 	errCh := make(chan error, 1)
 	go func() {
 		defer func() { _ = conn.Close() }()
 		_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
-		var hdr [4]byte
-		var ip header.IPv4
-		var uh header.UDP
-		wantPayload := bytes.Repeat([]byte("X"), 4096)
-		wantDst := netip.AddrFrom4([4]byte{10, 88, 0, 3})
-		for {
-			if _, err := io.ReadFull(conn, hdr[:]); err != nil {
-				errCh <- fmt.Errorf("read frame hdr: %w", err)
-				return
-			}
-			n := binary.BigEndian.Uint32(hdr[:])
-			if n == 0 || n > 65535 {
-				errCh <- fmt.Errorf("invalid frame length %d", n)
-				return
-			}
-			frame := make([]byte, n)
-			if _, err := io.ReadFull(conn, frame); err != nil {
-				errCh <- fmt.Errorf("read frame body: %w", err)
-				return
-			}
-			if header.IPVersion(frame) != header.IPv4Version {
-				continue
-			}
-			ip = header.IPv4(frame)
-			if !ip.IsValid(len(frame)) || ip.Protocol() != uint8(header.UDPProtocolNumber) || ip.DestinationAddress() != wantDst {
-				continue
-			}
-			ipPayload := ip.Payload()
-			if len(ipPayload) < header.UDPMinimumSize {
-				continue
-			}
-			uh = header.UDP(ipPayload)
-			if uh.DestinationPort() != 7000 || len(uh.Payload()) != len(wantPayload) {
-				continue
-			}
-			if !bytes.Equal(uh.Payload(), wantPayload) {
-				errCh <- fmt.Errorf("unexpected UDP payload bytes")
-				return
-			}
-			break
+		ip, uh, err := readExtraLinkProbeFrame(conn, bytes.Repeat([]byte("X"), 4096), netip.AddrFrom4([4]byte{10, 88, 0, 3}))
+		if err != nil {
+			errCh <- err
+			return
 		}
 		replyPayload := []byte("pong-4096")
 		udpLen := header.UDPMinimumSize + len(replyPayload)
@@ -293,6 +303,7 @@ func startExtraLinkPong(t *testing.T, conn net.Conn, holdOpen <-chan struct{}) <
 		copy(resp[header.IPv4MinimumSize+header.UDPMinimumSize:], replyPayload)
 		xsum := header.PseudoHeaderChecksum(header.UDPProtocolNumber, rip.SourceAddress(), rip.DestinationAddress(), uint16(udpLen))
 		ruh.SetChecksum(^checksum.Checksum(ruh, xsum))
+		var hdr [4]byte
 		binary.BigEndian.PutUint32(hdr[:], uint32(len(resp)))
 		if _, err := conn.Write(append(hdr[:], resp...)); err != nil {
 			errCh <- fmt.Errorf("write pong frame: %w", err)

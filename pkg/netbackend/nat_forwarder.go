@@ -827,7 +827,7 @@ func (cfg *Eth0Config) apply(s *stack.Stack, fallbackIPv4 tcpip.AddressWithPrefi
 	return cfg.applyToNIC(s, Eth0NICID, Eth0NICName, fallbackIPv4)
 }
 
-func (cfg *Eth0Config) applyToNIC(s *stack.Stack, nicID tcpip.NICID, nicName string, fallbackIPv4 tcpip.AddressWithPrefix) error {
+func (cfg *Eth0Config) applyToNIC(s *stack.Stack, nicID tcpip.NICID, nicName string, fallbackIPv4 netip.Prefix) error {
 	if cfg == nil {
 		return nil
 	}
@@ -870,7 +870,7 @@ func (cfg *Eth0Config) applyAddresses(s *stack.Stack, nicID tcpip.NICID, nicName
 	return errs
 }
 
-func applyFallbackIPv4(s *stack.Stack, nicID tcpip.NICID, nicName string, fallbackIPv4 tcpip.AddressWithPrefix) error {
+func applyFallbackIPv4(s *stack.Stack, nicID tcpip.NICID, nicName string, fallbackIPv4 netip.Prefix) error {
 	if !fallbackIPv4.IsValid() {
 		return nil
 	}

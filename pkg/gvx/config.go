@@ -301,6 +301,20 @@ type IOUringLimits struct {
 // handle. Callers separate usage errors from runtime failures with errors.Is.
 var ErrInvalidConfig = errors.New("gvx: invalid configuration")
 
+// Re-exported extra packet-link bounds and name validation so pkg/rungvx
+// validates --link-nic without importing pkg/netbackend.
+const (
+	MaxExtraLinks    = netbackend.MaxExtraLinks
+	PacketLinkMinMTU = netbackend.PacketLinkMinMTU
+	PacketLinkMaxMTU = netbackend.PacketLinkMaxMTU
+)
+
+// ValidateExtraLinkName validates a guest interface name for an extra packet
+// link NIC.
+func ValidateExtraLinkName(name string) error {
+	return netbackend.ValidateExtraLinkName(name)
+}
+
 // LinkNIC describes an extra L3 packet-link NIC attached alongside NAT eth0.
 type LinkNIC struct {
 	// Name is the guest interface name (1..15 bytes, excluding lo and eth0).
@@ -840,8 +854,8 @@ func isValueComparable(v reflect.Value) bool {
 		}
 		return isValueComparable(v.Elem())
 	case reflect.Struct:
-		for i := range v.NumField() {
-			if !isValueComparable(v.Field(i)) {
+		for _, field := range v.Fields() {
+			if !isValueComparable(field) {
 				return false
 			}
 		}
