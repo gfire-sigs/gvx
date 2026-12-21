@@ -102,14 +102,15 @@ func (c *conn) readFrames(r *io.PipeReader) {
 	}
 }
 
-// readFrame reads one frame of the server. It parses the header as a client of the copy feature does.
+// readFrame reads one frame of the server. It parses the header as a client of the copy and the attach
+// feature does.
 // It returns io.EOF when the stream ends between two frames.
 func readFrame(r io.Reader) (frame, error) {
 	var head [gpuproto.HeaderSize]byte
 	if _, err := io.ReadFull(r, head[:]); err != nil {
 		return frame{}, err
 	}
-	hdr, err := gpuproto.ParseHeaderWith(head[:], gpuproto.FromRenderer, gpuproto.FeatureCopyTransfer)
+	hdr, err := gpuproto.ParseHeaderWith(head[:], gpuproto.FromRenderer, gpuproto.FeatureCopyTransfer|gpuproto.FeatureAttachResource)
 	if err != nil {
 		return frame{}, err
 	}

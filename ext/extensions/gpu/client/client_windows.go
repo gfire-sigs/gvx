@@ -41,6 +41,9 @@ import (
 // grant gpuproto.FeatureCopyTransfer. It wraps errors.ErrUnsupported.
 var ErrNoBacking = fmt.Errorf("gpurender: the Windows transport has no shared-memory backing for this request: %w", errors.ErrUnsupported)
 
+// askedFeatures is the set of features that Start asks for in HELLO.
+const askedFeatures = gpuproto.FeatureCopyTransfer | gpuproto.FeatureAttachResource
+
 // Client is the connection to one renderer process. All methods are safe for
 // concurrent use.
 type Client struct {
@@ -151,8 +154,10 @@ func Start(ctx context.Context, opts Options) (*Client, error) {
 	defer cancel()
 
 	// The client always asks for the copy feature, because it has no descriptor
-	// for a shared-memory backing.
-	helloPayload, err := gpuproto.AppendHelloRequest(nil, opts.Mode, gpuproto.FeatureCopyTransfer)
+	// for a shared-memory backing. It also asks to share resources between
+	// contexts. A renderer that does not know the feature grants only the copy
+	// feature, and the client then serves no PRIME request.
+	helloPayload, err := gpuproto.AppendHelloRequest(nil, opts.Mode, askedFeatures)
 	if err != nil {
 		return failStart(err)
 	}
@@ -173,8 +178,11 @@ func Start(ctx context.Context, opts Options) (*Client, error) {
 	if info.Version != gpuproto.Version {
 		return failStart(fmt.Errorf("HELLO version %d, want %d", info.Version, gpuproto.Version))
 	}
-	if extra := granted &^ gpuproto.FeatureCopyTransfer; extra != 0 {
+	if extra := granted &^ askedFeatures; extra != 0 {
 		return failStart(fmt.Errorf("HELLO grants features %#x that the client did not ask for", uint32(extra)))
+	}
+	if granted&gpuproto.FeatureAttachResource != 0 && granted&gpuproto.FeatureCopyTransfer == 0 {
+		return failStart(errors.New("HELLO grants the attach feature without the copy feature"))
 	}
 	c.granted.Store(uint32(granted))
 	if info.Mode != opts.Mode {
@@ -240,6 +248,78 @@ func (c *Client) CreateBlob(ctx context.Context, req gpuproto.BlobCreate) (gpupr
 // copyTransfers reports whether the renderer granted gpuproto.FeatureCopyTransfer.
 func (c *Client) copyTransfers() bool {
 	return gpuproto.Features(c.granted.Load())&gpuproto.FeatureCopyTransfer != 0
+}
+
+// SharesResources reports whether the renderer granted gpuproto.FeatureAttachResource
+// together with gpuproto.FeatureCopyTransfer. Only then do AttachResource and
+// DetachResource work. It does no I/O.
+func (c *Client) SharesResources() bool {
+	granted := gpuproto.Features(c.granted.Load())
+	return granted&gpuproto.FeatureAttachResource != 0 && granted&gpuproto.FeatureCopyTransfer != 0
+}
+
+// AttachResource makes the resource resID usable in the context ctxID of the
+// renderer and waits for the reply. A resource that the renderer already
+// attached to the context stays attached. The resource must exist in the
+// client, so a request for an unknown resource returns a *gpuproto.StatusError
+// with gpuproto.StatusInvalid and sends nothing. A client without a grant
+// returns gpuproto.StatusNotSupported and sends nothing.
+//
+// A caller that gives up on the reply can not know the result. The client sends
+// no undo in that case. The caller sends DetachResource, which the renderer
+// serves after the abandoned request, because the renderer reads requests in
+// order.
+func (c *Client) AttachResource(ctx context.Context, ctxID, resID uint32) error {
+	if err := c.lostErr(); err != nil {
+		return err
+	}
+	if err := c.attachRefusal(gpuproto.OpResAttach, ctxID, resID); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("gpurender: %s: %w", gpuproto.OpResAttach, err)
+	}
+	cl := &call{
+		op:      gpuproto.OpResAttach,
+		ctxID:   ctxID,
+		timeout: c.opts.RequestTimeout,
+		done:    make(chan result, 1),
+	}
+	_, err := c.roundTrip(ctx, cl, gpuproto.AppendPayload(nil, gpuproto.ResAttachRequest{ResID: resID}), nil)
+	return err
+}
+
+// DetachResource ends the use of the resource resID in the context ctxID of
+// the renderer and returns without waiting for the reply. The resource stays.
+// It returns the same errors as AttachResource for a request that it does not
+// send.
+func (c *Client) DetachResource(ctxID, resID uint32) error {
+	if err := c.lostErr(); err != nil {
+		return err
+	}
+	if err := c.attachRefusal(gpuproto.OpResDetach, ctxID, resID); err != nil {
+		return err
+	}
+	cl := &call{
+		op:      gpuproto.OpResDetach,
+		ctxID:   ctxID,
+		timeout: c.opts.RequestTimeout,
+	}
+	return c.send(cl, gpuproto.AppendPayload(nil, gpuproto.ResAttachRequest{ResID: resID}), nil)
+}
+
+// attachRefusal returns the error for a request that the client must not
+// send. The cases are a zero ID, a missing grant, and an unknown resource.
+func (c *Client) attachRefusal(op gpuproto.Op, ctxID, resID uint32) error {
+	switch {
+	case ctxID == 0 || resID == 0:
+		return &gpuproto.StatusError{Op: op, Status: gpuproto.StatusInvalid}
+	case !c.SharesResources():
+		return &gpuproto.StatusError{Op: op, Status: gpuproto.StatusNotSupported}
+	case c.lookupBacking(resID) == nil:
+		return &gpuproto.StatusError{Op: op, Status: gpuproto.StatusInvalid}
+	}
+	return nil
 }
 
 // CreateResource makes the backing of a resource and sends RES_CREATE. The
@@ -542,7 +622,9 @@ func (c *Client) gone() error {
 
 // UnrefResource sends RES_UNREF (detach, then unref) and returns without
 // waiting for the reply. It unmaps the view of the client first, so a later
-// Transfer of the resource returns gpuproto.StatusInvalid.
+// Transfer of the resource returns gpuproto.StatusInvalid. With the attach
+// feature, ctxID must name the context that made the resource. The renderer
+// then removes the resource for every context.
 func (c *Client) UnrefResource(ctxID, resID uint32) error {
 	if err := c.requireRequestIDs(gpuproto.OpResUnref, ctxID, resID); err != nil {
 		return err

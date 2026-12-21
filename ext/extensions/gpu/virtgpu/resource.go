@@ -424,6 +424,10 @@ func (fd *renderFD) resourceCreate(ctx context.Context, uio usermem.IO, arg []by
 		size:    guestSize,
 		blob:    b,
 	}
+	if fd.dev.sharer != nil {
+		// The record is not visible to any other file before the handle is.
+		obj.res = fd.dev.newSharedResource(c.id, resID, b, guestSize)
+	}
 	fd.gemMu.Lock()
 	h := fd.gem.insert(obj)
 	fd.gemMu.Unlock()

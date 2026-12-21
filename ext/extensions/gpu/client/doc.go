@@ -38,6 +38,12 @@
 // the view. When the renderer does not grant the feature, CreateResource
 // returns ErrNoBacking. CreateBlob always returns ErrNoBacking.
 //
+// The HELLO request also asks for gpuproto.FeatureAttachResource. When the
+// renderer grants it, SharesResources reports true. AttachResource and
+// DetachResource then let the device use one resource in several contexts. The
+// client keeps the backing of a resource until UnrefResource, whatever the
+// contexts do.
+//
 // The Client then serves concurrent calls on both hosts. A call writes one
 // request frame, and one reader goroutine matches each reply to its request by
 // sequence number.

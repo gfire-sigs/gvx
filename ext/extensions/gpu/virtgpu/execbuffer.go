@@ -242,7 +242,7 @@ func (fd *renderFD) execbuffer(ctx context.Context, uio usermem.IO, arg []byte) 
 	}
 	if f != nil && len(objs) > 0 {
 		fd.gemMu.Lock()
-		fd.gem.recordFence(objs, f)
+		fd.gem.recordFence(objs, c.id, f)
 		fd.gemMu.Unlock()
 	}
 	if !wantFenceFD {

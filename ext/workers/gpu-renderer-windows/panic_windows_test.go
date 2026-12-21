@@ -115,6 +115,20 @@ func (d faultDecoder) UnrefResource(h uint32) error {
 	return d.decoder.UnrefResource(h)
 }
 
+func (d faultDecoder) Attach(h uint32) error {
+	if err := d.f.enter("Attach"); err != nil {
+		return err
+	}
+	return d.decoder.Attach(h)
+}
+
+func (d faultDecoder) Detach(h uint32) error {
+	if err := d.f.enter("Detach"); err != nil {
+		return err
+	}
+	return d.decoder.Detach(h)
+}
+
 func (d faultDecoder) Put(x vtest.Transfer, data []byte) error {
 	if err := d.f.enter("Put"); err != nil {
 		return err
