@@ -125,3 +125,18 @@ func TestMissingNameReadOnlyVolumeGivesEROFS(t *testing.T) {
 	wantErrno(t, "unlink of a missing name by root", ro.unlink("locked/missing"), linuxerr.EROFS)
 	wantErrno(t, "rename of a missing source", ro.vfsObj.RenameAt(ro.ctx, user, ro.pop("locked/missing"), ro.pop("locked/new"), &vfs.RenameOptions{}), linuxerr.EROFS)
 }
+
+// TestUnlinkWithTrailingSlashReturnsENOTDIRWithoutWritePermission verifies that a trailing slash
+// gives ENOTDIR for a file, and EISDIR for a directory, before the write permission test.
+func TestUnlinkWithTrailingSlashReturnsENOTDIRWithoutWritePermission(t *testing.T) {
+	e := newEnv(t)
+	e.mustMkdir("locked")
+	e.writeFile("locked/file", []byte("x"))
+	e.mustMkdir("locked/sub")
+	if err := e.setStat("locked", linux.Statx{Mask: linux.STATX_MODE, Mode: 0o555}); err != nil {
+		t.Fatal(err)
+	}
+	user := userCreds(1000, 1000)
+	wantErrno(t, "unlink of a file with a trailing slash", e.vfsObj.UnlinkAt(e.ctx, user, e.pop("locked/file/")), linuxerr.ENOTDIR)
+	wantErrno(t, "unlink of a directory with a trailing slash", e.vfsObj.UnlinkAt(e.ctx, user, e.pop("locked/sub/")), linuxerr.EISDIR)
+}
