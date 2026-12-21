@@ -145,7 +145,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/kernel/kmsg_xplat.go` | Per-descriptor /dev/kmsg rate limits matching Linux DEFAULT_RATELIMIT_INTERVAL and DEFAULT_RATELIMIT_BURST. |
 | `pkg/sentry/kernel/ptrace_gs_xplat.go` | ptraceUserModifiedGS notifies the address space of target that a ptrace request changed the GS base of target. |
 | `pkg/sentry/kernel/seccomp_vsyscall_other_xplat.go` | emulateVsyscall emulates the vsyscall sysno at addr. |
-| `pkg/sentry/kernel/seccomp_vsyscall_xplat.go` | emulateVsyscall emulates the vsyscall sysno at addr, as doVsyscall does. |
+| `pkg/sentry/kernel/seccomp_vsyscall_xplat.go` | emulateVsyscall emulates the vsyscall sysno at addr, and it replaces doVsyscall. |
 | `pkg/sentry/kernel/shm/rmid_xplat.go` | RmidForced returns kernel.shm_rmid_forced of the registry. |
 | `pkg/sentry/kernel/syslog_xplat.go` | This file implements the kernel log ring of the guest that printk populates in Linux. |
 | `pkg/sentry/kernel/task_activity_xplat.go` | IdleTaskActivityChan reports whether no task is running and returns the channel that closes when the next task becomes runnable. |

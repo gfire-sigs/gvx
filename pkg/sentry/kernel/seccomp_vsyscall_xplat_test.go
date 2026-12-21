@@ -155,6 +155,58 @@ func expectVsyscallReturn(t *testing.T, task *Task) {
 	}
 }
 
+// TestVsyscallDenialReturnsToCaller verifies that a vsyscall that seccomp denies
+// before it runs returns to its caller. Without the return, the thread faults on
+// the vsyscall page again.
+//
+// The TRAP action takes the same return. Its SIGSYS delivery needs a full
+// kernel, which this fixture does not build, so the test covers ERRNO only.
+func TestVsyscallDenialReturnsToCaller(t *testing.T) {
+	task, calls := newVsyscallTask(t, false /* traced */, seccompRecheckVsyscallFilter(t), seccompRecheckEvilArg)
+	next := task.emulateVsyscall(seccompRecheckVsyscallAddr, seccompOrderGettimeofday)
+	if _, ok := next.(*runApp); !ok {
+		t.Fatalf("state = %T, want *runApp", next)
+	}
+	expectVsyscallReturn(t, task)
+	seccompOrderExpectReturn(t, task, seccompOrderEPERM)
+	if got := calls.count(seccompOrderGettimeofday); got != 0 {
+		t.Errorf("gettimeofday entry ran %d times, want 0", got)
+	}
+}
+
+// TestVsyscallSkipReturnsToCaller verifies that a vsyscall returns to its caller
+// when the tracer skips it. The tracer skips a call with orig_rax -1 at the
+// PTRACE_EVENT_SECCOMP stop, and the value that it writes to rax is the result.
+// A system call number has 32 bits, so a -1 without its upper bits also skips.
+func TestVsyscallSkipReturnsToCaller(t *testing.T) {
+	const result = 0x77
+	for _, tc := range []struct {
+		name string
+		nr   uintptr
+	}{
+		{"64-bit", ^uintptr(0)},
+		{"32-bit", 0xffff_ffff},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task, calls, ev := seccompRecheckVsyscallEvent(t)
+			seccompOrderResume(task)
+			seccompOrderSetNr(task, tc.nr)
+			task.Arch().SetReturn(result)
+			next := ev.execute(task)
+			if _, ok := next.(*runApp); !ok {
+				t.Fatalf("state = %T, want *runApp", next)
+			}
+			expectVsyscallReturn(t, task)
+			if got := task.Arch().Return(); got != result {
+				t.Errorf("return value = %#x, want %#x", got, uint64(result))
+			}
+			if got := calls.count(seccompOrderGettimeofday); got != 0 {
+				t.Errorf("gettimeofday entry ran %d times, want 0", got)
+			}
+		})
+	}
+}
+
 // TestVsyscallEventStateSurvivesCheckpoint saves and restores the state of a
 // vsyscall at its PTRACE_EVENT_SECCOMP stop, as a checkpoint does. The restored
 // state must run the call and return to the caller.

@@ -33,13 +33,18 @@ var vsyscallProbeWant = []string{
 	"PASS plain call",
 	"PASS traced call",
 	"PASS traced call with a denied argument",
+	"PASS denied call",
+	"PASS skipped call",
+	"PASS skipped call with a 32-bit number",
+	"PASS skipped call without a new result",
 	"DONE",
 }
 
 // TestE2EVsyscallProbe runs vsyscallprobe on each backend. A tracer must see the
 // number of a vsyscall at its PTRACE_EVENT_SECCOMP stop, and the call must run
 // after the stop. The filters must deny an argument that the tracer writes at
-// the stop.
+// the stop. A call that the filters deny or that the tracer skips must return to
+// its caller.
 func TestE2EVsyscallProbe(t *testing.T) {
 	if runtime.GOARCH != "amd64" {
 		t.Skip("only x86-64 has a vsyscall page")
