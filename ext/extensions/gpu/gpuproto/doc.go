@@ -24,6 +24,11 @@
 // in an SCM_RIGHTS control message. The renderer attaches that control message
 // to the sendmsg call with the first byte of its header.
 //
+// On Windows the two processes share two anonymous pipes instead. The renderer
+// reads requests from the handle at position PipeRequests and writes replies to
+// the handle at position PipeReplies of its handle list. The messages are the
+// same, and none carries a descriptor.
+//
 // The renderer is untrusted. A receiver rejects a message that breaks any
 // rule of ParseHeader or of the payload decoders, and then stops using the
 // connection.

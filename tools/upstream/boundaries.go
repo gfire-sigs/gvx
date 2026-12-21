@@ -201,7 +201,7 @@ var boundaryRules = []importRule{
 		tier:          Tier1Additive,
 		subtree:       true,
 		skipTrees:     []string{"ext/extensions/gpu/virtgpu", "ext/extensions/nvproxy"},
-		allowed:       []string{"ext/*", "pkg/gvx", "pkg/gvx/shm", "pkg/rungvx", "pkg/sentry/fsimpl/sys", "pkg/sentry/vfs", "pkg/sentry/memmap", "pkg/sentry/kernel/auth", "pkg/context", "pkg/errors/linuxerr", "pkg/abi/linux", "pkg/usermem", "pkg/fd", xSysUnix},
+		allowed:       []string{"ext/*", "pkg/gvx", "pkg/gvx/shm", "pkg/gvx/helperhandles", "pkg/rungvx", "pkg/sentry/fsimpl/sys", "pkg/sentry/vfs", "pkg/sentry/memmap", "pkg/sentry/kernel/auth", "pkg/context", "pkg/errors/linuxerr", "pkg/abi/linux", "pkg/usermem", "pkg/fd", xSysUnix, xSysWindows},
 		forbidden:     []string{"internal/*", "pkg/hostlockdown/*", "pkg/netbackend/*", "pkg/sentry/kernel", "pkg/sentry/platform/*", "cmd/*", "tools/*", "scripts/*", "runsc/*", "shim/*"},
 		forbiddenProd: []string{"pkg/gvx/exttest", "ext/extensions/gpu/client/gpurendertest"},
 	},
@@ -227,7 +227,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/gvx",
 		tier:      Tier1Additive,
-		allowed:   []string{"pkg/gvx/control", "pkg/gvx/shm", "pkg/oci", "pkg/netbackend", "pkg/hostlockdown", "internal/kvspec", pkgSentryAll, "pkg/fd", "pkg/state", "pkg/tcpip/*"},
+		allowed:   []string{"pkg/gvx/control", "pkg/gvx/shm", "pkg/gvx/helperhandles", "pkg/oci", "pkg/netbackend", "pkg/hostlockdown", "internal/kvspec", pkgSentryAll, "pkg/fd", "pkg/state", "pkg/tcpip/*"},
 		forbidden: []string{"cmd/*", "ext/*", "pkg/rungvx/*", "pkg/gvx/exttest", "internal/gvxshim/*", "e2e/*", "tools/*", "scripts/*", "shim/*"},
 	},
 	{
@@ -277,6 +277,11 @@ var boundaryRules = []importRule{
 		pkg:       "pkg/gvx/tuning",
 		tier:      Tier1Additive,
 		forbidden: append([]string{"pkg/gvx", "pkg/gvx/control/*", "pkg/gvx/hostcerts/*", pkgSentryAll, "pkg/oci/*", "pkg/netbackend/*", "pkg/hostlockdown/*", "pkg/tcpip/*", "internal/*"}, runtimeOuterBans...),
+	},
+	{
+		pkg:       "pkg/gvx/helperhandles",
+		tier:      Tier1Additive,
+		forbidden: append([]string{"pkg/gvx", "pkg/gvx/control/*", "pkg/gvx/hostcerts/*", "pkg/gvx/shm/*", "pkg/gvx/tuning/*", pkgSentryAll, "pkg/oci/*", "pkg/netbackend/*", "pkg/hostlockdown/*", "pkg/tcpip/*", "internal/*"}, runtimeOuterBans...),
 	},
 	{
 		pkg:       "pkg/gvx/hostcerts",

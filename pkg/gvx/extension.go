@@ -102,10 +102,14 @@ type HelperSpec struct {
 	Env []string
 	// Dir sets the worker working directory when non-empty.
 	Dir string
-	// ExtraFiles lists additional open files inherited by POSIX helpers
-	// starting at descriptor 3.
+	// ExtraFiles lists additional open files that the helper inherits. A POSIX
+	// helper gets them from descriptor 3. A Windows helper inherits exactly these
+	// handles and no other. It reads their values from the variable that
+	// package helperhandles names, in the order of this list.
 	ExtraFiles []*os.File
-	// Stdin, Stdout, and Stderr configure worker standard I/O streams.
+	// Stdin, Stdout, and Stderr configure worker standard I/O streams. On
+	// Windows each stream must be nil or an *os.File. A nil stream gives the
+	// helper no handle for it.
 	Stdin  io.Reader
 	Stdout io.Writer
 	Stderr io.Writer

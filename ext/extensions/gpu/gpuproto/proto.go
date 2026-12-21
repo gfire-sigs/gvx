@@ -30,6 +30,13 @@ const (
 	HeaderSize = 24
 	// SocketFD is the descriptor number of the socket in the renderer.
 	SocketFD = 3
+	// PipeRequests and PipeReplies are the positions of the two pipe handles
+	// in the handle list of a Windows renderer. The renderer reads requests
+	// from the first handle and writes replies to the second. PipeCount is the
+	// length of the list.
+	PipeRequests = 0
+	PipeReplies  = 1
+	PipeCount    = 2
 )
 
 const (

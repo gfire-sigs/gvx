@@ -18,14 +18,18 @@ package gvx
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode/utf16"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 
+	"z.gfire.dev/gvx/pkg/gvx/helperhandles"
 	"z.gfire.dev/gvx/pkg/hostlockdown"
 )
 
@@ -36,12 +40,40 @@ const (
 	helperJobUILimits         = windows.JOB_OBJECT_UILIMIT_HANDLES | windows.JOB_OBJECT_UILIMIT_READCLIPBOARD | windows.JOB_OBJECT_UILIMIT_WRITECLIPBOARD
 )
 
+// HelperKillExitCode is the exit code that Kill gives to a helper process. Wait
+// reports a kill only when Kill ran and the exit code is this value.
+const HelperKillExitCode = 0x4b494c4c
+
 var (
 	helperModKernel32             = windows.NewLazySystemDLL("kernel32.dll")
 	helperModAdvapi32             = windows.NewLazySystemDLL("advapi32.dll")
 	helperProcSetInfoJobObject    = helperModKernel32.NewProc("SetInformationJobObject")
 	helperProcCreateRestrictedTok = helperModAdvapi32.NewProc("CreateRestrictedToken")
+
+	// helperSpawnMu serializes the duplicate, spawn, and close sequence of
+	// helper spawns in this process.
+	helperSpawnMu sync.Mutex
 )
+
+// HelperExitError reports that a helper process ended with a non-zero exit
+// code, or that the sandbox killed it. HelperProcess.Wait returns it.
+type HelperExitError struct {
+	// Name is the diagnostic name of the helper.
+	Name string
+	// Code is the exit code of the helper process.
+	Code uint32
+	// Killed is true when Kill or Close ended the process. Code is then the
+	// code of the kill, not a code that the helper chose.
+	Killed bool
+}
+
+// Error describes the exit.
+func (e *HelperExitError) Error() string {
+	if e.Killed {
+		return fmt.Sprintf("helper %q was killed", e.Name)
+	}
+	return fmt.Sprintf("helper %q exited with status %d", e.Name, e.Code)
+}
 
 // HelperProcess owns one Windows host worker process confined inside a
 // dedicated Job Object with UI restrictions and a Low-integrity restricted
@@ -57,6 +89,59 @@ type HelperProcess struct {
 	closed  bool
 	doneCh  chan struct{}
 	waitErr error
+	// killed is set before Kill ends the process. A helper that exits with
+	// HelperKillExitCode by itself is not reported as killed.
+	killed atomic.Bool
+}
+
+// helperFiles holds the files that a helper inherits.
+type helperFiles struct {
+	// extra are the files that helperhandles.Env lists, in order.
+	extra []*os.File
+	// std are the standard input, output, and error. An entry is nil when the
+	// helper gets no handle for that stream.
+	std [3]*os.File
+}
+
+// validateHelperFiles returns the files of spec. It refuses an entry that is
+// not an open file, and a standard stream that is not an *os.File.
+func validateHelperFiles(spec HelperSpec) (helperFiles, error) {
+	for i, f := range spec.ExtraFiles {
+		if err := requireOpenFile(f); err != nil {
+			return helperFiles{}, fmt.Errorf("%w: helper %q ExtraFiles[%d] is not an open file: %w", ErrInvalidConfig, spec.Name, i, err)
+		}
+	}
+	files := helperFiles{extra: spec.ExtraFiles}
+	streams := [3]struct {
+		name  string
+		value any
+	}{{"Stdin", spec.Stdin}, {"Stdout", spec.Stdout}, {"Stderr", spec.Stderr}}
+	for i, s := range streams {
+		if s.value == nil {
+			continue
+		}
+		f, ok := s.value.(*os.File)
+		if !ok {
+			return helperFiles{}, fmt.Errorf("%w: helper %q %s must be an *os.File on Windows, not %T", ErrInvalidConfig, spec.Name, s.name, s.value)
+		}
+		if err := requireOpenFile(f); err != nil {
+			return helperFiles{}, fmt.Errorf("%w: helper %q %s is not an open file: %w", ErrInvalidConfig, spec.Name, s.name, err)
+		}
+		files.std[i] = f
+	}
+	return files, nil
+}
+
+// requireOpenFile returns an error when f is nil or closed.
+func requireOpenFile(f *os.File) error {
+	if f == nil {
+		return errors.New("nil file")
+	}
+	raw, err := f.SyscallConn()
+	if err != nil {
+		return err
+	}
+	return raw.Control(func(uintptr) {})
 }
 
 func spawnHelperProcess(ctx context.Context, spec HelperSpec) (*HelperProcess, error) {
@@ -65,6 +150,10 @@ func spawnHelperProcess(ctx context.Context, spec HelperSpec) (*HelperProcess, e
 	}
 	if spec.Path == "" {
 		return nil, fmt.Errorf("%w: helper spec path is empty", ErrInvalidConfig)
+	}
+	files, err := validateHelperFiles(spec)
+	if err != nil {
+		return nil, err
 	}
 
 	procLockdownMu.RLock()
@@ -108,35 +197,9 @@ func spawnHelperProcess(ctx context.Context, spec HelperSpec) (*HelperProcess, e
 			return nil, fmt.Errorf("gvx: encode helper dir %q: %w", spec.Dir, err)
 		}
 	}
-	envSlice := spec.Env
-	if envSlice == nil {
-		envSlice = os.Environ()
-	}
-	envBlock := buildUTF16EnvBlock(envSlice)
-
-	var si windows.StartupInfo
-	si.Cb = uint32(unsafe.Sizeof(si))
-	var pi windows.ProcessInformation
-
-	flags := uint32(windows.CREATE_SUSPENDED | windows.CREATE_NO_WINDOW | windows.CREATE_UNICODE_ENVIRONMENT)
-	var envPtr *uint16
-	if len(envBlock) > 0 {
-		envPtr = &envBlock[0]
-	}
-	if err := windows.CreateProcessAsUser(
-		tok,
-		appName,
-		cmdLine,
-		nil,
-		nil,
-		false,
-		flags,
-		envPtr,
-		dirPtr,
-		&si,
-		&pi,
-	); err != nil {
-		return nil, fmt.Errorf("gvx: CreateProcessAsUser helper %q (%s): %w", spec.Name, spec.Path, err)
+	pi, err := createHelperProcess(tok, appName, cmdLine, dirPtr, spec.Env, files)
+	if err != nil {
+		return nil, fmt.Errorf("gvx: spawn helper %q (%s): %w", spec.Name, spec.Path, err)
 	}
 
 	if err := windows.AssignProcessToJobObject(job, pi.Process); err != nil {
@@ -171,13 +234,157 @@ func spawnHelperProcess(ctx context.Context, spec HelperSpec) (*HelperProcess, e
 			if err := windows.GetExitCodeProcess(procHandle, &code); err != nil {
 				hp.waitErr = err
 			} else if code != 0 {
-				hp.waitErr = fmt.Errorf("helper %q exited with status %d", hp.name, code)
+				hp.waitErr = &HelperExitError{Name: hp.name, Code: code, Killed: code == HelperKillExitCode && hp.killed.Load()}
 			}
 		}
 		unregisterLiveHelperProcess(hp)
 		close(hp.doneCh)
 	}(pi.Process)
 	return hp, nil
+}
+
+// createHelperProcess starts the suspended helper. The child inherits the
+// handles of files and no other handle. The handle list of the spawn is what
+// keeps every other handle of this process from the child. The original files
+// are not inheritable, so the parent duplicates each one as an inheritable
+// handle and closes the duplicates after the spawn. A mutex serializes these
+// steps for helper spawns in this process.
+func createHelperProcess(tok windows.Token, appName, cmdLine, dirPtr *uint16, base []string, files helperFiles) (windows.ProcessInformation, error) {
+	var pi windows.ProcessInformation
+	helperSpawnMu.Lock()
+	defer helperSpawnMu.Unlock()
+
+	extra := make([]windows.Handle, 0, len(files.extra))
+	var std [3]windows.Handle
+	defer func() {
+		closeHandles(extra)
+		closeHandles(std[:])
+	}()
+	for i, f := range files.extra {
+		h, err := duplicateInheritable(f)
+		if err != nil {
+			return pi, fmt.Errorf("duplicate the handle of ExtraFiles[%d]: %w", i, err)
+		}
+		extra = append(extra, h)
+	}
+	names := [3]string{"Stdin", "Stdout", "Stderr"}
+	for i, f := range files.std {
+		if f == nil {
+			continue
+		}
+		h, err := duplicateInheritable(f)
+		if err != nil {
+			return pi, fmt.Errorf("duplicate the handle of %s: %w", names[i], err)
+		}
+		std[i] = h
+	}
+
+	envSlice := base
+	if envSlice == nil {
+		envSlice = os.Environ()
+	}
+	envBlock := buildUTF16EnvBlock(helperEnv(envSlice, extra))
+	var envPtr *uint16
+	if len(envBlock) > 0 {
+		envPtr = &envBlock[0]
+	}
+
+	// The child inherits the extra handles and the standard handles.
+	inherit := append([]windows.Handle(nil), extra...)
+	for _, h := range std {
+		if h != 0 {
+			inherit = append(inherit, h)
+		}
+	}
+
+	var si windows.StartupInfoEx
+	si.Cb = uint32(unsafe.Sizeof(si.StartupInfo))
+	flags := uint32(windows.CREATE_SUSPENDED | windows.CREATE_NO_WINDOW | windows.CREATE_UNICODE_ENVIRONMENT)
+	if len(inherit) > 0 {
+		list, err := windows.NewProcThreadAttributeList(1)
+		if err != nil {
+			return pi, fmt.Errorf("create attribute list: %w", err)
+		}
+		defer list.Delete()
+		if err := list.Update(
+			windows.PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+			unsafe.Pointer(&inherit[0]),
+			uintptr(len(inherit))*unsafe.Sizeof(inherit[0]),
+		); err != nil {
+			return pi, fmt.Errorf("set handle list: %w", err)
+		}
+		si.ProcThreadAttributeList = list.List()
+		si.Cb = uint32(unsafe.Sizeof(si))
+		flags |= windows.EXTENDED_STARTUPINFO_PRESENT
+		if std != [3]windows.Handle{} {
+			si.Flags |= windows.STARTF_USESTDHANDLES
+			si.StdInput, si.StdOutput, si.StdErr = std[0], std[1], std[2]
+		}
+	}
+	if err := windows.CreateProcessAsUser(
+		tok,
+		appName,
+		cmdLine,
+		nil,
+		nil,
+		len(inherit) > 0,
+		flags,
+		envPtr,
+		dirPtr,
+		&si.StartupInfo,
+		&pi,
+	); err != nil {
+		return pi, fmt.Errorf("CreateProcessAsUser: %w", err)
+	}
+	return pi, nil
+}
+
+// duplicateInheritable returns an inheritable duplicate of the handle of f.
+func duplicateInheritable(f *os.File) (windows.Handle, error) {
+	raw, err := f.SyscallConn()
+	if err != nil {
+		return 0, err
+	}
+	self := windows.CurrentProcess()
+	var dup windows.Handle
+	var dupErr error
+	ctlErr := raw.Control(func(fd uintptr) {
+		dupErr = windows.DuplicateHandle(self, windows.Handle(fd), self, &dup, 0, true, windows.DUPLICATE_SAME_ACCESS)
+	})
+	if err := errors.Join(ctlErr, dupErr); err != nil {
+		return 0, err
+	}
+	return dup, nil
+}
+
+// closeHandles closes each handle that is not zero.
+func closeHandles(handles []windows.Handle) {
+	for _, h := range handles {
+		if h != 0 {
+			_ = windows.CloseHandle(h)
+		}
+	}
+}
+
+// helperEnv returns base without any entry of helperhandles.Env, plus the
+// entry for handles when the list is not empty. A stale entry from the
+// environment of the parent must not reach the child.
+func helperEnv(base []string, handles []windows.Handle) []string {
+	env := make([]string, 0, len(base)+1)
+	for _, kv := range base {
+		if name, _, _ := strings.Cut(kv, "="); strings.EqualFold(name, helperhandles.Env) {
+			continue
+		}
+		env = append(env, kv)
+	}
+	if len(handles) == 0 {
+		return env
+	}
+	values := make([]uintptr, len(handles))
+	for i, h := range handles {
+		values[i] = uintptr(h)
+	}
+	return append(env, helperhandles.Env+"="+helperhandles.Format(values))
 }
 
 func createHelperJob() (windows.Handle, error) {
@@ -299,7 +506,8 @@ func (h *HelperProcess) Done() <-chan struct{} {
 	return h.doneCh
 }
 
-// Wait blocks until the helper exits and returns its exit error, if any.
+// Wait blocks until the helper exits and returns its exit error, if any. A
+// non-zero exit code gives a *HelperExitError.
 func (h *HelperProcess) Wait() error {
 	if h == nil {
 		return nil
@@ -308,27 +516,28 @@ func (h *HelperProcess) Wait() error {
 	return h.waitErr
 }
 
-// Kill terminates the helper job object and worker process. It is idempotent.
+// Kill ends the Job Object of the helper. That ends the helper and every
+// process that it started, also after the helper itself exited. Kill does
+// nothing after Close released the job. It is idempotent.
 func (h *HelperProcess) Kill() error {
 	if h == nil {
 		return nil
 	}
-	select {
-	case <-h.doneCh:
-		return nil
-	default:
-	}
 	h.mu.Lock()
-	job := h.job
-	proc := h.proc
-	h.mu.Unlock()
-	if job != 0 {
-		if err := windows.TerminateJobObject(job, 1); err == nil {
+	defer h.mu.Unlock()
+	h.killed.Store(true)
+	if h.job != 0 {
+		if err := windows.TerminateJobObject(h.job, HelperKillExitCode); err == nil {
 			return nil
 		}
 	}
-	if proc != 0 {
-		return windows.TerminateProcess(proc, 1)
+	if h.proc != 0 {
+		select {
+		case <-h.doneCh:
+			return nil
+		default:
+		}
+		return windows.TerminateProcess(h.proc, HelperKillExitCode)
 	}
 	return nil
 }
