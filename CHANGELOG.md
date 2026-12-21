@@ -2,6 +2,12 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [Unreleased]
+
+### Features
+
+- **Guest screen viewer (`cmd/gvx-viewer`)**: Adds an isolated Go module with an RFB viewer for guest screens. The viewer draws with `ggfx` in a `ggwd` window through the renderer `ggui/wdfx`, accepts only a loopback address unless `-allow-remote` is set, and shares the clipboard only with `-clipboard`. `-snapshot` writes a PNG of the screen and exits.
+
 ## [v0.42.10042026121400] - 2026-12-22
 
 - Guest monotonic clocks guard against timestamp jumps when Linux resumes from suspend-to-idle.

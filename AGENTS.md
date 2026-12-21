@@ -72,6 +72,7 @@ Every file belongs to one of three isolation tiers; [`docs/architecture.md`](doc
 Name an additive helper in a shared package `*_xplat.go` or `*_darwin*.go`. The audit then counts it as a Tier 2 sibling.
 
 The optional containerd shim (`internal/gvxshim`) owns the G3 control boundary beside M2. It must never import `pkg/gvx`, Sentry, `pkg/hostlockdown`, or the upstream `runsc` shim. The standalone SDK never imports the shim adapter, and a live control daemon does not represent a running sandbox. The isolated `tools/shiminterop` module exercises real containerd SDK `2.1.5` without importing the root module or altering root telemetry dependencies.
+The isolated `cmd/gvx-viewer` module shows the screen of a guest VNC server. It imports no root package, and its graphics dependencies do not enter the root `go.mod`.
 
 ---
 
