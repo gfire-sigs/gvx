@@ -64,8 +64,20 @@ func (fs *filesystem) openTmpfile(ctx context.Context, rp *vfs.ResolvingPath, op
 	var ino *inode
 	if err := fs.writeOp(rp.Mount(), func(policy allocPolicy) error {
 		uid, gid, _ := parent.inode.newOwner(creds)
-		n, err := fs.v.newNodePolicy(modeRegular|uint16(opts.Mode&0o7777), uint32(uid), uint32(gid), 0, fs.now(), policy)
+		mode, access, def, err := parent.inode.inheritedACLs(modeRegular | uint16(opts.Mode&0o7777))
 		if err != nil {
+			return err
+		}
+		n, err := fs.v.newNodePolicy(mode, uint32(uid), uint32(gid), 0, fs.now(), policy)
+		if err != nil {
+			return toWriteOpErr(err)
+		}
+		if err := installInheritedACLs(n, access, def, policy); err != nil {
+			// The node has no link yet, so the engine frees it, as newChildLocked does.
+			n.mu.Lock()
+			n.links = 0
+			n.mu.Unlock()
+			fs.v.putNode(n)
 			return toWriteOpErr(err)
 		}
 		ino = fs.inodeForNodeLocked(n)
