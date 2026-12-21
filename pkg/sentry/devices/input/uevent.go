@@ -33,7 +33,11 @@ type eventSender struct {
 // sequence number, so that all events of the sandbox share one sequence. A nil fn
 // removes the sender, and then the table drops its events.
 //
-// The table never holds one of its locks while it calls the sender.
+// The table never holds its own lock mu while it calls the sender. A Resend holds
+// the send lock of its device, for reading, while it calls the sender. The lock
+// order is Handle.sendMu (read), then the mutex of the uevent sender, then the
+// multicast lock of the network namespace. The sender must not call Resend or
+// RemoveThen of the same device.
 func (r *Registry) SetEventSender(fn func(ctx context.Context, fields []string)) {
 	if fn == nil {
 		r.sender.Store(nil)
@@ -90,11 +94,11 @@ var typeFields = []struct {
 
 // UeventFields returns the fields of the two kernel events of an input device,
 // without SEQNUM and without MODALIAS: the event of the input device and the
-// event of its event file. The values follow the uevent files of the S1 report,
-// section 5. The caller sends the events of an add action in the order input,
+// event of its event file. The values follow the uevent files of a Linux kernel.
+// The caller sends the events of an add action in the order input,
 // event, and the events of a remove action in the order event, input.
 func UeventFields(action string, info DeviceInfo) (input, event []string) {
-	inputPath := "/devices/virtual/input/" + info.InputName
+	inputPath := SysfsDir + "/" + info.InputName
 	eventPath := inputPath + "/" + info.EventName
 	c := &info.Caps
 	input = []string{

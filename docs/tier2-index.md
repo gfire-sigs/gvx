@@ -111,6 +111,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/fsimpl/sys/bpffs_object_xplat.go` | A pinned BPF object is a regular file of bpffs. |
 | `pkg/sentry/fsimpl/sys/bpffs_xplat.go` | Linux creates the empty directory /sys/fs/bpf at boot. |
 | `pkg/sentry/fsimpl/sys/ext_xplat.go` | ErrTopologyConflict reports a duplicate or invalid sysfs path across registered extension topologies. |
+| `pkg/sentry/fsimpl/sys/input_xplat.go` | /sys/devices/virtual/input, /sys/class/input, and the links 13:N of /sys/dev/char show the input devices of an Android guest. |
 | `pkg/sentry/fsimpl/sys/ipset_xplat.go` | maxSetsFile is /sys/module/ip_set/parameters/max_sets. |
 | `pkg/sentry/fsimpl/sys/nameddisk_xplat.go` | A named disk has the files of a virtio disk, plus the writable files below. |
 | `pkg/sentry/fsimpl/sys/netclass_xplat.go` | /sys/class/net has one directory for each link of the network namespace of the reader, as on Linux. |

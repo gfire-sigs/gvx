@@ -36,8 +36,10 @@ const ueventSeqnumBase = 1000
 // The mutex mu holds the sequence number and the delivery of one event. So the
 // sockets receive the events in the order of their sequence numbers. The lock
 // order is the event-order mutex of loopdev, then mu, then the multicast table
-// lock of the namespace, which uevent.Broadcast takes. The input devices call
-// the sender without a lock.
+// lock of the namespace, which uevent.Broadcast takes. A Resend of an input
+// device holds Handle.sendMu for reading while it calls the sender. So for the
+// input devices the order is Handle.sendMu (read), then mu, then the multicast
+// table lock. The create and remove calls of an input device hold no such lock.
 type ueventSender struct {
 	// mu orders the events of the sandbox.
 	mu sync.Mutex

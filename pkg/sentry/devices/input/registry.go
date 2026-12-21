@@ -30,6 +30,7 @@ import (
 	"sync/atomic"
 	"weak"
 
+	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/sentry/devices/input/evdev"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
@@ -43,6 +44,10 @@ const (
 	FirstMinor = 64
 	// MaxDevices is the number of event numbers, and so the number of devices that a table holds.
 	MaxDevices = 32
+	// SysfsDir is the sysfs path of the folder of the input devices, without the
+	// mount point. The folder of the device inputN is SysfsDir and "/inputN".
+	// The DEVPATH of each uevent and the folders of sysfs share this path.
+	SysfsDir = "/devices/virtual/input"
 
 	// groupName is the name that /proc/devices shows for the event files.
 	groupName = "input"
@@ -129,6 +134,12 @@ type Handle struct {
 	// caps is the description of the device with the SYN type bit set, as the
 	// kernel gives it. Nobody changes it after Add.
 	caps evdev.Caps
+	// sendMu orders Resend against the start of a removal. Resend holds it for
+	// reading while it reads removing and sends the events. RemoveThen holds it
+	// for writing while it sets removing.
+	sendMu sync.RWMutex
+	// removing is set once, when the removal of the device starts.
+	removing atomic.Bool
 }
 
 // DeviceInfo describes one device of a table.
@@ -142,6 +153,10 @@ type DeviceInfo struct {
 	// Caps is a copy of the description of the device. The type bit map has the
 	// SYN bit, and the other bit maps are as the creator gave them.
 	Caps evdev.Caps
+	// Removing is true after the removal of the device started. The table lists
+	// the device until its remove events left. A reader of the table must treat
+	// such a device as gone.
+	Removing bool
 }
 
 // Add makes a device with the description caps. It takes the lowest free event
@@ -173,7 +188,7 @@ func (r *Registry) Add(caps evdev.Caps) (*Handle, error) {
 }
 
 // kernelCaps returns a copy of c with the SYN bit in the type bit map. The
-// kernel sets this bit for every device (S1 report, section 9, sixth run).
+// kernel sets this bit for every device.
 func kernelCaps(c evdev.Caps) evdev.Caps {
 	out := cloneCaps(c)
 	if len(out.Types) == 0 {
@@ -227,11 +242,18 @@ func (h *Handle) Remove() {
 // of the new device. The table still lists the device while fn runs, but every open of
 // its event file gives ENODEV.
 //
+// RemoveThen sets the Removing mark of the device before it calls fn. It waits
+// for a Resend of the device that is sending events, so the remove events leave
+// after the events of that Resend.
+//
 // RemoveThen holds no lock of the table while the device wakes its clients and
 // while fn runs, so fn can call the table. Call it once for each device. A second
 // call calls fn again.
 func (h *Handle) RemoveThen(fn func()) {
 	h.dev.Destroy()
+	h.sendMu.Lock()
+	h.removing.Store(true)
+	h.sendMu.Unlock()
 	// The number is freed even when fn panics.
 	defer h.freeEventNumber()
 	if fn != nil {
@@ -265,9 +287,45 @@ func (r *Registry) Devices() []DeviceInfo {
 			EventName: h.EventName(),
 			Minor:     h.Minor(),
 			Caps:      cloneCaps(h.caps),
+			Removing:  h.removing.Load(),
 		})
 	}
 	return out
+}
+
+// Resend sends the two kernel events of action again for the device with the
+// input name inputName. It sends the events in the order of the uevents of
+// Add and Remove: the event file first for the remove action, and the input
+// device first for every other action. It gives ENOENT when the table has no
+// such device, and when the removal of the device started.
+//
+// Resend holds the send lock of that one device while it calls the sender, so a
+// removal that starts later waits for the events of Resend. No event of a Resend
+// then follows the remove events of its device. Resend holds no lock of the table.
+func (r *Registry) Resend(ctx context.Context, inputName, action string) error {
+	h := r.find(inputName)
+	if h == nil {
+		return linuxerr.ENOENT
+	}
+	h.sendMu.RLock()
+	defer h.sendMu.RUnlock()
+	if h.removing.Load() {
+		return linuxerr.ENOENT
+	}
+	r.sendUevents(ctx, action, h)
+	return nil
+}
+
+// find returns the device with the input name, or nil when the table has none.
+func (r *Registry) find(inputName string) *Handle {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, h := range r.slots {
+		if h != nil && h.InputName() == inputName {
+			return h
+		}
+	}
+	return nil
 }
 
 // device returns the evdev device of the event minor, or nil when no device has it.

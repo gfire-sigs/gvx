@@ -21,6 +21,7 @@
   vda
 == DIR /sys/class
   block
+  input
   net
   power_supply
 == DIR /sys/class/block
@@ -51,6 +52,7 @@
   virtual
 == DIR /sys/devices/virtual
   block
+  input
 == DIR /sys/devices/virtual/block
   loop0
   loop1
@@ -187,6 +189,7 @@ ATTACH loop0 bound: ok
   vda
 == DIR /sys/class
   block
+  input
   net
   power_supply
 == DIR /sys/class/block
@@ -217,6 +220,7 @@ ATTACH loop0 bound: ok
   virtual
 == DIR /sys/devices/virtual
   block
+  input
 == DIR /sys/devices/virtual/block
   loop0
   loop1
