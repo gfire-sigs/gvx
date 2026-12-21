@@ -158,6 +158,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/mm/pinned_xplat.go` | WithPinnedMappings calls f with the internal mappings of the length bytes at addr. |
 | `pkg/sentry/pgalloc/alloc_aligned_xplat.go` | findUnfreeAllocGap selects a free gap and target range in unfree for alloc, aligning small allocations to host pages when possible. |
 | `pkg/sentry/pgalloc/destroy_status_xplat.go` | IsBackingOpen reports whether f owns an open backing file and has not started asynchronous destruction. |
+| `pkg/sentry/pgalloc/host_usage_windows.go` | HostCommittedBytes returns the bytes of the chunk mappings of f that Windows reports as MEM_COMMIT. |
 | `pkg/sentry/pgalloc/hostwrite_darwin.go` | hostWriteHooks is empty on macOS, whose platforms map the pages of the memory file themselves. |
 | `pkg/sentry/pgalloc/hostwrite_observe_xplat.go` | The Windows systrap engine runs guest code from patched copies of memory-file pages. |
 | `pkg/sentry/pgalloc/memory_file_darwin.go` | darwinAnonCommitMask matches the XNU mincore(2) dirty and paged-out bits that distinguish a committed anonymous page from an untouched (0x80), MADV_FREE_REUSABLE (0x81), or zero-read-only (0x83) page. |

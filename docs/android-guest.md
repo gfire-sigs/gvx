@@ -203,7 +203,7 @@ These changes apply to every guest, including guests that run without `-android-
 | Every `RTM_NEWADDR` and `RTM_DELADDR` message sets `IFA_F_PERMANENT` in the `ifa_flags` byte of the address message header. It adds `IFA_FLAGS` and `IFA_CACHEINFO` attributes. `IFA_CACHEINFO` holds infinite lifetimes and zero timestamps. | `rtnetlink(7)`, `IFA_F_PERMANENT`. No man page verifies `IFA_FLAGS` or the infinite lifetime. |
 | `RTM_NEWRULE` reads its attributes in ascending type order. The errno of a request with two bad attributes no longer depends on map order. | Follows the behavior of Linux. No man page verifies this rule. |
 | The gvx code reads `GVX_STRACE` once per process, when a kernel starts. A spec that names only known calls enables those calls. A spec with an unknown name, such as `1` or `true`, enables every call. A bad spec never fails a sandbox, and the code does not cache its error. The setting applies to all sandboxes of the process. | No Linux rule. gvx diagnostic. |
-| With debug logging on, the Sentry log gets a memory line every 30 seconds. Without debug logging, nothing changes. | No Linux rule. gvx diagnostic. |
+| With debug logging on, the Sentry log gets a memory line every 30 seconds. Without debug logging, nothing changes. On Windows, the line also gives the committed memory of the memory file, and the private memory and working set of the host process. With `systrap`, freed pages keep their commit charge, so the committed value does not drop after a release. | No Linux rule. gvx diagnostic. |
 
 ## Gates (Reference Module)
 

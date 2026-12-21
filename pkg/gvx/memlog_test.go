@@ -214,3 +214,35 @@ func TestMemoryLogMetricNamesExist(t *testing.T) {
 		}
 	}
 }
+
+func TestMemoryLogFormatsHostValues(t *testing.T) {
+	const mib = 1 << 20
+	s := memoryLogSample{
+		HeapInUse:         100 * mib,
+		HeapReleased:      0,
+		Stacks:            mib + mib/2,
+		Sys:               200 * mib,
+		FileTotal:         2600 * mib,
+		FileAnonymous:     2500 * mib,
+		FileTmpfs:         10 * mib,
+		FilePageCache:     80 * mib,
+		FileMapped:        5 * mib,
+		FileSystem:        3 * mib,
+		FileRamdiskfs:     2 * mib,
+		PgallocUsage:      2650 * mib,
+		HostKnown:         true,
+		HostCommitted:     2700 * mib,
+		ProcessPrivate:    300 * mib,
+		ProcessWorkingSet: 250*mib + mib/2,
+	}
+	const prefix = "gvx memory: go heap in use 100.0 MiB, go heap released 0.0 MiB, go stacks 1.5 MiB, go sys 200.0 MiB; memory file 2600.0 MiB (anonymous 2500.0 MiB, tmpfs 10.0 MiB, page cache 80.0 MiB, mapped 5.0 MiB, system 3.0 MiB, ramdiskfs 2.0 MiB), pgalloc usage 2650.0 MiB"
+	const hostPart = "; host: memory file committed 2700.0 MiB, process private 300.0 MiB, working set 250.5 MiB"
+	if got, want := formatMemoryLine(s), prefix+hostPart; got != want {
+		t.Errorf("formatMemoryLine() with host values =\n%q\nwant\n%q", got, want)
+	}
+	// Without host values, the line has no host part.
+	s.HostKnown = false
+	if got, want := formatMemoryLine(s), prefix; got != want {
+		t.Errorf("formatMemoryLine() without host values =\n%q\nwant\n%q", got, want)
+	}
+}
