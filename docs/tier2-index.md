@@ -298,6 +298,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/socket/netstack/conntrack_sysctl_xplat.go` | The methods below give /proc/sys/net/netfilter access to the connection tracker of the stack. |
 | `pkg/sentry/socket/netstack/ethtool_xplat.go` | The ioctl SIOCETHTOOL follows net/ethtool/ioctl.c of Linux. |
 | `pkg/sentry/socket/netstack/hostfilter_xplat.go` | hostFilterEndpoint drops the unicast frames that the Ethernet layer of a veth end marks as addressed to another host, before they reach the IP layer. |
+| `pkg/sentry/socket/netstack/ifaddr_xplat.go` | setInterfaceAddrIoctl implements the SIOCSIFADDR and SIOCSIFNETMASK ioctls for the link that ifr names. |
 | `pkg/sentry/socket/netstack/linkconf_values_xplat.go` | The IPv4 conf and neigh directories hold one file for each setting and link, such as conf/&lt;link&gt;/proxy_arp and neigh/&lt;link&gt;/proxy_delay. |
 | `pkg/sentry/socket/netstack/linkconf_xplat.go` | martianLoopbackEndpoint is the per-endpoint route_localnet of the IPv4 endpoint. |
 | `pkg/sentry/socket/netstack/linkhooks_xplat.go` | The stack keeps some state of a link outside of the tcpip stack: the ethtool features and the rp_filter value. |

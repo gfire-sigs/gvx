@@ -17,6 +17,7 @@ package proc
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 
@@ -195,11 +196,22 @@ func (fs *filesystem) linkConfFiles(ctx context.Context, root *auth.Credentials,
 		fs.addLinkConfValueFiles(ctx, root, stack, id, files)
 		return files
 	}
-	acceptRA := new(atomicbitops.Int32)
-	acceptRA.Store(1)
+	// accept_ra takes only 0, 1, and 2. The other files take any int32, as
+	// Linux does. The values of the other files do not change the network stack.
 	return map[string]kernfs.Inode{
-		"accept_ra": fs.newInode(ctx, root, 0644, &atomicInt32File{val: acceptRA, min: 0, max: 2}),
+		"accept_ra":        fs.newInode(ctx, root, 0644, &atomicInt32File{val: linkInt32(1), min: 0, max: 2}),
+		"accept_ra_defrtr": fs.newInode(ctx, root, 0644, &atomicInt32File{val: linkInt32(1), min: math.MinInt32, max: math.MaxInt32}),
+		"use_tempaddr":     fs.newInode(ctx, root, 0644, &atomicInt32File{val: linkInt32(0), min: math.MinInt32, max: math.MaxInt32}),
+		"disable_ipv6":     fs.newInode(ctx, root, 0644, &atomicInt32File{val: linkInt32(0), min: math.MinInt32, max: math.MaxInt32}),
 	}
+}
+
+// linkInt32 returns a new atomic int32 that holds v. Each link has its own
+// values, so each call returns a new value.
+func linkInt32(v int32) *atomicbitops.Int32 {
+	val := new(atomicbitops.Int32)
+	val.Store(v)
+	return val
 }
 
 // linkRouteLocalnet is the per-link route_localnet of a network stack. Linux
