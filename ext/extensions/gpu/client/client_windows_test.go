@@ -302,6 +302,9 @@ func childAfterHandshake(role string, granted gpuproto.Features, in io.Reader, o
 	switch role {
 	case "exit-after-handshake":
 		return 7, true
+	case "device-lost-after-handshake":
+		// A worker whose host device the GPU removed or reset ends with this code.
+		return gpuproto.ExitDeviceLost, true
 	case "grandchild-sleep":
 		return startGrandchild("sleeper"), true
 	case "grandchild-hold":
@@ -1031,6 +1034,29 @@ func TestLossByExitReportsTheExitCode(t *testing.T) {
 	if !errors.As(err, &exit) || exit.Code != 7 {
 		t.Fatalf("CreateContext = %v, want *ExitError with code 7", err)
 	}
+}
+
+// TestLossByALostDeviceNamesTheCode starts a child that ends with the exit code of a lost device after
+// the handshake. The next call and the loss of the renderer give that code and the words "device lost".
+func TestLossByALostDeviceNamesTheCode(t *testing.T) {
+	c, sink := startTestClient(t, "device-lost-after-handshake", Options{})
+	err := c.CreateContext(context.Background(), 1, gpuproto.CapsetVirgl2, "")
+	if !errors.Is(err, gpuproto.ErrRendererLost) {
+		t.Fatalf("CreateContext = %v, want an error that wraps ErrRendererLost", err)
+	}
+	var exit *ExitError
+	if !errors.As(err, &exit) || exit.Code != gpuproto.ExitDeviceLost {
+		t.Fatalf("CreateContext = %v, want *ExitError with code %d", err, gpuproto.ExitDeviceLost)
+	}
+	if !strings.Contains(exit.Error(), "device lost") || !strings.Contains(err.Error(), "device lost") {
+		t.Fatalf("CreateContext = %q with *ExitError %q, want the text %q in both", err, exit, "device lost")
+	}
+	lost := sink.waitLost(t)
+	var lostExit *ExitError
+	if !errors.Is(lost, gpuproto.ErrRendererLost) || !errors.As(lost, &lostExit) || lostExit.Code != gpuproto.ExitDeviceLost {
+		t.Fatalf("RendererLost(%v), want an error that wraps ErrRendererLost and *ExitError with code %d", lost, gpuproto.ExitDeviceLost)
+	}
+	assertExited(t, c)
 }
 
 func TestExitCauseMapsTheHelperError(t *testing.T) {

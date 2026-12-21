@@ -586,6 +586,10 @@ func TestExitCodes(t *testing.T) {
 		{errors.Join(errProtocol, errors.New("detail")), gpuproto.ExitProtocol},
 		{errInit, gpuproto.ExitInit},
 		{errPeerGone, gpuproto.ExitOK},
+		{errDeviceLost, gpuproto.ExitDeviceLost},
+		{errors.Join(errDeviceLost, errors.New("the device is removed")), gpuproto.ExitDeviceLost},
+		// A panic while the decoders close after a loss stays a protocol fault.
+		{errors.Join(errDeviceLost, errDecoderPanic), gpuproto.ExitProtocol},
 	}
 	for _, tc := range cases {
 		if got := exitCode(tc.err); got != tc.want {

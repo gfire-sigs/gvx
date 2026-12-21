@@ -162,9 +162,9 @@ func (c *conn) write(b []byte) {
 	_, _ = c.req.Write(b)
 }
 
-// send writes one request with the next sequence number and returns the number.
-func (c *conn) send(op gpuproto.Op, ctxID uint32, parts ...[]byte) uint32 {
-	c.t.Helper()
+// encode returns the bytes of one request with the next sequence number, and the number. It does not
+// write the request.
+func (c *conn) encode(op gpuproto.Op, ctxID uint32, parts ...[]byte) ([]byte, uint32) {
 	c.seq++
 	var total int
 	for _, p := range parts {
@@ -176,8 +176,15 @@ func (c *conn) send(op gpuproto.Op, ctxID uint32, parts ...[]byte) uint32 {
 	for _, p := range parts {
 		buf = append(buf, p...)
 	}
+	return buf, c.seq
+}
+
+// send writes one request with the next sequence number and returns the number.
+func (c *conn) send(op gpuproto.Op, ctxID uint32, parts ...[]byte) uint32 {
+	c.t.Helper()
+	buf, seq := c.encode(op, ctxID, parts...)
 	c.write(buf)
-	return c.seq
+	return seq
 }
 
 // call sends one request and returns its reply. It also returns the events that came before the reply.

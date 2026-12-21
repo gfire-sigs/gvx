@@ -39,6 +39,17 @@
 // serving the other contexts. A panic of the decoder leaves the family in an unknown state. So it ends
 // the worker with the exit code of a protocol fault, after CTX_LOST for the context of the request.
 //
+// After one device opened, the worker opens no other device. After each request, it asks the decoder
+// whether the GPU removed or reset the device, for example after a timeout detection and recovery of
+// Windows. A lost device does not recover. So the worker writes a log line with the reason of the loss,
+// reads no more requests, and writes no more replies or events. It closes the decoders and ends with the
+// exit code gpuproto.ExitDeviceLost.
+//
+// A command that fails because of the removal first loses its context with CTX_LOST, and the log names
+// that context. The query after that request then ends the worker. A panic while the decoders close
+// after a loss still gives the exit code of a protocol fault. In each case the client reports one loss
+// of the renderer. So one sandbox causes at most one reset of the host GPU.
+//
 // # Build and test
 //
 // This module is outside the workspace of ext/go.work, and the go command refuses it inside that

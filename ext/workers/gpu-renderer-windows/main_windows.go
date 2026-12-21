@@ -51,7 +51,8 @@ func runWorker(args []string, handleList string, stderr io.Writer) int {
 	}
 	open := openAdapter(openDevice, warpSelected(os.Getenv(directXVariable)), logf)
 	err = serve(in, out, config{open: open, logf: logf})
-	if err != nil {
+	// serve writes the reason of a lost device in one line of its own, so the worker does not repeat it.
+	if err != nil && !errors.Is(err, errDeviceLost) {
 		logf("%v", err)
 	}
 	return exitCode(err)

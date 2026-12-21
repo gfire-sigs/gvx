@@ -59,6 +59,9 @@ var (
 	// errDecoderPanic marks a panic in a call into the decoder. The family is not trusted after a panic,
 	// so it ends the worker with gpuproto.ExitProtocol.
 	errDecoderPanic = errors.New("the decoder panicked")
+	// errDeviceLost marks a device that the GPU removed or reset. It ends the worker with
+	// gpuproto.ExitDeviceLost.
+	errDeviceLost = errors.New("device lost")
 )
 
 // exitCode returns the exit code of the worker for the result of serve.
@@ -66,6 +69,8 @@ func exitCode(err error) int {
 	switch {
 	case errors.Is(err, errDecoderPanic), errors.Is(err, errWrite):
 		return gpuproto.ExitProtocol
+	case errors.Is(err, errDeviceLost):
+		return gpuproto.ExitDeviceLost
 	case err == nil, errors.Is(err, errPeerGone):
 		return gpuproto.ExitOK
 	case errors.Is(err, errInit):
@@ -81,6 +86,8 @@ func peerClosed(err error) bool {
 }
 
 // decoder is the part of the virgl decoder that the server calls. A test wraps it to inject a fault.
+// DeviceLost returns nil while the device of the family works, and the reason after the GPU removed or
+// reset that device.
 type decoder interface {
 	Caps() (v1, v2 []byte)
 	NewSibling() (decoder, error)
@@ -91,6 +98,7 @@ type decoder interface {
 	Put(t vtest.Transfer, data []byte) error
 	Get(t vtest.Transfer) ([]byte, error)
 	Submit(words []uint32) error
+	DeviceLost() error
 	Close()
 }
 
@@ -270,7 +278,13 @@ type server struct {
 
 // serve opens the device, reads requests from in, and writes replies and events to out. It returns nil
 // when the client closes the request pipe between two frames. It returns an error that wraps errInit,
-// errProtocol, or errPeerGone otherwise. The caller does not close in or out.
+// errProtocol, errPeerGone, or errDeviceLost otherwise. The caller does not close in or out.
+//
+// serve calls cfg.open once. After one device opened, serve opens no other device. After each request,
+// serve asks the root decoder whether the GPU removed or reset the device. On a loss, it writes one log
+// line with the reason. Then it reads no request and writes no reply or event. It closes the decoders and
+// returns an error that wraps errDeviceLost. A panic while the decoders close adds errDecoderPanic, and
+// exitCode then gives the exit code of a protocol fault.
 //
 // serve locks its goroutine to its OS thread. It opens the device, serves every request, and closes
 // the device on that thread.
@@ -362,7 +376,9 @@ func (s *server) close() *decoderPanic {
 	return nil
 }
 
-// run serves requests until an error or the end of the request pipe.
+// run serves requests until an error, a lost device, or the end of the request pipe. It queries the
+// device after each request that dispatch served without an error, so a loss ends the worker before it
+// reads the next request.
 func (s *server) run() error {
 	for {
 		hdr, payload, err := s.readRequest()
@@ -375,7 +391,31 @@ func (s *server) run() error {
 		if err := s.dispatch(hdr, payload); err != nil {
 			return err
 		}
+		if err := s.queryDevice(); err != nil {
+			return err
+		}
 	}
+}
+
+// queryDevice asks the root decoder whether the GPU removed or reset the device, for example after a
+// timeout detection and recovery of Windows. A lost device does not recover, and each later command
+// would fail one context at a time. So the worker writes one log line with the reason and returns an
+// error that wraps errDeviceLost. The client then sees one loss of the renderer.
+//
+// A panic in the query is a panic of the decoder, as in each other call. The reply of the request is out
+// already, so the worker writes no frame. It returns an error that wraps errDecoderPanic.
+func (s *server) queryDevice() error {
+	err := call("DeviceLost", func() error { return s.root.DeviceLost() })
+	if p := asPanic(err); p != nil {
+		s.broken = true
+		s.logf("%v\n%s", p, p.stack)
+		return fmt.Errorf("%w: %w", errDecoderPanic, p)
+	}
+	if err != nil {
+		s.logf("the device is lost, so the worker ends: %v", err)
+		return fmt.Errorf("%w: %w", errDeviceLost, err)
+	}
+	return nil
 }
 
 // readRequest reads one frame. It returns io.EOF when the pipe ends before the first byte of a frame.
