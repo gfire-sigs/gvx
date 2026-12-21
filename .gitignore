@@ -40,6 +40,7 @@ go.work.sum
 /rungvx.exe
 /licenses
 /licenses.exe
+/cmd/gvx-viewer/gvx-viewer
 
 # Renderer bundle and caches of scripts/gpu/build-renderer.sh
 /build/

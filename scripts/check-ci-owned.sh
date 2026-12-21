@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Verifies that OWNED_* groups in .github/workflows/ci.yml cover every package
 # with a Go test file outside e2e, pkg/sentry/platform/systrap, and
-# pkg/sentry/platform/kvm, without duplicate patterns across shards.
+# pkg/sentry/platform/kvm, without duplicate patterns across shards. The script
+# skips the nested modules ext, tools/shiminterop, and cmd/gvx-viewer, which
+# have their own go.mod.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -35,7 +37,7 @@ while IFS= read -r dir; do
 	if ! grep -Fxq "$pkg" <<<"$covered"; then
 		missing+=("$pkg")
 	fi
-done < <(find . \( -path './.git' -o -path './ext' -o -path './tools/shiminterop' -o -name testdata \) -prune -o -name '*_test.go' -print | sed 's|/[^/]*$||' | sort -u)
+done < <(find . \( -path './.git' -o -path './ext' -o -path './tools/shiminterop' -o -path './cmd/gvx-viewer' -o -name testdata \) -prune -o -name '*_test.go' -print | sed 's|/[^/]*$||' | sort -u)
 
 if [ "${#missing[@]}" -gt 0 ]; then
 	printf 'Packages with _test.go missing from OWNED_* groups in .github/workflows/ci.yml:\n' >&2
