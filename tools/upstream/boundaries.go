@@ -843,7 +843,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/sentry/devices/memdev",
 		tier:      Tier2Sibling,
-		allowed:   []string{"pkg/abi/linux", "pkg/context", "pkg/errors/linuxerr", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/vfs", "pkg/sync", "pkg/usermem", "pkg/waiter"},
+		allowed:   []string{"pkg/abi/linux", "pkg/context", "pkg/errors/linuxerr", "pkg/rand", "pkg/safemem", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/vfs", "pkg/sync", "pkg/usermem", "pkg/waiter"},
 		forbidden: append([]string{xSysWindows, "pkg/sentry/platform/*"}, tier2UpperBans...),
 	},
 	{
