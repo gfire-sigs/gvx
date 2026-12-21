@@ -15,3 +15,5 @@ require (
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/sys v0.51.0 // indirect
 )
+
+replace github.com/ironpark/ggwd => github.com/rabbitson87/ggwd v0.0.0-20261221110248-a3b1a077b52e

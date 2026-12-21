@@ -86,6 +86,10 @@ type app struct {
 	clipMu  sync.Mutex
 	clip    string // last clipboard text that was sent or received
 
+	// The touch input, see touch.go. touch is nil without -control.
+	touch   *touchSender
+	touches touchState
+
 	// The snapshot run, see snapshot.go. started is the start of the session.
 	started  time.Time
 	timers   []*time.Timer
@@ -120,6 +124,8 @@ func (a *app) HandleEvent(ev ggwd.Event) error {
 		a.onButton(ev)
 	case ggwd.ScrollEvent:
 		a.onScroll(ev)
+	case ggwd.TouchEvent:
+		a.onTouch(ev)
 	case ggwd.FocusEvent:
 		a.onFocus(ev)
 	case ggwd.ClosedEvent:
@@ -349,9 +355,54 @@ func (a *app) onScroll(ev ggwd.ScrollEvent) {
 	a.s.send(a.in.scroll(dx, dy, ev.Modifiers))
 }
 
-// onFocus releases the input when the window loses the focus. When it gains the
-// focus, it sends the clipboard text of the desktop, if the clipboard is shared.
+// onTouch updates the touches that are down, and it sends the full list of
+// contacts when the list changed. A touch goes only to the control socket, never
+// to the RFB server. Without -control, it does nothing.
+func (a *app) onTouch(ev ggwd.TouchEvent) {
+	if a.touch == nil {
+		return
+	}
+	var changed bool
+	switch ev.Phase {
+	case ggwd.TouchPhaseBegan, ggwd.TouchPhaseMoved:
+		// A touch that starts on the black border has no contact. A contact
+		// that moves onto the border stays at the nearest edge.
+		if ev.Phase == ggwd.TouchPhaseBegan && !a.inFrame(ev.X, ev.Y) {
+			return
+		}
+		x, y, ok := a.touchPos(ev.X, ev.Y)
+		if !ok {
+			return
+		}
+		if ev.Phase == ggwd.TouchPhaseBegan {
+			changed = a.touches.begin(ev.ID, x, y)
+		} else {
+			changed = a.touches.move(ev.ID, x, y)
+		}
+	case ggwd.TouchPhaseEnded:
+		changed = a.touches.end(ev.ID)
+	}
+	if changed {
+		a.touch.push(a.touches.list())
+	}
+}
+
+// liftTouches lifts every touch that is down and sends the empty list. It runs
+// when the window loses the focus or closes.
+func (a *app) liftTouches() {
+	if a.touch != nil && a.touches.clear() {
+		a.touch.push(a.touches.list())
+	}
+}
+
+// onFocus releases the input when the window loses the focus. The touches lift
+// also after the end of the RFB session, because the touch input does not use
+// that session. When the window gains the focus, it sends the clipboard text of
+// the desktop, if the clipboard is shared.
 func (a *app) onFocus(ev ggwd.FocusEvent) {
+	if !ev.Focused {
+		a.liftTouches()
+	}
 	if a.dead {
 		return
 	}
@@ -391,9 +442,11 @@ func (a *app) receiveClipboard(text string) {
 	_ = a.host.SetClipboardText(text)
 }
 
-// onClosed records that the window closed. It stops the snapshot timers, keeps the
-// error of the session, and then it closes the session.
+// onClosed records that the window closed. It lifts the touches, stops the snapshot
+// timers, keeps the error of the session, and then it closes the session. The
+// sender sends the last touch list after ggwd.Run returns.
 func (a *app) onClosed() {
+	a.liftTouches()
 	a.closing = true
 	a.stopTimers()
 	a.err = a.s.ended()
@@ -414,4 +467,30 @@ func (a *app) framePos(x, y float64) (int, int, bool) {
 	}
 	fx, fy := screen.ToFrame(x*a.scale, y*a.scale, a.iw, a.ih, a.pw, a.ph)
 	return fx, fy, true
+}
+
+// inFrame reports whether the position in DIP of the window lies on the frame,
+// not on the black border around it. It reports false when framePos does.
+func (a *app) inFrame(x, y float64) bool {
+	if !a.mouseReady() {
+		return false
+	}
+	scale, dx, dy := screen.Fit(a.iw, a.ih, a.pw, a.ph)
+	if scale == 0 {
+		return false
+	}
+	fx, fy := (x*a.scale-dx)/scale, (y*a.scale-dy)/scale
+	return fx >= 0 && fx < float64(a.iw) && fy >= 0 && fy < float64(a.ih)
+}
+
+// touchPos converts a position in DIP of the window to a position of the touch
+// screen, from 0 to ctrl.MaxCoordinate on each axis. It finds the frame pixel with
+// framePos, the rule of the mouse, so a position on the black border maps to the
+// nearest edge. It reports false when framePos does.
+func (a *app) touchPos(x, y float64) (int32, int32, bool) {
+	fx, fy, ok := a.framePos(x, y)
+	if !ok {
+		return 0, 0, false
+	}
+	return touchCoord(fx, a.iw), touchCoord(fy, a.ih), true
 }

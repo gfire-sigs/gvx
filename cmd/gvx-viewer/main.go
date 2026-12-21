@@ -20,9 +20,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sync"
 
 	"github.com/ironpark/ggui/wdfx"
 	"github.com/ironpark/ggwd"
+	"z.gfire.dev/gvx/cmd/gvx-viewer/ctrl"
 )
 
 func main() {
@@ -32,6 +34,7 @@ func main() {
 // run starts the viewer with the command line arguments args and returns the exit
 // code. Each error goes to stderr in one line that starts with "gvx-viewer: ".
 func run(args []string, stderr io.Writer) int {
+	stderr, touchLog := outputs(stderr)
 	cfg, err := parseFlags(args, stderr)
 	if errors.Is(err, flag.ErrHelp) {
 		return 0
@@ -47,8 +50,20 @@ func run(args []string, stderr io.Writer) int {
 	}
 	defer s.close()
 
-	a := &app{cfg: cfg, s: s, host: ggwdHost{}}
-	if err := wdfx.Run(a, &ggwd.RunOptions{}, nil); err != nil {
+	var touch *touchSender
+	if cfg.control != "" {
+		c, err := ctrl.Dial(cfg.control)
+		if err != nil {
+			fmt.Fprintf(stderr, "gvx-viewer: %v\n", err)
+			return 1
+		}
+		touch = newTouchSender(c, touchLog)
+		// The deferred close sends the last touch list after the window closes.
+		defer touch.close()
+	}
+
+	a := &app{cfg: cfg, s: s, host: ggwdHost{}, touch: touch}
+	if err := wdfx.Run(a, runOptions(cfg), nil); err != nil {
 		fmt.Fprintf(stderr, "gvx-viewer: %v\n", err)
 		return 1
 	}
@@ -57,4 +72,35 @@ func run(args []string, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "gvx-viewer: %s\n", line)
 	}
 	return code
+}
+
+// outputs puts stderr in a lockedWriter. It returns that writer for the lines of
+// run, and the log function of the touch sender. The goroutine of the sender
+// calls the log function, which writes to the same lockedWriter.
+func outputs(stderr io.Writer) (io.Writer, func(line string)) {
+	w := &lockedWriter{w: stderr}
+	return w, func(line string) {
+		fmt.Fprintf(w, "gvx-viewer: touch: %s\n", line)
+	}
+}
+
+// lockedWriter lets goroutines share one writer. Each Write goes to w whole, and
+// no other Write runs at the same time.
+type lockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+// Write writes p to the shared writer.
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
+}
+
+// runOptions returns the ggwd options of the viewer. With -control, a touch of the
+// window gives a TouchEvent and no mouse events, so a touch reaches the sandbox
+// only through the control socket. Without -control, a touch stays a mouse input.
+func runOptions(cfg config) *ggwd.RunOptions {
+	return &ggwd.RunOptions{Windows: ggwd.WindowsOptions{TouchEvents: cfg.control != ""}}
 }

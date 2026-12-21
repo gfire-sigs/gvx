@@ -43,6 +43,7 @@ type config struct {
 	title         string
 	snapshot      string        // PNG file of the snapshot; empty turns the snapshot off
 	snapshotAfter time.Duration // delay of the snapshot after the start of the session
+	control       string        // control socket of the sandbox; empty turns the touch input off
 }
 
 // parseFlags parses the command line arguments args and returns the settings. The
@@ -58,6 +59,7 @@ func parseFlags(args []string, stderr io.Writer) (config, error) {
 	fs.StringVar(&c.title, "title", "", "window title; the default is the name of the desktop")
 	fs.StringVar(&c.snapshot, "snapshot", "", "write a PNG of the screen to FILE, then exit")
 	fs.DurationVar(&c.snapshotAfter, "snapshot-after", defaultSnapshotAfter, "delay of the snapshot after the start")
+	fs.StringVar(&c.control, "control", "", "send the touches to the control socket PATH of the sandbox; the token is in PATH.token")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Fprintln(stderr, "usage: gvx-viewer -connect HOST:PORT [flags]")
@@ -69,29 +71,41 @@ func parseFlags(args []string, stderr io.Writer) (config, error) {
 	if fs.NArg() > 0 {
 		return config{}, fmt.Errorf("unexpected argument %q", fs.Arg(0))
 	}
-	if c.snapshotAfter < 0 {
-		return config{}, errors.New("the flag -snapshot-after must not be negative")
-	}
 	set := make(map[string]bool)
 	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	if err := c.validate(set); err != nil {
+		return config{}, err
+	}
+	return c, nil
+}
+
+// validate returns an error when the settings do not agree. The map set holds the
+// name of each flag that the command line gives.
+func (c *config) validate(set map[string]bool) error {
+	if c.snapshotAfter < 0 {
+		return errors.New("the flag -snapshot-after must not be negative")
+	}
 	if set["snapshot-after"] && !set["snapshot"] {
-		return config{}, errors.New("the flag -snapshot-after needs -snapshot")
+		return errors.New("the flag -snapshot-after needs -snapshot")
 	}
 	if set["snapshot"] && c.snapshot == "" {
-		return config{}, errors.New("the flag -snapshot needs a file name")
+		return errors.New("the flag -snapshot needs a file name")
+	}
+	if set["control"] && c.control == "" {
+		return errors.New("the flag -control needs the path of a socket")
 	}
 	if c.addr == "" {
-		return config{}, errors.New("the flag -connect is required")
+		return errors.New("the flag -connect is required")
 	}
 	if err := checkAddress(c.addr, c.allowRemote); err != nil {
-		return config{}, err
+		return err
 	}
 	if c.snapshot != "" {
 		if fi, err := os.Stat(filepath.Dir(c.snapshot)); err != nil || !fi.IsDir() {
-			return config{}, fmt.Errorf("the flag -snapshot needs a file in an existing directory: %q", c.snapshot)
+			return fmt.Errorf("the flag -snapshot needs a file in an existing directory: %q", c.snapshot)
 		}
 	}
-	return c, nil
+	return nil
 }
 
 // checkAddress returns an error when hostport is not a valid address of the

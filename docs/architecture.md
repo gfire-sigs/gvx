@@ -606,12 +606,13 @@ During restore, `gvx.Restore` validates `IOUring.Enabled` equality across manife
 
 ### 3.16 Guest Screen Viewer (`cmd/gvx-viewer`)
 
-`gvx-viewer` is an optional host program that shows the screen of a guest VNC server. It connects to a published port, so it needs no change of the sandbox and no access to the Sentry. The module has its own `go.mod`, and it imports no root package.
+`gvx-viewer` is an optional host program that shows the screen of a guest VNC server. It reads the screen from a published port, and it needs no access to the Sentry. With `-control PATH`, it also connects to the control socket of the sandbox, and it sends the touches of the window through the request `input.touch`. The module has its own `go.mod`, and it imports no root package.
 
 | Package | Responsibility |
 | :--- | :--- |
 | `cmd/gvx-viewer/rfb` | Implements the client side of RFB with the standard library only. It validates every size and rectangle that the server sends. |
 | `cmd/gvx-viewer/screen` | Holds the frame, the damaged regions, the geometry, and the key map. It opens no window. |
+| `cmd/gvx-viewer/ctrl` | Holds its own copy of the `gvx-ctrl/2` frames, for `input.touch` only. It reads the token file, sends `HELLO`, and fails when the server does not list `input.touch`. Each frame has a payload limit of 64 KiB. The handshake and each request with its reply have a deadline of 10 s. |
 | `cmd/gvx-viewer` | Owns the window, the connection, the input queue, and the snapshot. It draws with `ggfx` in a `ggwd` window. The package `ggui/wdfx` connects the two. |
 
 The viewer accepts only a loopback address, unless the user sets `-allow-remote`. It shares the clipboard only with `-clipboard`, because the guest is not trusted. It removes control and format characters from the desktop name before the name becomes a window title. Run `cmd/gvx-viewer/gate/run.sh` after a change; [its README](../cmd/gvx-viewer/gate/README.md) lists the requirements.

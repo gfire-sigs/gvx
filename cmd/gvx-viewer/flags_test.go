@@ -24,6 +24,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -41,6 +43,7 @@ func TestFlags(t *testing.T) {
 		{"clipboard", []string{"-connect", testLocal, "-clipboard"}, config{addr: testLocal, clipboard: true, snapshotAfter: 5 * time.Second}},
 		{"title", []string{"-connect", testLocal, "-title", "Desk"}, config{addr: testLocal, title: "Desk", snapshotAfter: 5 * time.Second}},
 		{"equals form", []string{"-connect=" + testLocal}, config{addr: testLocal, snapshotAfter: 5 * time.Second}},
+		{"control", []string{"-connect", testLocal, "-control", `C:\run\sandbox.sock`}, config{addr: testLocal, control: `C:\run\sandbox.sock`, snapshotAfter: 5 * time.Second}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -63,6 +66,7 @@ func TestFlags(t *testing.T) {
 		{"unknown flag", []string{"-connect", testLocal, "-bogus"}},
 		{"extra argument", []string{"-connect", testLocal, "extra"}},
 		{"remote address without the flag", []string{"-connect", "192.168.0.2:5901"}},
+		{"empty -control", []string{"-connect", testLocal, "-control", ""}},
 	}
 	for _, tt := range refused {
 		t.Run(tt.name, func(t *testing.T) {
@@ -252,6 +256,79 @@ func TestRun(t *testing.T) {
 			t.Errorf("run(-h) stderr = %q, want the usage", stderr.String())
 		}
 	})
+
+	t.Run("a control socket that does not answer", func(t *testing.T) {
+		// A fake RFB server lets run reach the dial of the control socket. The
+		// dial fails before the window opens.
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+		served := make(chan struct{})
+		go func() {
+			defer close(served)
+			nc, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			defer nc.Close()
+			fakeHandshake(t, nc, 64, 48)
+			io.Copy(io.Discard, nc)
+		}()
+		var stderr bytes.Buffer
+		args := []string{"-connect", ln.Addr().String(), "-control", filepath.Join(t.TempDir(), "none.sock")}
+		if got := run(args, &stderr); got != 1 {
+			t.Errorf("run(%q) = %d, want 1; stderr: %q", args, got, stderr.String())
+		}
+		<-served
+		lines := strings.Split(strings.TrimSuffix(stderr.String(), "\n"), "\n")
+		if len(lines) != 1 || !strings.HasPrefix(lines[0], "gvx-viewer: ctrl: ") {
+			t.Errorf("run(%q) stderr = %q, want one line that starts with gvx-viewer: ctrl: ", args, stderr.String())
+		}
+	})
+}
+
+// overlapWriter counts the Writes that run while another Write runs.
+type overlapWriter struct {
+	busy     atomic.Bool
+	overlaps atomic.Int32
+}
+
+// Write holds the writer for a short time, so that an overlap is likely.
+func (w *overlapWriter) Write(p []byte) (int, error) {
+	if !w.busy.CompareAndSwap(false, true) {
+		w.overlaps.Add(1)
+		return len(p), nil
+	}
+	time.Sleep(100 * time.Microsecond)
+	w.busy.Store(false)
+	return len(p), nil
+}
+
+func TestLockedWriter(t *testing.T) {
+	// This test uses real time: a goroutine that waits for a mutex does not
+	// block durably in a synctest bubble.
+	// Half of the goroutines write as run does, and half log as the touch sender
+	// does.
+	ow := &overlapWriter{}
+	w, log := outputs(ow)
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Go(func() {
+			for range 20 {
+				if i%2 == 0 {
+					fmt.Fprintf(w, "gvx-viewer: %s\n", "line")
+				} else {
+					log("line")
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if n := ow.overlaps.Load(); n != 0 {
+		t.Errorf("%d Writes ran during another Write, want none", n)
+	}
 }
 
 func TestWindowSize(t *testing.T) {
