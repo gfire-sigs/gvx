@@ -636,7 +636,7 @@ type Endpoint struct {
 	// listenCtx is used by listening endpoints to store state used while listening for
 	// connections. Nil otherwise.
 	// The context remains fixed while child handshakes run. Restore reinstalls
-	// it before releasing the listenLoading barrier and resuming handshakes.
+	// it before releasing the per-stack listen barrier and resuming handshakes.
 	listenCtx *listenContext `state:"nosave"`
 
 	// limRdr is reused to avoid allocations.
