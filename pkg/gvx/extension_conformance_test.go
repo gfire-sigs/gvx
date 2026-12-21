@@ -571,6 +571,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"syscall"
 )
 
 func main() {
@@ -585,6 +586,21 @@ func main() {
 		os.Exit(3)
 	}
 	fmt.Printf("VENDOR=%s DEV=%s\n", strings.TrimSpace(string(vendor)), strings.TrimSpace(string(drmDev)))
+	// A new mount of sysfs in the guest has no InternalData, as the mount of init.
+	if err := os.MkdirAll("/tmp/sys2", 0o755); err != nil {
+		fmt.Fprintf(os.Stderr, "mkdir /tmp/sys2: %v\n", err)
+		os.Exit(5)
+	}
+	if err := syscall.Mount("sysfs", "/tmp/sys2", "sysfs", 0, ""); err != nil {
+		fmt.Fprintf(os.Stderr, "mount sysfs on /tmp/sys2: %v\n", err)
+		os.Exit(6)
+	}
+	drmDev2, err := os.ReadFile("/tmp/sys2/class/drm/renderD128/dev")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "read drm dev of the second mount: %v\n", err)
+		os.Exit(7)
+	}
+	fmt.Printf("DEV2=%s\n", strings.TrimSpace(string(drmDev2)))
 	f, err := os.Open("/dev/exttest0")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "open /dev/exttest0: %v\n", err)
@@ -783,6 +799,9 @@ func TestExtensionConformanceGuestControlPausedCloseAndHelperReap(t *testing.T) 
 	}
 	if !strings.Contains(stdout.String(), "VENDOR=0x1af4") || !strings.Contains(stdout.String(), "DEV=226:128") {
 		t.Fatalf("guest stdout = %q, want VENDOR=0x1af4 and DEV=226:128", stdout.String())
+	}
+	if !strings.Contains(stdout.String(), "DEV2=226:128") {
+		t.Fatalf("guest stdout = %q, want DEV2=226:128 from a second sysfs mount without InternalData", stdout.String())
 	}
 }
 
