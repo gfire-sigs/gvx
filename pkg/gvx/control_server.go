@@ -171,6 +171,9 @@ func (s *Sandbox) ControlCapabilities() []string {
 			avail = append(avail, control.CapPortAnyBind)
 		}
 	}
+	if cfg.AndroidDevices {
+		avail = append(avail, control.CapInputTouch)
+	}
 	if !locked {
 		avail = append(avail, control.CapMountBind)
 	}
@@ -339,6 +342,8 @@ func (s *Sandbox) HandleStream(ctx context.Context, stream *control.Stream, req 
 		return s.handleKernelLog(ctx, stream, req.Params)
 	case control.MethodDebugLogLevel:
 		return s.handleDebugLogLevel(ctx, stream, req.Params)
+	case control.MethodInputTouch:
+		return s.handleInputTouch(ctx, stream, req.Params)
 	default:
 		return control.NewErrorf(control.CodeUnsupported, "unknown control method %q", req.Method)
 	}

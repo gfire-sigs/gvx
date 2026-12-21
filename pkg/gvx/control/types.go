@@ -55,6 +55,7 @@ const (
 	MethodProcSignal       = "proc.signal"
 	MethodKernelLog        = "kernel.log"
 	MethodDebugLogLevel    = "debug.log_level"
+	MethodInputTouch       = "input.touch"
 )
 
 // Capability identifiers advertised in HelloResponse.Capabilities.
@@ -98,6 +99,7 @@ const (
 	CapKernelLog           = "kernel.log"
 	CapKernelLogClear      = "kernel.log_clear"
 	CapDebug               = "debug"
+	CapInputTouch          = "input.touch"
 )
 
 var allKnownCapabilities = []string{
@@ -140,6 +142,7 @@ var allKnownCapabilities = []string{
 	CapKernelLog,
 	CapKernelLogClear,
 	CapDebug,
+	CapInputTouch,
 }
 
 // ValidateDisableList verifies that every entry in disabled names a known
@@ -241,6 +244,7 @@ var methodRequiredCap = map[string]string{
 	MethodProcSignal:       CapProcSignal,
 	MethodKernelLog:        CapKernelLog,
 	MethodDebugLogLevel:    CapDebug,
+	MethodInputTouch:       CapInputTouch,
 }
 
 // FilterCapabilities intersects runtime-available capabilities with policy and
@@ -909,4 +913,29 @@ type InspectResponse struct {
 	Extensions         map[string]json.RawMessage `json:"extensions,omitempty"`
 	StartedAt          time.Time                  `json:"started_at"`
 	UptimeNanos        int64                      `json:"uptime_ns"`
+}
+
+// The limits of an input.touch frame. The sandbox refuses a frame that breaks one.
+const (
+	// TouchMaxContacts is the largest number of contacts in one frame.
+	TouchMaxContacts = 10
+	// TouchMaxCoordinate is the largest value of x and y of a contact. The
+	// smallest value is 0.
+	TouchMaxCoordinate = 32767
+)
+
+// InputTouchRequest is the params object of input.touch. Contacts is the full
+// set of fingers of the new frame, at most TouchMaxContacts. An empty list, a
+// null list, and a missing list lift every finger. The ID of a contact names one
+// finger across frames.
+type InputTouchRequest struct {
+	Contacts []TouchContact `json:"contacts"`
+}
+
+// TouchContact is one finger. X and Y are from 0 to TouchMaxCoordinate over the
+// whole screen.
+type TouchContact struct {
+	ID uint32 `json:"id"`
+	X  int32  `json:"x"`
+	Y  int32  `json:"y"`
 }
