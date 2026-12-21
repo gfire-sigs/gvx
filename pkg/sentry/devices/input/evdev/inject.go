@@ -26,9 +26,12 @@ package evdev
 // lock. Inject does not keep evs. The clock runs while the locks are held, so it
 // must not call the device.
 //
-// Inject allocates one slot for each passed event and holds the lock of the
-// device for the whole call. The caller must bound the number of events of one
-// call.
+// Inject allocates one queue entry for each passed event and holds the lock of
+// the device for the whole call. A device with slots can insert the event of the
+// slot axis before an event of a slot axis. Each insertion after the first needs
+// a slot event of evs that does not pass. So a call passes at most len(evs)+1
+// events. The caller must bound the number of events of one call. The write call
+// of the uinput device bounds the size of a write.
 func (d *Device) Inject(evs []Event, clock Clock) {
 	d.mu.Lock()
 	wake := d.injectLocked(evs, clock)
@@ -48,9 +51,7 @@ func (d *Device) injectLocked(evs []Event, clock Clock) []func() {
 	}
 	var passed []Event
 	for _, e := range evs {
-		if d.filterLocked(e) {
-			passed = append(passed, e)
-		}
+		passed = d.filterLocked(e, passed)
 	}
 	if len(passed) == 0 {
 		return nil
@@ -74,45 +75,49 @@ func (d *Device) injectLocked(evs []Event, clock Clock) []func() {
 	return wake
 }
 
-// filterLocked applies the filter table to e. It reports whether e passes, and
-// it updates the state of the device for an event that passes.
+// filterLocked applies the filter table to e. It appends the events that pass
+// to passed, and it returns the result. It updates the state of the device for
+// an event that passes. An event of a slot axis can give two events. The event
+// of the slot axis with the current slot comes first, as on a Linux kernel.
 //
 // +checklocks:d.mu
-func (d *Device) filterLocked(e Event) bool {
+func (d *Device) filterLocked(e Event, passed []Event) []Event {
 	if !hasBit(d.caps.Types, int(e.Type)) {
-		return false
+		return passed
 	}
 	if e.Type == EvSyn {
-		return d.filterSynLocked(e.Code)
+		if d.filterSynLocked(e.Code) {
+			passed = append(passed, e)
+		}
+		return passed
 	}
 	var pass bool
 	switch e.Type {
 	case EvKey:
-		if !hasBit(d.caps.Keys, int(e.Code)) {
-			return false
-		}
-		// The value 2 is a repeat. It passes and leaves the state unchanged.
-		pass = e.Value == 2 || changeState(d.keys[:], e.Code, e.Value)
+		pass = filterState(d.caps.Keys, d.keys[:], e)
 	case EvSw:
-		if !hasBit(d.caps.Sw, int(e.Code)) {
-			return false
-		}
-		// The S1 report measured the values of a key (sixth run). A switch uses the same rule.
-		pass = e.Value == 2 || changeState(d.sw[:], e.Code, e.Value)
+		// A Linux probe measured the values of a key. A switch uses the same rule.
+		pass = filterState(d.caps.Sw, d.sw[:], e)
 	case EvRel:
 		pass = hasBit(d.caps.Rels, int(e.Code)) && e.Value != 0
 	case EvAbs:
-		pass = d.filterAbsLocked(e)
+		n := len(passed)
+		passed = d.filterAbsLocked(e, passed)
+		if len(passed) > n {
+			d.reportDue = true
+		}
+		return passed
 	case EvMsc:
 		pass = hasBit(d.caps.Msc, int(e.Code))
 	default:
 		// EvLed, EvSnd, EvFf, EvRep, and the types that the device does not know never pass.
-		return false
+		return passed
 	}
 	if pass {
 		d.reportDue = true
+		passed = append(passed, e)
 	}
-	return pass
+	return passed
 }
 
 // filterSynLocked applies the filter table to a SYN event.
@@ -134,24 +139,53 @@ func (d *Device) filterSynLocked(code uint16) bool {
 	return false
 }
 
-// filterAbsLocked applies the filter table to an ABS event.
+// filterAbsLocked applies the filter table to an ABS event. It appends the
+// events that pass to passed, and it returns the result. The caller sets
+// reportDue when this function appends an event.
+//
+// The slot axis never passes. A value in the range of the slots selects the
+// current slot, and any other value changes nothing. An axis from AbsMTFirst to
+// AbsMTLast of a device with slots compares with the value in the current slot.
+// The axis info of that axis keeps its value. When such an event passes and the
+// current slot is not the last sent slot, the event of the slot axis passes
+// first. A device without slots passes every value of these axes. The report
+// did not measure the axis info after such an event, so its update is a choice
+// of gvx. The other axes drop a value that equals the axis value. No axis
+// clamps a value.
 //
 // +checklocks:d.mu
-func (d *Device) filterAbsLocked(e Event) bool {
+func (d *Device) filterAbsLocked(e Event, passed []Event) []Event {
 	if !hasBit(d.caps.Abs, int(e.Code)) {
-		return false
+		return passed
+	}
+	switch {
+	case e.Code == AbsMTSlot:
+		if e.Value >= 0 && int64(e.Value) < int64(d.slotCount) {
+			d.curSlot = int(e.Value)
+		}
+		return passed
+	case e.Code >= AbsMTFirst && e.Code <= AbsMTLast && d.slotCount > 0:
+		vals := &d.slotVals[d.curSlot]
+		i := e.Code - AbsMTFirst
+		if vals[i] == e.Value {
+			return passed
+		}
+		vals[i] = e.Value
+		if sent := &d.axes[AbsMTSlot].Value; int(*sent) != d.curSlot {
+			*sent = int32(d.curSlot)
+			passed = append(passed, Event{Type: EvAbs, Code: AbsMTSlot, Value: *sent})
+		}
+		return append(passed, e)
+	case e.Code >= AbsMTFirst && e.Code <= AbsMTLast:
+		d.axes[e.Code].Value = e.Value
+		return append(passed, e)
 	}
 	axis := &d.axes[e.Code]
-	// The multi-touch position axes of protocol A pass every value. The other
-	// axes drop a value that equals the axis value. No axis clamps a value.
-	// Two parts are choices of gvx that the report did not measure: the update
-	// of the axis value of 0x35 and 0x36, and the plain filter of the other
-	// multi-touch axes.
-	if e.Code != absMTX && e.Code != absMTY && axis.Value == e.Value {
-		return false
+	if axis.Value == e.Value {
+		return passed
 	}
 	axis.Value = e.Value
-	return true
+	return append(passed, e)
 }
 
 // filterState applies the filter table to a KEY or SW event. The codes are the
@@ -165,7 +199,7 @@ func filterState(codes, state []byte, e Event) bool {
 }
 
 // changeState sets bit code of the state to the pressed state of value. Any value
-// that is not 0 means pressed (S1 report, section 8, sixth run). It reports
+// that is not 0 means pressed, as on a Linux kernel. It reports
 // whether the state changed. When it did not, the event drops.
 func changeState(state []byte, code uint16, value int32) bool {
 	if hasBit(state, int(code)) == (value != 0) {

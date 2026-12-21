@@ -22,7 +22,8 @@ import (
 )
 
 // The fields of an ioctl number. The directions are the values of bits 30 and 31
-// of the numbers in the S1 report: 0x80 is a read call and 0x40 is a write call.
+// of the numbers of a Linux kernel. In these numbers, 0x80 is a read call and
+// 0x40 is a write call.
 const (
 	ioctlType = 'E'
 	dirWrite  = 1
@@ -38,6 +39,7 @@ const (
 	nrPhys       = 0x07
 	nrUniq       = 0x08
 	nrProps      = 0x09
+	nrMTSlots    = 0x0a // EVIOCGMTSLOTS.
 	nrKeyState   = 0x18
 	nrLedState   = 0x19
 	nrSndState   = 0x1a
@@ -55,16 +57,33 @@ const (
 	clockBytes   = 4
 )
 
+// MTCodeBytes is the size of the axis code that EVIOCGMTSLOTS reads from the
+// start of its argument. The caller of Ioctl copies these bytes into in.
+const MTCodeBytes = 4
+
+// IsMTSlotsCall reports whether cmd is EVIOCGMTSLOTS: the read direction, the
+// type 'E', and the call number 0x0a, with any size. The event file uses it to
+// find the one read call that needs MTCodeBytes bytes of input and writes its
+// result after them.
+func IsMTSlotsCall(cmd uint32) bool {
+	return cmd>>30 == dirRead && (cmd>>8)&0xff == ioctlType && cmd&0xff == nrMTSlots
+}
+
 // Ioctl runs one evdev call. The fields of cmd are the bits 0 to 7 (the call
 // number nr), the bits 8 to 15 (the type, which must be 'E'), the bits 16 to 29
 // (the size), and the bits 30 and 31 (the direction). For a write call, in
 // holds the bytes that the caller copied from guest memory. Grab takes its
 // value from arg.
 //
+// EVIOCGMTSLOTS has the read direction, and it takes in too. The caller copies
+// the 4-byte axis code from the start of the argument into in.
+//
 // A read call returns out with min(size, n) bytes, where n is the size of the
-// value, and ret is the length of out unless the call gives 0. A client that
-// is closed gets EBADF, and a device that is destroyed gives ENODEV for any
-// call. Any call that is not in the table of the card gives EINVAL.
+// value. The result ret is the length of out, unless the call gives 0. For
+// EVIOCGMTSLOTS, out holds only the values of the slots, and the caller copies
+// them to the argument plus 4. A client that is closed gets EBADF. A device that
+// is destroyed gives ENODEV for any call. Any call that this function does not
+// name gives EINVAL.
 func (c *Client) Ioctl(cmd uint32, arg uint64, in []byte) (out []byte, ret uintptr, err error) {
 	d := c.dev
 	d.mu.Lock()
@@ -86,7 +105,7 @@ func (c *Client) Ioctl(cmd uint32, arg uint64, in []byte) (out []byte, ret uintp
 	size := int(cmd >> 16 & 0x3fff)
 	switch cmd >> 30 {
 	case dirRead:
-		return d.readCallLocked(nr, size)
+		return d.readCallLocked(nr, size, in)
 	case dirWrite:
 		return d.writeCallLocked(c, nr, size, arg, in)
 	}
@@ -96,8 +115,10 @@ func (c *Client) Ioctl(cmd uint32, arg uint64, in []byte) (out []byte, ret uintp
 // readCallLocked runs a call with the read direction.
 //
 // +checklocks:d.mu
-func (d *Device) readCallLocked(nr uint32, size int) ([]byte, uintptr, error) {
+func (d *Device) readCallLocked(nr uint32, size int, in []byte) ([]byte, uintptr, error) {
 	switch {
+	case nr == nrMTSlots:
+		return d.mtSlotsLocked(size, in)
 	case nr == nrVersion:
 		if size != versionBytes {
 			return nil, 0, linuxerr.EINVAL
@@ -115,7 +136,7 @@ func (d *Device) readCallLocked(nr uint32, size int) ([]byte, uintptr, error) {
 	case nr == nrUniq:
 		return optionalStringOut(d.caps.Uniq, size)
 	case nr >= nrAbsFirst && nr <= nrAbsLast:
-		// The call needs the exact size 24. The report measured only that size, so
+		// The call needs the exact size 24. A recorded Linux run used only that size, so
 		// the rejection of other sizes is a choice of gvx.
 		if size != absInfoBytes {
 			return nil, 0, linuxerr.EINVAL
@@ -180,7 +201,7 @@ func (d *Device) writeCallLocked(c *Client, nr uint32, size int, arg uint64, in 
 		if id != 0 && id != 1 && id != 7 {
 			return nil, 0, linuxerr.EINVAL
 		}
-		// A new clock keeps the queued records. The report did not measure
+		// A new clock keeps the queued records. No recorded Linux run shows
 		// whether Linux clears the queue, so this is a choice of gvx.
 		c.mu.Lock()
 		c.clock = id
@@ -247,6 +268,36 @@ func (d *Device) absInfoLocked(axis int) []byte {
 		binary.LittleEndian.PutUint32(out[4*i:], uint32(v))
 	}
 	return out
+}
+
+// mtSlotsLocked runs EVIOCGMTSLOTS as a Linux kernel does. The caller passes
+// the 4-byte axis code in in. The call gives EINVAL for another length of in,
+// for a code outside AbsMTFirst to AbsMTLast, and for a device without slots.
+// Otherwise it gives the stored values of min(count, size/4-1) slots, 4 bytes
+// each, starting at slot 0. A size below 8 gives no values. The axis bit of the
+// code does not matter on a Linux kernel: an axis without its bit
+// keeps its start values.
+// The result is 0.
+//
+// +checklocks:d.mu
+func (d *Device) mtSlotsLocked(size int, in []byte) ([]byte, uintptr, error) {
+	if len(in) != MTCodeBytes || d.slotCount == 0 {
+		return nil, 0, linuxerr.EINVAL
+	}
+	code := binary.LittleEndian.Uint32(in)
+	if code < uint32(AbsMTFirst) || code > uint32(AbsMTLast) {
+		return nil, 0, linuxerr.EINVAL
+	}
+	n := min(d.slotCount, size/4-1)
+	if n <= 0 {
+		return nil, 0, nil
+	}
+	out := make([]byte, 4*n)
+	axis := code - uint32(AbsMTFirst)
+	for slot := range n {
+		binary.LittleEndian.PutUint32(out[4*slot:], uint32(d.slotVals[slot][axis]))
+	}
+	return out, 0, nil
 }
 
 // bitsOut returns a copy of the first min(size, len(m)) bytes of m.
