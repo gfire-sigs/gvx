@@ -129,7 +129,7 @@ func buildPopulatedTier2SysDir(ctx context.Context, procfs *filesystem, creds *a
 	}
 	dir.OrderedChildren.Populate(children)
 	dir.populated.Store(true)
-	if st != nil && (path == netIPv4ConfPath || path == netIPv6ConfPath || path == netIPv4NeighPath) {
+	if st != nil && (path == netIPv4ConfPath || path == netIPv6ConfPath || path == netIPv4NeighPath || path == netIPv6NeighPath) {
 		return &netConfDir{lazySysDir: dir, stack: st}
 	}
 	return dir
