@@ -21,20 +21,25 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/bits"
 	"net"
 	"os"
 	"path/filepath"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 	"z.gfire.dev/gvx/ext/extensions/gpu/gpuproto"
+	"z.gfire.dev/gvx/pkg/fd"
 )
 
-// ErrNoBacking reports that the Windows transport has no shared-memory backing
-// for a resource or a blob. It wraps errors.ErrUnsupported.
-var ErrNoBacking = fmt.Errorf("gpurender: the Windows transport has no shared-memory backing for resources and blobs: %w", errors.ErrUnsupported)
+// ErrNoBacking reports that the client has no backing for a resource or a
+// blob. A blob never has one. A resource has none when the renderer did not
+// grant gpuproto.FeatureCopyTransfer. It wraps errors.ErrUnsupported.
+var ErrNoBacking = fmt.Errorf("gpurender: the Windows transport has no shared-memory backing for this request: %w", errors.ErrUnsupported)
 
 // Client is the connection to one renderer process. All methods are safe for
 // concurrent use.
@@ -46,11 +51,17 @@ type Client struct {
 	capsets   map[capsetKey][]byte // immutable after Start
 	build     string               // immutable after Start
 	mode      gpuproto.Mode        // immutable after Start
+	granted   atomic.Uint32        // gpuproto.Features that HELLO granted; set once by Start
 	writeSem  chan struct{}        // capacity 1; held while one frame is written
 	failed    chan struct{}        // closed by lose after every pending call got its lost result
 	done      chan struct{}        // closed by lose after failed
 	wg        sync.WaitGroup       // reader, deadline loop, waiter, stderr pump, undo goroutines
 	closeOnce sync.Once
+
+	backingMu sync.Mutex
+	backings  map[uint32]*backing // guarded by backingMu; by resource ID; nil after loss
+
+	copySem *byteSem // bytes of rows that transfers hold; limit maxCopyInFlight
 
 	mu            sync.Mutex
 	nextSeq       uint32             // guarded by mu
@@ -112,6 +123,8 @@ func Start(ctx context.Context, opts Options) (*Client, error) {
 		done:     make(chan struct{}),
 		nextSeq:  1,
 		pending:  make(map[uint32]*call),
+		backings: make(map[uint32]*backing),
+		copySem:  newByteSem(maxCopyInFlight),
 	}
 
 	c.wg.Add(4)
@@ -137,26 +150,33 @@ func Start(ctx context.Context, opts Options) (*Client, error) {
 	hctx, cancel := context.WithTimeout(ctx, opts.StartTimeout)
 	defer cancel()
 
-	helloPayload := gpuproto.AppendPayload(nil, gpuproto.HelloRequest{
-		Version: gpuproto.Version,
-		Mode:    opts.Mode,
-	})
+	// The client always asks for the copy feature, because it has no descriptor
+	// for a shared-memory backing.
+	helloPayload, err := gpuproto.AppendHelloRequest(nil, opts.Mode, gpuproto.FeatureCopyTransfer)
+	if err != nil {
+		return failStart(err)
+	}
 	helloCall := &call{
-		op:      gpuproto.OpHello,
-		timeout: opts.StartTimeout,
-		done:    make(chan result, 1),
+		op:         gpuproto.OpHello,
+		timeout:    opts.StartTimeout,
+		helloGrant: true,
+		done:       make(chan result, 1),
 	}
 	res, err := c.roundTrip(hctx, helloCall, helloPayload, nil)
 	if err != nil {
 		return failStart(err)
 	}
-	info, err := gpuproto.DecodeHello(res.payload)
+	info, granted, err := gpuproto.DecodeHelloGrant(res.payload)
 	if err != nil {
 		return failStart(err)
 	}
 	if info.Version != gpuproto.Version {
 		return failStart(fmt.Errorf("HELLO version %d, want %d", info.Version, gpuproto.Version))
 	}
+	if extra := granted &^ gpuproto.FeatureCopyTransfer; extra != 0 {
+		return failStart(fmt.Errorf("HELLO grants features %#x that the client did not ask for", uint32(extra)))
+	}
+	c.granted.Store(uint32(granted))
 	if info.Mode != opts.Mode {
 		return failStart(fmt.Errorf("HELLO mode %s, want %s", info.Mode, opts.Mode))
 	}
@@ -217,13 +237,524 @@ func (c *Client) CreateBlob(ctx context.Context, req gpuproto.BlobCreate) (gpupr
 	return gpuproto.Blob{}, ErrNoBacking
 }
 
-// CreateResource returns ErrNoBacking. The Windows transport has no descriptor
-// for the shared memory of a resource.
+// copyTransfers reports whether the renderer granted gpuproto.FeatureCopyTransfer.
+func (c *Client) copyTransfers() bool {
+	return gpuproto.Features(c.granted.Load())&gpuproto.FeatureCopyTransfer != 0
+}
+
+// CreateResource makes the backing of a resource and sends RES_CREATE. The
+// client owns the section of the backing: it makes a section of
+// gpuproto.BackingSize(req.Size) bytes and keeps a view of it. The renderer
+// replies with the layout of level 0, which the client keeps with the view. The
+// result gives the caller a handle of the section, which the caller must close.
+// The caller maps its own view, as the device does. The client unmaps its view
+// when UnrefResource, Close, or a loss ends the resource.
+//
+// CreateResource returns ErrNoBacking when the renderer did not grant
+// gpuproto.FeatureCopyTransfer. It returns a *gpuproto.StatusError with
+// gpuproto.StatusInvalid, and sends RES_UNREF, when the layout does not fit in
+// the backing (gpuproto.NewShape). A reply of another length, and a host size
+// other than gpuproto.BackingSize(req.Size), lose the renderer.
 func (c *Client) CreateResource(ctx context.Context, req gpuproto.ResourceCreate) (gpuproto.Blob, error) {
 	if err := c.lostErr(); err != nil {
 		return gpuproto.Blob{}, err
 	}
-	return gpuproto.Blob{}, ErrNoBacking
+	if !c.copyTransfers() {
+		return gpuproto.Blob{}, ErrNoBacking
+	}
+	if err := req.Validate(); err != nil {
+		return gpuproto.Blob{}, err
+	}
+	if err := ctx.Err(); err != nil {
+		return gpuproto.Blob{}, fmt.Errorf("gpurender: %s: %w", gpuproto.OpResCreate, err)
+	}
+	size := gpuproto.BackingSize(req.Size)
+	handle, b, err := newBacking(size)
+	if err != nil {
+		return gpuproto.Blob{}, fmt.Errorf("gpurender: make the backing of resource %d: %w", req.ResID, err)
+	}
+	if err := c.addBacking(req.ResID, b); err != nil {
+		b.release()
+		_ = handle.Close()
+		return gpuproto.Blob{}, err
+	}
+	fail := func(err error) (gpuproto.Blob, error) {
+		c.removeBacking(req.ResID, b)
+		b.release()
+		_ = handle.Close()
+		return gpuproto.Blob{}, err
+	}
+
+	cl := &call{
+		op:        gpuproto.OpResCreate,
+		ctxID:     req.CtxID,
+		res:       req,
+		resLayout: true,
+		timeout:   c.opts.RequestTimeout,
+		done:      make(chan result, 1),
+	}
+	res, err := c.roundTrip(ctx, cl, gpuproto.AppendPayload(nil, req.Request()), nil)
+	if err != nil {
+		return fail(err)
+	}
+	// The renderer owns no backing, but it bounds each transfer by the size that
+	// it reports. A different size is a fault of the renderer.
+	if res.resReply.HostSize != size {
+		c.lose(fmt.Errorf("protocol error: RES_CREATE host_size %d, want %d", res.resReply.HostSize, size), true)
+		return fail(c.lostErr())
+	}
+	_, layout, err := gpuproto.DecodeResCreateLayout(res.payload)
+	if err != nil {
+		c.lose(fmt.Errorf("protocol error: %w", err), true)
+		return fail(c.lostErr())
+	}
+	// A layout that does not fit can come from a guest that gave too small a
+	// size, so the renderer stays. The client gives the resource back.
+	shape, err := gpuproto.NewShape(req, layout)
+	if err != nil {
+		_ = c.UnrefResource(req.CtxID, req.ResID)
+		return fail(err)
+	}
+	b.setShape(shape)
+	return gpuproto.Blob{Shm: handle, HostSize: size}, nil
+}
+
+// Transfer copies between the backing and the host resource and waits for the
+// reply. The copy is complete when Transfer returns nil.
+//
+// With gpuproto.FeatureCopyTransfer, Transfer moves the rows of the box through
+// the pipes (gpuproto.Shape.TransferRows). Only the box rows move, and no byte
+// beside the box is read or written. A transfer to the host sends the rows from
+// the view of the client, one after the other. A transfer from the host writes
+// each row of the reply into its place in that view. The reply must have the
+// bytes of all rows and no more, or the renderer is lost.
+//
+// Some requests send nothing and return a *gpuproto.StatusError with
+// gpuproto.StatusInvalid. They name a resource that the client does not know,
+// a level above 0, or a stride from the guest. Or they have a box outside the
+// resource, a row past the end of the backing, or rows above
+// gpuproto.MaxTransferBytes in total.
+//
+// A transfer holds the bytes of its rows from the copy until the reply. The
+// client holds at most maxCopyInFlight bytes for all transfers, so a caller
+// that finds no free bytes waits. The wait ends when ctx ends, with the error of
+// ctx, and when the renderer is lost, with the loss error. A transfer whose
+// backing a loss released returns the loss error. One whose backing an unref
+// released returns gpuproto.StatusInvalid.
+func (c *Client) Transfer(ctx context.Context, req gpuproto.Transfer) error {
+	if err := c.lostErr(); err != nil {
+		return err
+	}
+	if err := req.Validate(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("gpurender: %s: %w", gpuproto.OpTransfer, err)
+	}
+	cl := &call{
+		op:      gpuproto.OpTransfer,
+		ctxID:   req.CtxID,
+		timeout: c.opts.SubmitTimeout,
+		done:    make(chan result, 1),
+	}
+	var (
+		b    *backing
+		rows gpuproto.Rows
+		tail []byte
+	)
+	if c.copyTransfers() {
+		if b = c.lookupBacking(req.ResID); b == nil {
+			return c.gone()
+		}
+		var err error
+		if rows, err = b.transferRows(req); err != nil {
+			return err
+		}
+		// Hold the bytes of the rows from the copy until the reply. The wait ends
+		// with ctx and with a loss.
+		held := rows.Total()
+		if err := c.copySem.acquire(ctx, c.done, held); err != nil {
+			if errors.Is(err, errByteSemClosed) {
+				return c.gone()
+			}
+			return fmt.Errorf("gpurender: %s: %w", gpuproto.OpTransfer, err)
+		}
+		defer c.copySem.release(held)
+		if req.Direction == gpuproto.TransferToHost {
+			var ok bool
+			if tail, ok = b.readRows(rows); !ok {
+				return c.gone()
+			}
+		} else {
+			cl.expectData = uint32(held)
+		}
+	}
+	res, err := c.roundTrip(ctx, cl, gpuproto.AppendPayload(nil, req.Request()), tail)
+	if err != nil {
+		return err
+	}
+	if b != nil && req.Direction == gpuproto.TransferFromHost && len(res.payload) > 0 {
+		if !b.writeRows(rows, res.payload) {
+			return c.gone()
+		}
+	}
+	return nil
+}
+
+// maxCopyInFlight is the most bytes of rows that the transfers of one client
+// hold at one time. Each transfer holds its rows from the copy out of the view
+// until the reply. A guest with many threads can start many transfers of 64 MiB,
+// so without this bound the sandbox would allocate their sum.
+const maxCopyInFlight = 2 * gpuproto.MaxTransferBytes
+
+var (
+	// errByteSemClosed reports that the client was lost while a caller waited.
+	errByteSemClosed = errors.New("gpurender: the client is lost")
+	// errByteSemSize reports a request for more bytes than the limit.
+	errByteSemSize = errors.New("gpurender: more bytes than the limit of the semaphore")
+)
+
+// byteSem is a semaphore that counts bytes. Callers get bytes in the order of
+// their requests, so a large request is not starved by small ones.
+type byteSem struct {
+	limit uint64
+
+	mu      sync.Mutex
+	inUse   uint64
+	highest uint64
+	queue   []*semWaiter
+}
+
+// semWaiter is a caller that waits for n bytes. release closes ready after it
+// grants the bytes.
+type semWaiter struct {
+	n     uint64
+	ready chan struct{}
+}
+
+func newByteSem(limit uint64) *byteSem {
+	return &byteSem{limit: limit}
+}
+
+// acquire waits until n bytes are free, and holds them. It returns ctx.Err()
+// when ctx ends first, and errByteSemClosed when closed is closed first. Then it
+// holds no bytes. It returns errByteSemSize when n is above the limit. A request
+// for 0 bytes returns at once. The caller calls release with the same n after a
+// nil result.
+func (s *byteSem) acquire(ctx context.Context, closed <-chan struct{}, n uint64) error {
+	if n == 0 {
+		return nil
+	}
+	if n > s.limit {
+		return errByteSemSize
+	}
+	s.mu.Lock()
+	if len(s.queue) == 0 && s.limit-s.inUse >= n {
+		s.grantLocked(n)
+		s.mu.Unlock()
+		return nil
+	}
+	w := &semWaiter{n: n, ready: make(chan struct{})}
+	s.queue = append(s.queue, w)
+	s.mu.Unlock()
+
+	select {
+	case <-w.ready:
+		return nil
+	case <-ctx.Done():
+		return s.abandon(w, ctx.Err())
+	case <-closed:
+		return s.abandon(w, errByteSemClosed)
+	}
+}
+
+// abandon takes w out of the queue and returns err. When release granted the
+// bytes first, abandon gives them back.
+func (s *byteSem) abandon(w *semWaiter, err error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i, q := range s.queue {
+		if q == w {
+			s.queue = slices.Delete(s.queue, i, i+1)
+			s.wakeLocked()
+			return err
+		}
+	}
+	s.inUse -= w.n
+	s.wakeLocked()
+	return err
+}
+
+// release gives back n bytes that acquire granted.
+func (s *byteSem) release(n uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.inUse -= min(n, s.inUse)
+	s.wakeLocked()
+}
+
+func (s *byteSem) grantLocked(n uint64) {
+	s.inUse += n
+	s.highest = max(s.highest, s.inUse)
+}
+
+// wakeLocked grants bytes to the waiters at the head of the queue, in order,
+// while they fit.
+func (s *byteSem) wakeLocked() {
+	for len(s.queue) > 0 && s.limit-s.inUse >= s.queue[0].n {
+		w := s.queue[0]
+		s.queue = s.queue[1:]
+		s.grantLocked(w.n)
+		close(w.ready)
+	}
+}
+
+// used returns the bytes that callers hold now.
+func (s *byteSem) used() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inUse
+}
+
+// peak returns the most bytes that callers held at one time.
+func (s *byteSem) peak() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.highest
+}
+
+// waiting returns the number of callers that wait for bytes.
+func (s *byteSem) waiting() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.queue)
+}
+
+// gone returns the error of a transfer whose backing is not there. A loss
+// releases every backing, so the loss is the cause when there is one. Otherwise
+// an unref released the backing, or the resource never existed.
+func (c *Client) gone() error {
+	if err := c.lostErr(); err != nil {
+		return err
+	}
+	return &gpuproto.StatusError{Op: gpuproto.OpTransfer, Status: gpuproto.StatusInvalid}
+}
+
+// UnrefResource sends RES_UNREF (detach, then unref) and returns without
+// waiting for the reply. It unmaps the view of the client first, so a later
+// Transfer of the resource returns gpuproto.StatusInvalid.
+func (c *Client) UnrefResource(ctxID, resID uint32) error {
+	if err := c.requireRequestIDs(gpuproto.OpResUnref, ctxID, resID); err != nil {
+		return err
+	}
+	c.dropBacking(resID)
+	payload := gpuproto.AppendPayload(nil, gpuproto.ResUnrefRequest{ResID: resID})
+	cl := &call{
+		op:      gpuproto.OpResUnref,
+		ctxID:   ctxID,
+		timeout: c.opts.RequestTimeout,
+	}
+	return c.send(cl, payload, nil)
+}
+
+// backing is the view that the client keeps of the section of one resource. The
+// client reads it for a transfer to the host and writes it for a transfer from
+// the host. The guest and the device map the same section, so their writes
+// reach the view without a copy.
+type backing struct {
+	size uint64 // immutable; the size of the section
+
+	// mu protects the mapping and the shape. A reader or a writer of the bytes
+	// holds it for reading, and release and setShape hold it for writing. The
+	// bytes can change under a reader, because the guest writes them, but the
+	// mapping stays valid.
+	mu    sync.RWMutex
+	base  uintptr        // zero after release
+	view  []byte         // nil after release
+	shape gpuproto.Shape // the zero value refuses every transfer, until setShape
+}
+
+// newBacking makes an unnamed section of size bytes and maps one view of it.
+// The caller owns the handle and the backing. The section has no inherit flag,
+// so the renderer cannot get it.
+func newBacking(size uint64) (*fd.HostHandle, *backing, error) {
+	section, err := windows.CreateFileMapping(windows.InvalidHandle, nil, windows.PAGE_READWRITE, uint32(size>>32), uint32(size), nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("CreateFileMapping (%d bytes): %w", size, err)
+	}
+	addr, err := windows.MapViewOfFile(section, windows.FILE_MAP_READ|windows.FILE_MAP_WRITE, 0, 0, uintptr(size))
+	if err != nil {
+		_ = windows.CloseHandle(section)
+		return nil, nil, fmt.Errorf("MapViewOfFile (%d bytes): %w", size, err)
+	}
+	handle, err := fd.NewHostHandle(uintptr(section))
+	if err != nil {
+		_ = windows.UnmapViewOfFile(addr)
+		_ = windows.CloseHandle(section)
+		return nil, nil, err
+	}
+	// The Go runtime does not own the memory of a view.
+	ptr := *(*unsafe.Pointer)(unsafe.Pointer(&addr))
+	return handle, &backing{size: size, base: addr, view: unsafe.Slice((*byte)(ptr), size)}, nil
+}
+
+// setShape records the shape that the renderer reported for the resource.
+func (b *backing) setShape(s gpuproto.Shape) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.shape = s
+}
+
+// transferRows returns the rows of t in this backing.
+func (b *backing) transferRows(t gpuproto.Transfer) (gpuproto.Rows, error) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.shape.TransferRows(t)
+}
+
+// release unmaps the view. It waits for the readers and writers of the view. It
+// is safe to call more than once.
+func (b *backing) release() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.base == 0 {
+		return
+	}
+	_ = windows.UnmapViewOfFile(b.base)
+	b.base = 0
+	b.view = nil
+}
+
+// fits reports whether every row of r lies in the view, and the rows are at
+// most gpuproto.MaxTransferBytes in total. Rows only move forward, so it
+// verifies the last row. An overflow in any sum or product gives false. The
+// caller holds b.mu.
+func (b *backing) fits(r gpuproto.Rows) bool {
+	if b.view == nil {
+		return false
+	}
+	count, ok := mulFits(r.PerLayer, r.Layers)
+	if !ok {
+		return false
+	}
+	if count == 0 {
+		return true
+	}
+	if total, ok := mulFits(count, r.RowBytes); !ok || total > gpuproto.MaxTransferBytes {
+		return false
+	}
+	lastLayer, ok1 := mulFits(r.Layers-1, r.LayerStride)
+	lastRow, ok2 := mulFits(r.PerLayer-1, r.Stride)
+	end, ok3 := addFits(r.First, lastLayer)
+	if ok3 {
+		end, ok3 = addFits(end, lastRow)
+	}
+	if ok3 {
+		end, ok3 = addFits(end, r.RowBytes)
+	}
+	return ok1 && ok2 && ok3 && end <= b.size
+}
+
+func mulFits(a, b uint64) (uint64, bool) {
+	hi, lo := bits.Mul64(a, b)
+	return lo, hi == 0
+}
+
+func addFits(a, b uint64) (uint64, bool) {
+	sum, carry := bits.Add64(a, b, 0)
+	return sum, carry == 0
+}
+
+// readRows copies the rows r out of the view, one after the other. It returns
+// false after release, and for rows that the view does not hold.
+func (b *backing) readRows(r gpuproto.Rows) ([]byte, bool) {
+	count, ok := mulFits(r.PerLayer, r.Layers)
+	total, ok2 := mulFits(count, r.RowBytes)
+	if !ok || !ok2 || total > gpuproto.MaxTransferBytes {
+		return nil, false
+	}
+	out := make([]byte, total)
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if !b.fits(r) {
+		return nil, false
+	}
+	for i := range r.Count() {
+		off := r.Offset(i)
+		copy(out[i*r.RowBytes:(i+1)*r.RowBytes], b.view[off:off+r.RowBytes])
+	}
+	return out, true
+}
+
+// writeRows copies data into the rows r of the view, one row after the other.
+// data must have the bytes of all rows and no more. It returns false after
+// release, for rows that the view does not hold, and for data of another
+// length. It writes nothing when it returns false.
+func (b *backing) writeRows(r gpuproto.Rows, data []byte) bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	if !b.fits(r) || uint64(len(data)) != r.Total() {
+		return false
+	}
+	for i := range r.Count() {
+		off := r.Offset(i)
+		copy(b.view[off:off+r.RowBytes], data[i*r.RowBytes:(i+1)*r.RowBytes])
+	}
+	return true
+}
+
+// addBacking records b for resID before the client sends RES_CREATE. It returns
+// the loss error after a loss, and a *gpuproto.StatusError with
+// gpuproto.StatusExists when resID is in use.
+func (c *Client) addBacking(resID uint32, b *backing) error {
+	c.backingMu.Lock()
+	defer c.backingMu.Unlock()
+	if c.backings == nil {
+		return c.lostErr()
+	}
+	if _, ok := c.backings[resID]; ok {
+		return &gpuproto.StatusError{Op: gpuproto.OpResCreate, Status: gpuproto.StatusExists}
+	}
+	c.backings[resID] = b
+	return nil
+}
+
+// removeBacking forgets b when it is still the backing of resID.
+func (c *Client) removeBacking(resID uint32, b *backing) {
+	c.backingMu.Lock()
+	defer c.backingMu.Unlock()
+	if c.backings[resID] == b {
+		delete(c.backings, resID)
+	}
+}
+
+func (c *Client) lookupBacking(resID uint32) *backing {
+	c.backingMu.Lock()
+	defer c.backingMu.Unlock()
+	return c.backings[resID]
+}
+
+// dropBacking forgets the backing of resID and unmaps its view.
+func (c *Client) dropBacking(resID uint32) {
+	c.backingMu.Lock()
+	b := c.backings[resID]
+	delete(c.backings, resID)
+	c.backingMu.Unlock()
+	if b != nil {
+		b.release()
+	}
+}
+
+// releaseBackings unmaps every view and refuses later backings. It is part of
+// every loss, so no path leaves a view mapped.
+func (c *Client) releaseBackings() {
+	c.backingMu.Lock()
+	all := c.backings
+	c.backings = nil
+	c.backingMu.Unlock()
+	for _, b := range all {
+		b.release()
+	}
 }
 
 // Close ends the renderer. It marks the client lost and closes both pipes, so
@@ -272,6 +803,10 @@ func (c *Client) lose(cause error, kill bool) {
 	c.headSince = time.Time{}
 	c.frameDeadline = time.Time{}
 	c.mu.Unlock()
+
+	// Unmap every view before a caller learns of the loss, so a caller that
+	// sees the error also sees no view of the client.
+	c.releaseBackings()
 
 	// Deliver lost results to all pending callers before closing c.failed so
 	// readLoop never invokes RendererLost while a caller is still waiting.
@@ -409,13 +944,17 @@ func (c *Client) readLoop() {
 			break
 		}
 
-		hdr, err := gpuproto.ParseHeader(hdrBuf[:], gpuproto.FromRenderer)
+		hdr, err := gpuproto.ParseHeaderWith(hdrBuf[:], gpuproto.FromRenderer, gpuproto.Features(c.granted.Load()))
 		if err != nil {
 			c.lose(fmt.Errorf("protocol error: %w", err), true)
 			break
 		}
 		if hdr.Flags&gpuproto.FlagFD != 0 {
 			c.lose(fmt.Errorf("protocol error: %s has FlagFD, and the Windows transport carries no descriptor", hdr.Op), true)
+			break
+		}
+		if err := c.verifyReplyData(hdr); err != nil {
+			c.lose(fmt.Errorf("protocol error: %w", err), true)
 			break
 		}
 
@@ -454,6 +993,29 @@ func (c *Client) readLoop() {
 	if sink != nil {
 		sink.RendererLost(lostErr)
 	}
+}
+
+// verifyReplyData compares the data length of a successful TRANSFER reply with
+// the length that the call expects. The reader runs it before it allocates the
+// payload, because the renderer is untrusted and a reply may be 64 MiB long.
+func (c *Client) verifyReplyData(hdr gpuproto.Header) error {
+	if hdr.Flags&gpuproto.FlagReply == 0 || hdr.Op != gpuproto.OpTransfer || hdr.Status != gpuproto.StatusOK {
+		return nil
+	}
+	c.mu.Lock()
+	cl := c.pending[hdr.Seq]
+	c.mu.Unlock()
+	if cl == nil {
+		return fmt.Errorf("unexpected reply seq %d for %s", hdr.Seq, hdr.Op)
+	}
+	var want uint32
+	if cl.op == gpuproto.OpTransfer {
+		want = cl.expectData
+	}
+	if hdr.PayloadLen != want {
+		return fmt.Errorf("%s reply data length %d, want %d", hdr.Op, hdr.PayloadLen, want)
+	}
+	return nil
 }
 
 // isPeerCloseErr reports whether err means that the renderer closed its end of

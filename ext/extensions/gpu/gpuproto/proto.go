@@ -61,6 +61,36 @@ const (
 	MaxReplyPayload = 64 << 10
 )
 
+// Features is the set of optional behaviors of one connection. A client asks
+// for features in its HELLO request, and the renderer grants a subset in its
+// HELLO reply. The C renderer of macOS knows none of them.
+type Features uint32
+
+const (
+	// FeatureCopyTransfer makes the renderer own no shared memory. The RES_CREATE
+	// reply has no FlagFD, and it keeps its FDType of FDTypeShm. Its HostSize
+	// must equal BackingSize(Size) of the request exactly, or the client loses
+	// the renderer. The reply ends with the Layout of level 0, so its payload is
+	// the ResCreateReply and the Layout. A TRANSFER to the host carries the rows
+	// of its box after the fixed part of the request. A TRANSFER from the host
+	// replies with those rows. Shape.TransferRows gives the rows. They are at
+	// most MaxTransferBytes in total.
+	FeatureCopyTransfer Features = 1 << 0
+
+	// KnownFeatures is the set of every defined feature.
+	KnownFeatures = FeatureCopyTransfer
+)
+
+const (
+	// MaxTransferBytes is the largest total of the rows of one TRANSFER with
+	// FeatureCopyTransfer.
+	MaxTransferBytes = 64 << 20
+
+	// helloFeatureBytes is the size of the optional features word at the end of
+	// a HELLO request and of a HELLO reply.
+	helloFeatureBytes = 4
+)
+
 const (
 	// CapsetVirgl is the virgl v1 capset ID (VIRTGPU_DRM_CAPSET_VIRGL).
 	CapsetVirgl = 1
@@ -358,11 +388,16 @@ func AppendHeader(dst []byte, h Header) []byte {
 }
 
 // MaxRequestPayload returns the largest payload of a request with op, or 0
-// for an op that is not a request.
+// for an op that is not a request. The HELLO request may end with the features
+// word, so its largest payload is 4 bytes above HelloRequest.
 func MaxRequestPayload(op Op) uint32 {
+	return maxRequestPayload(op, 0)
+}
+
+func maxRequestPayload(op Op, f Features) uint32 {
 	switch op {
 	case OpHello:
-		return uint32(PayloadSize[HelloRequest]())
+		return uint32(PayloadSize[HelloRequest]() + helloFeatureBytes)
 	case OpGetCapset:
 		return uint32(PayloadSize[GetCapsetRequest]())
 	case OpCtxCreate:
@@ -378,10 +413,23 @@ func MaxRequestPayload(op Op) uint32 {
 	case OpResCreate:
 		return uint32(PayloadSize[ResCreateRequest]())
 	case OpTransfer:
-		return uint32(PayloadSize[TransferRequest]())
+		size := uint32(PayloadSize[TransferRequest]())
+		if f&FeatureCopyTransfer != 0 {
+			size += MaxTransferBytes
+		}
+		return size
 	default:
 		return 0
 	}
+}
+
+// maxReplyPayload returns the largest payload of a reply to op on a connection
+// with the granted features f.
+func maxReplyPayload(op Op, f Features) uint32 {
+	if f&FeatureCopyTransfer != 0 && op == OpTransfer {
+		return MaxTransferBytes
+	}
+	return MaxReplyPayload
 }
 
 func eventPayloadSize(op Op) int {
@@ -398,6 +446,15 @@ func eventPayloadSize(op Op) int {
 // ParseHeader decodes b, which must be exactly HeaderSize bytes, and
 // validates it for dir. Every error wraps ErrMalformed.
 func ParseHeader(b []byte, dir Direction) (Header, error) {
+	return ParseHeaderWith(b, dir, 0)
+}
+
+// ParseHeaderWith is ParseHeader for a connection with the granted features f.
+// With FeatureCopyTransfer, a TRANSFER request may carry MaxTransferBytes of
+// data, a TRANSFER reply may be MaxTransferBytes long, and a RES_CREATE reply
+// carries no descriptor flag. Without a feature, the rules are those of
+// ParseHeader. The HELLO exchange has no features.
+func ParseHeaderWith(b []byte, dir Direction, f Features) (Header, error) {
 	if len(b) != HeaderSize {
 		return Header{}, fmt.Errorf("%w: header length %d, want %d", ErrMalformed, len(b), HeaderSize)
 	}
@@ -414,15 +471,15 @@ func ParseHeader(b []byte, dir Direction) (Header, error) {
 
 	switch dir {
 	case ToRenderer:
-		return validateToRenderer(h)
+		return validateToRenderer(h, f)
 	case FromRenderer:
-		return validateFromRenderer(h)
+		return validateFromRenderer(h, f)
 	default:
 		return Header{}, fmt.Errorf("%w: unknown direction %d", ErrMalformed, dir)
 	}
 }
 
-func validateToRenderer(h Header) (Header, error) {
+func validateToRenderer(h Header, f Features) (Header, error) {
 	if h.Flags != 0 || h.Status != StatusOK {
 		return Header{}, fmt.Errorf("%w: request has flags %#x and status %s", ErrMalformed, h.Flags, h.Status)
 	}
@@ -439,13 +496,13 @@ func validateToRenderer(h Header) (Header, error) {
 	} else if h.CtxID == 0 {
 		return Header{}, fmt.Errorf("%w: request %s has ctx_id 0", ErrMalformed, h.Op)
 	}
-	if maxLen := MaxRequestPayload(h.Op); h.PayloadLen > maxLen {
+	if maxLen := maxRequestPayload(h.Op, f); h.PayloadLen > maxLen {
 		return Header{}, fmt.Errorf("%w: request %s payload_len %d exceeds max %d", ErrMalformed, h.Op, h.PayloadLen, maxLen)
 	}
 	return h, nil
 }
 
-func validateFromRenderer(h Header) (Header, error) {
+func validateFromRenderer(h Header, f Features) (Header, error) {
 	isReply := h.Flags&FlagReply != 0
 	isEvent := h.Flags&FlagEvent != 0
 	if isReply == isEvent {
@@ -473,7 +530,12 @@ func validateFromRenderer(h Header) (Header, error) {
 		}
 		return h, nil
 	}
+	return validateReply(h, f)
+}
 
+// validateReply validates the header of a reply on a connection with the
+// granted features f.
+func validateReply(h Header, f Features) (Header, error) {
 	if !h.Op.IsRequest() {
 		return Header{}, fmt.Errorf("%w: reply op %s is not a request op", ErrMalformed, h.Op)
 	}
@@ -483,8 +545,8 @@ func validateFromRenderer(h Header) (Header, error) {
 	if !h.Status.Known() {
 		return Header{}, fmt.Errorf("%w: reply %s has unknown status %d", ErrMalformed, h.Op, h.Status)
 	}
-	if h.PayloadLen > MaxReplyPayload {
-		return Header{}, fmt.Errorf("%w: reply %s payload_len %d exceeds max %d", ErrMalformed, h.Op, h.PayloadLen, MaxReplyPayload)
+	if maxReply := maxReplyPayload(h.Op, f); h.PayloadLen > maxReply {
+		return Header{}, fmt.Errorf("%w: reply %s payload_len %d exceeds max %d", ErrMalformed, h.Op, h.PayloadLen, maxReply)
 	}
 	if h.Status != StatusOK {
 		if h.PayloadLen != 0 {
@@ -496,6 +558,9 @@ func validateFromRenderer(h Header) (Header, error) {
 	}
 	if h.Flags&FlagFD != 0 && h.Op != OpBlobCreate && h.Op != OpResCreate {
 		return Header{}, fmt.Errorf("%w: reply %s has FlagFD set", ErrMalformed, h.Op)
+	}
+	if h.Flags&FlagFD != 0 && h.Op == OpResCreate && f&FeatureCopyTransfer != 0 {
+		return Header{}, fmt.Errorf("%w: reply %s has FlagFD set, and the connection copies transfers", ErrMalformed, h.Op)
 	}
 	return h, nil
 }

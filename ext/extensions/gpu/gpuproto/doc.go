@@ -27,7 +27,16 @@
 // On Windows the two processes share two anonymous pipes instead. The renderer
 // reads requests from the handle at position PipeRequests and writes replies to
 // the handle at position PipeReplies of its handle list. The messages are the
-// same, and none carries a descriptor.
+// same, but none carries a descriptor.
+//
+// On Windows the client owns the shared memory of each resource. It asks for
+// FeatureCopyTransfer in its HELLO request, and the renderer grants it in the
+// HELLO reply. The RES_CREATE reply then ends with the Layout of level 0. It
+// keeps fd_type FDTypeShm, and its host_size must equal BackingSize of the
+// request. A TRANSFER carries the rows of its box. The request holds them for
+// a transfer to the host, and the reply holds them for a transfer from the
+// host. Shape.TransferRows gives the rows for both sides. The renderer never
+// maps guest memory.
 //
 // The renderer is untrusted. A receiver rejects a message that breaks any
 // rule of ParseHeader or of the payload decoders, and then stops using the

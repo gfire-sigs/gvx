@@ -25,8 +25,18 @@
 // Options.SpawnHelper, which confines the renderer in a Job Object with a
 // restricted token. The renderer finds its pipe ends in the handle list of
 // package helperhandles, at the positions gpuproto.PipeRequests and
-// gpuproto.PipeReplies. No message carries a descriptor, so CreateResource and
-// CreateBlob return ErrNoBacking.
+// gpuproto.PipeReplies. No message carries a descriptor.
+//
+// On Windows the Client owns the shared memory of each resource. Its HELLO
+// request asks for gpuproto.FeatureCopyTransfer, and the renderer grants it in
+// the reply. CreateResource then makes a section of gpuproto.BackingSize bytes
+// and keeps one view of it. It gives the handle of the section to the caller,
+// which maps its own view. The renderer never maps the section. The RES_CREATE
+// reply carries the layout of level 0, and CreateResource refuses a layout
+// that does not fit in the backing. Transfer sends the rows of the box through
+// the pipes. For a transfer from the host, it writes each row into its place in
+// the view. When the renderer does not grant the feature, CreateResource
+// returns ErrNoBacking. CreateBlob always returns ErrNoBacking.
 //
 // The Client then serves concurrent calls on both hosts. A call writes one
 // request frame, and one reader goroutine matches each reply to its request by

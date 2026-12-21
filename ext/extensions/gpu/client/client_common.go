@@ -18,8 +18,10 @@ package gpurender
 
 // This file holds the code that the darwin client and the Windows client
 // share. The Windows client has no descriptors. It never sets call.expectFD,
-// call.blob, call.res, or result.shm, and it passes a nil descriptor to
-// dispatchReply.
+// call.blob, or result.shm, and it passes a nil descriptor to dispatchReply.
+// It sets call.res and call.resLayout for RES_CREATE, call.helloGrant for
+// HELLO, and call.expectData for a TRANSFER from the host. The darwin client
+// sets none of the four, so its replies obey the rules that it always had.
 
 import (
 	"bytes"
@@ -43,6 +45,9 @@ type call struct {
 	ctxID            uint32
 	expectFD         bool                    // BLOB_CREATE with BlobFlagMappable, or RES_CREATE
 	expectCapsetSize uint32                  // GET_CAPSET expected payload size
+	expectData       uint32                  // TRANSFER expected reply data length; 0 when the reply has no data
+	helloGrant       bool                    // HELLO: the reply may end with the features word
+	resLayout        bool                    // RES_CREATE: the reply ends with the layout of level 0
 	blob             gpuproto.BlobCreate     // for BLOB_CREATE validation and undo
 	res              gpuproto.ResourceCreate // for RES_CREATE validation and undo
 	timeout          time.Duration
@@ -114,44 +119,6 @@ func (c *Client) DestroyContext(ctxID uint32) error {
 		timeout: c.opts.RequestTimeout,
 	}
 	return c.send(cl, nil, nil)
-}
-
-// Transfer copies between the backing and the host resource and waits for
-// the reply. The copy is complete when Transfer returns nil.
-func (c *Client) Transfer(ctx context.Context, req gpuproto.Transfer) error {
-	if err := c.lostErr(); err != nil {
-		return err
-	}
-	if err := req.Validate(); err != nil {
-		return err
-	}
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("gpurender: %s: %w", gpuproto.OpTransfer, err)
-	}
-	payload := gpuproto.AppendPayload(nil, req.Request())
-	cl := &call{
-		op:      gpuproto.OpTransfer,
-		ctxID:   req.CtxID,
-		timeout: c.opts.SubmitTimeout,
-		done:    make(chan result, 1),
-	}
-	_, err := c.roundTrip(ctx, cl, payload, nil)
-	return err
-}
-
-// UnrefResource sends RES_UNREF (detach, then unref) and returns without
-// waiting for the reply.
-func (c *Client) UnrefResource(ctxID, resID uint32) error {
-	if err := c.requireRequestIDs(gpuproto.OpResUnref, ctxID, resID); err != nil {
-		return err
-	}
-	payload := gpuproto.AppendPayload(nil, gpuproto.ResUnrefRequest{ResID: resID})
-	cl := &call{
-		op:      gpuproto.OpResUnref,
-		ctxID:   ctxID,
-		timeout: c.opts.RequestTimeout,
-	}
-	return c.send(cl, payload, nil)
 }
 
 // Submit sends cmd with an optional fence and returns once the request is
@@ -590,7 +557,13 @@ func validateReply(cl *call, hdr gpuproto.Header, payload []byte) (validatedRepl
 
 	switch hdr.Op {
 	case gpuproto.OpHello:
-		info, err := gpuproto.DecodeHello(payload)
+		var info gpuproto.HelloInfo
+		var err error
+		if cl.helloGrant {
+			info, _, err = gpuproto.DecodeHelloGrant(payload)
+		} else {
+			info, err = gpuproto.DecodeHello(payload)
+		}
 		if err != nil {
 			return validatedReply{}, err
 		}
@@ -603,9 +576,14 @@ func validateReply(cl *call, hdr gpuproto.Header, payload []byte) (validatedRepl
 			return validatedReply{}, fmt.Errorf("GET_CAPSET payload length %d, want %d", len(payload), cl.expectCapsetSize)
 		}
 		return validatedReply{}, nil
-	case gpuproto.OpCtxCreate, gpuproto.OpCtxDestroy, gpuproto.OpResUnref, gpuproto.OpSubmit, gpuproto.OpTransfer:
+	case gpuproto.OpCtxCreate, gpuproto.OpCtxDestroy, gpuproto.OpResUnref, gpuproto.OpSubmit:
 		if len(payload) != 0 {
 			return validatedReply{}, fmt.Errorf("%s reply payload length %d, want 0", hdr.Op, len(payload))
+		}
+		return validatedReply{}, nil
+	case gpuproto.OpTransfer:
+		if uint64(len(payload)) != uint64(cl.expectData) {
+			return validatedReply{}, fmt.Errorf("%s reply payload length %d, want %d", hdr.Op, len(payload), cl.expectData)
 		}
 		return validatedReply{}, nil
 	case gpuproto.OpBlobCreate:
@@ -633,7 +611,13 @@ func validateReply(cl *call, hdr gpuproto.Header, payload []byte) (validatedRepl
 		}
 		return validatedReply{blobReply: rep}, nil
 	case gpuproto.OpResCreate:
-		rep, err := gpuproto.DecodePayload[gpuproto.ResCreateReply](payload)
+		var rep gpuproto.ResCreateReply
+		var err error
+		if cl.resLayout {
+			rep, _, err = gpuproto.DecodeResCreateLayout(payload)
+		} else {
+			rep, err = gpuproto.DecodePayload[gpuproto.ResCreateReply](payload)
+		}
 		if err != nil {
 			return validatedReply{}, err
 		}

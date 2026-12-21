@@ -288,6 +288,44 @@ func (c *Client) CreateResource(ctx context.Context, req gpuproto.ResourceCreate
 	}, nil
 }
 
+// Transfer copies between the backing and the host resource and waits for
+// the reply. The copy is complete when Transfer returns nil.
+func (c *Client) Transfer(ctx context.Context, req gpuproto.Transfer) error {
+	if err := c.lostErr(); err != nil {
+		return err
+	}
+	if err := req.Validate(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("gpurender: %s: %w", gpuproto.OpTransfer, err)
+	}
+	payload := gpuproto.AppendPayload(nil, req.Request())
+	cl := &call{
+		op:      gpuproto.OpTransfer,
+		ctxID:   req.CtxID,
+		timeout: c.opts.SubmitTimeout,
+		done:    make(chan result, 1),
+	}
+	_, err := c.roundTrip(ctx, cl, payload, nil)
+	return err
+}
+
+// UnrefResource sends RES_UNREF (detach, then unref) and returns without
+// waiting for the reply.
+func (c *Client) UnrefResource(ctxID, resID uint32) error {
+	if err := c.requireRequestIDs(gpuproto.OpResUnref, ctxID, resID); err != nil {
+		return err
+	}
+	payload := gpuproto.AppendPayload(nil, gpuproto.ResUnrefRequest{ResID: resID})
+	cl := &call{
+		op:      gpuproto.OpResUnref,
+		ctxID:   ctxID,
+		timeout: c.opts.RequestTimeout,
+	}
+	return c.send(cl, payload, nil)
+}
+
 // Close ends the renderer: it marks the client lost, closes the socket so the
 // renderer reads end of file, waits up to KillGrace for the exit, sends
 // SIGKILL after that, reaps the process, and waits for every goroutine of the
