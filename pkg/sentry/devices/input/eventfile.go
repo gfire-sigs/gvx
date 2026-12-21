@@ -118,9 +118,9 @@ func (fd *eventFD) Release(context.Context) {
 // system call waits for a blocking file. It gives ENODEV after the device is
 // removed, and EINVAL for a buffer of 1 to 23 bytes.
 //
-// A read of 0 bytes gives 0 when records are queued, and ErrWouldBlock for an
-// empty queue of a nonblocking file (S1 report, seventh run). A blocking file
-// gives 0 at once for an empty queue (S1 report, eighth run).
+// A read of 0 bytes gives 0 when records are queued. It gives ErrWouldBlock for
+// an empty queue of a nonblocking file, as on a Linux kernel. A blocking file
+// gives 0 at once for an empty queue.
 //
 // A copy that faults stops the read, and the read gives EFAULT, also when it
 // copied records before. The record of the fault is gone, as the records that
@@ -168,8 +168,8 @@ func (fd *eventFD) emptyRead() error {
 	return linuxerr.ErrWouldBlock
 }
 
-// Readiness implements waiter.Waitable.Readiness (S1 report, sections 8 and the
-// seventh run). A live file always has EventOut and EventWrNorm, as POLLOUT and
+// Readiness implements waiter.Waitable.Readiness, as measured on a Linux kernel.
+// A live file always has EventOut and EventWrNorm, as POLLOUT and
 // POLLWRNORM. It has EventIn and EventRdNorm when records are queued. A file
 // whose device is gone has EventIn, EventErr, and EventHUp, because a read gives
 // ENODEV at once. The result holds the requested events only.
@@ -207,19 +207,31 @@ func (fd *eventFD) Epollable() bool {
 // result, also for an argument of 0. The grab call takes the argument as a
 // value. A read call copies the result of the core out to the argument, and no
 // more bytes than that result. The call returns the value that the core gives.
+//
+// EVIOCGMTSLOTS is the one read call that has input. For every size, the file
+// copies in the 4 bytes of the axis code from the argument before the core call.
+// A fault gives EFAULT. The file copies the values of the core out to the
+// argument plus 4, at most size minus 4 bytes. It never writes the code.
 func (fd *eventFD) Ioctl(ctx context.Context, uio usermem.IO, sysno uintptr, args arch.SyscallArguments) (uintptr, error) {
 	cmd := args[1].Uint()
 	arg := uint64(args[2].Value)
 	size := int(cmd >> ioctlSizeShift & ioctlSizeMask)
 	dir := cmd >> ioctlDirShift
+	// The core defines which call is EVIOCGMTSLOTS and the size of its code.
+	mtSlots := evdev.IsMTSlotsCall(cmd)
 
 	// A call after Remove gives ENODEV before any copy, as the core gives it.
 	if _, hangup := fd.client.Readiness(); hangup {
 		return 0, linuxerr.ENODEV
 	}
 	var in []byte
-	if dir == ioctlDirWrite && cmd&ioctlNrMask == ioctlNrSetClock && size > 0 {
+	switch {
+	case dir == ioctlDirWrite && cmd&ioctlNrMask == ioctlNrSetClock && size > 0:
 		in = make([]byte, size)
+	case mtSlots:
+		in = make([]byte, evdev.MTCodeBytes)
+	}
+	if in != nil {
 		if _, err := uio.CopyIn(ctx, hostarch.Addr(arg), in, usermem.IOOpts{}); err != nil {
 			return 0, linuxerr.EFAULT
 		}
@@ -229,11 +241,18 @@ func (fd *eventFD) Ioctl(ctx context.Context, uio usermem.IO, sysno uintptr, arg
 		return 0, err
 	}
 	if dir == ioctlDirRead && len(out) > 0 {
-		// The core gives at most size bytes. The limit keeps a wrong result from
+		dst, limit := hostarch.Addr(arg), size
+		if mtSlots {
+			// The values follow the code, and the code stays as the guest wrote it.
+			dst, limit = dst+evdev.MTCodeBytes, size-evdev.MTCodeBytes
+		}
+		// The core gives at most limit bytes. The limit keeps a wrong result from
 		// writing outside the buffer of the guest.
-		out = out[:min(len(out), size)]
-		if _, err := uio.CopyOut(ctx, hostarch.Addr(arg), out, usermem.IOOpts{}); err != nil {
-			return 0, linuxerr.EFAULT
+		out = out[:min(len(out), max(limit, 0))]
+		if len(out) > 0 {
+			if _, err := uio.CopyOut(ctx, dst, out, usermem.IOOpts{}); err != nil {
+				return 0, linuxerr.EFAULT
+			}
 		}
 	}
 	return ret, nil
