@@ -21,8 +21,10 @@ import (
 	"fmt"
 	"sync"
 
+	gvcontext "z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/sentry/blockdev"
 	"z.gfire.dev/gvx/pkg/sentry/devices/ashmem"
+	"z.gfire.dev/gvx/pkg/sentry/devices/input"
 	"z.gfire.dev/gvx/pkg/sentry/devices/memdev"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/binderfs"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/sys"
@@ -71,6 +73,11 @@ type androidBound struct {
 	mu          sync.Mutex
 	fileSystems []string
 	devices     []string
+
+	// emit replaces the delivery of the uevents when it is not nil. The sandbox
+	// never sets it, so the events go to the sockets of the root network
+	// namespace. A test sets it before AttachKernel, to keep the events.
+	emit func(ctx gvcontext.Context, payload []byte)
 }
 
 // NeedsHelperSpawn implements BoundExtension.NeedsHelperSpawn. The extension
@@ -93,9 +100,12 @@ func (*androidBound) SysfsTopologies() []sys.TopologyAddition { return nil }
 
 // AttachKernel implements BoundExtension.AttachKernel. It runs after the mounts
 // of /proc and /sys and before the mount of /dev, so the devices appear in /dev.
-// It sets the uevent sender of the disks of the kernel. The loop devices are
-// registered by the core, before the mounts, so their events reach the sender
-// once AttachKernel sets it.
+// It registers the event files of the input devices and /dev/uinput. The event
+// files have no path name, because the init process of the guest makes their
+// nodes from the uevents. It sets one uevent sender for the disks and for the
+// input devices of the kernel, so both share one sequence of numbers. The loop
+// devices are registered by the core, before the mounts, so their events reach
+// the sender once AttachKernel sets it.
 func (b *androidBound) AttachKernel(_ context.Context, kenv *KernelEnv) error {
 	vfsObj := kenv.VFS
 	if err := vfsObj.RegisterFilesystemType(binderfs.Name, binderfs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true}); err != nil {
@@ -110,7 +120,19 @@ func (b *androidBound) AttachKernel(_ context.Context, kenv *KernelEnv) error {
 		return fmt.Errorf("gvx: register hw_random: %w", err)
 	}
 	b.addDevice("/dev/hw_random")
-	blockdev.Of(vfsObj).SetEventSender(newUeventSender(b.sb.rootNetworkNamespace()).send)
+	if err := input.Register(vfsObj); err != nil {
+		return fmt.Errorf("gvx: register input event files: %w", err)
+	}
+	if err := input.RegisterUinput(vfsObj); err != nil {
+		return fmt.Errorf("gvx: register uinput: %w", err)
+	}
+	b.addDevice("/dev/uinput")
+	sender := newUeventSender(b.sb.rootNetworkNamespace())
+	if b.emit != nil {
+		sender = newUeventSenderEmit(b.emit)
+	}
+	blockdev.Of(vfsObj).SetEventSender(sender.send)
+	input.Of(vfsObj).SetEventSender(sender.sendFields)
 	return nil
 }
 

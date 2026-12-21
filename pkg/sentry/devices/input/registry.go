@@ -27,6 +27,7 @@ import (
 	"maps"
 	"runtime"
 	"slices"
+	"sync/atomic"
 	"weak"
 
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
@@ -60,6 +61,8 @@ type Registry struct {
 	nextInput int // +checklocks:mu
 	// slots holds the device of each event number, or nil for a free number.
 	slots [MaxDevices]*Handle // +checklocks:mu
+	// sender sends the kernel events of the devices. SetEventSender sets it.
+	sender atomic.Pointer[eventSender]
 }
 
 // registries holds the table of each VFS. The map holds the VFS objects weakly,
@@ -210,7 +213,34 @@ func (h *Handle) Device() *evdev.Device { return h.dev }
 //
 // The device wakes its clients while Remove holds no lock of the table.
 func (h *Handle) Remove() {
+	h.RemoveThen(nil)
+}
+
+// RemoveThen destroys the device, so that each client gets ENODEV and a wake-up.
+// It then calls fn, and it frees the event number only after fn returns. The
+// input number stays in use. A nil fn does nothing.
+//
+// The invariant: an event number is free only after the remove events of its
+// last device left. The caller sends those events in fn. Without this order,
+// another device could take the number at once and send its add event before the
+// late remove event, and the init process of the guest would then delete the node
+// of the new device. The table still lists the device while fn runs, but every open of
+// its event file gives ENODEV.
+//
+// RemoveThen holds no lock of the table while the device wakes its clients and
+// while fn runs, so fn can call the table. Call it once for each device. A second
+// call calls fn again.
+func (h *Handle) RemoveThen(fn func()) {
 	h.dev.Destroy()
+	// The number is freed even when fn panics.
+	defer h.freeEventNumber()
+	if fn != nil {
+		fn()
+	}
+}
+
+// freeEventNumber makes the event number of h free for the next Add.
+func (h *Handle) freeEventNumber() {
 	r := h.reg
 	r.mu.Lock()
 	defer r.mu.Unlock()
