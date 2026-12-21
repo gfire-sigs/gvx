@@ -444,6 +444,17 @@ var boundaryRules = []importRule{
 		forbidden:     tier2UpperBans,
 		forbiddenProd: []string{"pkg/sentry/platform/*"},
 	},
+	// The evdev core holds the input devices, the clients, and the event queues.
+	// It is pure Go and never imports the Sentry. The event files and uinput are
+	// in the package pkg/sentry/devices/input, which has its own rule.
+	// The core is not in sentryAPIUsers, because that list adds the exceptions
+	// of a Sentry package, such as pkg/context and pkg/log.
+	{
+		pkg:       "pkg/sentry/devices/input/evdev",
+		tier:      Tier1Additive,
+		allowed:   []string{"pkg/errors/linuxerr", "pkg/sync"},
+		forbidden: append([]string{pkgSentryAll}, tier2UpperBans...),
+	},
 	{
 		pkg:           "pkg/sentry/devices/loopdev",
 		tier:          Tier1Additive,
