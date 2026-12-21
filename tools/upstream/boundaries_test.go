@@ -174,6 +174,11 @@ func TestBoundaryAllowListsFollowSpecTable(t *testing.T) {
 			bad:     []string{m + "pkg/sentry/kernel", m + "pkg/sentry/vfs", m + "pkg/sentry/memmap", m + "pkg/usermem", m + "pkg/gvx"},
 		},
 		{
+			name: "input event files use the VFS, the kernel, and the evdev core", file: "pkg/sentry/devices/input/eventfile.go",
+			imports: []string{"slices", m + "pkg/sentry/devices/input/evdev", m + "pkg/sentry/vfs", m + "pkg/sentry/kernel", m + "pkg/sentry/kernel/auth", m + "pkg/sentry/arch", m + "pkg/sentry/ktime", m + "pkg/waiter", m + "pkg/sync", m + "pkg/errors/linuxerr", m + "pkg/hostarch", m + "pkg/context", m + "pkg/usermem", m + "pkg/abi/linux"},
+			bad:     []string{m + "pkg/sentry/platform/systrap", m + "pkg/gvx", m + "pkg/sentry/pgalloc", m + "pkg/sentry/fsimpl/tmpfs", m + "pkg/sentry/usage"},
+		},
+		{
 			name: "dma heap device uses the VFS and tmpfs", file: "pkg/sentry/devices/dmaheap/dmaheap.go",
 			imports: []string{m + "pkg/sentry/fsimpl/tmpfs", m + "pkg/sentry/vfs", m + "pkg/sentry/kernel", m + "pkg/sentry/kernel/auth", m + "pkg/sentry/usage", m + "pkg/sentry/arch", m + "pkg/abi/linux", m + "pkg/errors/linuxerr", m + "pkg/hostarch", m + "pkg/context", m + "pkg/usermem"},
 			bad:     []string{m + "pkg/sentry/platform/systrap", m + "pkg/gvx", m + "pkg/sentry/pgalloc"},
