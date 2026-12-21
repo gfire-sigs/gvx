@@ -652,7 +652,7 @@ Each mount and each device has its own state. No binder or ashmem state is proce
 
 #### Checkpoint Refusal
 
-An Android sandbox (`Config.AndroidDevices`) refuses checkpoint and restore. The built-in Android extension reports `CheckpointUnsupported`. `Sandbox.Checkpoint` and `Sandbox.CheckpointStream` return `ErrCheckpointExtensionUnsupported`. A control request for a checkpoint stream fails with the same message. `gvx.Restore` returns the same error before it reads `manifest.json`, when `RestoreOptions.Dir` is not empty. A checkpoint error names the first extension that refuses checkpoints, or `Config.AndroidDevices`. A restore error names the first entry of `Config.Extensions` if one exists, and `Config.AndroidDevices` otherwise.
+An Android sandbox (`Config.AndroidDevices`) refuses checkpoint and restore. The built-in Android extension reports `CheckpointUnsupported`. `Sandbox.Checkpoint` and `Sandbox.CheckpointStream` return `ErrCheckpointExtensionUnsupported`. A control request for a checkpoint stream fails with the same message. `gvx.Restore` returns the same error before it reads `manifest.json`, when `RestoreOptions.Dir` is not empty. A checkpoint error names the first extension that refuses checkpoints, or `Config.AndroidDevices`. A restore error names each extension of the sandbox in order, with `Config.AndroidDevices` last.
 
 #### Fork Difference
 

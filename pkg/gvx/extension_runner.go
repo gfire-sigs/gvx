@@ -494,14 +494,19 @@ func (s *Sandbox) checkExtensionCheckpointGuard() error {
 	return nil
 }
 
-// checkpointRefusal returns the refusal of a restore of a sandbox with cfg. The
-// refusal names the first extension of the sandbox, as the guard does.
+// checkpointRefusal returns the refusal of a restore of a sandbox with cfg. A
+// restore binds no extension and supports none, so each extension blocks it.
+// The refusal names every extension of the sandbox in order.
 func checkpointRefusal(cfg Config) error {
 	exts := sandboxExtensions(cfg, nil)
 	if len(exts) == 0 {
 		return ErrCheckpointExtensionUnsupported
 	}
-	return fmt.Errorf("%w: %s", ErrCheckpointExtensionUnsupported, checkpointBlockReason(exts[0]))
+	reasons := make([]string, len(exts))
+	for i, ext := range exts {
+		reasons[i] = checkpointBlockReason(ext)
+	}
+	return fmt.Errorf("%w: %s", ErrCheckpointExtensionUnsupported, strings.Join(reasons, ", "))
 }
 
 func (s *Sandbox) attachKernelExtensions(ctx context.Context, vfsObj *vfs.VirtualFilesystem) error {
