@@ -36,7 +36,9 @@ const (
 	walkMaxInodes = 2000
 	// walkMaxDepth is the deepest level of a walk. The root directory is level 1.
 	walkMaxDepth = 32
-	// walkMaxRead is the number of bytes after which a walk stops to visit inodes.
+	// walkMaxRead is the number of bytes after which a walk stops to visit inodes. The
+	// directory reads of a walk also stop at the size of the image, because ReadDir refuses
+	// the reads past that size. A walk and a mount use the same rule.
 	walkMaxRead = 256 << 20
 	// walkEdge is the number of bytes that a walk reads at the start and at the end of a file.
 	walkEdge = 4096

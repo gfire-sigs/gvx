@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync/atomic"
 )
 
 // ErrUnsupported reports a valid ext4 image that uses a feature that this package omits.
@@ -102,6 +103,9 @@ type Image struct {
 	inodeTables []uint64
 	// hugeFile reports the read-only feature huge_file.
 	hugeFile bool
+	// dirBytes is the sum of the sizes of the directories that ReadDir reads. ReadDir
+	// refuses a read that makes the sum pass size.
+	dirBytes atomic.Int64
 }
 
 // Open reads the superblock and the group descriptors of an image of size bytes.

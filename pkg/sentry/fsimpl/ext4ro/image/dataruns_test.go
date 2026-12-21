@@ -213,3 +213,62 @@ func TestImageDataRunsEmptyAndNonRegular(t *testing.T) {
 		t.Fatalf("DataRuns of an empty file: %v, want none", got)
 	}
 }
+
+// aliasTree maps nExt extents of 16 blocks each onto the physical blocks [phys, phys+16). It
+// writes the leaves from block leafBase, and the depth-1 index node at block idx. It returns the
+// logical size in blocks of the mapped range.
+func aliasTree(b *bldImage, leafBase, idx, phys, nExt int) uint64 {
+	const ext = 16
+	var ix [][]byte
+	var lb uint32
+	for done := 0; done < nExt; {
+		n := min(bldExtentMax, nExt-done)
+		start := lb
+		var ents [][]byte
+		for range n {
+			ents = append(ents, extentLeaf(lb, ext, uint64(phys)))
+			lb += ext
+		}
+		leaf := leafBase + len(ix)
+		b.setBlock(leaf, extentNode(0, bldExtentMax, ents...))
+		ix = append(ix, extentIndex(start, uint64(leaf)))
+		done += n
+	}
+	b.setBlock(idx, extentNode(1, bldExtentMax, ix...))
+	return uint64(lb)
+}
+
+// TestDataRunsRejectsAliasedExtents maps 7056 extents of 16 blocks onto the same 16 blocks of a
+// 128 KiB image. The file maps 110 MiB of data bytes, which a valid image never does. DataRuns
+// gives ErrCorrupt before it calls the callback for the run that passes the size of the image.
+func TestDataRunsRejectsAliasedExtents(t *testing.T) {
+	b := newBldImage(128)
+	total := aliasTree(b, 30, 114, 14, 84*84)
+	b.setInode(12, bldModeReg, total*bldBlockSize, bldFlagExts, 1,
+		inodeRoot(extentNode(2, 4, extentIndex(0, 114))))
+	b.setBlock(13, dirBlock(
+		bldRec{RootInode, ".", bldFtypeDir},
+		bldRec{RootInode, "..", bldFtypeDir},
+		bldRec{12, "f", bldFtypeReg},
+	))
+	b.setInode(RootInode, bldModeDir, bldBlockSize, bldFlagExts, 3,
+		inodeRoot(extentNode(0, 4, extentLeaf(0, 1, 13))))
+
+	m := openImage(t, b.img)
+	in, err := m.Inode(12)
+	if err != nil {
+		t.Fatalf("Inode(12): %v", err)
+	}
+	var reported uint64
+	err = m.DataRuns(in, func(off, length uint64) error {
+		reported += length
+		return nil
+	})
+	if !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("DataRuns: %v, want ErrCorrupt", err)
+	}
+	if reported > uint64(len(b.img)) {
+		t.Fatalf("DataRuns reported %d data bytes before the error, want at most the image size %d",
+			reported, len(b.img))
+	}
+}
