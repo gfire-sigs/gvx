@@ -392,6 +392,39 @@ var boundaryRules = []importRule{
 		allowed:   []string{"pkg/sentry/vfs", "pkg/abi/linux", "pkg/state", "pkg/sync"},
 		forbidden: append([]string{"pkg/sentry/platform/*"}, tier2UpperBans...),
 	},
+	// Android guest devices (binder core, binder glue, ashmem, binderfs).
+	// The core is pure protocol code and never imports the Sentry.
+	// The glue and the file systems forbid the platform engines in production code only.
+	{
+		pkg:       "pkg/sentry/devices/binder/bcore",
+		tier:      Tier1Additive,
+		allowed:   []string{"pkg/abi/linux", "pkg/errors/linuxerr", "pkg/sync"},
+		forbidden: append([]string{pkgSentryAll}, tier2UpperBans...),
+	},
+	{
+		// The glue is exact, not a subtree, so a new subpackage needs its own rule.
+		pkg:           "pkg/sentry/devices/binder",
+		tier:          Tier1Additive,
+		allowed:       []string{"pkg/abi/linux", "pkg/sync", "pkg/waiter", "pkg/sentry/arch", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/pgalloc", "pkg/sentry/usage", "pkg/sentry/vfs"},
+		forbidden:     tier2UpperBans,
+		forbiddenProd: []string{"pkg/sentry/platform/*"},
+	},
+	{
+		pkg:           "pkg/sentry/devices/ashmem",
+		tier:          Tier1Additive,
+		subtree:       true,
+		allowed:       []string{"pkg/abi/linux", "pkg/sync", "pkg/sentry/arch", "pkg/sentry/fsimpl/tmpfs", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/vfs"},
+		forbidden:     tier2UpperBans,
+		forbiddenProd: []string{"pkg/sentry/platform/*"},
+	},
+	{
+		pkg:           "pkg/sentry/fsimpl/binderfs",
+		tier:          Tier1Additive,
+		subtree:       true,
+		allowed:       []string{"pkg/abi/linux", "pkg/sync", "pkg/sentry/arch", "pkg/sentry/devices/binder", "pkg/sentry/fsimpl/kernfs", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/vfs"},
+		forbidden:     tier2UpperBans,
+		forbiddenProd: []string{"pkg/sentry/platform/*"},
+	},
 	{
 		pkg:       "pkg/sentry/fsimpl/chunkcache",
 		tier:      Tier1Additive,
@@ -1052,6 +1085,9 @@ var sentryAPIUsers = []string{
 	"pkg/sentry/fsimpl/rpcfs",
 	"pkg/sentry/fsimpl/chunkcache",
 	"pkg/sentry/fsimpl/fsutilx",
+	"pkg/sentry/devices/binder",
+	"pkg/sentry/devices/ashmem",
+	"pkg/sentry/fsimpl/binderfs",
 	"pkg/sentry/platform/whpx",
 	"pkg/sentry/platform/hvf",
 	"pkg/sentry/platform/hvcommon",
@@ -1140,6 +1176,8 @@ var boundaryExceptions = []importException{
 
 	// pkg/sentry/iouring: the execution capability of a goroutine.
 	{[]string{"pkg/sentry/iouring"}, "pkg/goid", "reference drops verify that the caller runs on the task or lane worker goroutine it claims"},
+	// Android guest devices: binderfs directory nodes count references.
+	{[]string{"pkg/sentry/fsimpl/binderfs"}, "pkg/refs", "binderfs directory nodes count references with refs.RefCounter"},
 }
 
 // boundaryTestExceptions apply to _test.go files only.
@@ -1233,7 +1271,26 @@ var boundaryTestExceptions = []importException{
 	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/sentry/platform", "blob tests for virtgpu exercise platform.AddressSpace mappings"},
 	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/sentry/platform/hvf", "Darwin HVF tests for virtgpu map shared blobs into HVF"},
 	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/sentry/uniqueid", "VFS fixtures for virtgpu provide uniqueid.Provider on test contexts"},
+
+	// Android guest device tests build a kernel fixture, as the other VFS tests do.
+	{androidDevicePkgs, "pkg/abi", "unit tests build a kernel with the Linux ABI table"},
+	{androidDevicePkgs, "pkg/cpuid", "unit tests initialize CPUID feature sets before constructing contexts"},
+	{androidDevicePkgs, "pkg/errors", "unit tests compare errors.Error values returned by VFS"},
+	{androidDevicePkgs, "pkg/memutil", "unit tests allocate backing memory for pgalloc.MemoryFile"},
+	{androidDevicePkgs, "pkg/sentry/fsimpl/cgroup2fs", "kernel fixtures pass cgroup2fs.NewFilesystem to Kernel.Init"},
+	{androidDevicePkgs, "pkg/sentry/fsimpl/tmpfs", "unit tests mount tmpfs for the kernel root and device nodes"},
+	{androidDevicePkgs, "pkg/sentry/ktime", "unit tests supply a synthetic clock to filesystem contexts"},
+	{androidDevicePkgs, "pkg/sentry/limits", "unit tests attach a limits.LimitSet to test contexts"},
+	{androidDevicePkgs, "pkg/sentry/loader", "unit tests prepare VDSO for Kernel.CreateProcess"},
+	{androidDevicePkgs, "pkg/sentry/pgalloc", "unit tests back mapped file chunks or kernel memory with pgalloc.MemoryFile"},
+	{androidDevicePkgs, "pkg/sentry/platform", "unit tests provide a minimal platform.Platform stub"},
+	{androidDevicePkgs, "pkg/sentry/time", "VFS unit tests initialize kernel Timekeeper clocks"},
+	{androidDevicePkgs, "pkg/sentry/uniqueid", "vfs.Init in unit tests requires uniqueid.Provider on context"},
+	{androidDevicePkgs, "pkg/sentry/usage", "pgalloc.AllocOpts requires usage.MemoryKind"},
 }
+
+// androidDevicePkgs lists the Android guest device packages that have unit tests.
+var androidDevicePkgs = []string{"pkg/sentry/devices/binder", "pkg/sentry/devices/ashmem", "pkg/sentry/fsimpl/binderfs"}
 
 func exceptionApplies(ex importException, pkg, imp string) bool {
 	return slices.Contains(ex.pkgs, pkg) && matchImportPattern(ex.prefix, imp)

@@ -53,6 +53,9 @@ PROTECT pkg/tcpip/link/wgtun/**
 PROTECT pkg/sentry/fsimpl/hostfs/**
 PROTECT pkg/sentry/fsimpl/ext4lite/**
 PROTECT pkg/sentry/fsimpl/rpcfs/**
+PROTECT pkg/sentry/fsimpl/binderfs/**
+PROTECT pkg/sentry/devices/binder/**
+PROTECT pkg/sentry/devices/ashmem/**
 PROTECT e2e/**
 PROTECT pkg/sync/*_windows*
 PROTECT pkg/sync/*_darwin*

@@ -13,6 +13,8 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | :--- | :--- |
 | `pkg/abi/abi_darwin.go` | Host specifies the guest ABI target on macOS hosts. |
 | `pkg/abi/abi_windows.go` | Host specifies the guest ABI target on Windows hosts. |
+| `pkg/abi/linux/ashmem_xplat.go` | Ashmem protocol constants. |
+| `pkg/abi/linux/binder_xplat.go` | Binder protocol numbers and structures. |
 | `pkg/abi/linux/ioctl_tun_xplat.go` | Additional /dev/net/tun ioctl numbers, flags, and offload bits from uapi/linux/if_tun.h. |
 | `pkg/abi/linux/ioctl_xplat.go` | ioctl(2) requests of uapi/linux/sockios.h that gvx adds to the list in ioctl.go. |
 | `pkg/abi/linux/iouring_xplat.go` | Additional io_uring_setup(2) flags beyond iouring.go. |

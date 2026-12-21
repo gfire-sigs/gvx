@@ -32,6 +32,7 @@ This document defines the supported targets, package import boundaries, cross-cu
   - [3.13 Pre-Lockdown Checkpoint and Restore](#313-pre-lockdown-checkpoint-and-restore)
   - [3.14 Android Host Runtime and Packaging](#314-android-host-runtime-and-packaging)
   - [3.15 Sandbox Lifecycle](#315-sandbox-lifecycle)
+  - [3.16 Android Guest Devices: `binder`, `binderfs`, and `ashmem`](#316-android-guest-devices-binder-binderfs-and-ashmem)
 - [4. Verification and Tooling](#4-verification-and-tooling)
   - [4.1 Test Architecture and Native-First Verification](#41-test-architecture-and-native-first-verification)
   - [4.2 Continuous Integration Matrix](#42-continuous-integration-matrix)
@@ -204,6 +205,10 @@ Strict top-down import directionality keeps host OS bindings out of the pure-Go 
 | `pkg/sentry/platform/kvm` | Linux 4 KiB KVM hypervisor backend (`amd64`, `arm64`). | `pkg/cpuid`, `pkg/fd`, `pkg/hostarch`, `pkg/ring0`, `pkg/ring0/pagetables`, `pkg/seccomp`, `pkg/sighandling`, `internal/xsys/unix` | `pkg/sentry/kernel`, `pkg/sentry/vfs`, `whpx`, `hvf`, `systrap` |
 | `pkg/sentry/platform/systrap` | Linux (4 KiB/16 KiB) and Windows stub execution engine. | `pkg/sentry/platform`, `hvcommon`, `pkg/memutil`, `pkg/abi/linux`, `golang.org/x/arch/*` | `pkg/sentry/kernel`, `whpx`, `hvf` |
 | `pkg/sentry/fsimpl/hostfs` | Pinned host directory/file VFS2 driver and `.gvx_meta` journal. | `pkg/sentry/vfs`, `chunkcache`, `fsutilx`, `pkg/abi/linux`, `pkg/fd`, `pkg/hostlockdown` | `pkg/sentry/platform/*` |
+| `pkg/sentry/devices/binder` | Binder file operations for Android guests; copies bytes between guest memory and `bcore`. | `binder/bcore`, `pkg/abi/linux`, `pkg/sync`, `pkg/waiter`, `pkg/sentry/{arch,kernel,kernel/auth,pgalloc,usage,vfs}` | `pkg/gvx/*`, `pkg/sentry/platform/*` |
+| `pkg/sentry/devices/binder/bcore` | Binder protocol state: nodes, references, transactions, buffers. No Sentry import. | `pkg/abi/linux`, `pkg/errors/linuxerr`, `pkg/sync` | `pkg/sentry/*`, `pkg/gvx/*` |
+| `pkg/sentry/devices/ashmem` | `/dev/ashmem`, the Android shared memory device, on `tmpfs` files. | `pkg/sentry/fsimpl/tmpfs`, `pkg/sentry/{arch,kernel,kernel/auth,vfs}`, `pkg/abi/linux`, `pkg/sync` | `pkg/gvx/*`, `pkg/sentry/platform/*` |
+| `pkg/sentry/fsimpl/binderfs` | `binderfs`: each mount holds its own binder devices (`BINDER_CTL_ADD`). | `pkg/sentry/devices/binder`, `pkg/sentry/fsimpl/kernfs`, `pkg/sentry/{arch,kernel,kernel/auth,vfs}`, `pkg/refs` | `pkg/gvx/*`, `pkg/sentry/platform/*` |
 | `pkg/sentry/fsimpl/ext4lite` | Single-file JBD2-journaled ext4 volume driver. | `pkg/sentry/vfs`, `pkg/sentry/blockdev`, `chunkcache`, `fsutilx`, `pkg/abi/linux`, `pkg/fd` | `pkg/sentry/platform/*`, `cmd/*` |
 | `pkg/sentry/fsimpl/rpcfs` | Client-served proxy VFS2 driver for `rungvx mount serve`. | `pkg/sentry/vfs`, `pkg/abi/linux`, `pkg/errors/linuxerr`, `pkg/usermem` | `pkg/gvx/*`, `pkg/sentry/platform/*`, `pkg/hostlockdown` |
 | `pkg/sync`, `pkg/memutil`, `pkg/fd` | Host futexes, shared memory views, and handle wrappers. | `golang.org/x/sys/windows`, `internal/xsys/unix` | `pkg/sentry/*` |
@@ -214,7 +219,7 @@ Repository files fall into three isolation tiers so upstream synchronization rem
 
 | Isolation Tier | File Paths | Upstream Overlap | Maintenance Rule |
 | :--- | :--- | ---: | :--- |
-| **Tier 1: Additive Packages** | `cmd/{rungvx,containerd-shim-gvx-v2}/`, `pkg/rungvx/`, `pkg/gvx/`, `pkg/oci/`, `pkg/netbackend/`, `pkg/ipset/`, `pkg/tcpip/link/{vxlan,wgtun}/`, `pkg/hostlockdown/`, `pkg/sentry/iouring/`, `pkg/sentry/socket/netlink/genetlink/`, `pkg/sentry/platform/{whpx,hvf,hvcommon}/`, `pkg/sentry/blockdev/`, `pkg/sentry/fsimpl/{chunkcache,fsutilx,hostfs,ext4lite,rpcfs}/`, `ext/`, `e2e/`, `internal/`, `scripts/`, `.github/`, `tools/`, `android/`, `docs/` | `0.0%` | Owned wholly by `gvx`; protected by `tools/upstream/file_mask.txt`. |
+| **Tier 1: Additive Packages** | `cmd/{rungvx,containerd-shim-gvx-v2}/`, `pkg/rungvx/`, `pkg/gvx/`, `pkg/oci/`, `pkg/netbackend/`, `pkg/ipset/`, `pkg/tcpip/link/{vxlan,wgtun}/`, `pkg/hostlockdown/`, `pkg/sentry/iouring/`, `pkg/sentry/devices/{binder,ashmem}/`, `pkg/sentry/fsimpl/binderfs/`, `pkg/sentry/socket/netlink/genetlink/`, `pkg/sentry/platform/{whpx,hvf,hvcommon}/`, `pkg/sentry/blockdev/`, `pkg/sentry/fsimpl/{chunkcache,fsutilx,hostfs,ext4lite,rpcfs}/`, `ext/`, `e2e/`, `internal/`, `scripts/`, `.github/`, `tools/`, `android/`, `docs/` | `0.0%` | Owned wholly by `gvx`; protected by `tools/upstream/file_mask.txt`. |
 | **Tier 2: Sibling Files** | `*_windows*`, `*_darwin*`, and `*_xplat*` files placed inside upstream packages | `0.0%` | Selected by Go build tags beside unmodified `*_linux.go` files; zero diff budget. |
 | **Tier 3: Build-Tag and Seam Patches** | Allowlisted pure-Go upstream files (`tools/upstream/buildtag_allowlist.txt`) | `< 5.0%` | Re-applied by `tools/upstream -mode=retag`; `runsc`/`shim`/`gofer` fences stay separate. |
 
@@ -601,6 +606,38 @@ During restore, `gvx.Restore` validates `IOUring.Enabled` equality across manife
 | Guest | `Sandbox.Run` | None. The kernel mounts the handles above and starts PID 1. |
 | Teardown | `Sandbox.Close` | Releases the handles in dependency order; the platform closes before the memory files and the mounts. |
 
+### 3.16 Android Guest Devices: `binder`, `binderfs`, and `ashmem`
+
+The binder driver and the ashmem device let an unmodified Android guest run `servicemanager` and binder clients. The option `-android-devices` (`Config.AndroidDevices`) registers `binderfs` and the `ashmem` device. The option is off by default.
+
+#### Layers
+
+The driver has two layers. The core in `pkg/sentry/devices/binder/bcore` holds all protocol state and has no Sentry import. The glue in `pkg/sentry/devices/binder` moves bytes between guest memory and the core, and it calls the Sentry. The `binderfs` package (`pkg/sentry/fsimpl/binderfs`) creates binder devices for each mount. The `ashmem` package (`pkg/sentry/devices/ashmem`) implements `/dev/ashmem` on `tmpfs` files.
+
+#### Lock Rule
+
+One mutex protects all state of one `Domain`. A `Domain` is one binder device of one mount. The core calls no Sentry function under this lock, except `Memory.WriteAt` and `Memory.ReadAt`. The table lists the other rules.
+
+| Rule | Detail |
+| :--- | :--- |
+| Entry | Each exported core function takes the lock first and releases it last. |
+| Suffix | A function with the suffix `Locked` expects the lock and never takes it. |
+| Copy | The glue copies guest memory only when it does not hold the lock. |
+| Release | `unlock` releases the mutex first. Then it runs the collected notifications and file releases. |
+| Wake | A send on `Thread.wake` never blocks. The channel has capacity 1, and the send uses `select` with `default`. |
+
+#### Instance Scope
+
+Each mount and each device has its own state. No binder or ashmem state is process-wide. The gate `TestE2EBinderTwoSandboxes` runs two sandboxes in one process. It skips on the `whpx` backend, which cannot hold two running sandboxes in one process.
+
+#### Checkpoint Refusal
+
+A sandbox with `AndroidDevices` refuses a checkpoint. `Sandbox.Checkpoint` and `Sandbox.CheckpointStream` return `ErrCheckpointAndroidDevices`. A control request for a checkpoint stream fails with the same message. `gvx.Restore` returns the same error before it reads `manifest.json`.
+
+#### Fork Difference
+
+Linux does not copy the buffer map on `fork`. The Sentry copies the map. Only the first address space that maps the buffer keeps a user address for it. The other differences from Linux are listed in [`android-guest.md`](android-guest.md).
+
 ---
 
 ## 4. Verification and Tooling
@@ -614,7 +651,7 @@ Verification spans three test layers from single-package invariants to full OS-a
 | Layer | Scope | Purpose |
 | :--- | :--- | :--- |
 | Host primitive & contract unit tests | `pkg/sync`, `memutil`, `fd`, `hostlockdown`, `platform/*`, `fsimpl/*`, `oci`, `ipset` | Verifies OS syscalls, binary patchers, crash recovery, and layout invariants. |
-| Zero-dependency guest probes | `internal/acceptprog` (`acceptprog`, `lockdownprobe`, `checkpointprobe`, `cpumaxprobe`, `nodeprobe`, `microbench`, `warmhttp`, `iouringprobe`) | Static `GOOS=linux` probes exercising syscalls, signals, `io_uring`, cgroups, and C/R offline. |
+| Zero-dependency guest probes | `internal/acceptprog` (`acceptprog`, `lockdownprobe`, `checkpointprobe`, `cpumaxprobe`, `nodeprobe`, `binderprobe`, `binderboot`, `microbench`, `warmhttp`, `iouringprobe`) | Static `GOOS=linux` probes exercising syscalls, signals, `io_uring`, cgroups, and C/R offline. |
 | Black-box E2E & POSIX suites | `e2e/` (`TestE2E*`), `scripts/pjdfstest` | Identical assertions across Windows, macOS, Linux (4/16 KiB), and Android, plus POSIX conformance. |
 
 ### 4.2 Continuous Integration Matrix

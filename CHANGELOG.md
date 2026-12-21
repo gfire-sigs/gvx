@@ -2,6 +2,17 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [Unreleased]
+
+This change adds the binder driver and the ashmem device for Android guests. Both devices are off by default, and `-android-devices` enables them.
+
+### Features
+
+- **Android guest binder, binderfs, and ashmem devices (`pkg/sentry/devices/binder`, `pkg/sentry/fsimpl/binderfs`, `pkg/sentry/devices/ashmem`, `pkg/rungvx`, `pkg/gvx`)**: Adds `-android-devices` on `rungvx run` and `Config.AndroidDevices`, which register `binderfs` and the `ashmem` device. Checkpoint and restore refuse such a sandbox with `ErrCheckpointAndroidDevices`.
+  - The binder core passes 60 probe cases. Its 184 compared lines match a Linux 7.0.0-44 reference trace on WHPX and systrap.
+  - The unmodified `servicemanager` and `service` programs of `redroid/redroid:16.0.0_64only-latest` run over binder (`GVX_E2E_ANDROID=1`).
+  - Known differences from Linux remain, such as the lack of priority inheritance. See `docs/android-guest.md` for the list.
+
 ## [v0.42.10042026121400] - 2026-12-22
 
 - Guest monotonic clocks guard against timestamp jumps when Linux resumes from suspend-to-idle.

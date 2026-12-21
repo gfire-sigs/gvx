@@ -478,7 +478,7 @@ func (s *Sandbox) initFreshKernel(mf *pgalloc.MemoryFile, bootClocks sentrytime.
 		tk.Destroy()
 		return nil, nil, nil, nil, err
 	}
-	if err := registerKernelVFS(k.VFS(), rootNetNS); err != nil {
+	if err := registerKernelVFS(k.VFS(), rootNetNS, s.cfg.AndroidDevices); err != nil {
 		cleanupNetLog()
 		tk.Destroy()
 		return nil, nil, nil, nil, err
