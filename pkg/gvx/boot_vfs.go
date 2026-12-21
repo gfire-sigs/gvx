@@ -551,13 +551,11 @@ func (s *Sandbox) mountStandardSubfilesystems(ctx context.Context, sctx gvcontex
 	if err := mountSubfs("/proc", "proc", dataOpts("")); err != nil {
 		return err
 	}
-	sysOpts := dataOpts("")
-	if len(s.extSysfsTopologies) > 0 {
-		sysOpts.GetFilesystemOptions.InternalData = &sys.InternalData{
-			Topologies: s.extSysfsTopologies,
-		}
-	}
-	if err := mountSubfs("/sys", "sysfs", sysOpts); err != nil {
+	// Every mount of sysfs in the sandbox reads these topologies from the store of
+	// its VFS. This mount has no InternalData, so it shows the same nodes as the
+	// mount of init.
+	sys.SetTopologies(vfsObj, s.extSysfsTopologies)
+	if err := mountSubfs("/sys", "sysfs", dataOpts("")); err != nil {
 		return err
 	}
 	if err := mountSubfs("/dev", "devtmpfs", dataOpts("")); err != nil {

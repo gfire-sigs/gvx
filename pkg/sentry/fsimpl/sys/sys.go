@@ -229,6 +229,8 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 				return nil, nil, err
 			}
 		}
+	} else if err := fs.applyTopologies(ctx, creds, topologiesOf(vfsObj), devicesSub, classSub, busSub, pciDevices, pciDrivers, charSub); err != nil {
+		return nil, nil, err
 	}
 	if len(pciDevices) > 0 || len(pciDrivers) > 0 {
 		pciSub := map[string]kernfs.Inode{}
