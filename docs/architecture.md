@@ -609,7 +609,17 @@ During restore, `gvx.Restore` validates `IOUring.Enabled` equality across manife
 
 ### 3.16 Android Guest Devices: `binder`, `binderfs`, and `ashmem`
 
-The binder driver and the ashmem device let an unmodified Android guest run `servicemanager` and binder clients. The option `-android-devices` (`Config.AndroidDevices`) registers `binderfs` and the `ashmem` device. The option is off by default.
+The binder driver and the ashmem device let an unmodified Android guest run `servicemanager` and binder clients. The option `-android-devices` (`Config.AndroidDevices`) registers `binderfs`, `/dev/ashmem`, `/dev/hw_random`, `/dev/dma_heap/system`, and the loop devices. The option is off by default.
+
+#### Registration
+
+The core registers the loop devices and the DMA heap before the mounts of `/proc` and `/sys`. It registers them in `registerKernelVFS`. The core also sets the guest flag with `SetAndroidGuest` in `initFreshKernel`, before those mounts.
+
+The order matters for these items. The mount of `/sys` builds `/sys/devices/virtual/block` only from the named disks that exist at that time, so the loop devices must exist first. The mount of `/proc` takes the first dynamic character major for `/proc/gvisor/checkpoint`, so a DMA heap that registers later gets another major number. The guest flag matters for `/proc` only. The `/proc` mount reads it and adds the pressure files.
+
+The core registers one `ext4` type, chosen by the option. The VFS refuses a second registration of a file system name, so the option decides the type once, in the core.
+
+The Android extension (`androidExtension` in `pkg/gvx/android_extension.go`) registers the rest in `AttachKernel`. The attach runs after the mounts of `/proc` and `/sys` and before the mount of `/dev`. It registers `binderfs`, `/dev/ashmem`, and `/dev/hw_random`, and it sets the uevent sender of the disks.
 
 #### Layers
 
@@ -633,7 +643,7 @@ Each mount and each device has its own state. No binder or ashmem state is proce
 
 #### Checkpoint Refusal
 
-A sandbox with `AndroidDevices` refuses a checkpoint. `Sandbox.Checkpoint` and `Sandbox.CheckpointStream` return `ErrCheckpointAndroidDevices`. A control request for a checkpoint stream fails with the same message. `gvx.Restore` returns the same error before it reads `manifest.json`.
+A sandbox with `AndroidDevices` refuses a checkpoint. The built-in Android extension reports `CheckpointUnsupported`. `Sandbox.Checkpoint` and `Sandbox.CheckpointStream` return `ErrCheckpointExtensionUnsupported`. A control request for a checkpoint stream fails with the same message. `gvx.Restore` returns the same error before it reads `manifest.json`, when `RestoreOptions.Dir` is not empty. The error text names `Config.AndroidDevices`.
 
 #### Fork Difference
 

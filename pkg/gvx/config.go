@@ -692,14 +692,19 @@ type Config struct {
 	// In-process hostfs then confines binds using openat2 or openat.
 	AllowBindAttach bool
 
-	// AndroidDevices registers the binder file system and the ashmem device
-	// (/dev/ashmem) for Android guests. It also registers the loop devices
-	// (/dev/loop-control and /dev/loop0 to /dev/loop7), and it makes the ext4
-	// file system type mount the images of loop devices. An ext4 mount of a block
-	// source needs a loop device. Without this option, the ext4 type serves only
-	// the volume mounts of the sandbox. A sandbox with this option cannot be
-	// checkpointed or restored. The option is off by default, because it adds
-	// kernel surface that a normal guest does not need.
+	// AndroidDevices registers the Android devices for Android guests: the binder
+	// file system (binderfs), /dev/ashmem, /dev/hw_random, /dev/dma_heap/system,
+	// the loop control (/dev/loop-control), and the loop devices (/dev/loop0 to
+	// /dev/loop7). It also makes the ext4 file system type mount the images of loop
+	// devices. An ext4 mount of a block source needs a loop device. Without this
+	// option, the ext4 type serves only the volume mounts of the sandbox. The loop
+	// devices send their kernel events to uevent sockets. The guest also gets the
+	// Android files of /proc: /proc/pressure, /proc/vmstat, /proc/zoneinfo, and
+	// settings under /proc/sys that store a value with no other effect. A sandbox
+	// with this option cannot be checkpointed or restored. The option is off by
+	// default, because it adds kernel surface that a normal guest does not need.
+	// The name "android" is reserved while this option is set. The built-in Android
+	// extension uses that name, so Config.Extensions cannot hold an extension with it.
 	AndroidDevices bool
 
 	// WorkDir is the initial guest working directory (defaults to "/workspace"
@@ -783,7 +788,9 @@ type Config struct {
 
 	// Extensions lists optional host-backed sandbox extensions bound to this
 	// Sandbox instance before host lockdown. Core defines no global registry;
-	// every caller supplies extensions explicitly per sandbox.
+	// every caller supplies extensions explicitly per sandbox. The name "android"
+	// is reserved while AndroidDevices is set, because the built-in Android
+	// extension uses it.
 	Extensions []Extension
 
 	// IOUring configures the opt-in in-Sentry io_uring engine for this sandbox.

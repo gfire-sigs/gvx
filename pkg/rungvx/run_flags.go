@@ -454,7 +454,7 @@ func (f *sandboxFlagValues) registerTargetAndMountFlags(fs *flag.FlagSet) {
 	fs.StringVar(&f.pull, "pull", string(gvx.PullMissing), "Pull the image: missing (use the cache first, the default), always (ask the registry first), or never (cache only)")
 	fs.BoolVar(&f.hostCACerts, "host-ca-certs", false, "Make the guest trust the root certificates that the host trusts")
 	fs.BoolVar(&f.readOnlyRoot, "read-only", false, "Mount the root file system of the guest read-only")
-	fs.BoolVar(&f.androidDevices, "android-devices", false, "Register the binder file system and the ashmem device for Android guests (checkpoint is then refused)")
+	fs.BoolVar(&f.androidDevices, "android-devices", false, "Register the Android devices for Android guests: binderfs, /dev/ashmem, /dev/hw_random, /dev/dma_heap/system, /dev/loop-control, /dev/loop0 to /dev/loop7, the ext4 type for loop-device images, the uevent sender of the loop disks, and the /proc/pressure, /proc/vmstat, and /proc/zoneinfo files (checkpoint is then refused)")
 	fs.StringVar(&f.rootVolume, "rootfs-volume", "", "Persistent ext4lite volume name or .ext4 image path for the container rootfs")
 	registerAlias([]string{"v", "volume"}, func(n string) {
 		fs.Var(&f.volumeFlags, n, "Mount a host directory, one host file, or a named volume (an ext4 image file): src:dst[:ro|rw]")

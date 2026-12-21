@@ -27,13 +27,11 @@ import (
 	"z.gfire.dev/gvx/pkg/fspath"
 	"z.gfire.dev/gvx/pkg/sentry/blockdev"
 	"z.gfire.dev/gvx/pkg/sentry/checkpoint"
-	"z.gfire.dev/gvx/pkg/sentry/devices/ashmem"
 	"z.gfire.dev/gvx/pkg/sentry/devices/dmaheap"
 	"z.gfire.dev/gvx/pkg/sentry/devices/loopdev"
 	"z.gfire.dev/gvx/pkg/sentry/devices/memdev"
 	"z.gfire.dev/gvx/pkg/sentry/devices/ttydev"
 	"z.gfire.dev/gvx/pkg/sentry/devices/tundev"
-	"z.gfire.dev/gvx/pkg/sentry/fsimpl/binderfs"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/cgroup2fs"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/dev"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/devpts"
@@ -63,9 +61,9 @@ import (
 // devtmpfs is also internal-only. Linux restricts devtmpfs mounts to the initial
 // user namespace, and gVisor's devtmpfs assigns device nodes to the caller.
 //
-// androidDevices adds the binder file system, /dev/ashmem, the loop devices,
-// and the ext4 mount of a loop device. The loop devices send their kernel
-// events to the uevent sockets of rootNetNS. See Config.AndroidDevices.
+// androidDevices adds the ext4 mount of a loop device, the loop devices, and the
+// DMA heap. The Android extension adds the other Android devices. See
+// Config.AndroidDevices.
 func registerKernelVFS(vfsObj *vfs.VirtualFilesystem, rootNetNS *inet.Namespace, androidDevices bool) error {
 	vfsObj.MustRegisterFilesystemType("erofs", erofs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{})
 	vfsObj.MustRegisterFilesystemType("overlay", overlay.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true})
@@ -80,6 +78,18 @@ func registerKernelVFS(vfsObj *vfs.VirtualFilesystem, rootNetNS *inet.Namespace,
 	vfsObj.MustRegisterFilesystemType(fuse.Name, &fuse.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true})
 	vfsObj.MustRegisterFilesystemType(hostfs.Name, hostfs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserList: true})
 	if androidDevices {
+		// The core registers the Android items that must exist before the mounts of
+		// /proc and /sys. These items are the loop devices and the DMA heap (below),
+		// and the guest flag that SetAndroidGuest sets in initFreshKernel.
+		// The mount of /sys builds /sys/devices/virtual/block only from the named
+		// disks that exist at that time. The function that does this is
+		// addNamedBlockDir, called from GetFilesystem in pkg/sentry/fsimpl/sys/sys.go.
+		// The mount of /proc takes the first dynamic character major for
+		// /proc/gvisor/checkpoint. A heap that registers later gets another major.
+		// The /proc mount also reads the guest flag, which adds the pressure files.
+		// The Android extension registers the other devices in AttachKernel.
+		// The VFS refuses a second registration of a file system name. The core
+		// therefore registers one ext4 type, and this option chooses it.
 		// An Android guest mounts the images of loop devices with ext4. The volume
 		// driver serves the mounts that carry InternalData.
 		vfsObj.MustRegisterFilesystemType(ext4lite.Name, ext4ro.FilesystemType{Inner: ext4lite.FilesystemType{}}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true})
@@ -108,20 +118,12 @@ func registerKernelVFS(vfsObj *vfs.VirtualFilesystem, rootNetNS *inet.Namespace,
 		}
 	}
 	if androidDevices {
-		vfsObj.MustRegisterFilesystemType(binderfs.Name, binderfs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true})
-		if err := ashmem.Register(vfsObj); err != nil {
-			return fmt.Errorf("gvx: register ashmem: %w", err)
-		}
 		if _, err := loopdev.Register(vfsObj); err != nil {
 			return fmt.Errorf("gvx: register loop devices: %w", err)
-		}
-		if err := memdev.RegisterHWRandom(vfsObj); err != nil {
-			return fmt.Errorf("gvx: register hw_random: %w", err)
 		}
 		if _, err := dmaheap.Register(vfsObj); err != nil {
 			return fmt.Errorf("gvx: register dma_heap: %w", err)
 		}
-		blockdev.Of(vfsObj).SetEventSender(newUeventSender(rootNetNS).send)
 	}
 	return nil
 }

@@ -74,14 +74,20 @@ func procFilesystemsHasBinder(vfsObj *vfs.VirtualFilesystem) bool {
 // newAndroidNeverStartedSandbox returns a sandbox with the option on whose
 // kernel never starts. Its kernelReady channel stays open. The checkpoint
 // files are set, so Checkpoint gets past its configuration check and reaches
-// the wait for the kernel.
-func newAndroidNeverStartedSandbox() *Sandbox {
-	return &Sandbox{
+// the wait for the kernel. The extensions are opened as New opens them, so the
+// checkpoint guard of the Android extension is set.
+func newAndroidNeverStartedSandbox(t *testing.T) *Sandbox {
+	t.Helper()
+	s := &Sandbox{
 		cfg:         Config{AndroidDevices: true},
 		ckptFiles:   &checkpointBundleFiles{},
 		kernelReady: make(chan struct{}),
 		runDone:     make(chan struct{}),
 	}
+	if err := s.openExtensions(context.Background()); err != nil {
+		t.Fatalf("openExtensions: %v", err)
+	}
+	return s
 }
 
 func TestAndroidDevicesOffRegistersNoBinderOrAshmem(t *testing.T) {
@@ -102,6 +108,7 @@ func TestAndroidDevicesOnRegistersBinderAndAshmem(t *testing.T) {
 	if err := registerKernelVFS(vfsObj, nil, true); err != nil {
 		t.Fatalf("registerKernelVFS: %v", err)
 	}
+	attachAndroidTestExtension(t, vfsObj, true)
 	if !vfsObj.IsDeviceRegistered(vfs.CharDevice, androidMiscMajor, androidAshmemMinor) {
 		t.Error("/dev/ashmem is not registered with the option on")
 	}
@@ -125,6 +132,7 @@ func TestHWRandomRegisteredOnlyWithAndroidDevices(t *testing.T) {
 			if err := registerKernelVFS(vfsObj, nil, tc.androidDevices); err != nil {
 				t.Fatalf("registerKernelVFS: %v", err)
 			}
+			attachAndroidTestExtension(t, vfsObj, tc.androidDevices)
 			if got := vfsObj.IsDeviceRegistered(vfs.CharDevice, androidMiscMajor, androidHWRandomMinor); got != tc.androidDevices {
 				t.Errorf("/dev/hw_random is registered: %v, want %v", got, tc.androidDevices)
 			}
@@ -145,6 +153,7 @@ func TestAndroidDevicesBinderUserMount(t *testing.T) {
 			if err := registerKernelVFS(vfsObj, nil, tc.androidDevices); err != nil {
 				t.Fatalf("registerKernelVFS: %v", err)
 			}
+			attachAndroidTestExtension(t, vfsObj, tc.androidDevices)
 			fs, root, err := vfsObj.NewFilesystem(sctx, creds, "", binderfs.Name, &vfs.MountOptions{})
 			if err == nil {
 				root.DecRef(sctx)
@@ -169,13 +178,13 @@ func TestAndroidDevicesCheckpointRefusedAtOnce(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	s := newAndroidNeverStartedSandbox()
-	if err := s.Checkpoint(ctx, CheckpointOptions{}); !errors.Is(err, ErrCheckpointAndroidDevices) {
-		t.Errorf("Checkpoint = %v, want ErrCheckpointAndroidDevices", err)
+	s := newAndroidNeverStartedSandbox(t)
+	if err := s.Checkpoint(ctx, CheckpointOptions{}); !errors.Is(err, ErrCheckpointExtensionUnsupported) {
+		t.Errorf("Checkpoint = %v, want ErrCheckpointExtensionUnsupported", err)
 	}
 	var dst bytes.Buffer
-	if err := s.CheckpointStream(ctx, CheckpointOptions{}, &dst); !errors.Is(err, ErrCheckpointAndroidDevices) {
-		t.Errorf("CheckpointStream = %v, want ErrCheckpointAndroidDevices", err)
+	if err := s.CheckpointStream(ctx, CheckpointOptions{}, &dst); !errors.Is(err, ErrCheckpointExtensionUnsupported) {
+		t.Errorf("CheckpointStream = %v, want ErrCheckpointExtensionUnsupported", err)
 	}
 	if dst.Len() != 0 {
 		t.Errorf("CheckpointStream wrote %d bytes to dst, want 0", dst.Len())
@@ -186,11 +195,11 @@ func TestAndroidDevicesControlCheckpointStreamRefused(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	s := newAndroidNeverStartedSandbox()
+	s := newAndroidNeverStartedSandbox(t)
 	// The handler returns before it uses the stream, so a nil stream is safe.
 	err := s.handleCheckpointStream(ctx, nil, json.RawMessage(`{}`))
 	var pe *control.ProtoError
-	if !errors.As(err, &pe) || !strings.Contains(pe.Message, ErrCheckpointAndroidDevices.Error()) {
+	if !errors.As(err, &pe) || !strings.Contains(pe.Message, ErrCheckpointExtensionUnsupported.Error()) {
 		t.Errorf("handleCheckpointStream = %v, want a control error with the refusal text", err)
 	}
 }
@@ -216,8 +225,8 @@ func TestAndroidDevicesRestoreRefusedBeforeManifest(t *testing.T) {
 				_ = sb.Close()
 				t.Error("Restore returned a sandbox, want a refusal")
 			}
-			if !errors.Is(err, ErrCheckpointAndroidDevices) {
-				t.Errorf("Restore = %v, want ErrCheckpointAndroidDevices", err)
+			if !errors.Is(err, ErrCheckpointExtensionUnsupported) {
+				t.Errorf("Restore = %v, want ErrCheckpointExtensionUnsupported", err)
 			}
 			// A second Close fails only when Restore already closed the listener.
 			if cerr := ln.Close(); !errors.Is(cerr, net.ErrClosed) {

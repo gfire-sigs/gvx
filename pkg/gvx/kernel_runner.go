@@ -497,12 +497,17 @@ func (s *Sandbox) initFreshKernel(mf *pgalloc.MemoryFile, bootClocks sentrytime.
 
 	creds := auth.NewRootCredentials(auth.NewRootUserNamespace())
 	rootNetNS, cleanupNetLog := s.initKernelRootNetworkNamespace(k, creds)
+	s.mu.Lock()
+	s.rootNetNS = rootNetNS
+	s.mu.Unlock()
 
 	if err := s.initKernelInstance(k, tk, creds, rootNetNS, vdso, vdsoParams); err != nil {
 		cleanupNetLog()
 		tk.Destroy()
 		return nil, nil, nil, nil, err
 	}
+	// The /proc mount reads this flag and adds the pressure files, so the flag must
+	// exist before the mounts of /proc and /sys.
 	if s.cfg.AndroidDevices {
 		k.SetAndroidGuest()
 	}
