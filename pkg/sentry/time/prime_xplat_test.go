@@ -71,6 +71,18 @@ func (f *fakePrimedRefClocks) stepRealtime(delta stdtime.Duration) {
 	f.realNS += ReferenceNS(delta.Nanoseconds())
 }
 
+// advanceCyclesOnly models Linux s2idle suspend where hardware RDTSC advances
+// while CLOCK_MONOTONIC pauses.
+func (f *fakePrimedRefClocks) advanceCyclesOnly(dt stdtime.Duration, freq uint64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cycles, ok := muldiv64(uint64(dt.Nanoseconds()), freq, uint64(stdtime.Second.Nanoseconds()))
+	if !ok {
+		panic("advanceCyclesOnly overflow")
+	}
+	f.cycles += TSCValue(cycles)
+}
+
 func newFakeCalibratedClocks(fake *fakePrimedRefClocks, monotonicRaw bool) *CalibratedClocks {
 	mk := func(id ClockID) *CalibratedClock {
 		return &CalibratedClock{
@@ -398,4 +410,148 @@ func TestNewPrimedCalibratedClocksConcurrentReadAndUpdate(t *testing.T) {
 	}
 	close(stop)
 	wg.Wait()
+}
+
+func TestPrimedCalibratedClocksGetTimeDetectsS2IdleJumpBeforeUpdate(t *testing.T) {
+	const trueFreq = 3_000_000_000
+	fake := &fakePrimedRefClocks{
+		cycles:   10_000_000,
+		monoNS:   5_000_000_000,
+		realNS:   1_700_000_000_000_000_000,
+		overhead: 20,
+	}
+	p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, false), 0)
+
+	// Boot prime + steady 1 s calibration so learnedFreq is recorded on amd64.
+	fake.advance(15*stdtime.Millisecond, trueFreq)
+	if res := p.Update(true); !res.MonotonicOk || !res.RealtimeOk {
+		t.Fatalf("boot prime failed: %+v", res)
+	}
+	fake.advance(stdtime.Second, trueFreq)
+	if res := p.Update(false); !res.MonotonicOk || !res.RealtimeOk {
+		t.Fatalf("1 s update failed: %+v", res)
+	}
+
+	// Simulate 1-hour Linux s2idle suspend: RDTSC and CLOCK_REALTIME advance by
+	// 1 hour while CLOCK_MONOTONIC pauses.
+	resetsBefore := p.ResetCount()
+	wantMono := int64(fake.monoNS)
+	fake.advanceCyclesOnly(stdtime.Hour, trueFreq)
+	fake.stepRealtime(stdtime.Hour)
+
+	// GetTime(Monotonic) BEFORE Update must not return +1 hour (which would
+	// latch Timekeeper.monotonicLowerBound).
+	got, err := p.GetTime(Monotonic)
+	if err != nil {
+		t.Fatalf("GetTime(Monotonic) after s2idle: %v", err)
+	}
+	if got != wantMono {
+		t.Fatalf("GetTime(Monotonic) after s2idle = %d, want paused host monotonic %d (jump=%d ns)",
+			got, wantMono, got-wantMono)
+	}
+	if p.ResetCount() <= resetsBefore {
+		t.Fatalf("ResetCount() did not increment after s2idle jump: before=%d after=%d",
+			resetsBefore, p.ResetCount())
+	}
+
+	// Immediate follow-up Update(false) must re-prime VDSO at trueFreq using learnedFreq.
+	fake.advance(5*stdtime.Millisecond, trueFreq)
+	resAfter := p.Update(false)
+	if !resAfter.MonotonicOk || !resAfter.RealtimeOk {
+		t.Fatalf("post-s2idle Update(false) did not re-prime: %+v", resAfter)
+	}
+	if diff := int64(resAfter.Monotonic.Frequency) - int64(trueFreq); diff < -30_000_000 || diff > 30_000_000 {
+		t.Fatalf("re-primed frequency = %d, want within 1%% of %d", resAfter.Monotonic.Frequency, trueFreq)
+	}
+	got2, err := p.GetTime(Monotonic)
+	if err != nil {
+		t.Fatalf("GetTime(Monotonic) after re-prime: %v", err)
+	}
+	wantMono2 := int64(fake.monoNS)
+	if diff := got2 - wantMono2; diff < -1_000_000 || diff > 1_000_000 {
+		t.Fatalf("GetTime(Monotonic) after re-prime = %d, want near %d", got2, wantMono2)
+	}
+}
+
+func TestPrimedCalibratedClocksGetTimeStaleWithoutJumpDoesNotReset(t *testing.T) {
+	const trueFreq = 3_000_000_000
+	fake := &fakePrimedRefClocks{
+		cycles:   10_000_000,
+		monoNS:   5_000_000_000,
+		realNS:   1_700_000_000_000_000_000,
+		overhead: 20,
+	}
+	p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, false), 0)
+	fake.advance(15*stdtime.Millisecond, trueFreq)
+	if res := p.Update(true); !res.MonotonicOk {
+		t.Fatalf("boot prime failed: %+v", res)
+	}
+
+	// Advance both cycles and CLOCK_MONOTONIC cleanly by 3 s without Update.
+	resetsBefore := p.ResetCount()
+	fake.advance(3*stdtime.Second, trueFreq)
+	got, err := p.GetTime(Monotonic)
+	if err != nil {
+		t.Fatalf("GetTime(Monotonic) after 3 s without jump: %v", err)
+	}
+	want := int64(fake.monoNS)
+	if diff := got - want; diff < -1_000_000 || diff > 1_000_000 {
+		t.Fatalf("GetTime(Monotonic) = %d, want near %d", got, want)
+	}
+	if p.ResetCount() != resetsBefore {
+		t.Fatalf("spurious reset on stale clock without drift: before=%d after=%d", resetsBefore, p.ResetCount())
+	}
+}
+
+func TestPrimedCalibratedClocksAMD64ParkedWakeAfterS2Idle(t *testing.T) {
+	const trueFreq = 2_400_000_000
+	fake := &fakePrimedRefClocks{
+		cycles:   10_000_000,
+		monoNS:   10_000_000_000,
+		realNS:   1_700_000_000_000_000_000,
+		overhead: 20,
+	}
+	// knownFreq = 0 models amd64 (no fixed CNTFRQ_EL0 register).
+	p := newPrimedCalibratedClocks(newFakeCalibratedClocks(fake, false), 0)
+	fake.advance(15*stdtime.Millisecond, trueFreq)
+	if res := p.Update(true); !res.MonotonicOk || !res.RealtimeOk {
+		t.Fatalf("initial boot prime failed: %+v", res)
+	}
+	fake.advance(stdtime.Second, trueFreq)
+	if res := p.Update(false); !res.MonotonicOk || !res.RealtimeOk {
+		t.Fatalf("steady update failed: %+v", res)
+	}
+
+	// Sandbox parks, then host sleeps 1 hour in s2idle (RDTSC + realtime advance
+	// by 1 hour while CLOCK_MONOTONIC pauses) and wakes up with a parked Update.
+	fake.advanceCyclesOnly(stdtime.Hour, trueFreq)
+	fake.stepRealtime(stdtime.Hour)
+	fake.advance(10*stdtime.Millisecond, trueFreq)
+
+	res := p.Update(true)
+	if !res.MonotonicOk || !res.RealtimeOk {
+		t.Fatalf("parked wake Update(true) failed: %+v", res)
+	}
+	maxDev := int64(trueFreq / maxParkedFreqDeviationDiv)
+	if diff := int64(res.Monotonic.Frequency) - int64(trueFreq); diff < -maxDev || diff > maxDev {
+		t.Fatalf("parked wake monotonic frequency = %d, want within 1%% of %d", res.Monotonic.Frequency, trueFreq)
+	}
+	if diff := int64(res.Realtime.Frequency) - int64(trueFreq); diff < -maxDev || diff > maxDev {
+		t.Fatalf("parked wake realtime frequency = %d, want within 1%% of %d", res.Realtime.Frequency, trueFreq)
+	}
+
+	// Subsequent normal 50 ms advance must progress monotonic time accurately.
+	t0, err := p.GetTime(Monotonic)
+	if err != nil {
+		t.Fatalf("GetTime(Monotonic) t0: %v", err)
+	}
+	fake.advance(50*stdtime.Millisecond, trueFreq)
+	t1, err := p.GetTime(Monotonic)
+	if err != nil {
+		t.Fatalf("GetTime(Monotonic) t1: %v", err)
+	}
+	dt := stdtime.Duration(t1 - t0)
+	if dt < 45*stdtime.Millisecond || dt > 55*stdtime.Millisecond {
+		t.Fatalf("monotonic elapsed over 50ms = %v, want ~50ms", dt)
+	}
 }

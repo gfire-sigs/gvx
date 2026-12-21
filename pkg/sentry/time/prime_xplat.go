@@ -47,6 +47,14 @@ const (
 	// would otherwise install a collapsed frequency because CalibratedClock
 	// bypasses errorAdjust and MaxClockError when parked is true.
 	maxParkedFreqDeviationDiv = 100
+
+	// maxUnverifiedCalibratedAge is the longest cycle-counter span since
+	// BaseRef trusted in GetTime without cross-checking the reference clock.
+	// Timekeeper updates every ApproxUpdateInterval (1 s), so an age beyond
+	// ApproxUpdateInterval + MaxClockError (1.25 s) indicates a stalled updater
+	// or host suspend (such as Linux s2idle, where RDTSC advances while
+	// CLOCK_MONOTONIC pauses).
+	maxUnverifiedCalibratedAge = ReferenceNS(ApproxUpdateInterval) + MaxClockError
 )
 
 type bootClockSample struct {
@@ -59,14 +67,36 @@ type bootClockSample struct {
 // ApproxUpdateInterval (1 s) for two samples. Subsequent updates delegate to
 // CalibratedClock.Update, where errorAdjust maintains monotonic continuity.
 type PrimedCalibratedClocks struct {
-	inner     *CalibratedClocks
-	knownFreq uint64
-	domain    GuestCounterDomain
-	domainGen atomic.Uint64
+	inner       *CalibratedClocks
+	knownFreq   uint64
+	learnedFreq atomic.Uint64
+	resets      atomic.Uint64
+	domain      GuestCounterDomain
+	domainGen   atomic.Uint64
 
 	bootMu sync.Mutex
 	// +checklocks:bootMu
 	bootMonotonic bootClockSample
+}
+
+func (p *PrimedCalibratedClocks) refFreq() uint64 {
+	if p.knownFreq > 0 {
+		return p.knownFreq
+	}
+	return p.learnedFreq.Load()
+}
+
+func (p *PrimedCalibratedClocks) recordLearnedFreq(freq uint64) {
+	if p.knownFreq != 0 || freq == 0 {
+		return
+	}
+	p.learnedFreq.Store(freq)
+}
+
+// ResetCount returns the number of calibration resets triggered by GetTime
+// divergence checks or overflow recovery.
+func (p *PrimedCalibratedClocks) ResetCount() uint64 {
+	return p.resets.Load()
 }
 
 // NewPrimedCalibratedClocks constructs a PrimedCalibratedClocks backed by
@@ -175,21 +205,34 @@ func (p *PrimedCalibratedClocks) updateMonotonic(parked bool) (Parameters, bool)
 	if params, ok, skip := reuseRecentSingleSample(c); skip {
 		return params, ok
 	}
+	refFreq := p.refFreq()
 	params, ok := c.Update(parked)
 	if ok {
-		if parked && p.knownFreq > 0 && freqDeviatesBeyond(params.Frequency, p.knownFreq, maxParkedFreqDeviationDiv) {
-			return reprimeClockWithSeedFreq(c, p.knownFreq, params.Frequency)
+		if parked && refFreq > 0 && freqDeviatesBeyond(params.Frequency, refFreq, maxParkedFreqDeviationDiv) {
+			return reprimeClockWithSeedFreq(c, refFreq, params.Frequency)
+		}
+		if p.knownFreq == 0 && params.Frequency > 0 {
+			c.mu.RLock()
+			errMag := c.errorNS.Magnitude()
+			c.mu.RUnlock()
+			if p.learnedFreq.Load() == 0 || (!parked && errMag < ReferenceNS(5*stdtime.Millisecond)) {
+				p.recordLearnedFreq(params.Frequency)
+			}
 		}
 		return params, true
 	}
-	if p.knownFreq > 0 {
-		return primeOrReprimeWithSeedFreq(c, parked, p.knownFreq)
+	if refFreq > 0 {
+		return primeOrReprimeWithSeedFreq(c, parked, refFreq)
 	}
 	b := p.takeBootMonotonic()
 	if !b.valid {
 		return Parameters{}, false
 	}
-	return primeClockFromBootSample(c, b.samp)
+	params, ok = primeClockFromBootSample(c, b.samp)
+	if ok {
+		p.recordLearnedFreq(params.Frequency)
+	}
+	return params, ok
 }
 
 func updateClockWithSeedFreq(c *CalibratedClock, parked bool, seedFreq uint64) (Parameters, bool) {
@@ -312,11 +355,8 @@ func primeOrReprimeWithSeedFreq(c *CalibratedClock, parked bool, freq uint64) (P
 		return c.params, true
 	}
 	if len(c.ref.samples) == 0 {
-		if !parked {
-			return Parameters{}, false
-		}
 		if err := c.ref.Sample(); err != nil {
-			c.Warningf("Unable to resample clock after parked reset: %v.", err)
+			c.Warningf("Unable to resample clock after reset: %v.", err)
 			return Parameters{}, false
 		}
 	}
@@ -373,10 +413,78 @@ func primeClockFromBootSample(c *CalibratedClock, boot sample) (Parameters, bool
 	return c.params, true
 }
 
+// getCalibratedTimeGuarded reads c like CalibratedClock.GetTime, but when the
+// cycle counter has advanced more than maxUnverifiedCalibratedAge beyond
+// BaseRef without an Update (for example across Linux s2idle suspend where
+// RDTSC advances while CLOCK_MONOTONIC pauses), it cross-checks the reference
+// clock before returning so Timekeeper.monotonicLowerBound never latches ahead.
+//
+// +checklocksexclude:c.mu
+func getCalibratedTimeGuarded(c *CalibratedClock, resets *atomic.Uint64) (int64, error) {
+	c.mu.RLock()
+	if !c.ready {
+		now, err := c.ref.Syscall()
+		c.mu.RUnlock()
+		return int64(now), err
+	}
+
+	now := c.ref.Cycles()
+	v, ok := c.params.ComputeTime(now)
+	if !ok {
+		params := c.params
+		c.mu.RUnlock()
+		c.mu.Lock()
+		if c.ready && c.params == params {
+			c.resetLocked("Time computation overflowed. params = %+v, now = %v.", params, now)
+			resets.Add(1)
+		}
+		refNow, err := c.ref.Syscall()
+		c.mu.Unlock()
+		return int64(refNow), err
+	}
+
+	if uint64(v)-uint64(c.params.BaseRef) > uint64(maxUnverifiedCalibratedAge) {
+		params := c.params
+		c.mu.RUnlock()
+		refNow, err := c.ref.Syscall()
+		if err != nil {
+			return 0, err
+		}
+		if v < int64(params.BaseRef) || (ReferenceNS(v)-refNow).Magnitude() >= MaxClockError {
+			c.mu.Lock()
+			if c.ready && c.params == params {
+				c.resetLocked("Calibrated clock diverged from reference by %v ns.", ReferenceNS(v)-refNow)
+				resets.Add(1)
+			}
+			c.mu.Unlock()
+		}
+		return int64(refNow), nil
+	}
+
+	c.mu.RUnlock()
+	return v, nil
+}
+
+func (p *PrimedCalibratedClocks) getInnerTime(id ClockID) (int64, error) {
+	switch id {
+	case Monotonic:
+		return getCalibratedTimeGuarded(p.inner.monotonic, &p.resets)
+	case Realtime:
+		return getCalibratedTimeGuarded(p.inner.realtime, &p.resets)
+	case MonotonicRaw:
+		if p.inner.monotonicRaw != nil {
+			return getCalibratedTimeGuarded(p.inner.monotonicRaw, &p.resets)
+		}
+		return p.inner.GetTime(id)
+	default:
+		return p.inner.GetTime(id)
+	}
+}
+
 // GetTime implements Clocks.GetTime.
 func (p *PrimedCalibratedClocks) GetTime(c ClockID) (int64, error) {
 	if p.domain == nil {
-		return p.inner.GetTime(c)
+		return p.getInnerTime(c)
 	}
 	switch c {
 	case Monotonic, Realtime:
@@ -393,7 +501,7 @@ func (p *PrimedCalibratedClocks) GetTime(c ClockID) (int64, error) {
 		now, err := clockGettime(c)
 		return int64(now), err
 	}
-	v, err := p.inner.GetTime(c)
+	v, err := p.getInnerTime(c)
 	if err != nil {
 		return 0, err
 	}

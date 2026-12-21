@@ -143,6 +143,11 @@ type Timekeeper struct {
 	// except for raising updaterState to active on usage
 	updateMu sync.Mutex `state:"nosave"`
 
+	// lastRefreshResets tracks the highest clock ResetCount already reflected in
+	// VDSO parameters by maybeRefreshAfterClockReset.
+	// +checklocks:updateMu
+	lastRefreshResets uint64 `state:"nosave"`
+
 	// timer to periodically update the time calibration
 	timer *time.Timer `state:"nosave"`
 
@@ -286,6 +291,7 @@ func (t *Timekeeper) update(parked bool) {
 	}); err != nil {
 		log.Warningf("Unable to update VDSO parameter page: %v", err)
 	}
+	t.recordClockResetsLocked()
 }
 
 // vdsoParamsLocked returns the VDSO parameters for the clock parameters in res.
@@ -580,7 +586,9 @@ func (t *Timekeeper) GetTime(c sentrytime.ClockID) (int64, error) {
 	t.addRef()
 	defer t.release()
 
+	resetsBefore := clockResets(t.clocks)
 	now, err := t.clocks.GetTime(c)
+	t.maybeRefreshAfterClockReset(resetsBefore, sentrytime.ApproxUpdateInterval)
 	if err == nil && c == sentrytime.Monotonic {
 		now += t.monotonicOffset
 		for {
