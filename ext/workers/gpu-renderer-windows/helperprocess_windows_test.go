@@ -33,8 +33,13 @@ import (
 )
 
 // workerRoleEnv makes the test binary run as the worker program. The test binary is its own worker, so
-// the tests need no build step. The variable is the only difference from the program of a user.
+// the tests need no build step.
 const workerRoleEnv = "GVX_GPU_RENDERER_WINDOWS_TEST_ROLE"
+
+// childWARP keeps each worker child of a test on the WARP adapter, as the in-memory tests are. So the
+// pixels and the capsets of the tests do not depend on the GPU of the host. The role variable and this
+// variable are the only differences from the program of a user.
+const childWARP = directXVariable + "=warp"
 
 // lockedBuffer is a buffer that the goroutine of a child process and a test can use together.
 type lockedBuffer struct {
@@ -69,7 +74,7 @@ func newSpawner(t *testing.T) *spawner {
 }
 
 func (s *spawner) spawn(ctx context.Context, spec gvx.HelperSpec) (*gvx.HelperProcess, error) {
-	spec.Env = append(slices.Clone(spec.Env), workerRoleEnv+"=worker")
+	spec.Env = append(slices.Clone(spec.Env), workerRoleEnv+"=worker", childWARP)
 	hp := exttest.SpawnHelper(s.t, ctx, spec)
 	s.mu.Lock()
 	s.procs[hp.PID()] = hp
@@ -128,7 +133,7 @@ func childCommand(path string, args, env []string, files []*os.File, setList fun
 	if setList == nil {
 		setList = helperhandles.Format
 	}
-	env = append(slices.Clone(env), workerRoleEnv+"=worker")
+	env = append(slices.Clone(env), workerRoleEnv+"=worker", childWARP)
 	if list := setList(values); list != "" {
 		env = append(env, helperhandles.Env+"="+list)
 	}
@@ -159,6 +164,13 @@ type child struct {
 // inherits from the two pipes ends of the child. setList names the variable of the handle list.
 func startChild(t *testing.T, args []string, files func(reqR, repW *os.File) []*os.File, setList func([]uintptr) string) *child {
 	t.Helper()
+	return startChildWith(t, args, files, setList, nil)
+}
+
+// startChildWith is startChild with edit, which changes the command of the child before the start. A
+// nil edit changes nothing.
+func startChildWith(t *testing.T, args []string, files func(reqR, repW *os.File) []*os.File, setList func([]uintptr) string, edit func(*exec.Cmd)) *child {
+	t.Helper()
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -178,6 +190,9 @@ func startChild(t *testing.T, args []string, files func(reqR, repW *os.File) []*
 	cmd, err := childCommand(exe, args, []string{"SystemRoot=" + os.Getenv("SystemRoot")}, list, setList)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if edit != nil {
+		edit(cmd)
 	}
 	ch := &child{t: t, cmd: cmd, req: reqW, rep: repR, stderr: &lockedBuffer{}, exited: make(chan struct{})}
 	cmd.Stderr = ch.stderr

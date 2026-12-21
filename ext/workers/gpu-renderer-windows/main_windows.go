@@ -49,7 +49,8 @@ func runWorker(args []string, handleList string, stderr io.Writer) int {
 		logf("usage: %v", err)
 		return gpuproto.ExitUsage
 	}
-	err = serve(in, out, config{open: openWARP, logf: logf})
+	open := openAdapter(openDevice, warpSelected(os.Getenv(directXVariable)), logf)
+	err = serve(in, out, config{open: open, logf: logf})
 	if err != nil {
 		logf("%v", err)
 	}
@@ -111,12 +112,49 @@ func (p pipeReader) Read(b []byte) (int, error) {
 	return n, err
 }
 
-// openWARP opens a Direct3D 11 device on the WARP adapter and returns the root decoder of its family.
-// The WARP adapter is the default of this worker.
-func openWARP(maxDecoders int) (decoder, string, error) {
-	root, name, err := virgl.NewDeviceDecoder(virgl.DeviceOptions{WARP: true, MaxDecoders: maxDecoders})
+// directXVariable names the variable of ggfx that selects the WARP adapter with the token warp. The
+// client of the sandbox starts the worker with a scrubbed environment, which does not hold it. So only
+// a test or a manual run of the worker sets it.
+const directXVariable = "GGFX_DIRECTX"
+
+// warpSelected reports whether the value v of directXVariable holds the token warp. Commas separate the
+// tokens.
+func warpSelected(v string) bool {
+	for token := range strings.SplitSeq(v, ",") {
+		if strings.TrimSpace(token) == "warp" {
+			return true
+		}
+	}
+	return false
+}
+
+// openDevice opens a Direct3D 11 device and returns the root decoder of its family with the name of the
+// adapter. The flag warp selects the WARP adapter. Without it, the device uses the hardware adapter.
+func openDevice(warp bool, maxDecoders int) (decoder, string, error) {
+	root, name, err := virgl.NewDeviceDecoder(virgl.DeviceOptions{WARP: warp, MaxDecoders: maxDecoders})
 	if err != nil {
 		return nil, "", err
 	}
 	return virglDecoder{root}, name, nil
+}
+
+// openAdapter returns the open function of serve, which opens a device with open. With warpOnly, the
+// function opens the WARP adapter only. Otherwise it opens the hardware adapter first. When that fails,
+// it writes one line with the reason to logf and opens the WARP adapter.
+func openAdapter(open func(warp bool, maxDecoders int) (decoder, string, error), warpOnly bool, logf func(format string, args ...any)) func(maxDecoders int) (decoder, string, error) {
+	return func(maxDecoders int) (decoder, string, error) {
+		if warpOnly {
+			return open(true, maxDecoders)
+		}
+		root, name, err := open(false, maxDecoders)
+		if err == nil {
+			return root, name, nil
+		}
+		logf("the hardware adapter did not open, so the worker opens WARP: %v", err)
+		root, name, warpErr := open(true, maxDecoders)
+		if warpErr != nil {
+			return nil, "", fmt.Errorf("hardware adapter: %w; WARP adapter: %w", err, warpErr)
+		}
+		return root, name, nil
+	}
 }

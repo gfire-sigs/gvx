@@ -17,6 +17,12 @@
 // Command gpu-renderer-windows is the GPU renderer of a Windows sandbox. It serves the GPU1 protocol
 // with the copy feature. It draws with the virgl decoder of ggfx on a Direct3D 11 device.
 //
+// The worker opens the device on the hardware adapter. When that fails, it writes one log line with the
+// reason and opens the device on WARP, the software adapter of Windows. The log line "adapter <name>"
+// names the adapter of the device. The token warp in the variable GGFX_DIRECTX selects WARP without a
+// try of the hardware adapter. The client of the sandbox gives the worker a scrubbed environment without
+// that variable, so only tests and manual runs use it.
+//
 // The sandbox starts the worker before the host lockdown. The worker gets two pipe handles. It reads
 // requests from the first and writes replies and events to the second. The worker never maps guest
 // memory. Each transfer carries its rows over the pipes.
@@ -40,6 +46,9 @@
 // command in this directory with GOWORK=off:
 //
 //	GOWORK=off GGFX_DIRECTX=warp go test ./... -count=1
+//
+// The replay tests draw on WARP, so their pixels and capsets do not depend on the GPU of the host. The
+// in-memory tests open WARP directly, and each worker child of a test gets GGFX_DIRECTX=warp.
 //
 // Every file of the module is for Windows. A build for another OS finds no package.
 package main
