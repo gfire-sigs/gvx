@@ -19,7 +19,6 @@ import (
 	"context"
 	"errors"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -537,8 +536,7 @@ func TestWorkerDrawsUnderTheConfinementOfTheSandbox(t *testing.T) {
 	pid := c.PID()
 	sink := newEventSink()
 	c.SetEventSink(sink)
-	path := filepath.Join(ggfxDir(t), "virgl", "testdata", "limited", "triangle.stream")
-	replayRecording(t, &clientTarget{t: t, c: c, sink: sink, views: make(map[uint32][]byte)}, path)
+	replayRecording(t, &clientTarget{t: t, c: c, sink: sink, views: make(map[uint32][]byte)}, limitedTriangle)
 	if err := c.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
