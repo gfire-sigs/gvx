@@ -40,27 +40,32 @@ const ueventSeqnumBase = 1000
 // device holds Handle.sendMu for reading while it calls the sender. So for the
 // input devices the order is Handle.sendMu (read), then mu, then the multicast
 // table lock. The create and remove calls of an input device hold no such lock.
+//
+// sendFields returns the wait function of its event. The caller runs it after
+// sendFields returns, so the wait holds no lock of the sender.
 type ueventSender struct {
 	// mu orders the events of the sandbox.
 	mu sync.Mutex
 	// seqnum is the sequence number of the last event. mu guards it.
 	seqnum uint64
-	// emit delivers one payload. The production sender broadcasts it in the
-	// network namespace of the sandbox.
-	emit func(ctx context.Context, payload []byte)
+	// emit delivers one payload, and it returns the wait function of the
+	// payload, or nil. The production sender broadcasts the payload in the
+	// network namespace of the sandbox. Its wait function blocks until each
+	// reader that got the payload took it (uevent.Delivery.Wait).
+	emit func(ctx context.Context, payload []byte) (wait func(context.Context))
 }
 
 // newUeventSender returns a sender for the events of ns. Its first event has
 // the sequence number 1001.
 func newUeventSender(ns *inet.Namespace) *ueventSender {
-	return newUeventSenderEmit(func(ctx context.Context, payload []byte) {
-		uevent.Broadcast(ctx, ns, payload)
+	return newUeventSenderEmit(func(ctx context.Context, payload []byte) func(context.Context) {
+		return uevent.Broadcast(ctx, ns, payload).Wait
 	})
 }
 
 // newUeventSenderEmit returns a sender that gives each payload to emit. Its
 // first event has the sequence number 1001.
-func newUeventSenderEmit(emit func(ctx context.Context, payload []byte)) *ueventSender {
+func newUeventSenderEmit(emit func(ctx context.Context, payload []byte) func(context.Context)) *ueventSender {
 	return &ueventSender{seqnum: ueventSeqnumBase, emit: emit}
 }
 
@@ -85,11 +90,12 @@ func (s *ueventSender) send(ctx context.Context, d *blockdev.Device, action stri
 // sendFields sends the event that has the given fields, and it appends the field
 // SEQNUM. It is the event sender of input.Registry.SetEventSender. The mutex
 // covers the sequence number and the delivery, as in send. It does not change fields.
-func (s *ueventSender) sendFields(ctx context.Context, fields []string) {
+// It returns the wait function of emit for the event, or nil.
+func (s *ueventSender) sendFields(ctx context.Context, fields []string) (wait func(context.Context)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.seqnum++
-	s.emit(ctx, buildUevent(fields, s.seqnum))
+	return s.emit(ctx, buildUevent(fields, s.seqnum))
 }
 
 // buildBlockUevent returns the kernel event of the block disk name with the

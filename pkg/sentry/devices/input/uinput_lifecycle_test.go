@@ -244,12 +244,12 @@ func TestUinputEventNumberIsFreedAfterTheRemoveEvents(t *testing.T) {
 			unblock := func() { releaseOnce.Do(func() { close(release) }) }
 			t.Cleanup(unblock)
 			var first atomic.Bool
-			f.reg.SetEventSender(func(ctx context.Context, fields []string) {
+			f.reg.SetEventSender(func(ctx context.Context, fields []string) func(context.Context) {
 				if strings.HasPrefix(fields[0], "remove@") && first.CompareAndSwap(false, true) {
 					close(held)
 					<-release
 				}
-				log.send(ctx, fields)
+				return log.send(ctx, fields)
 			})
 			removeDone := make(chan error, 1)
 			go func() { removeDone <- tc.remove(a) }()

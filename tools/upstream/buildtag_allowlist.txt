@@ -309,6 +309,9 @@ seam pkg/sentry/socket/netlink/netfilter/protocol.go
 # An Android guest changes the bind groups, the membership of NETLINK_ROUTE, SO_TIMESTAMP, and the
 # source group of a uevent datagram. Other guests keep the result of main
 # (pkg/sentry/socket/netlink/android_xplat.go, pkg/sentry/socket/netlink/kernel_datagram_xplat.go).
+# A uevent socket records how far its reader has read. The create call of /dev/uinput then waits
+# for the reader (pkg/sentry/socket/netlink/progress_xplat.go). The seams are the progress field,
+# the start hook of RecvMsg, and one call in Readiness.
 #
 # Multicast group seams: supportedGroups includes RTNLGRP_IPV4_RULE and RTNLGRP_IPV6_RULE, and
 # joinGroups, joinGroup, and leaveGroup validate groups against joinableGroups (groups_xplat.go).

@@ -58,10 +58,11 @@ func newInEnv(t *testing.T, androidGuest bool) *inEnv {
 		kernel.KernelFromContext(e.ctx).SetAndroidGuest()
 	}
 	e.table = input.Of(e.vfs)
-	e.table.SetEventSender(func(_ gvcontext.Context, fields []string) {
+	e.table.SetEventSender(func(_ gvcontext.Context, fields []string) func(gvcontext.Context) {
 		e.mu.Lock()
 		defer e.mu.Unlock()
 		e.sent = append(e.sent, slices.Clone(fields))
+		return nil
 	})
 	return e
 }
@@ -615,11 +616,12 @@ func TestInputUeventWriteHoldsNoSysfsLockWhileSending(t *testing.T) {
 		release = make(chan struct{})
 		once    sync.Once
 	)
-	e.table.SetEventSender(func(gvcontext.Context, []string) {
+	e.table.SetEventSender(func(gvcontext.Context, []string) func(gvcontext.Context) {
 		once.Do(func() {
 			close(blocked)
 			<-release
 		})
+		return nil
 	})
 	writeDone := make(chan error, 1)
 	go func() {
@@ -1268,12 +1270,13 @@ func TestInputRemoveWaitsForAResendInFlight(t *testing.T) {
 		defer logMu.Unlock()
 		return slices.Clone(log)
 	}
-	e.table.SetEventSender(func(_ gvcontext.Context, fields []string) {
+	e.table.SetEventSender(func(_ gvcontext.Context, fields []string) func(gvcontext.Context) {
 		record(fields[0])
 		once.Do(func() {
 			close(blocked)
 			<-release
 		})
+		return nil
 	})
 
 	written := make(chan error, 1)

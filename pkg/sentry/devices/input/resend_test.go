@@ -44,9 +44,13 @@ func (l *sentLog) all() []string {
 	return slices.Clone(l.heads)
 }
 
-// sender returns a sender function that records each event in l.
-func (l *sentLog) sender() func(context.Context, []string) {
-	return func(_ context.Context, fields []string) { l.add(fields[0]) }
+// sender returns a sender function that records each event in l. It returns no
+// wait function.
+func (l *sentLog) sender() func(context.Context, []string) func(context.Context) {
+	return func(_ context.Context, fields []string) func(context.Context) {
+		l.add(fields[0])
+		return nil
+	}
 }
 
 func TestSysfsDirIsTheDevicesPathOfTheInputClass(t *testing.T) {
@@ -179,15 +183,16 @@ func TestRemovingMarkStartsWithTheRemoval(t *testing.T) {
 
 // blockingSender returns a sender that records each event, and that blocks the
 // first call until release closes. blocked closes when that call starts.
-func blockingSender(log *sentLog) (send func(context.Context, []string), blocked, release chan struct{}) {
+func blockingSender(log *sentLog) (send func(context.Context, []string) func(context.Context), blocked, release chan struct{}) {
 	blocked, release = make(chan struct{}), make(chan struct{})
 	var once sync.Once
-	send = func(_ context.Context, fields []string) {
+	send = func(_ context.Context, fields []string) func(context.Context) {
 		log.add(fields[0])
 		once.Do(func() {
 			close(blocked)
 			<-release
 		})
+		return nil
 	}
 	return send, blocked, release
 }

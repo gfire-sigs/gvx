@@ -443,6 +443,12 @@ func (fd *uinputFD) nextTurn() (prev, mine chan struct{}) {
 // a create call. It adds the device to the table, and then it sends the two add
 // events after the turn of the previous call. The file is in the created state
 // before the events leave, so a guest that reads an event can ask for the name.
+//
+// After its turn, the call waits until each uevent reader that got the add
+// events took them, for a limited time. The listener of the guest then had the
+// chance to make the device node, which the caller uses right after the call. A
+// Linux kernel gives no such order. The wait ends early on an interrupt, and the
+// call succeeds in every case, because the device exists.
 func (fd *uinputFD) create(ctx context.Context) error {
 	fd.mu.Lock()
 	if fd.device != nil || !fd.setup.named {
@@ -458,12 +464,20 @@ func (fd *uinputFD) create(ctx context.Context) error {
 	prev, mine := fd.nextTurn()
 	fd.mu.Unlock()
 
+	if wait := fd.sendInTurn(ctx, prev, mine, h); wait != nil {
+		wait(ctx)
+	}
+	return nil
+}
+
+// sendInTurn sends the add events of h after the turn prev, and then it ends
+// the turn mine. It returns the wait function of the events, or nil.
+func (fd *uinputFD) sendInTurn(ctx context.Context, prev, mine chan struct{}, h *Handle) func(context.Context) {
 	defer close(mine)
 	if prev != nil {
 		<-prev
 	}
-	fd.reg.sendUevents(ctx, "add", h)
-	return nil
+	return fd.reg.sendUevents(ctx, "add", h)
 }
 
 // destroy runs the destroy call, and Release runs it too. It always clears the

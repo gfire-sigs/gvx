@@ -114,6 +114,9 @@ type Socket struct {
 	// dumpResume records a dump that a checkpoint cut short (dump_xplat.go).
 	dumpResume dumpResume
 
+	// progress records the kernel datagrams that the reader took (progress_xplat.go).
+	progress readProgress `state:"nosave"`
+
 	// netns is the network namespace associated with the socket.
 	// A netlink socket is immutably bound to a network namespace.
 	netns *inet.Namespace
@@ -290,6 +293,7 @@ func (s *Socket) Write(ctx context.Context, src usermem.IOSequence, opts vfs.Wri
 
 // Readiness implements waiter.Waitable.Readiness.
 func (s *Socket) Readiness(mask waiter.EventMask) waiter.EventMask {
+	s.readinessXplat(mask)
 	// ep holds messages to be read and thus handles EventIn readiness.
 	ready := s.ep.Readiness(mask)
 
@@ -832,7 +836,7 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
 	from := &linux.SockAddrNetlink{
 		Family: linux.AF_NETLINK,
 		PortID: 0,
-		Groups: s.recvGroupsXplat(t),
+		Groups: s.recvStartXplat(t),
 	}
 	fromLen := uint32(from.SizeBytes())
 
