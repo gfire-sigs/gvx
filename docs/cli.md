@@ -413,12 +413,20 @@ Download the prebuilt `rungvx-<VERSION>-darwin-arm64-ext.tar.gz` archive (alongs
 
 | Rule | Behavior |
 | :--- | :--- |
-| **Renderer search** | Checks `-gpu-renderer`, `GVX_GPU_RENDERER`, `gvx-gpu-renderer/bin/gvx-gpu-renderer` beside `rungvx`, then `../libexec/gvx-gpu-renderer/bin/gvx-gpu-renderer`. |
+| **Renderer search** | Tries `-gpu-renderer`, `GVX_GPU_RENDERER`, `gvx-gpu-renderer/bin/gvx-gpu-renderer` beside `rungvx`, then `../libexec/gvx-gpu-renderer/bin/gvx-gpu-renderer`. On Windows, the file name of both bundle paths ends with `.exe`. |
 | **Missing renderer** | Exits with an error listing searched paths or stderr output. Never falls back silently to software rendering. |
 | **Guest drivers** | `venus` requires guest `mesa-vulkan-drivers`; `virgl` requires guest `libgl1-mesa-dri` and `libegl-mesa0`. |
 | **Checkpointing** | Refuses `-checkpoint-dir`, `rungvx restore`, and control-socket checkpoints. Other control subcommands stay active. |
 | **Memory cap** | Defaults to the smaller of 4 GiB and 25% of host RAM; override with `-gpu-memory-limit`. |
 | **Renderer exit** | Returns I/O errors to guest GPU calls without restarting the worker. |
+| **Windows worker module** | `ext/workers/gpu-renderer-windows` is its own module, outside `ext/go.work`. Its `replace` line names a fork of `ggfx` with the `virgl` decoder for this worker. Run its `go` commands with `GOWORK=off`. CI vets the module for Windows and does not run its tests. |
+| **Windows worker build** | In the module folder, `GOWORK=off go build -o <dir of rungvx>/gvx-gpu-renderer/bin/gvx-gpu-renderer.exe .` writes the worker where the renderer search finds it. |
+| **Windows confinement** | The sandbox starts the worker before the host lockdown, in a Job Object with a restricted token at the low integrity level. The worker compiles each shader in a child process at the untrusted integrity level, in a nested job. |
+| **Windows compiler limits** | The nested job holds one process with 1 GiB of committed memory. One compile try gets 10 s. After a timeout or a crash, the worker tries once more in a new process, and then the device records the failure. |
+| **Windows device loss** | The worker ends with exit code 8 when the host removes or resets the GPU device, and the error names `device lost`. The worker never opens a second device. |
+| **Windows memory cap** | The worker has no memory watchdog. The render node still charges each resource against the memory cap. |
+
+[GPU Path on Windows](android-guest.md#gpu-path-on-windows) gives the procedure for an Android guest, the limits of the Windows worker, and the measured runs.
 
 [`components/gpu-extension.md`](components/gpu-extension.md) maps the extension to its files.
 
