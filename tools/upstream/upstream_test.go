@@ -49,6 +49,8 @@ func TestClassifyFilePartitionsThreeIsolationTiers(t *testing.T) {
 		{name: "tier2 linux xplat futex", path: "pkg/sync/futex_linux_xplat.go", want: Tier2Sibling},
 		{name: "tier3 token inside word", path: "pkg/sentry/kernel/darwinish.go", want: Tier3Upstream},
 		{name: "tier1 ext4lite volume engine", path: "pkg/sentry/fsimpl/ext4lite/ext4lite.go", want: Tier1Additive},
+		{name: "tier1 ext4ro image parser", path: "pkg/sentry/fsimpl/ext4ro/image/image.go", want: Tier1Additive},
+		{name: "tier1 ext4ro file system", path: "pkg/sentry/fsimpl/ext4ro/filesystem.go", want: Tier1Additive},
 		{name: "tier1 hvcommon shared stubs", path: "pkg/sentry/platform/hvcommon/arm64.go", want: Tier1Additive},
 		{name: "tier2 xplat helper in a shared package", path: "pkg/syserr/linux_errno_xplat.go", want: Tier2Sibling},
 		{name: "tier2 darwin page size file", path: "pkg/hostarch/hostarch_darwin_arm64_16k.go", want: Tier2Sibling},

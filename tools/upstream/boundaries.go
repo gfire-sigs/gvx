@@ -385,6 +385,23 @@ var boundaryRules = []importRule{
 		allowed:   []string{"pkg/sentry/vfs", "pkg/sentry/blockdev", "pkg/sentry/fsimpl/chunkcache", "pkg/sentry/fsimpl/fsutilx", "pkg/state", "pkg/abi/linux", "pkg/fd", "golang.org/x/sys/*"},
 		forbidden: append([]string{"pkg/sentry/platform/*"}, tier2UpperBans...),
 	},
+	// The ext4 image parser uses the standard library only.
+	{
+		pkg:           "pkg/sentry/fsimpl/ext4ro/image",
+		tier:          Tier1Additive,
+		allowed:       []string{},
+		forbidden:     tier2UpperBans,
+		forbiddenProd: []string{"pkg/sentry/platform/*"},
+	},
+	// The read-only file system uses the image parser, kernfs, and tmpfs. Its
+	// memory files of the memory mappings come from the shared memory mount.
+	{
+		pkg:           "pkg/sentry/fsimpl/ext4ro",
+		tier:          Tier1Additive,
+		allowed:       []string{"pkg/abi/linux", "pkg/atomicbitops", "pkg/context", "pkg/errors/linuxerr", "pkg/log", "pkg/sentry/fsimpl/ext4ro/image", "pkg/sentry/fsimpl/kernfs", "pkg/sentry/fsimpl/tmpfs", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/memmap", "pkg/sentry/vfs", "pkg/sync", "pkg/usermem"},
+		forbidden:     tier2UpperBans,
+		forbiddenProd: []string{"pkg/sentry/platform/*"},
+	},
 	{
 		pkg:       "pkg/sentry/fsimpl/rpcfs",
 		tier:      Tier1Additive,
@@ -1352,10 +1369,18 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/vfs"}, "pkg/sentry/kernel/auth", "vfs permission tests build auth.Credentials values for CheckXattrPermissions"},
 	{[]string{"pkg/sentry/fsimpl/overlay"}, "pkg/errors", "overlay xattr tests compare errors.Error values returned by VFS"},
 	{[]string{"pkg/sentry/fsimpl/overlay"}, "pkg/errors/linuxerr", "overlay xattr tests compare linuxerr values returned by VFS"},
+
+	// The ext4ro kernel fixture copies the task fixture of ashmem. ext4ro is an Android
+	// device file system, like binderfs, so it is listed in androidDevicePkgs. The
+	// kernelFixturePkgs list names the packages outside the device group whose tests copy
+	// that fixture (syscalls, proc, netlink). Their exceptions do not apply to ext4ro.
+	{[]string{"pkg/sentry/fsimpl/ext4ro"}, "pkg/fspath", "ext4ro kernel fixture parses the paths that the VFS resolves"},
+	{[]string{"pkg/sentry/fsimpl/ext4ro"}, "pkg/hostarch", "ext4ro kernel fixture sizes mappings with the host page size"},
+	{[]string{"pkg/sentry/fsimpl/ext4ro"}, "pkg/sentry/arch", "ext4ro kernel fixture sets the host architecture for the syscall table"},
 }
 
 // androidDevicePkgs lists the Android guest device packages that have unit tests.
-var androidDevicePkgs = []string{"pkg/sentry/devices/binder", "pkg/sentry/devices/ashmem", "pkg/sentry/devices/loopdev", "pkg/sentry/fsimpl/binderfs"}
+var androidDevicePkgs = []string{"pkg/sentry/devices/binder", "pkg/sentry/devices/ashmem", "pkg/sentry/devices/loopdev", "pkg/sentry/fsimpl/binderfs", "pkg/sentry/fsimpl/ext4ro"}
 
 // kernelFixturePkgs lists the packages that have a copy of the kernel task fixture of ashmem.
 var kernelFixturePkgs = []string{"pkg/sentry/syscalls/linux", "pkg/sentry/fsimpl/proc", "pkg/sentry/socket/netlink", "pkg/sentry/socket/netlink/uevent"}
