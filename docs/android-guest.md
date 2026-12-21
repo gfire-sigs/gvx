@@ -150,7 +150,7 @@ The table lists each limit, grouped by area. Rows that say Every guest also hold
 | Screen and media | The image stream mode does not work. | It starts the VNC server and `uinputd`. The branch has no `/dev/uinput` device, and the VNC frame import fails. |
 | Screen and media | `screenrecord --output-format=raw-frames` reached about 15 frames per second in the app tests of 2026-11-27. | The code search finds no frame-rate cap. |
 | Screen and media | Chromium cannot play H.264 video in this image. | The test of 2026-11-27 with an earlier build recorded `DECODER_ERROR_NOT_SUPPORTED`. No run on this commit repeats it. |
-| Checkpoint | The checkpoint refuses a sandbox with the Android devices (`Config.AndroidDevices`). | The refusal wraps `ErrCheckpointExtensionUnsupported`. A checkpoint error names the first extension that refuses checkpoints, or `Config.AndroidDevices`. A restore error names the first entry of `Config.Extensions` if one exists, and `Config.AndroidDevices` otherwise. (`extension_runner.go:256-260`, `:300-306`) |
+| Checkpoint | The checkpoint refuses a sandbox with the Android devices (`Config.AndroidDevices`). | The refusal wraps `ErrCheckpointExtensionUnsupported`. A checkpoint error names the first extension that refuses checkpoints, or `Config.AndroidDevices`. A restore error names each extension of the sandbox in order, with `Config.AndroidDevices` last. (`checkExtensionCheckpointGuard` and `checkpointRefusal` in `extension_runner.go`) |
 | Checkpoint | Every guest that can checkpoint. A checkpoint saves the block device registry, whose state follows the build. | No test covers restore into another build. An Android sandbox refuses checkpoints. |
 
 ## Known Differences from Linux (Reference Module)

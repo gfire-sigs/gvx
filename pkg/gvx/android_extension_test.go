@@ -345,6 +345,14 @@ func TestAndroidExtensionRefusalNamesOption(t *testing.T) {
 		t.Errorf("Restore with a user extension = %v, want a refusal naming the extension", err)
 	}
 
+	// A restore supports no extension, so the refusal names each one in order.
+	a, b := &conformanceExtension{name: "a"}, &conformanceExtension{name: "b"}
+	_, err = Restore(ctx, Config{Extensions: []Extension{a, b}, AndroidDevices: true}, RestoreOptions{Dir: t.TempDir()})
+	const wantNames = `: extension "a", extension "b", Config.AndroidDevices`
+	if !errors.Is(err, ErrCheckpointExtensionUnsupported) || !strings.HasSuffix(err.Error(), wantNames) {
+		t.Errorf("Restore with two extensions and AndroidDevices = %v, want a refusal that ends with %q", err, wantNames)
+	}
+
 	usb := &Sandbox{cfg: Config{Extensions: []Extension{user}}}
 	if err := usb.openExtensions(ctx); err != nil {
 		t.Fatalf("openExtensions: %v", err)
