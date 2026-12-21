@@ -44,6 +44,10 @@ const (
 //
 // The lock order is the numbered list below. A path takes its locks in ascending order.
 //
+//  0. Registry.evMu. add, getFree, and remove hold it from before rule 1 until after the
+//     event is sent. The events of one registry therefore reach the event sender in the
+//     order of the calls, so an add and a remove of one device arrive in order. The open
+//     path of a device does not take it.
 //  1. Registry.mu. Register, add, getFree, remove, and bind hold it.
 //  2. devicesMu of the VFS. RegisterDevice and UnregisterDevice take it for writing.
 //     vfs.OpenDeviceSpecialFile takes it for reading and calls Open while it holds it.
@@ -60,12 +64,19 @@ const (
 // devicesMu may be held when Open runs, so Open takes Device.mu only. No code that runs
 // under devicesMu takes Registry.mu. Registry.mu is never held during a call of a backing
 // file or during a send of an event.
+//
+// During a send of an event, this package holds only Registry.evMu. The event sender
+// takes its own sequence mutex, and then the multicast table lock of the network
+// namespace. Both come after rule 0 and before the locks of the sockets.
 type Registry struct {
 	// vfs is the VFS of the registry. The VFS holds the registry, so the registry holds
 	// the VFS weakly.
 	vfs weak.Pointer[vfs.VirtualFilesystem]
 	// disks holds the named disks of the VFS. Register sets it before the registry is shared.
 	disks *blockdev.Registry
+
+	// evMu is rule 0 of the lock order. It orders the events of the registry.
+	evMu sync.Mutex
 
 	mu sync.Mutex
 	// devs holds the loop devices by minor number. A nil entry marks a free number.
@@ -223,6 +234,8 @@ func (r *Registry) add(ctx context.Context, n int32) (int32, error) {
 	if vfsObj == nil {
 		return 0, linuxerr.ENODEV
 	}
+	r.evMu.Lock()
+	defer r.evMu.Unlock()
 	r.mu.Lock()
 	lp, err := r.addNumberLocked(vfsObj, n)
 	r.mu.Unlock()
@@ -261,6 +274,10 @@ func (r *Registry) getFree(ctx context.Context) (int32, error) {
 	if vfsObj == nil {
 		return 0, linuxerr.ENODEV
 	}
+	// The call takes evMu before it knows whether it adds a device, so it takes evMu on
+	// every call.
+	r.evMu.Lock()
+	defer r.evMu.Unlock()
 	r.mu.Lock()
 	lp, added, err := r.getFreeLocked(vfsObj)
 	r.mu.Unlock()
@@ -280,6 +297,8 @@ func (r *Registry) remove(ctx context.Context, n int32) error {
 	if vfsObj == nil {
 		return linuxerr.ENODEV
 	}
+	r.evMu.Lock()
+	defer r.evMu.Unlock()
 	r.mu.Lock()
 	lp := r.deviceLocked(n)
 	if lp == nil {

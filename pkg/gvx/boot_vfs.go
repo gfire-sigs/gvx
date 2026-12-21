@@ -28,6 +28,7 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/blockdev"
 	"z.gfire.dev/gvx/pkg/sentry/checkpoint"
 	"z.gfire.dev/gvx/pkg/sentry/devices/ashmem"
+	"z.gfire.dev/gvx/pkg/sentry/devices/loopdev"
 	"z.gfire.dev/gvx/pkg/sentry/devices/memdev"
 	"z.gfire.dev/gvx/pkg/sentry/devices/ttydev"
 	"z.gfire.dev/gvx/pkg/sentry/devices/tundev"
@@ -37,6 +38,7 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/devpts"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/erofs"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/ext4lite"
+	"z.gfire.dev/gvx/pkg/sentry/fsimpl/ext4ro"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/fuse"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/hostfs"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/mqfs"
@@ -60,8 +62,9 @@ import (
 // devtmpfs is also internal-only. Linux restricts devtmpfs mounts to the initial
 // user namespace, and gVisor's devtmpfs assigns device nodes to the caller.
 //
-// androidDevices adds the binder file system and /dev/ashmem. See
-// Config.AndroidDevices.
+// androidDevices adds the binder file system, /dev/ashmem, the loop devices,
+// and the ext4 mount of a loop device. The loop devices send their kernel
+// events to the uevent sockets of rootNetNS. See Config.AndroidDevices.
 func registerKernelVFS(vfsObj *vfs.VirtualFilesystem, rootNetNS *inet.Namespace, androidDevices bool) error {
 	vfsObj.MustRegisterFilesystemType("erofs", erofs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{})
 	vfsObj.MustRegisterFilesystemType("overlay", overlay.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true})
@@ -75,7 +78,13 @@ func registerKernelVFS(vfsObj *vfs.VirtualFilesystem, rootNetNS *inet.Namespace,
 	vfsObj.MustRegisterFilesystemType(mqfs.Name, &mqfs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true})
 	vfsObj.MustRegisterFilesystemType(fuse.Name, &fuse.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true})
 	vfsObj.MustRegisterFilesystemType(hostfs.Name, hostfs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserList: true})
-	vfsObj.MustRegisterFilesystemType(ext4lite.Name, ext4lite.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true})
+	if androidDevices {
+		// An Android guest mounts the images of loop devices with ext4. The volume
+		// driver serves the mounts that carry InternalData.
+		vfsObj.MustRegisterFilesystemType(ext4lite.Name, ext4ro.FilesystemType{Inner: ext4lite.FilesystemType{}}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true})
+	} else {
+		vfsObj.MustRegisterFilesystemType(ext4lite.Name, ext4lite.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true})
+	}
 	if ext4lite.Name != "ext4lite" {
 		vfsObj.MustRegisterFilesystemType("ext4lite", ext4lite.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
 	}
@@ -102,6 +111,10 @@ func registerKernelVFS(vfsObj *vfs.VirtualFilesystem, rootNetNS *inet.Namespace,
 		if err := ashmem.Register(vfsObj); err != nil {
 			return fmt.Errorf("gvx: register ashmem: %w", err)
 		}
+		if _, err := loopdev.Register(vfsObj); err != nil {
+			return fmt.Errorf("gvx: register loop devices: %w", err)
+		}
+		blockdev.Of(vfsObj).SetEventSender(newUeventSender(rootNetNS).send)
 	}
 	return nil
 }
