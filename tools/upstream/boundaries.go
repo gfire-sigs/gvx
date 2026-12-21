@@ -455,6 +455,16 @@ var boundaryRules = []importRule{
 		allowed:   []string{"pkg/errors/linuxerr", "pkg/sync"},
 		forbidden: append([]string{pkgSentryAll}, tier2UpperBans...),
 	},
+	// The event files copy bytes between guest memory and the evdev core. Each
+	// VFS has its own table of input devices. The package registers the minors of
+	// the event files and holds no host handle.
+	{
+		pkg:           "pkg/sentry/devices/input",
+		tier:          Tier1Additive,
+		allowed:       []string{"pkg/abi/linux", "pkg/sync", "pkg/waiter", "pkg/sentry/arch", "pkg/sentry/devices/input/evdev", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/ktime", "pkg/sentry/vfs"},
+		forbidden:     tier2UpperBans,
+		forbiddenProd: []string{"pkg/sentry/platform/*"},
+	},
 	{
 		pkg:           "pkg/sentry/devices/loopdev",
 		tier:          Tier1Additive,
@@ -1152,6 +1162,7 @@ var sentryAPIUsers = []string{
 	"pkg/sentry/devices/binder",
 	"pkg/sentry/devices/ashmem",
 	"pkg/sentry/devices/dmaheap",
+	"pkg/sentry/devices/input",
 	"pkg/sentry/devices/loopdev",
 	"pkg/sentry/fsimpl/binderfs",
 	"pkg/sentry/platform/whpx",
@@ -1412,7 +1423,7 @@ var boundaryTestExceptions = []importException{
 }
 
 // androidDevicePkgs lists the Android guest device packages that have unit tests.
-var androidDevicePkgs = []string{"pkg/sentry/devices/binder", "pkg/sentry/devices/ashmem", "pkg/sentry/devices/dmaheap", "pkg/sentry/devices/loopdev", "pkg/sentry/fsimpl/binderfs", "pkg/sentry/fsimpl/ext4ro"}
+var androidDevicePkgs = []string{"pkg/sentry/devices/binder", "pkg/sentry/devices/ashmem", "pkg/sentry/devices/dmaheap", "pkg/sentry/devices/input", "pkg/sentry/devices/loopdev", "pkg/sentry/fsimpl/binderfs", "pkg/sentry/fsimpl/ext4ro"}
 
 // kernelFixturePkgs lists the packages that have a copy of the kernel task fixture of ashmem.
 var kernelFixturePkgs = []string{"pkg/sentry/syscalls/linux", "pkg/sentry/fsimpl/proc", "pkg/sentry/socket/netlink", "pkg/sentry/socket/netlink/uevent"}
