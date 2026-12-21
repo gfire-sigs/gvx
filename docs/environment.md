@@ -27,13 +27,14 @@ These variables configure or trace a running sandbox.
 | `GVX_SYSTRAP_DISABLE_SYSCALL_PATCHING` | Linux `amd64` `systrap`: `1`, `true`, or `on` disables `usertrap` syscall patching and routes guest syscalls through the `SIGSYS` trap path (syscall user dispatch or seccomp). `0`, `false`, or `off` overrides gVisor host-kernel detection (host-sealed `[0x60000, 0x70000)` pages still disable patching). `auto` detects gVisor host kernels via `uname(2)`. Unknown values warn and fall back to `auto`. | `auto` (on inside gVisor; off elsewhere) | `pkg/sentry/platform/systrap/unmap_regions_xplat.go` |
 | `GVX_ALLOW_NO_HYPERVISOR` | `1` lets `--backend=auto` and checkpoint restore accept Windows `systrap`. Hypervisor tests skip when the hypervisor is absent. | Off | `pkg/gvx/sandbox.go`, `pkg/gvx/restore.go`, `internal/hvtest/hvtest.go`, `pkg/gvx/extension_conformance_test.go`, `pkg/sentry/platform/hvf/hvf_darwin_test.go`, `pkg/sentry/platform/hvf/hypervisor_darwin_test.go`, `e2e/sandbox_e2e_test.go`, `pkg/gvx/sandbox_hw_test.go`, `pkg/rungvx/main_hw_test.go`, `pkg/gvx/guest_features_darwin_arm64_test.go`, `pkg/gvx/vdso_hvf_darwin_test.go` |
 
-`gvx` sets these three internal variables for child processes; only `GVX_HVF_SIGNED` documents a caller override.
+`gvx` sets these four internal variables for child processes; only `GVX_HVF_SIGNED` documents a caller override.
 
 | Variable | Set By | Purpose | Source |
 | :--- | :--- | :--- | :--- |
 | `GVX_SYSTRAP_STUBHOST` | The Windows `systrap` platform | Marks the re-executed process running the Windows `systrap` stub host loop. | `pkg/sentry/platform/systrap/stubhost_windows.go` |
 | `GVX_HVF_SIGNED` | The `hvf` platform | Marks the re-executed binary carrying the hypervisor entitlement to prevent re-signing. Setting any value before launch disables self-signing. | `pkg/sentry/platform/hvf/entitlement_darwin.go`, `pkg/sentry/platform/hvf/entitlement_darwin_test.go` |
 | `GVX_HVF_TEMP_DIR` | The `hvf` platform | Temporary directory holding the self-signed binary. | `pkg/sentry/platform/hvf/entitlement_darwin.go` |
+| `GVX_HELPER_HANDLES` | The Windows helper spawn of gvx | Lists the inherited handles of a helper process in decimal, separated by commas. The GPU renderer worker for Windows finds its pipes there. | `pkg/gvx/helperhandles/helperhandles.go`, `ext/workers/gpu-renderer-windows/main_windows.go`, `ext/workers/gpu-renderer-windows/program_windows_test.go`, `ext/extensions/gpu/client/client_windows_test.go`, `pkg/gvx/helper_proc_windows_test.go` |
 
 ---
 

@@ -125,7 +125,8 @@ func helperProcessAlive(pid uint32) bool {
 	return event != windows.WAIT_OBJECT_0
 }
 
-// helperChildPipes opens the two pipe ends of a child from its handle list.
+// helperChildPipes opens the two pipe ends of a child from its handle list in
+// GVX_HELPER_HANDLES.
 func helperChildPipes() (in, out *os.File, err error) {
 	handles, err := helperhandles.Parse(os.Getenv(helperhandles.Env))
 	if err != nil {
