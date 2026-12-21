@@ -858,10 +858,11 @@ var boundaryRules = []importRule{
 		forbidden: append([]string{xSysWindows, "pkg/sentry/platform/*"}, tier2UpperBans...),
 	},
 	{
-		pkg:       "pkg/sentry/fsimpl/proc",
-		tier:      Tier2Sibling,
-		allowed:   []string{"pkg/abi/linux", "pkg/atomicbitops", "pkg/context", "pkg/errors/linuxerr", "pkg/hostarch", "pkg/sentry/blockdev", "pkg/sentry/fsimpl/kernfs", "pkg/sentry/inet", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/socket/netstack", "pkg/sentry/vfs", "pkg/state", "pkg/sync", "pkg/tcpip/*", "pkg/usermem"},
-		forbidden: append([]string{xSysWindows, "pkg/sentry/platform/*"}, tier2UpperBans...),
+		pkg:           "pkg/sentry/fsimpl/proc",
+		tier:          Tier2Sibling,
+		allowed:       []string{"pkg/abi/linux", "pkg/atomicbitops", "pkg/context", "pkg/errors/linuxerr", "pkg/hostarch", "pkg/sentry/blockdev", "pkg/sentry/fsimpl/kernfs", "pkg/sentry/inet", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/socket/netstack", "pkg/sentry/vfs", "pkg/state", "pkg/sync", "pkg/tcpip/*", "pkg/usermem"},
+		forbidden:     append([]string{xSysWindows}, append(slices.Clone(platformSiblings), tier2UpperBans...)...),
+		forbiddenProd: []string{"pkg/sentry/platform/*"},
 	},
 	{
 		pkg:       "pkg/sentry/fsimpl/sys",
@@ -1305,13 +1306,16 @@ var boundaryTestExceptions = []importException{
 	{kernelFixturePkgs, "pkg/usermem", "kernel fixtures read and write guest memory through usermem"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/socket", "the AF_UNIX peer credential test creates sockets through socket.New"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/socket/unix", "the AF_UNIX peer credential test registers the AF_UNIX socket providers"},
+	{[]string{"pkg/sentry/fsimpl/proc"}, "pkg/abi", "the proc kernel fixture registers an empty Linux syscall table for the loader"},
+	{[]string{"pkg/sentry/fsimpl/proc"}, "pkg/sentry/arch", "the proc kernel fixture sets the host architecture for the syscall table and guest registers"},
+	{[]string{"pkg/sentry/fsimpl/proc"}, "pkg/sentry/usage", "the proc kernel fixture passes memory accounting to pgalloc.MemoryFile"},
 }
 
 // androidDevicePkgs lists the Android guest device packages that have unit tests.
 var androidDevicePkgs = []string{"pkg/sentry/devices/binder", "pkg/sentry/devices/ashmem", "pkg/sentry/fsimpl/binderfs"}
 
 // kernelFixturePkgs lists the packages that have a copy of the kernel task fixture of ashmem.
-var kernelFixturePkgs = []string{"pkg/sentry/syscalls/linux"}
+var kernelFixturePkgs = []string{"pkg/sentry/syscalls/linux", "pkg/sentry/fsimpl/proc"}
 
 func exceptionApplies(ex importException, pkg, imp string) bool {
 	return slices.Contains(ex.pkgs, pkg) && matchImportPattern(ex.prefix, imp)
