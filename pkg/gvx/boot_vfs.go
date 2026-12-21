@@ -159,10 +159,46 @@ func (s *Sandbox) buildKernelRootMountNamespace(sctx gvcontext.Context, k *kerne
 	return mntns, nil
 }
 
-// rootUpperOptions are the options of the tmpfs that holds the writes of the
-// guest to its root file system. That tmpfs has no default size limit. The
-// memory guard limits it.
-var rootUpperOptions = vfs.GetFilesystemOptions{InternalData: tmpfs.FilesystemOpts{DisableDefaultSizeLimit: true}}
+// memoryTmpfsOptions returns the options of a tmpfs that keeps the writes of
+// the guest in memory. Such a tmpfs is the root of a guest without an image,
+// the upper layer of the root overlay, or an image volume. The tmpfs does not
+// get the default size of half the RAM, because the memory guard limits it. A
+// sizeBytes above zero sets the size option: statfs(2) reports that size, and a
+// write past it fails with ENOSPC. Zero keeps the tmpfs without a size.
+//
+// WHY: A tmpfs without a size reports 2^51 - 1 blocks of 4 KiB (8 EiB), so the
+// byte count is almost the int64 limit. Guest code that adds or multiplies such
+// counts overflows. On an Android guest, dumpsys diskstats then reports
+// "Invalid stat" for /data. In some boots, android.ext.services also stops,
+// because CacheQuotaHint.Builder.setQuota refuses the cache quota that it
+// computes from that size.
+func memoryTmpfsOptions(sizeBytes uint64) vfs.GetFilesystemOptions {
+	opts := vfs.GetFilesystemOptions{InternalData: tmpfs.FilesystemOpts{DisableDefaultSizeLimit: true}}
+	if sizeBytes > 0 {
+		opts.Data = fmt.Sprintf("size=%d", sizeBytes)
+	}
+	return opts
+}
+
+// memoryTmpfsBytes returns the size of a tmpfs that keeps guest writes in
+// memory. The size is the RAM of the host, or the configured memory limit when
+// that limit is larger. The tmpfs pages that hold data count as guest memory, so
+// a guest that writes files meets the guard before the tmpfs is full. A guest that
+// maps a sparse file can fill the tmpfs first, because a fault in a hole takes
+// 64 KiB of the size, and the guard counts only the pages that the guest touches.
+// The size does not follow a live update of the limit, and the host RAM is the
+// lower bound for that reason. It returns zero when the host does not report its
+// RAM and no limit is set.
+func memoryTmpfsBytes(configured int64, hostRAM uint64) uint64 {
+	return max(hostRAM, uint64(max(configured, 0)))
+}
+
+// guestMemoryTmpfsOptions returns the options of a tmpfs that keeps the writes
+// of the guest of s in memory. See memoryTmpfsOptions and memoryTmpfsBytes.
+func (s *Sandbox) guestMemoryTmpfsOptions() vfs.GetFilesystemOptions {
+	hostRAM, _ := hostMemory()
+	return memoryTmpfsOptions(memoryTmpfsBytes(s.cfg.Resources.MemoryBytes, hostRAM))
+}
 
 // mountGuestRoot creates the disconnected root mount of the guest: an overlay
 // of a tmpfs or ext4lite upper layer on the EROFS layers, or a plain tmpfs
@@ -172,7 +208,7 @@ func (s *Sandbox) mountGuestRoot(sctx gvcontext.Context, vfsObj *vfs.VirtualFile
 		if s.rootVolume != nil {
 			return nil, fmt.Errorf("%w: RootVolume requires OCI image layers", ErrInvalidConfig)
 		}
-		mnt, err := vfsObj.MountDisconnected(sctx, creds, "", "tmpfs", &vfs.MountOptions{GetFilesystemOptions: rootUpperOptions})
+		mnt, err := vfsObj.MountDisconnected(sctx, creds, "", "tmpfs", &vfs.MountOptions{GetFilesystemOptions: s.guestMemoryTmpfsOptions()})
 		if err != nil {
 			return nil, fmt.Errorf("gvx: create tmpfs root: %w", err)
 		}
@@ -216,7 +252,7 @@ func (s *Sandbox) mountGuestRoot(sctx gvcontext.Context, vfsObj *vfs.VirtualFile
 		}
 		s.rootUpperExisting = upperExisting
 	} else {
-		upperFS, upperRootDentry, err := tmpfs.FilesystemType{}.GetFilesystem(sctx, vfsObj, creds, "", rootUpperOptions)
+		upperFS, upperRootDentry, err := tmpfs.FilesystemType{}.GetFilesystem(sctx, vfsObj, creds, "", s.guestMemoryTmpfsOptions())
 		if err != nil {
 			return nil, fmt.Errorf("gvx: create tmpfs upper layer: %w", err)
 		}
