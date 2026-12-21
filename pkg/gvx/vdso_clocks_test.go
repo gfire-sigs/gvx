@@ -34,7 +34,10 @@ type stubClocks struct {
 	updateCalls int
 	monotonicNS int64
 	realtimeNS  int64
+	resets      uint64
 }
+
+func (s *stubClocks) ResetCount() uint64 { return s.resets }
 
 func (s *stubClocks) Update(bool) sentrytime.UpdateResult {
 	s.updateCalls++
@@ -71,10 +74,25 @@ func TestClocksForPlatformSuppression(t *testing.T) {
 		t.Fatal("platform without SupportsHostVDSO reported false, want default true")
 	}
 
-	inner := &stubClocks{monotonicNS: 1234, realtimeNS: 5678}
+	inner := &stubClocks{monotonicNS: 1234, realtimeNS: 5678, resets: 3}
 
 	sbWHPX := &Sandbox{plat: (*whpx.Platform)(nil)}
 	wrapped := sbWHPX.clocksForPlatform(inner)
+
+	rc, ok := wrapped.(interface{ ResetCount() uint64 })
+	if !ok {
+		t.Fatal("noVDSOClocks does not implement ResetCount()")
+	}
+	if got := rc.ResetCount(); got != 3 {
+		t.Fatalf("noVDSOClocks.ResetCount() = %d, want 3", got)
+	}
+	cfg, ok := wrapped.(interface{ VDSOEnabled() bool })
+	if !ok {
+		t.Fatal("noVDSOClocks does not implement VDSOEnabled()")
+	}
+	if cfg.VDSOEnabled() {
+		t.Fatal("noVDSOClocks.VDSOEnabled() = true, want false")
+	}
 
 	res := wrapped.Update(false)
 	if inner.updateCalls != 1 {
