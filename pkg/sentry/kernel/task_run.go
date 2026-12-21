@@ -330,7 +330,7 @@ func (app *runApp) execute(t *Task) taskRunState {
 			// vsyscalls by having a <fault><syscall> pair.
 			if at.Execute {
 				if sysno, ok := t.image.st.LookupEmulate(addr); ok {
-					return t.doVsyscall(addr, sysno)
+					return t.emulateVsyscall(addr, sysno)
 				}
 			}
 
