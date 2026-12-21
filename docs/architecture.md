@@ -530,6 +530,7 @@ Because `pkg/gvx`, `e2e/`, and shims run multiple sandboxes inside one process, 
 | `hostfs` watch budget (`processWatches`) | `fsimpl/hostfs` | Host descriptor limits are process-wide; all workspaces share one cap. |
 | Capability probes, `cachedHostTHP`, `memutil` arena index, `lastPIDNSID`, `hostlockdown` state, `procLockdownMu`, `extLockdownRecvMsgFD`, `extLockdownDevices`, `hostDevDirFD`, `nvproxy.hostDevDirFDPlusOne`, `nvproxy.cachedHostProbe`, `liveHelpers`, `tuning` registry, `log.SetLevel` | Respective packages | Host facts, monotonic counters, one-way lockdown serialization (`ErrLockdownActive` on incompatible spawns), pinned `/dev` descriptor for extension device grants, or `CapDebug` logging. |
 | `io_uring` test hooks (`test*Hook` `atomic.Pointer` variables) and `quiesceMaxPasses` (`atomic.Int32`) | `pkg/sentry/iouring` | Only package tests set them; production code leaves each hook nil and the pass bound at 16. They hold no guest-visible state. |
+| `GVX_STRACE` trace bits (`traceOnce`) | `pkg/gvx`, `pkg/sentry/strace` | The syscall tables are process-wide. The variable is read once, at the first kernel start, and applies to every later sandbox. A value that is not a list of known call names traces every call. It never fails a sandbox. |
 | Unused `runsc`-only globals (`seccheck.Global`, `nftables`, `gofer.globalDentryCache`, `time.tscOffset`) | Upstream Sentry | Never initialized by `gvx`. |
 
 | Per-Sandbox Owned State | Owning Key |

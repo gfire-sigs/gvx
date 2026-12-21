@@ -761,6 +761,9 @@ func Restore(ctx context.Context, cfg Config, opts RestoreOptions) (_ *Sandbox, 
 			}
 		}()
 	}
+	if err := traceOnce(); err != nil {
+		return nil, err
+	}
 	if cfg.AndroidDevices {
 		return nil, ErrCheckpointAndroidDevices
 	}
