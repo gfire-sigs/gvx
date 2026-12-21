@@ -224,7 +224,7 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 			"msgmni":             fs.newInode(ctx, root, 0444, ipcData(linux.MSGMNI)),
 			"msgmax":             fs.newInode(ctx, root, 0444, ipcData(linux.MSGMAX)),
 			"msgmnb":             fs.newInode(ctx, root, 0444, ipcData(linux.MSGMNB)),
-			"osrelease":          fs.newInode(ctx, root, 0444, newStaticFile(version.LinuxRelease())),
+			"osrelease":          fs.newInode(ctx, root, 0444, newStaticFile(k.LinuxRelease())),
 			"ostype":             fs.newInode(ctx, root, 0444, newStaticFile(version.LinuxSysname)),
 			"version":            fs.newInode(ctx, root, 0444, newStaticFile(version.LinuxVersion)),
 		}

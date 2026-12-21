@@ -31,6 +31,8 @@ func TestXplatSyscallTableBindings(t *testing.T) {
 		wantSupport   kernel.SyscallSupportLevel
 		wantPointNon0 bool
 	}{
+		{"amd64 uname", AMD64, amd64Uname, "uname", unameXplat, kernel.SupportFull, false},
+		{"arm64 uname", ARM64, arm64Uname, "uname", unameXplat, kernel.SupportFull, false},
 		{"amd64 sysinfo", AMD64, amd64Sysinfo, "sysinfo", sysinfoXplat, kernel.SupportPartial, false},
 		{"arm64 sysinfo", ARM64, arm64Sysinfo, "sysinfo", sysinfoXplat, kernel.SupportPartial, false},
 		{"amd64 syslog", AMD64, amd64Syslog, "syslog", syslogXplat, kernel.SupportFull, false},
