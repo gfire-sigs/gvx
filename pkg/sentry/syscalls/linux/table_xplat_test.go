@@ -57,6 +57,22 @@ func TestXplatSyscallTableBindings(t *testing.T) {
 		{"arm64 sendmsg", ARM64, 211, "sendmsg", SendMsg, kernel.SupportFull, false},
 		{"amd64 sendmmsg", AMD64, 307, "sendmmsg", SendMMsg, kernel.SupportFull, false},
 		{"arm64 sendmmsg", ARM64, 269, "sendmmsg", SendMMsg, kernel.SupportFull, false},
+		{"amd64 sched_setparam", AMD64, amd64SchedSetparam, "sched_setparam", schedSetparamXplat, kernel.SupportUnimplemented, false},
+		{"arm64 sched_setparam", ARM64, arm64SchedSetparam, "sched_setparam", schedSetparamXplat, kernel.SupportUnimplemented, false},
+		{"amd64 sched_getparam", AMD64, amd64SchedGetparam, "sched_getparam", schedGetparamXplat, kernel.SupportPartial, false},
+		{"arm64 sched_getparam", ARM64, arm64SchedGetparam, "sched_getparam", schedGetparamXplat, kernel.SupportPartial, false},
+		{"amd64 sched_setscheduler", AMD64, amd64SchedSetscheduler, "sched_setscheduler", schedSetschedulerXplat, kernel.SupportPartial, false},
+		{"arm64 sched_setscheduler", ARM64, arm64SchedSetscheduler, "sched_setscheduler", schedSetschedulerXplat, kernel.SupportPartial, false},
+		{"amd64 sched_getscheduler", AMD64, amd64SchedGetscheduler, "sched_getscheduler", schedGetschedulerXplat, kernel.SupportPartial, false},
+		{"arm64 sched_getscheduler", ARM64, arm64SchedGetscheduler, "sched_getscheduler", schedGetschedulerXplat, kernel.SupportPartial, false},
+		{"amd64 sched_get_priority_max", AMD64, amd64SchedGetPriorityMax, "sched_get_priority_max", schedGetPriorityMaxXplat, kernel.SupportPartial, false},
+		{"arm64 sched_get_priority_max", ARM64, arm64SchedGetPriorityMax, "sched_get_priority_max", schedGetPriorityMaxXplat, kernel.SupportPartial, false},
+		{"amd64 sched_get_priority_min", AMD64, amd64SchedGetPriorityMin, "sched_get_priority_min", schedGetPriorityMinXplat, kernel.SupportPartial, false},
+		{"arm64 sched_get_priority_min", ARM64, arm64SchedGetPriorityMin, "sched_get_priority_min", schedGetPriorityMinXplat, kernel.SupportPartial, false},
+		{"amd64 prctl", AMD64, amd64Prctl, "prctl", prctlXplat, kernel.SupportPartial, false},
+		{"arm64 prctl", ARM64, arm64Prctl, "prctl", prctlXplat, kernel.SupportPartial, false},
+		{"amd64 timerfd_create", AMD64, amd64TimerfdCreate, "timerfd_create", timerfdCreateXplat, kernel.SupportFull, true},
+		{"arm64 timerfd_create", ARM64, arm64TimerfdCreate, "timerfd_create", timerfdCreateXplat, kernel.SupportFull, true},
 	}
 
 	for _, tc := range cases {

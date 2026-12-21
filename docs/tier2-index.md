@@ -20,6 +20,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/abi/linux/iouring_xplat.go` | Additional io_uring_setup(2) flags beyond iouring.go. |
 | `pkg/abi/linux/mm_tasksize_xplat.go` | The upstream initializer of TaskSize takes the first size that makes mmap return EINVAL. |
 | `pkg/abi/linux/netlink_xplat.go` | Netlink ACK flags from uapi/linux/netlink.h that gvx adds alongside netlink.go without modifying the upstream file. |
+| `pkg/abi/linux/prctl_xplat.go` | Lock bits of PR_SET_SECUREBITS. |
 | `pkg/cpuid/cntfrq_xplat_arm64.s` | No file comment. |
 | `pkg/cpuid/cpuinfo_darwin_arm64.go` | platformMIDR returns the MIDR_EL1 value of the guest on this host. |
 | `pkg/cpuid/cpuinfo_windows_arm64.go` | platformMIDR returns the MIDR_EL1 value of the guest on this host. |
@@ -317,9 +318,12 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/syscalls/linux/sys_futex_xplat.go` | futexWaitRestartBlockXplat restarts relative FUTEX_WAIT through futexWaitDurationXplat after a handled signal or stop. |
 | `pkg/sentry/syscalls/linux/sys_inotify_xplat.go` | inotifyWatchAdmitter lets a dentry refuse a new guest watch when the host event bridge of its filesystem is full. |
 | `pkg/sentry/syscalls/linux/sys_iouring_xplat.go` | ioUringSetupXplat implements Linux syscall io_uring_setup(2) using pkg/sentry/iouring. |
+| `pkg/sentry/syscalls/linux/sys_prctl_xplat.go` | The lock bits of PR_SET_SECUREBITS are not enforced in an Android guest. |
+| `pkg/sentry/syscalls/linux/sys_sched_xplat.go` | An Android guest gets the real-time policies SCHED_FIFO and SCHED_RR. |
 | `pkg/sentry/syscalls/linux/sys_socket_xplat.go` | recvMsgXplat wraps upstream RecvMsg for packet AF_UNIX sockets. |
 | `pkg/sentry/syscalls/linux/sys_sysinfo_xplat.go` | sysinfoXplat implements Linux syscall sysinfo(2) using the per-sandbox MemoryFile accounting and configured memory limit of t.Kernel(). |
 | `pkg/sentry/syscalls/linux/sys_syslog_xplat.go` | Commands of syslog(2) beyond \_SYSLOG_ACTION_READ_ALL and \_SYSLOG_ACTION_SIZE_BUFFER from include/linux/syslog.h. |
+| `pkg/sentry/syscalls/linux/sys_timerfd_xplat.go` | The sandbox never sleeps, so an alarm clock equals its base clock. |
 | `pkg/sentry/syscalls/linux/sys_uname_xplat.go` | unameXplat implements Linux syscall uname. |
 | `pkg/sentry/syscalls/linux/table_xplat.go` | init binds the gvx syscall entry points into AMD64 and ARM64 after linux64.go registers the upstream tables, keeping the upstream syscall files pristine. |
 | `pkg/sentry/time/calibrated_clock_darwin.go` | HostMonotonicNanoseconds returns calibrated monotonic nanoseconds on macOS. |
