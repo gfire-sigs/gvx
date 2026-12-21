@@ -502,6 +502,10 @@ seam pkg/sentry/platform/systrap/usertrap/usertrap_amd64.go
 # ran on the alternate stack, as __save_altstack in Linux sets it. The seam is in
 # deliverSignalToHandler.
 seam pkg/sentry/kernel/task_signals.go
+# Content seam: a zombie thread group leader wakes its tracer and parent when the last sibling
+# is reaped, so a wait that blocks during a group exit returns (notifyEmptyGroupLocked in
+# pkg/sentry/kernel/task_exit.go).
+seam pkg/sentry/kernel/task_exit.go
 
 # Content seams: Waiter, Sleeper, and the systrap fast-path monitor use atomic RMW swaps before
 # their paired loads. QEMU TCG on arm64 then emits a full barrier between the store and the load.

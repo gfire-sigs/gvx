@@ -1297,6 +1297,7 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/kernel"}, "pkg/sentry/mm", "vsyscall tests read the return address from the stack of a task"},
 	{[]string{"pkg/sentry/kernel"}, "pkg/sentry/pgalloc", "vsyscall tests allocate the pages of the stack of a task"},
 	{[]string{"pkg/sentry/kernel"}, "pkg/usermem", "vsyscall tests write the return address to the stack of a task"},
+	{[]string{"pkg/sentry/kernel"}, "pkg/sentry/usage", "group exit tests give each task and thread group the I/O usage record that the exit path accumulates into"},
 	{[]string{"pkg/sentry/devices/loopdev"}, "pkg/sentry/fsimpl/sys", "loop tests read the loop folder through the sysfs mount"},
 	{[]string{"internal/gvxshim"}, "github.com/containerd/containerd/v2/*", "interop tests exercise the pinned containerd lifecycle"},
 	{[]string{"internal/gvxshim"}, "github.com/containerd/typeurl/v2", "interop tests marshal an OCI specification"},
