@@ -202,12 +202,17 @@ func (fs *filesystem) linkConfFiles(ctx context.Context, root *auth.Credentials,
 	}
 	// accept_ra takes only 0, 1, and 2. The other files take any int32, as
 	// Linux does. The values of the other files do not change the network stack.
-	return map[string]kernfs.Inode{
-		"accept_ra":        fs.newInode(ctx, root, 0644, &atomicInt32File{val: linkInt32(1), min: 0, max: 2}),
-		"accept_ra_defrtr": fs.newInode(ctx, root, 0644, &atomicInt32File{val: linkInt32(1), min: math.MinInt32, max: math.MaxInt32}),
-		"use_tempaddr":     fs.newInode(ctx, root, 0644, &atomicInt32File{val: linkInt32(0), min: math.MinInt32, max: math.MaxInt32}),
-		"disable_ipv6":     fs.newInode(ctx, root, 0644, &atomicInt32File{val: linkInt32(0), min: math.MinInt32, max: math.MaxInt32}),
+	files := map[string]kernfs.Inode{
+		"accept_ra": fs.newInode(ctx, root, 0644, &atomicInt32File{val: linkInt32(1), min: 0, max: 2}),
 	}
+	// Only an Android guest keeps accept_ra_defrtr, use_tempaddr, and
+	// disable_ipv6. Other guests do not have these files.
+	if kernel.KernelFromContext(ctx).AndroidGuest() {
+		files["accept_ra_defrtr"] = fs.newInode(ctx, root, 0644, &atomicInt32File{val: linkInt32(1), min: math.MinInt32, max: math.MaxInt32})
+		files["use_tempaddr"] = fs.newInode(ctx, root, 0644, &atomicInt32File{val: linkInt32(0), min: math.MinInt32, max: math.MaxInt32})
+		files["disable_ipv6"] = fs.newInode(ctx, root, 0644, &atomicInt32File{val: linkInt32(0), min: math.MinInt32, max: math.MaxInt32})
+	}
+	return files
 }
 
 // linkInt32 returns a new atomic int32 that holds v. Each link has its own

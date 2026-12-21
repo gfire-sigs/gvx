@@ -24,6 +24,7 @@ import (
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/kernfs"
 	"z.gfire.dev/gvx/pkg/sentry/inet"
+	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/socket/netstack"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
@@ -66,8 +67,9 @@ var ipv4NeighInts = []confInt{
 	{"retrans_time_ms", 1000}, {"ucast_solicit", 3}, {"unres_qlen", 101}, {"unres_qlen_bytes", 212992},
 }
 
-// ipv6NeighInts lists the files of neigh/<link> for IPv6. The stack stores the
-// values only, because it has no timer that these files change.
+// ipv6NeighInts lists the files of neigh/<link> for IPv6. Only an Android guest
+// keeps them, and the stack stores the values only, because it has no timer that
+// these files change.
 var ipv6NeighInts = []confInt{
 	{"base_reachable_time_ms", 30000}, {"retrans_time_ms", 1000},
 }
@@ -241,9 +243,13 @@ func (fs *filesystem) linkNeighFiles(ctx context.Context, root *auth.Credentials
 	return files
 }
 
-// linkIPv6NeighFiles returns the files of net/ipv6/neigh/<link>.
+// linkIPv6NeighFiles returns the files of net/ipv6/neigh/<link>. Only an Android
+// guest has these files, so another guest gets an empty directory.
 func (fs *filesystem) linkIPv6NeighFiles(ctx context.Context, root *auth.Credentials, stack inet.Stack, id int32) map[string]kernfs.Inode {
 	files := make(map[string]kernfs.Inode, len(ipv6NeighInts))
+	if !kernel.KernelFromContext(ctx).AndroidGuest() {
+		return files
+	}
 	for _, c := range ipv6NeighInts {
 		files[c.name] = fs.newInode(ctx, root, 0644, &linkConfFile{stack: stack, id: id, dir: netstack.NeighDirIPv6, conf: c})
 	}

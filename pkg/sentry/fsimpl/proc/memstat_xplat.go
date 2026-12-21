@@ -25,7 +25,9 @@ import (
 )
 
 // memStat holds the memory of one sandbox, in bytes. Each value comes from the
-// same source as the matching line of /proc/meminfo.
+// same source as the matching line of /proc/meminfo. The dirty and writeback
+// totals are process-wide, so this struct does not hold them. /proc/vmstat
+// reports zero for them (vmstatCounters).
 type memStat struct {
 	// total is MemTotal.
 	total uint64
@@ -37,10 +39,6 @@ type memStat struct {
 	file uint64
 	// tmpfs is Shmem.
 	tmpfs uint64
-	// dirty is Dirty.
-	dirty uint64
-	// writeback is Writeback.
-	writeback uint64
 }
 
 // readMemStat returns the memory of k. A nil kernel, or a kernel without a
@@ -63,15 +61,12 @@ func readMemStat(k *kernel.Kernel) memStat {
 	if used < total {
 		free = total - used
 	}
-	dirty, writeback := usage.DirtyMemoryAccounting.Copy()
 	return memStat{
-		total:     total,
-		free:      free,
-		anon:      snapshot.Anonymous + snapshot.Tmpfs,
-		file:      snapshot.PageCache + snapshot.Mapped,
-		tmpfs:     snapshot.Tmpfs,
-		dirty:     dirty,
-		writeback: writeback,
+		total: total,
+		free:  free,
+		anon:  snapshot.Anonymous + snapshot.Tmpfs,
+		file:  snapshot.PageCache + snapshot.Mapped,
+		tmpfs: snapshot.Tmpfs,
 	}
 }
 
@@ -105,7 +100,9 @@ func vmstatCounters(m memStat) []memCounter {
 		{"nr_zone_inactive_file", inactive},
 		{"nr_zone_active_file", active},
 		{"nr_zone_unevictable", 0},
-		{"nr_zone_write_pending", memStatPages(m.dirty + m.writeback)},
+		// The dirty and writeback counters are zero. The accounting of
+		// usage.DirtyMemoryAccounting spans every sandbox of the process.
+		{"nr_zone_write_pending", 0},
 		{"nr_mlock", 0},
 		{"nr_inactive_anon", 0},
 		{"nr_active_anon", anon},
@@ -115,8 +112,8 @@ func vmstatCounters(m memStat) []memCounter {
 		{"nr_anon_pages", anon},
 		{"nr_mapped", memStatPages(m.file)},
 		{"nr_file_pages", memStatPages(m.file + m.tmpfs)},
-		{"nr_dirty", memStatPages(m.dirty)},
-		{"nr_writeback", memStatPages(m.writeback)},
+		{"nr_dirty", 0},
+		{"nr_writeback", 0},
 		{"nr_shmem", memStatPages(m.tmpfs)},
 		{"workingset_refault_anon", 0},
 		{"workingset_refault_file", 0},

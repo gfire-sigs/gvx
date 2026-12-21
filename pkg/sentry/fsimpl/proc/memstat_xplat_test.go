@@ -295,3 +295,35 @@ func TestMemStatTwoSandboxes(t *testing.T) {
 		t.Errorf("second sandbox: /proc/zoneinfo has no spanned line for 524288 pages")
 	}
 }
+
+// TestMemStatDirtyIsNotProcessWide verifies that /proc/vmstat reports no dirty or
+// writeback memory, although the process-wide accounting holds some. The
+// accounting spans every sandbox of the process, so a sandbox reports zero
+// (AGENTS.md section 6). /proc/meminfo keeps the process-wide totals.
+func TestMemStatDirtyIsNotProcessWide(t *testing.T) {
+	f, ctx, root := memStatAndroid(t, memStatGiB)
+	usage.DirtyMemoryAccounting.IncDirty(8 * memStatMiB)
+	usage.DirtyMemoryAccounting.IncWriteback(4 * memStatMiB)
+	t.Cleanup(func() {
+		usage.DirtyMemoryAccounting.DecDirty(8 * memStatMiB)
+		usage.DirtyMemoryAccounting.DecWriteback(4 * memStatMiB)
+	})
+	vm := memStatVMStat(t, readProcPath(t, ctx, f.k.VFS(), f.creds, root, "/vmstat"))
+	for _, name := range []string{"nr_dirty", "nr_writeback", "nr_zone_write_pending"} {
+		if got := vm[name]; got != 0 {
+			t.Errorf("/proc/vmstat %s = %d, want 0", name, got)
+		}
+	}
+	found := false
+	for _, line := range memStatLines(readProcPath(t, ctx, f.k.VFS(), f.creds, root, "/meminfo")) {
+		if strings.HasPrefix(line, "Dirty:") {
+			found = true
+			if fields := strings.Fields(line); len(fields) != 3 || fields[1] != "8192" {
+				t.Errorf("/proc/meminfo line %q, want Dirty of 8192 kB", line)
+			}
+		}
+	}
+	if !found {
+		t.Errorf("/proc/meminfo has no Dirty line")
+	}
+}

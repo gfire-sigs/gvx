@@ -52,12 +52,23 @@ func newIPv6LinkStack(t *testing.T, names ...string) *netstack.Stack {
 }
 
 // newIPv6LinkFixture mounts a procfs whose net/ipv6/conf directory follows the
-// links of newIPv6LinkStack. It returns the context, the VFS, the credentials,
-// and the root of the mount.
+// links of newIPv6LinkStack. The kernel runs an Android guest, so the files
+// that only an Android guest keeps exist. It returns the context, the VFS, the
+// credentials, and the root of the mount.
 func newIPv6LinkFixture(t *testing.T, names ...string) (context.Context, *vfs.VirtualFilesystem, *auth.Credentials, vfs.VirtualDentry) {
+	t.Helper()
+	return newIPv6LinkFixtureFor(t, true, names...)
+}
+
+// newIPv6LinkFixtureFor is newIPv6LinkFixture for a kernel that runs an Android
+// guest when android is true.
+func newIPv6LinkFixtureFor(t *testing.T, android bool, names ...string) (context.Context, *vfs.VirtualFilesystem, *auth.Credentials, vfs.VirtualDentry) {
 	t.Helper()
 	creds := auth.NewRootCredentials(auth.NewRootUserNamespace())
 	k := &kernel.Kernel{}
+	if android {
+		k.SetAndroidGuest()
+	}
 	st := newIPv6LinkStack(t, names...)
 	ctx := newProcStateCtx(k, creds, st)
 

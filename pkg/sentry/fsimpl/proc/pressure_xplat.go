@@ -144,11 +144,15 @@ type pressureFD struct {
 
 // Write implements vfs.FileDescriptionImpl.Write. The text of src is a
 // trigger. The first valid trigger arms the monitor of the sandbox. A valid
-// write that finds the sandbox full fails with ENOMEM and arms nothing.
+// write that finds the sandbox full fails with ENOMEM and arms nothing. A write
+// to an armed description fails with EBUSY before the text is read or parsed.
 func (fd *pressureFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs.WriteOptions) (int64, error) {
 	n := src.NumBytes()
 	if n > pressureMaxWriteLen {
 		return 0, linuxerr.EINVAL
+	}
+	if fd.armed() {
+		return 0, linuxerr.EBUSY
 	}
 	text := make([]byte, n)
 	if _, err := src.CopyIn(ctx, text); err != nil {
@@ -160,6 +164,7 @@ func (fd *pressureFD) Write(ctx context.Context, src usermem.IOSequence, opts vf
 	}
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
+	// A concurrent write may arm the description between the two tests.
 	if fd.watch != nil {
 		return 0, linuxerr.EBUSY
 	}
@@ -171,6 +176,13 @@ func (fd *pressureFD) Write(ctx context.Context, src usermem.IOSequence, opts vf
 	fd.watch = w
 	fd.trigger.Store(true)
 	return n, nil
+}
+
+// armed reports whether the description holds a trigger.
+func (fd *pressureFD) armed() bool {
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	return fd.watch != nil
 }
 
 // Readiness implements waiter.Waitable.Readiness. Reads and writes are always
