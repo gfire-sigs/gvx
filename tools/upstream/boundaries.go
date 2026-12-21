@@ -984,10 +984,11 @@ var boundaryRules = []importRule{
 		forbidden: append([]string{xSysWindows, "pkg/sentry/platform/*"}, tier2UpperBans...),
 	},
 	{
-		pkg:       "pkg/sentry/socket/netlink",
-		tier:      Tier2Sibling,
-		allowed:   []string{"pkg/abi/linux", "pkg/context", "pkg/marshal/primitive", "pkg/sentry/socket/unix/transport", "pkg/sync", "pkg/syserr"},
-		forbidden: append([]string{xSysWindows, "pkg/sentry/platform/*"}, tier2UpperBans...),
+		pkg:           "pkg/sentry/socket/netlink",
+		tier:          Tier2Sibling,
+		allowed:       []string{"pkg/abi/linux", "pkg/context", "pkg/marshal/primitive", "pkg/sentry/kernel", "pkg/sentry/socket/unix/transport", "pkg/sync", "pkg/syserr"},
+		forbidden:     append([]string{xSysWindows}, append(slices.Clone(platformSiblings), tier2UpperBans...)...),
+		forbiddenProd: []string{"pkg/sentry/platform/*"},
 	},
 	{
 		pkg:       "pkg/sentry/socket/netlink/netfilter",
@@ -1180,6 +1181,8 @@ var boundaryExceptions = []importException{
 	{[]string{"pkg/sentry/iouring"}, "pkg/goid", "reference drops verify that the caller runs on the task or lane worker goroutine it claims"},
 	// Android guest devices: binderfs directory nodes count references.
 	{[]string{"pkg/sentry/fsimpl/binderfs"}, "pkg/refs", "binderfs directory nodes count references with refs.RefCounter"},
+	// Android guest netlink: the SO_TIMESTAMP getter returns the result type of GetSockOpt.
+	{[]string{"pkg/sentry/socket/netlink"}, "pkg/marshal", "the Android SO_TIMESTAMP getter returns marshal.Marshallable, as GetSockOpt does"},
 }
 
 // boundaryTestExceptions apply to _test.go files only.
@@ -1252,6 +1255,14 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/socket/netlink"}, "pkg/errors/linuxerr", "netlink unit tests compare linuxerr return values"},
 	{[]string{"pkg/sentry/socket/netlink"}, "pkg/sentry/inet", "netlink unit tests exercise NetlinkMcastTable group memberships on a test namespace"},
 	{[]string{"pkg/sentry/socket/netlink"}, "pkg/sentry/socket/unix", "netlink unit tests pair endpoints with unix sockets"},
+	{[]string{"pkg/sentry/socket/netlink"}, "pkg/sentry/inet", "netlink unit tests use inet.TestStack for the root network namespace"},
+	{[]string{"pkg/sentry/socket/netlink"}, "pkg/abi", "netlink kernel fixture registers an empty Linux syscall table for the loader"},
+	{[]string{"pkg/sentry/socket/netlink"}, "pkg/hostarch", "netlink kernel fixture maps scratch memory and encodes socket option values"},
+	{[]string{"pkg/sentry/socket/netlink"}, "pkg/sentry/arch", "netlink kernel fixture sets the host architecture for guest registers"},
+	{[]string{"pkg/sentry/socket/netstack"}, "pkg/sentry/arch", "interface address ioctl tests build the registers of a task"},
+	{[]string{"pkg/sentry/socket/netlink"}, "pkg/sentry/limits", "netlink kernel fixture sets process resource limits"},
+	{[]string{"pkg/sentry/socket/netlink"}, "pkg/sentry/usage", "netlink kernel fixture passes memory accounting to pgalloc.MemoryFile"},
+	{[]string{"pkg/sentry/socket/netlink"}, "pkg/sentry/vfs", "netlink kernel fixture mounts the root file system through the VFS"},
 	{[]string{"pkg/sentry/socket/netfilter", "pkg/tcpip/transport/tcp", "tools/gostateify"}, "pkg/state", "stateify round-trip unit tests serialize and restore structs with pkg/state"},
 	{[]string{"pkg/sentry/pgalloc"}, "pkg/sentry/state/stateio", "save and restore unit tests construct stateio async page streams"},
 	{[]string{"pkg/sentry/pgalloc"}, "pkg/compressio", "save and restore unit tests round-trip streams through compressio"},
@@ -1321,7 +1332,7 @@ var boundaryTestExceptions = []importException{
 var androidDevicePkgs = []string{"pkg/sentry/devices/binder", "pkg/sentry/devices/ashmem", "pkg/sentry/fsimpl/binderfs"}
 
 // kernelFixturePkgs lists the packages that have a copy of the kernel task fixture of ashmem.
-var kernelFixturePkgs = []string{"pkg/sentry/syscalls/linux", "pkg/sentry/fsimpl/proc"}
+var kernelFixturePkgs = []string{"pkg/sentry/syscalls/linux", "pkg/sentry/fsimpl/proc", "pkg/sentry/socket/netlink"}
 
 func exceptionApplies(ex importException, pkg, imp string) bool {
 	return slices.Contains(ex.pkgs, pkg) && matchImportPattern(ex.prefix, imp)
