@@ -363,12 +363,7 @@ func newConfiguredLoopbackStack(opts StackOptions, configure func(*stack.Stack, 
 		s.Close()
 		return nil, err
 	}
-	s.SetRouteTable([]tcpip.Route{
-		{
-			Destination: header.IPv4LoopbackSubnet,
-			NIC:         LoopbackNICID,
-		},
-	})
+	s.SetRouteTable(withLoopbackRoutes(s))
 	return s, nil
 }
 
@@ -390,12 +385,7 @@ func AttachRestoredLoopbackStack(restored *stack.Stack) error {
 	if err := configureLoopbackNIC(restored, LoopbackNICID); err != nil {
 		return err
 	}
-	restored.SetRouteTable([]tcpip.Route{
-		{
-			Destination: header.IPv4LoopbackSubnet,
-			NIC:         LoopbackNICID,
-		},
-	})
+	restored.SetRouteTable(withLoopbackRoutes(restored))
 	restored.Restore()
 	return nil
 }
@@ -520,14 +510,40 @@ func configureLoopbackNIC(s *stack.Stack, nicID tcpip.NICID) error {
 	if err := createNamedNIC(s, nicID, LoopbackNICName, loopback.New()); err != nil {
 		return err
 	}
-	loAddr := tcpip.ProtocolAddress{
-		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), 8),
-	}
-	if err := s.AddProtocolAddress(nicID, loAddr, stack.AddressProperties{}); err != nil {
-		return fmt.Errorf("netbackend: add 127.0.0.1/8 to lo: %s", err)
+	for _, loAddr := range loopbackAddrs(s) {
+		if err := s.AddProtocolAddress(nicID, loAddr, stack.AddressProperties{}); err != nil {
+			return fmt.Errorf("netbackend: add %s to lo: %s", loAddr.AddressWithPrefix, err)
+		}
 	}
 	return nil
+}
+
+// loopbackAddrs returns the addresses of lo: 127.0.0.1/8 and, in a stack with
+// IPv6, ::1/128, as Linux assigns them when lo comes up
+// (addrconf_init_auto_addrs). Programs bind "localhost" on both: the admin
+// server of Istio's ztunnel fails to start without ::1.
+func loopbackAddrs(s *stack.Stack) []tcpip.ProtocolAddress {
+	addrs := []tcpip.ProtocolAddress{{
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: netip.PrefixFrom(header.IPv4Loopback, 8),
+	}}
+	if s.CheckNetworkProtocol(ipv6.ProtocolNumber) {
+		addrs = append(addrs, tcpip.ProtocolAddress{
+			Protocol:          ipv6.ProtocolNumber,
+			AddressWithPrefix: netip.PrefixFrom(header.IPv6Loopback, header.IPv6AddressSize*8),
+		})
+	}
+	return addrs
+}
+
+// withLoopbackRoutes returns the routes of the loopback addresses of
+// loopbackAddrs through lo, followed by routes.
+func withLoopbackRoutes(s *stack.Stack, routes ...tcpip.Route) []tcpip.Route {
+	lo := make([]tcpip.Route, 0, 2+len(routes))
+	for _, a := range loopbackAddrs(s) {
+		lo = append(lo, tcpip.Route{Destination: a.AddressWithPrefix.Masked(), NIC: LoopbackNICID})
+	}
+	return append(lo, routes...)
 }
 
 var defaultNATGuestIPv4 = netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 0, 2, 15}), 24)
@@ -550,17 +566,11 @@ func configureNATNIC(s *stack.Stack, nicID tcpip.NICID, ep, peer stack.LinkEndpo
 			return fmt.Errorf("netbackend: add 10.0.2.15/24 to eth0: %s", err)
 		}
 	}
-	s.SetRouteTable([]tcpip.Route{
-		{
-			Destination: header.IPv4LoopbackSubnet,
-			NIC:         LoopbackNICID,
-		},
-		{
-			Destination: header.IPv4EmptySubnet,
-			Gateway:     hostGatewayAddr,
-			NIC:         nicID,
-		},
-	})
+	s.SetRouteTable(withLoopbackRoutes(s, tcpip.Route{
+		Destination: header.IPv4EmptySubnet,
+		Gateway:     hostGatewayAddr,
+		NIC:         nicID,
+	}))
 	return nil
 }
 

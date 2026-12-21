@@ -599,10 +599,7 @@ func (w *WireGuardEndpoint) configureEth0Locked(s *stack.Stack) (*channelTUN, er
 	if err := s.AddProtocolAddress(Eth0NICID, v4, stack.AddressProperties{}); err != nil {
 		return fail(fmt.Errorf("netbackend: add WireGuard guest IPv4 address: %s", err))
 	}
-	routes := []tcpip.Route{
-		{Destination: header.IPv4LoopbackSubnet, NIC: LoopbackNICID},
-		{Destination: header.IPv4EmptySubnet, NIC: Eth0NICID},
-	}
+	routes := withLoopbackRoutes(s, tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: Eth0NICID})
 	if w.cfg.GuestIPv6.IsValid() {
 		v6 := tcpip.ProtocolAddress{
 			Protocol:          ipv6.ProtocolNumber,
