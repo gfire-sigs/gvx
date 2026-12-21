@@ -82,6 +82,7 @@ func childCapsetData(id, version, size uint32) []byte {
 	return data
 }
 
+// childPipes opens the two pipe ends of a child from GVX_HELPER_HANDLES.
 func childPipes() (in, out *os.File, err error) {
 	handles, err := helperhandles.Parse(os.Getenv(helperhandles.Env))
 	if err != nil {

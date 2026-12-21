@@ -200,7 +200,7 @@ var boundaryRules = []importRule{
 		pkg:           "ext",
 		tier:          Tier1Additive,
 		subtree:       true,
-		skipTrees:     []string{"ext/extensions/gpu/virtgpu", "ext/extensions/nvproxy"},
+		skipTrees:     []string{"ext/extensions/gpu/virtgpu", "ext/extensions/nvproxy", "ext/workers/gpu-renderer-windows"},
 		allowed:       []string{"ext/*", "pkg/gvx", "pkg/gvx/shm", "pkg/gvx/helperhandles", "pkg/rungvx", "pkg/sentry/fsimpl/sys", "pkg/sentry/vfs", "pkg/sentry/memmap", "pkg/sentry/kernel/auth", "pkg/context", "pkg/errors/linuxerr", "pkg/abi/linux", "pkg/usermem", "pkg/fd", xSysUnix, xSysWindows},
 		forbidden:     []string{"internal/*", "pkg/hostlockdown/*", "pkg/netbackend/*", "pkg/sentry/kernel", "pkg/sentry/platform/*", "cmd/*", "tools/*", "scripts/*", "runsc/*", "shim/*"},
 		forbiddenProd: []string{"pkg/gvx/exttest", "ext/extensions/gpu/client/gpurendertest"},
@@ -225,9 +225,19 @@ var boundaryRules = []importRule{
 		forbiddenProd: []string{"pkg/gvx/exttest", "pkg/sentry/platform/*", "ext/extensions/gpu/client/gpurendertest"},
 	},
 	{
+		// The GPU renderer worker for Windows is a separate Go module that runs as a separate host
+		// process. It is the only package that imports the ggfx renderer.
+		pkg:           "ext/workers/gpu-renderer-windows",
+		tier:          Tier1Additive,
+		subtree:       true,
+		allowed:       []string{"ext/extensions/gpu/gpuproto", "pkg/gvx/helperhandles", "github.com/ironpark/ggfx/virgl/*", xSysWindows},
+		forbidden:     []string{"internal/*", "pkg/hostlockdown/*", "pkg/netbackend/*", "pkg/sentry/kernel", "pkg/sentry/platform/*", "cmd/*", "tools/*", "scripts/*", "runsc/*", "shim/*"},
+		forbiddenProd: []string{"pkg/gvx/exttest"},
+	},
+	{
 		pkg:       "pkg/gvx",
 		tier:      Tier1Additive,
-		allowed:   []string{"pkg/gvx/control", "pkg/gvx/shm", "pkg/gvx/helperhandles", "pkg/oci", "pkg/netbackend", "pkg/hostlockdown", "internal/kvspec", pkgSentryAll, "pkg/fd", "pkg/state", "pkg/tcpip/*"},
+		allowed:   []string{"pkg/gvx/control", "pkg/gvx/shm", "pkg/gvx/helperhandles", "pkg/gvx/internal/testspawn", "pkg/oci", "pkg/netbackend", "pkg/hostlockdown", "internal/kvspec", pkgSentryAll, "pkg/fd", "pkg/state", "pkg/tcpip/*"},
 		forbidden: []string{"cmd/*", "ext/*", "pkg/rungvx/*", "pkg/gvx/exttest", "internal/gvxshim/*", "e2e/*", "tools/*", "scripts/*", "shim/*"},
 	},
 	{
@@ -238,7 +248,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/gvx/exttest",
 		tier:      Tier1Additive,
-		allowed:   []string{"pkg/gvx", "internal/hvtest", "internal/systraptest", "internal/testimage", "internal/acceptprog"},
+		allowed:   []string{"pkg/gvx", "pkg/gvx/internal/testspawn", "internal/hvtest", "internal/systraptest", "internal/testimage", "internal/acceptprog"},
 		forbidden: []string{"cmd/*", "ext/*", "pkg/rungvx/*", "internal/gvxshim/*", "tools/*", "scripts/*", "runsc/*", "shim/*"},
 	},
 	{
@@ -280,6 +290,13 @@ var boundaryRules = []importRule{
 	},
 	{
 		pkg:       "pkg/gvx/helperhandles",
+		tier:      Tier1Additive,
+		forbidden: append([]string{"pkg/gvx", "pkg/gvx/control/*", "pkg/gvx/hostcerts/*", "pkg/gvx/shm/*", "pkg/gvx/tuning/*", pkgSentryAll, "pkg/oci/*", "pkg/netbackend/*", "pkg/hostlockdown/*", "pkg/tcpip/*", "internal/*"}, runtimeOuterBans...),
+	},
+	{
+		// The hook that connects pkg/gvx to pkg/gvx/exttest. The Go rule for internal packages keeps every
+		// other package out. The package imports only the standard library, because pkg/gvx imports it.
+		pkg:       "pkg/gvx/internal/testspawn",
 		tier:      Tier1Additive,
 		forbidden: append([]string{"pkg/gvx", "pkg/gvx/control/*", "pkg/gvx/hostcerts/*", "pkg/gvx/shm/*", "pkg/gvx/tuning/*", pkgSentryAll, "pkg/oci/*", "pkg/netbackend/*", "pkg/hostlockdown/*", "pkg/tcpip/*", "internal/*"}, runtimeOuterBans...),
 	},
@@ -1379,6 +1396,10 @@ var boundaryTestExceptions = []importException{
 	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/sentry/platform", "blob tests for virtgpu exercise platform.AddressSpace mappings"},
 	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/sentry/platform/hvf", "Darwin HVF tests for virtgpu map shared blobs into HVF"},
 	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/sentry/uniqueid", "VFS fixtures for virtgpu provide uniqueid.Provider on test contexts"},
+	{[]string{"ext/workers/gpu-renderer-windows"}, "ext/extensions/gpu/client", "program tests drive the Windows worker through the real renderer client"},
+	{[]string{"ext/workers/gpu-renderer-windows"}, "pkg/gvx", "helper process tests start the Windows worker with the sandbox spawn of pkg/gvx"},
+	{[]string{"ext/workers/gpu-renderer-windows"}, "pkg/gvx/exttest", "helper process tests start the Windows worker with exttest.SpawnHelper"},
+	{[]string{"ext/workers/gpu-renderer-windows"}, "pkg/gvx/shm", "program tests import the shared memory of a blob as the device does"},
 
 	// Android guest device tests build a kernel fixture, as the other VFS tests do.
 	{androidDevicePkgs, "pkg/abi", "unit tests build a kernel with the Linux ABI table"},

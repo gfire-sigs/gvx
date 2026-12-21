@@ -87,6 +87,12 @@ jobs:
             GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 go -C ext vet -tags ext_nvproxy,nvproxy ./...
             echo "::endgroup::"
           done
+      - name: Vet the GPU renderer worker for Windows
+        # The worker is its own module outside ext/go.work. Its tests need Direct3D 11, which this runner does not have.
+        run: |
+          for arch in amd64 arm64; do
+            GOWORK=off GOOS=windows GOARCH=$arch CGO_ENABLED=0 go -C ext/workers/gpu-renderer-windows vet ./...
+          done
       - name: Verify deterministic ext repro build and nginx-style version output
         run: |
           GVX_BUILD_TAGS=ext_gpu ./scripts/repro-build.sh /tmp/rungvx-ext-1 ./ext/cmd/rungvx
