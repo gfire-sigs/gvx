@@ -44,6 +44,7 @@ const (
 	netIPv4ConfPath  = "net/ipv4/conf"
 	netIPv6ConfPath  = "net/ipv6/conf"
 	netIPv4NeighPath = "net/ipv4/neigh"
+	netIPv6NeighPath = "net/ipv6/neigh"
 )
 
 // netConfDir is a conf directory whose link subdirectories follow the links of
@@ -63,11 +64,11 @@ type netConfDir struct {
 var _ kernfs.Inode = (*netConfDir)(nil)
 
 // newSysSubdir returns the directory inode for the subdirectory at path of a
-// /proc/sys directory. Every subdirectory is a lazySysDir, except the conf
-// directories of a network stack.
+// /proc/sys directory. Every subdirectory is a lazySysDir, except the conf and
+// neigh directories of a network stack.
 func (fs *filesystem) newSysSubdir(ctx context.Context, root *auth.Credentials, k *kernel.Kernel, stack inet.Stack, path string) kernfs.Inode {
 	dir := fs.newLazySysDir(ctx, root, k, path).(*lazySysDir)
-	if stack == nil || (path != netIPv4ConfPath && path != netIPv6ConfPath && path != netIPv4NeighPath) {
+	if stack == nil || (path != netIPv4ConfPath && path != netIPv6ConfPath && path != netIPv4NeighPath && path != netIPv6NeighPath) {
 		return dir
 	}
 	return &netConfDir{lazySysDir: dir, stack: stack}
@@ -187,6 +188,9 @@ func (d *netConfDir) syncLinks(ctx context.Context) {
 func (fs *filesystem) linkConfFiles(ctx context.Context, root *auth.Credentials, stack inet.Stack, confPath string, id int32) map[string]kernfs.Inode {
 	if confPath == netIPv4NeighPath {
 		return fs.linkNeighFiles(ctx, root, stack, id)
+	}
+	if confPath == netIPv6NeighPath {
+		return fs.linkIPv6NeighFiles(ctx, root, stack, id)
 	}
 	if confPath == netIPv4ConfPath {
 		files := map[string]kernfs.Inode{
