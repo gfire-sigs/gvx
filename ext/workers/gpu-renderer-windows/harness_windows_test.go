@@ -427,7 +427,7 @@ func (c *conn) wantServe(want error) {
 // openWARP opens a device on the WARP adapter. The in-memory tests of the worker draw on WARP, so their
 // pixels and capsets do not depend on the GPU of the host.
 func openWARP(maxDecoders int) (decoder, string, error) {
-	return openDevice(true, maxDecoders)
+	return openDevice(true, maxDecoders, nil)
 }
 
 // failingOpen is an open function whose device never opens.

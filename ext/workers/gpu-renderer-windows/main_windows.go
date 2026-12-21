@@ -21,6 +21,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ironpark/ggfx/virgl"
 	"golang.org/x/sys/windows"
@@ -35,8 +36,12 @@ func main() {
 }
 
 // runWorker is the program. It reads the arguments and the handle list, serves the protocol, and returns
-// the exit code. Each log line goes to stderr.
+// the exit code. Each log line goes to stderr. With the single argument compilerArg, the program is the
+// compiler process of a worker: it serves compile requests on its standard input and output.
 func runWorker(args []string, handleList string, stderr io.Writer) int {
+	if len(args) == 1 && args[0] == compilerArg {
+		return runCompiler(os.Stdin, os.Stdout, virgl.CompileStage)
+	}
 	logf := func(format string, a ...any) {
 		fmt.Fprintf(stderr, buildName+": "+format+"\n", a...)
 	}
@@ -49,8 +54,18 @@ func runWorker(args []string, handleList string, stderr io.Writer) int {
 		logf("usage: %v", err)
 		return gpuproto.ExitUsage
 	}
-	open := openAdapter(openDevice, warpSelected(os.Getenv(directXVariable)), logf)
-	err = serve(in, out, config{open: open, logf: logf})
+	limit := newLogLimiter(logf, time.Now)
+	comp, err := newWorkerCompiler(limit.log)
+	if err != nil {
+		logf("compiler: %v", err)
+		return gpuproto.ExitInit
+	}
+	defer comp.close()
+	openWith := func(warp bool, maxDecoders int) (decoder, string, error) {
+		return openDevice(warp, maxDecoders, comp.compile)
+	}
+	open := openAdapter(openWith, warpSelected(os.Getenv(directXVariable)), logf)
+	err = serve(in, out, config{open: open, logf: logf, limit: limit})
 	// serve writes the reason of a lost device in one line of its own, so the worker does not repeat it.
 	if err != nil && !errors.Is(err, errDeviceLost) {
 		logf("%v", err)
@@ -129,10 +144,34 @@ func warpSelected(v string) bool {
 	return false
 }
 
+// newWorkerCompiler returns the compiler client of the worker. The compiler process is this program in
+// compiler mode, in the working folder of the worker. It gets the environment of the worker without the
+// handle list of the worker. Each limit is the default of the worker.
+func newWorkerCompiler(log func(kind, format string, args ...any)) (*compiler, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return nil, fmt.Errorf("find the program: %w", err)
+	}
+	dir, err := os.Getwd()
+	if err != nil {
+		return nil, fmt.Errorf("find the working folder: %w", err)
+	}
+	return newCompiler(compilerConfig{
+		path:        exe,
+		args:        []string{compilerArg},
+		env:         os.Environ(),
+		dir:         dir,
+		timeLimit:   compilerTimeLimit,
+		memoryLimit: compilerMemoryLimit,
+		log:         log,
+	}), nil
+}
+
 // openDevice opens a Direct3D 11 device and returns the root decoder of its family with the name of the
-// adapter. The flag warp selects the WARP adapter. Without it, the device uses the hardware adapter.
-func openDevice(warp bool, maxDecoders int) (decoder, string, error) {
-	root, name, err := virgl.NewDeviceDecoder(virgl.DeviceOptions{WARP: warp, MaxDecoders: maxDecoders})
+// adapter. The flag warp selects the WARP adapter. Without it, the device uses the hardware adapter. The
+// device compiles each stage with compile. Nil compiles in the worker, so only a test gives nil.
+func openDevice(warp bool, maxDecoders int, compile func(src, entry, target string) ([]byte, error)) (decoder, string, error) {
+	root, name, err := virgl.NewDeviceDecoder(virgl.DeviceOptions{WARP: warp, MaxDecoders: maxDecoders, Compile: compile})
 	if err != nil {
 		return nil, "", err
 	}

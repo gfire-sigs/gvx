@@ -353,12 +353,22 @@ func replayRecording(t *testing.T, target replayTarget, r recording) {
 }
 
 // TestRecordingsReplayThroughSubmit replays each Mesa recording through the protocol of the worker over
-// in-memory pipes.
+// in-memory pipes. Each worker has its own compiler client, and each compile of the device goes to the
+// compiler process.
 func TestRecordingsReplayThroughSubmit(t *testing.T) {
+	var requests int
 	for _, r := range recordings {
 		t.Run(r.path, func(t *testing.T) {
-			replayRecording(t, connTarget{ready(t)}, r)
+			cl, _ := newTestCompiler(t, "worker", nil)
+			c := startServer(t, config{open: func(n int) (decoder, string, error) { return openDevice(true, n, cl.compile) }})
+			c.handshake()
+			replayRecording(t, connTarget{c}, r)
+			_, n := cl.compilerCounts()
+			requests += n
 		})
+	}
+	if requests == 0 {
+		t.Fatal("no compile of the replays went to the compiler process")
 	}
 }
 

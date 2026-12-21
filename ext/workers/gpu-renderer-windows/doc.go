@@ -50,6 +50,38 @@
 // after a loss still gives the exit code of a protocol fault. In each case the client reports one loss
 // of the renderer. So one sandbox causes at most one reset of the host GPU.
 //
+// # Compiler process
+//
+// The device compiles each HLSL stage in a compiler process, not in the worker. The compiler process is
+// the worker program with the single argument compilerArg. It reads framed requests on its standard
+// input and writes framed replies on its standard output. Each length field has a limit, and the reader
+// verifies the limit before it allocates the frame. The process starts at the first compile.
+//
+// The worker creates the process suspended, with a copy of its own token at the untrusted integrity
+// level. So the process cannot open the worker or another process at a higher level to read or change
+// it. The compiler processes of other sandboxes of the same user run at the same level, so they can open
+// each other. The handle list of the start holds only the two pipes, so the process inherits no other
+// handle of the worker. The worker ends of the pipes are not inheritable. The worker assigns the process
+// to a new job and then resumes it.
+//
+// The job ends the process at the close of its last handle and after an unhandled exception. The job
+// holds one process and limits its committed memory to 1 GiB. The job of the process nests under the
+// helper job of the sandbox. Windows refuses UI limits on such a job, so the process gets the UI limits
+// of the helper job through the nesting. When the job of the worker lacks one of them, the worker sets
+// them on the new job. When an outer job then refuses the assign, the worker writes a log line and uses
+// a job without UI limits.
+//
+// One try of a compile has a time limit of 10 s. After it, the worker ends the job and writes a log
+// line. A process that ends during a compile gives a failure with its exit code. In both cases the worker
+// tries the text once more in a new process. The device records the failure of the second try and does
+// not compile that text of a pipeline again. Its record holds at most 256 texts and keeps the first
+// 4 KiB of each error text. The device records no failure of its built-in draws.
+//
+// A process that does not start, or a request that does not go out, is a failure of the compiler, not
+// of the text. Its error wraps virgl.ErrCompilerUnavailable, so the device does not record it. The log
+// lines of the start, of each timeout, and of each end during a compile go through the log limiter of
+// the worker. The working folder of the process is the working folder of the worker.
+//
 // # Build and test
 //
 // This module is outside the workspace of ext/go.work, and the go command refuses it inside that

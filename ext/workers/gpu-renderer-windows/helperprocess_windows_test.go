@@ -67,6 +67,10 @@ type spawner struct {
 
 	mu    sync.Mutex
 	procs map[int]*gvx.HelperProcess
+	// env holds variables that the spawn adds to the environment of each worker.
+	env []string
+	// logs holds the log lines of each worker of the client.
+	logs lineLog
 }
 
 func newSpawner(t *testing.T) *spawner {
@@ -74,7 +78,7 @@ func newSpawner(t *testing.T) *spawner {
 }
 
 func (s *spawner) spawn(ctx context.Context, spec gvx.HelperSpec) (*gvx.HelperProcess, error) {
-	spec.Env = append(slices.Clone(spec.Env), workerRoleEnv+"=worker", childWARP)
+	spec.Env = append(append(slices.Clone(spec.Env), workerRoleEnv+"=worker", childWARP), s.env...)
 	hp := exttest.SpawnHelper(s.t, ctx, spec)
 	s.mu.Lock()
 	s.procs[hp.PID()] = hp
@@ -221,7 +225,7 @@ func startChildWith(t *testing.T, args []string, files func(reqR, repW *os.File)
 		select {
 		case <-ch.exited:
 		case <-time.After(5 * time.Second):
-			_ = cmd.Process.Kill() // the worker has no child process, so the process is all that runs
+			_ = cmd.Process.Kill() // the end of the worker closes the job of its compiler process, which ends it
 			select {
 			case <-ch.exited:
 			case <-time.After(waitLong):
