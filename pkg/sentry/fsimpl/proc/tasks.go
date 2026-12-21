@@ -158,7 +158,7 @@ func (i *tasksInode) Lookup(ctx context.Context, name string) (kernfs.Inode, err
 		return nil, linuxerr.ENOENT
 	}
 
-	return i.fs.newTaskInode(ctx, task, i.pidns, true, i.fakeCgroupControllers)
+	return i.fs.newTaskInodeWithStartStack(ctx, task, i.pidns, i.fakeCgroupControllers)
 }
 
 // IterDirents implements kernfs.inodeDirectory.IterDirents.

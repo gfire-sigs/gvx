@@ -214,6 +214,8 @@ seam pkg/sentry/socket/netstack/packetmmap/endpoint.go
 seam pkg/sentry/fsimpl/sys/sys.go
 # /proc/diskstats and /proc/partitions list the disks of the sandbox
 # (pkg/sentry/fsimpl/proc/diskstats_xplat.go).
+# Field 28 (startstack) of /proc/[pid]/stat holds the start of the argument strings for
+# every guest (newTaskInodeWithStartStack in pkg/sentry/fsimpl/proc/stat_xplat.go).
 seam pkg/sentry/fsimpl/proc/tasks.go
 # /proc/mounts and mountinfo show the device of a file system on a disk as the mount source
 # (pkg/sentry/vfs/mount_source_xplat.go). mountHasExpectedRefs accepts callerRefs so
