@@ -1026,7 +1026,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/sentry/syscalls/linux",
 		tier:      Tier2Sibling,
-		allowed:   []string{"pkg/abi/linux", "pkg/errors/linuxerr", "pkg/hostarch", "pkg/marshal/primitive", "pkg/sentry/arch", "pkg/sentry/iouring", "pkg/sentry/kernel", "pkg/sentry/ktime", "pkg/sentry/limits", "pkg/sentry/socket", "pkg/sentry/socket/control", "pkg/sentry/syscalls", "pkg/sentry/usage", "pkg/sentry/vfs", "pkg/state", "pkg/syserr", "pkg/usermem", "pkg/waiter"},
+		allowed:   []string{"pkg/abi/linux", "pkg/errors/linuxerr", "pkg/hostarch", "pkg/marshal/primitive", "pkg/sentry/arch", "pkg/sentry/iouring", "pkg/sentry/kernel", "pkg/sentry/kernel/version", "pkg/sentry/ktime", "pkg/sentry/limits", "pkg/sentry/socket", "pkg/sentry/socket/control", "pkg/sentry/syscalls", "pkg/sentry/usage", "pkg/sentry/vfs", "pkg/state", "pkg/syserr", "pkg/usermem", "pkg/waiter"},
 		forbidden: append([]string{xSysWindows}, tier2UpperBans...),
 	},
 	{
@@ -1287,10 +1287,28 @@ var boundaryTestExceptions = []importException{
 	{androidDevicePkgs, "pkg/sentry/time", "VFS unit tests initialize kernel Timekeeper clocks"},
 	{androidDevicePkgs, "pkg/sentry/uniqueid", "vfs.Init in unit tests requires uniqueid.Provider on context"},
 	{androidDevicePkgs, "pkg/sentry/usage", "pgalloc.AllocOpts requires usage.MemoryKind"},
+
+	// Kernel task fixtures build a kernel, as the Android device tests do.
+	{kernelFixturePkgs, "pkg/context", "kernel fixtures pass a context to the VFS and the kernel"},
+	{kernelFixturePkgs, "pkg/cpuid", "unit tests initialize CPUID feature sets before constructing contexts"},
+	{kernelFixturePkgs, "pkg/fspath", "kernel fixtures parse the init path with fspath.Parse"},
+	{kernelFixturePkgs, "pkg/memutil", "unit tests allocate backing memory for pgalloc.MemoryFile"},
+	{kernelFixturePkgs, "pkg/sentry/fsimpl/cgroup2fs", "kernel fixtures pass cgroup2fs.NewFilesystem to Kernel.Init"},
+	{kernelFixturePkgs, "pkg/sentry/fsimpl/tmpfs", "unit tests mount tmpfs for the kernel root and the init file"},
+	{kernelFixturePkgs, "pkg/sentry/kernel/auth", "kernel fixtures create root credentials for the workers"},
+	{kernelFixturePkgs, "pkg/sentry/loader", "unit tests prepare VDSO for Kernel.CreateProcess"},
+	{kernelFixturePkgs, "pkg/sentry/memmap", "kernel fixtures map scratch memory with memmap.MMapOpts"},
+	{kernelFixturePkgs, "pkg/sentry/pgalloc", "unit tests back mapped file chunks or kernel memory with pgalloc.MemoryFile"},
+	{kernelFixturePkgs, "pkg/sentry/platform", "unit tests provide a minimal platform.Platform stub"},
+	{kernelFixturePkgs, "pkg/sentry/time", "VFS unit tests initialize kernel Timekeeper clocks"},
+	{kernelFixturePkgs, "pkg/usermem", "kernel fixtures read and write guest memory through usermem"},
 }
 
 // androidDevicePkgs lists the Android guest device packages that have unit tests.
 var androidDevicePkgs = []string{"pkg/sentry/devices/binder", "pkg/sentry/devices/ashmem", "pkg/sentry/fsimpl/binderfs"}
+
+// kernelFixturePkgs lists the packages that have a copy of the kernel task fixture of ashmem.
+var kernelFixturePkgs = []string{"pkg/sentry/syscalls/linux"}
 
 func exceptionApplies(ex importException, pkg, imp string) bool {
 	return slices.Contains(ex.pkgs, pkg) && matchImportPattern(ex.prefix, imp)

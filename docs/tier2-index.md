@@ -316,6 +316,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/syscalls/linux/sys_socket_xplat.go` | recvMsgXplat wraps upstream RecvMsg for packet AF_UNIX sockets. |
 | `pkg/sentry/syscalls/linux/sys_sysinfo_xplat.go` | sysinfoXplat implements Linux syscall sysinfo(2) using the per-sandbox MemoryFile accounting and configured memory limit of t.Kernel(). |
 | `pkg/sentry/syscalls/linux/sys_syslog_xplat.go` | Commands of syslog(2) beyond \_SYSLOG_ACTION_READ_ALL and \_SYSLOG_ACTION_SIZE_BUFFER from include/linux/syslog.h. |
+| `pkg/sentry/syscalls/linux/sys_uname_xplat.go` | unameXplat implements Linux syscall uname. |
 | `pkg/sentry/syscalls/linux/table_xplat.go` | init binds the gvx syscall entry points into AMD64 and ARM64 after linux64.go registers the upstream tables, keeping the upstream syscall files pristine. |
 | `pkg/sentry/time/calibrated_clock_darwin.go` | HostMonotonicNanoseconds returns calibrated monotonic nanoseconds on macOS. |
 | `pkg/sentry/time/calibrated_clock_windows.go` | HostMonotonicNanoseconds returns calibrated QueryPerformanceCounter nanoseconds on Windows. |

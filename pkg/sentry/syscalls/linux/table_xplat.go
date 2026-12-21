@@ -21,6 +21,7 @@ import (
 
 const (
 	amd64RecvMsg         = 47
+	amd64Uname           = 63
 	amd64Sysinfo         = 99
 	amd64Syslog          = 103
 	amd64Futex           = 202
@@ -32,6 +33,7 @@ const (
 	arm64Fallocate       = 47
 	arm64Futex           = 98
 	arm64Syslog          = 116
+	arm64Uname           = 160
 	arm64Sysinfo         = 179
 	arm64RecvMsg         = 212
 	arm64RecvMMsg        = 243
@@ -56,6 +58,7 @@ func replaceSyscallFn(amd64No, arm64No uintptr, fn kernel.SyscallFn) {
 func init() {
 	AMD64.Table[amd64Syslog] = syscalls.Supported("syslog", syslogXplat)
 	ARM64.Table[arm64Syslog] = syscalls.Supported("syslog", syslogXplat)
+	replaceSyscallFn(amd64Uname, arm64Uname, unameXplat)
 	replaceSyscallFn(amd64Sysinfo, arm64Sysinfo, sysinfoXplat)
 	replaceSyscallFn(amd64InotifyAddWatch, arm64InotifyAddWatch, inotifyAddWatchXplat)
 	replaceSyscallFn(amd64Fallocate, arm64Fallocate, fallocateXplat)
