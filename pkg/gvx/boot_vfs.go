@@ -114,6 +114,9 @@ func registerKernelVFS(vfsObj *vfs.VirtualFilesystem, rootNetNS *inet.Namespace,
 		if _, err := loopdev.Register(vfsObj); err != nil {
 			return fmt.Errorf("gvx: register loop devices: %w", err)
 		}
+		if err := memdev.RegisterHWRandom(vfsObj); err != nil {
+			return fmt.Errorf("gvx: register hw_random: %w", err)
+		}
 		blockdev.Of(vfsObj).SetEventSender(newUeventSender(rootNetNS).send)
 	}
 	return nil

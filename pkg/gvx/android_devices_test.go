@@ -36,8 +36,9 @@ import (
 // androidMiscMajor and androidAshmemMinor name /dev/ashmem: the misc major
 // and minor 58.
 const (
-	androidMiscMajor   = 10
-	androidAshmemMinor = 58
+	androidMiscMajor     = 10
+	androidAshmemMinor   = 58
+	androidHWRandomMinor = 183
 )
 
 // newAndroidTestVFS returns an initialized VFS and the context and the root
@@ -106,6 +107,28 @@ func TestAndroidDevicesOnRegistersBinderAndAshmem(t *testing.T) {
 	}
 	if !procFilesystemsHasBinder(vfsObj) {
 		t.Error("/proc/filesystems does not list binder with the option on")
+	}
+}
+
+// TestHWRandomRegisteredOnlyWithAndroidDevices verifies that /dev/hw_random
+// (10:183) exists only with the Android devices.
+func TestHWRandomRegisteredOnlyWithAndroidDevices(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		androidDevices bool
+	}{
+		{"option on registers /dev/hw_random", true},
+		{"option off registers no /dev/hw_random", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vfsObj, _, _ := newAndroidTestVFS(t)
+			if err := registerKernelVFS(vfsObj, nil, tc.androidDevices); err != nil {
+				t.Fatalf("registerKernelVFS: %v", err)
+			}
+			if got := vfsObj.IsDeviceRegistered(vfs.CharDevice, androidMiscMajor, androidHWRandomMinor); got != tc.androidDevices {
+				t.Errorf("/dev/hw_random is registered: %v, want %v", got, tc.androidDevices)
+			}
+		})
 	}
 }
 
