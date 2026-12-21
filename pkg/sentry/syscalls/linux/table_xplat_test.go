@@ -73,6 +73,8 @@ func TestXplatSyscallTableBindings(t *testing.T) {
 		{"arm64 prctl", ARM64, arm64Prctl, "prctl", prctlXplat, kernel.SupportPartial, false},
 		{"amd64 timerfd_create", AMD64, amd64TimerfdCreate, "timerfd_create", timerfdCreateXplat, kernel.SupportFull, true},
 		{"arm64 timerfd_create", ARM64, arm64TimerfdCreate, "timerfd_create", timerfdCreateXplat, kernel.SupportFull, true},
+		{"amd64 bpf", AMD64, amd64Bpf, "bpf", bpfXplat, kernel.SupportPartial, false},
+		{"arm64 bpf", ARM64, arm64Bpf, "bpf", bpfXplat, kernel.SupportPartial, false},
 	}
 
 	for _, tc := range cases {

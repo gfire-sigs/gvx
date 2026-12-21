@@ -23,6 +23,7 @@ const (
 	amd64RecvMsg         = 47
 	amd64Uname           = 63
 	amd64Sysinfo         = 99
+	amd64Bpf             = 321
 	amd64TimerfdCreate   = 283
 	amd64Syslog          = 103
 	amd64Futex           = 202
@@ -44,6 +45,7 @@ const (
 	arm64Syslog          = 116
 	arm64Uname           = 160
 	arm64Sysinfo         = 179
+	arm64Bpf             = 280
 	arm64TimerfdCreate   = 85
 	arm64Prctl           = 167
 	arm64RecvMsg         = 212
@@ -97,6 +99,7 @@ func init() {
 	replaceSyscallFn(amd64SchedGetPriorityMin, arm64SchedGetPriorityMin, schedGetPriorityMinXplat)
 	replaceSyscallFn(amd64Prctl, arm64Prctl, prctlXplat)
 	replaceSyscallFn(amd64TimerfdCreate, arm64TimerfdCreate, timerfdCreateXplat)
+	replaceSyscallFn(amd64Bpf, arm64Bpf, bpfXplat)
 	AMD64.Init()
 	ARM64.Init()
 }
