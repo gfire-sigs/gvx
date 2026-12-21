@@ -32,11 +32,23 @@ import (
 )
 
 // mountNeighLinks mounts a procfs whose net directories follow the links of st.
-// It returns the context, the VFS, the credentials, and the root of the mount.
+// The kernel runs an Android guest, so the files that only an Android guest
+// keeps exist. It returns the context, the VFS, the credentials, and the root of
+// the mount.
 func mountNeighLinks(t *testing.T, st *netstack.Stack) (context.Context, *vfs.VirtualFilesystem, *auth.Credentials, vfs.VirtualDentry) {
+	t.Helper()
+	return mountNeighLinksFor(t, true, st)
+}
+
+// mountNeighLinksFor is mountNeighLinks for a kernel that runs an Android guest
+// when android is true.
+func mountNeighLinksFor(t *testing.T, android bool, st *netstack.Stack) (context.Context, *vfs.VirtualFilesystem, *auth.Credentials, vfs.VirtualDentry) {
 	t.Helper()
 	creds := auth.NewRootCredentials(auth.NewRootUserNamespace())
 	k := &kernel.Kernel{}
+	if android {
+		k.SetAndroidGuest()
+	}
 	ctx := newProcStateCtx(k, creds, st)
 
 	vfsObj := &vfs.VirtualFilesystem{}

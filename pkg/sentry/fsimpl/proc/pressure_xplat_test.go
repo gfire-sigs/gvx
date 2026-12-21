@@ -267,3 +267,20 @@ func TestPressureEpollGetsNoEventAfterTrigger(t *testing.T) {
 	default:
 	}
 }
+
+// TestPressureArmedWriteIsBusyBeforeParse verifies that a write to an armed
+// description fails with EBUSY before the text is parsed. The PSI document
+// (docs.kernel.org/accounting/psi.html) allows one trigger for each descriptor,
+// so a second write gives EBUSY, even when its text is not a valid trigger.
+func TestPressureArmedWriteIsBusyBeforeParse(t *testing.T) {
+	f, ctx, root := pressureAndroid(t)
+	fd := pressureOpen(t, ctx, f, root, "/pressure/memory", linux.O_WRONLY)
+	if _, err := pressureWrite(ctx, fd, "some 1000 500000"); err != nil {
+		t.Fatalf("first write: %v", err)
+	}
+	for _, text := range []string{"mid 1000 500000", "some x 500000", "some  1000 500000", "some 1000 500000\n\x00"} {
+		if _, err := pressureWrite(ctx, fd, text); !linuxerr.Equals(linuxerr.EBUSY, err) {
+			t.Errorf("second write %q err = %v, want EBUSY", text, err)
+		}
+	}
+}

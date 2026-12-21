@@ -138,6 +138,7 @@ func buildPopulatedTier2SysDir(ctx context.Context, procfs *filesystem, creds *a
 func TestProcTier2NodesAndOpenFDsSaveLoadRoundTrip(t *testing.T) {
 	creds := auth.NewRootCredentials(auth.NewRootUserNamespace())
 	kOrig := &kernel.Kernel{}
+	kOrig.SetAndroidGuest() // The round trip writes files that only an Android guest keeps.
 	stOrig := newProcTestStack(t)
 	ctx := newProcStateCtx(kOrig, creds, stOrig)
 
@@ -241,6 +242,7 @@ func TestProcTier2NodesAndOpenFDsSaveLoadRoundTrip(t *testing.T) {
 	}
 
 	kRestored := &kernel.Kernel{}
+	kRestored.SetAndroidGuest()
 	stRestoredNet := newProcTestStack(t)
 	loadCtx := newProcStateCtx(kRestored, creds, stRestoredNet)
 	var loaded []any
