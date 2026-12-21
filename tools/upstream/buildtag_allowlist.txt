@@ -168,7 +168,8 @@ seam pkg/sentry/kernel/task.go
 # An instruction fetch fault on the vsyscall page calls emulateVsyscall
 # (pkg/sentry/kernel/seccomp_vsyscall_xplat.go). Linux 4.8 and later run the seccomp filters again
 # after the PTRACE_EVENT_SECCOMP stop (seccomp(2)), so a tracer cannot change the arguments of a
-# vsyscall to escape the filters.
+# vsyscall to escape the filters. A vsyscall that the filters deny or that the tracer skips returns
+# to its caller.
 seam pkg/sentry/kernel/task_run.go
 seam pkg/sentry/kernel/task_sched.go
 # Timekeeper tracks lastRefreshResets and resetCounter across update and

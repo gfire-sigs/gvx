@@ -72,7 +72,11 @@ const (
 	bpfLdWAbs             = syscall.BPF_LD | syscall.BPF_W | syscall.BPF_ABS
 	bpfJeq                = syscall.BPF_JMP | syscall.BPF_JEQ | syscall.BPF_K
 	bpfRet                = syscall.BPF_RET | syscall.BPF_K
-	epermReturn           = ^uintptr(0) // -EPERM
+	epermReturn           = ^uintptr(0)  // -EPERM
+	enosysReturn          = ^uintptr(37) // -ENOSYS
+	skippedReturn         = 0x77
+	skippedCall           = ^uint64(0) // orig_rax -1
+	skippedCall32         = 0xffffffff // -1 as a 32-bit number
 	exitWrong             = 3
 	exitSetup             = 2
 	childArg              = "child"
@@ -106,6 +110,19 @@ var cases = []probeCase{
 	{
 		name: "traced call with a denied argument", filter: true,
 		edit: func(regs *syscall.PtraceRegs) { regs.Rsi = deniedArg }, want: epermReturn,
+	},
+	{name: "denied call", filter: true, arg: deniedArg, want: epermReturn},
+	{
+		name: "skipped call", filter: true,
+		edit: func(regs *syscall.PtraceRegs) { regs.Orig_rax, regs.Rax = skippedCall, skippedReturn }, want: skippedReturn,
+	},
+	{
+		name: "skipped call with a 32-bit number", filter: true,
+		edit: func(regs *syscall.PtraceRegs) { regs.Orig_rax, regs.Rax = skippedCall32, skippedReturn }, want: skippedReturn,
+	},
+	{
+		name: "skipped call without a new result", filter: true,
+		edit: func(regs *syscall.PtraceRegs) { regs.Orig_rax = skippedCall }, want: enosysReturn,
 	},
 }
 
@@ -307,6 +324,9 @@ func editAtStop(pid int, edit func(*syscall.PtraceRegs)) error {
 	}
 	if regs.Orig_rax != sysGettimeofday || regs.Rip != vsyscallGettimeofday {
 		return fmt.Errorf("orig_rax, rip at the event stop = %d, %#x, want %d, %#x", int64(regs.Orig_rax), regs.Rip, sysGettimeofday, uint64(vsyscallGettimeofday))
+	}
+	if uintptr(regs.Rax) != enosysReturn {
+		return fmt.Errorf("rax at the event stop = %d, want %d", int64(regs.Rax), int64(-int(syscall.ENOSYS)))
 	}
 	edit(&regs)
 	if err := syscall.PtraceSetRegs(pid, &regs); err != nil {
