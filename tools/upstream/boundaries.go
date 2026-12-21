@@ -1015,12 +1015,13 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/sentry/socket/unix",
 		tier:      Tier2Sibling,
-		allowed:   []string{"pkg/abi/linux", "pkg/context", "pkg/errors/linuxerr", "pkg/safemem", "pkg/sentry/kernel", "pkg/sentry/ktime", "pkg/sentry/socket", "pkg/sentry/socket/unix/transport", "pkg/syserr", "pkg/usermem", "pkg/waiter"},
+		allowed:   []string{"pkg/abi/linux", "pkg/context", "pkg/errors/linuxerr", "pkg/safemem", "pkg/sentry/kernel", "pkg/sentry/ktime", "pkg/sentry/socket", "pkg/sentry/socket/unix/transport", "pkg/sentry/vfs", "pkg/syserr", "pkg/usermem", "pkg/waiter"},
 		forbidden: append([]string{xSysWindows, "pkg/sentry/platform/*"}, tier2UpperBans...),
 	},
 	{
 		pkg:       "pkg/sentry/socket/unix/transport",
 		tier:      Tier2Sibling,
+		allowed:   []string{"pkg/abi/linux", "pkg/context", "pkg/sentry/uniqueid", "pkg/state", "pkg/syserr"},
 		forbidden: append([]string{xSysWindows, "pkg/sentry/platform/*"}, tier2UpperBans...),
 	},
 	{
@@ -1302,6 +1303,8 @@ var boundaryTestExceptions = []importException{
 	{kernelFixturePkgs, "pkg/sentry/platform", "unit tests provide a minimal platform.Platform stub"},
 	{kernelFixturePkgs, "pkg/sentry/time", "VFS unit tests initialize kernel Timekeeper clocks"},
 	{kernelFixturePkgs, "pkg/usermem", "kernel fixtures read and write guest memory through usermem"},
+	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/socket", "the AF_UNIX peer credential test creates sockets through socket.New"},
+	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/socket/unix", "the AF_UNIX peer credential test registers the AF_UNIX socket providers"},
 }
 
 // androidDevicePkgs lists the Android guest device packages that have unit tests.
