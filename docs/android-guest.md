@@ -19,7 +19,7 @@ The first Android release is done when four results hold on Windows. The list gi
 | Viewer | `ggfx` and `ggwd` window that shows a VNC server of a Linux guest | Implemented in the separate module `gvx-viewer`, which is not part of this tree yet. In runs of 2026-12-21 with the Android image, the viewer showed the screen and sent two touch contacts. On 2026-12-21, the VNC guest gate with a Debian guest printed `VIEWER-GATE-OK`. |
 | Decoder start | `virgl` decoder on `ggfx`; one clear and one triangle from unmodified Mesa | Implemented on Windows with `whpx`. The worker draws the launcher of the unmodified image with this decoder. See [GPU Path on Windows](#gpu-path-on-windows). |
 | Guest GPU | Decoder behind `virtgpu.Renderer`; PRIME; WHPX blob memory | Implemented on Windows with `whpx` in the `virgl` mode, with PRIME. Blob memory and `venus` stay open on Windows. See [GPU Path on Windows](#gpu-path-on-windows). |
-| Apps | `arm64-v8a` apps through the translator of the image; Google Play services gate | Partly. `adb install` of Termux, Termux:X11, and Cromite worked in the tests of 2026-11-27 with an earlier build. No test covers the `arm64-v8a` install or Google Play services. |
+| Apps | `arm64-v8a` apps through the translator of the image; Google Play services gate | Partly. `adb install` of Termux, Termux:X11, and Cromite worked in the tests of 2026-11-27 with an earlier build. In the app tests of 2026-11-28 with an earlier build, Termux ran LXQt on Termux:X11. No test covers the `arm64-v8a` install or Google Play services. |
 
 ## Measured Results (Reference Module)
 
@@ -45,6 +45,8 @@ The app tests ran on 2026-11-28 with an earlier build, and no run of 2026-12-21 
 | Framework restart (`stop`, then `start`) | `system_server` starts with a new PID (337, then 1698), and the launcher draws. |
 | Desktop mode (procedure below) | The task has `mode=freeform`. The window has a title bar with minimize, maximize, and close buttons. |
 | Plain `am start` in desktop mode | The window opens full screen (`mode=fullscreen`), with the taskbar. |
+| `proot` in default mode, with its seccomp filter | A login shell, `dpkg --version`, `ls`, `id`, `dpkg -l` (366 packages), and `apt-get -s install --reinstall hostname` each exit with status 0. |
+| LXQt on Termux:X11 through `proot-distro`, default mode | `lxqt-session`, `lxqt-panel`, `openbox`, `pcmanfm-qt`, and `qterminal` run. The desktop, the panel, and two windows draw. |
 | Desktop settings after a new boot with the same volume | `enable_freeform_support` is 1, and `persist.wm.debug.desktop_mode` is `true`. |
 | Screenshot and input | `adb exec-out screencap -p` gives a PNG screenshot (run in Git Bash). `input text` and `input keyevent` through `rungvx exec` type into Termux. |
 
@@ -320,8 +322,9 @@ The other differences follow.
 | Other guests | On other guests, `SO_TIMESTAMP` on a netlink socket gives `ENOPROTOOPT`. The Android guest stores the flag and adds no timestamp message. |
 | Every guest | Rename returns `EROFS` before the search permission of the old parent, in overlay, tmpfs, ext4lite, and hostfs. |
 | Every guest with overlay | Copy-up changes the owner of the upper file before it copies the xattrs. A non-owner without `CAP_FOWNER` gets `EPERM` for `security.selinux`, and the copy-up stops. |
-| Every guest | The Sentry keeps its own copy of `ds` and `es`. No platform updates it from the hardware. A task that loads `0x2b` into `ds` reads `ds=0` through `PTRACE_GETREGS` on WHPX and systrap. Signal delivery sets `ds` and `es` in that copy to `0x2b`, so the read gives `0x2b` after the first signal. |
-| Every guest | A tracer can store any selector with RPL 3 in `ds`, `es`, `fs`, or `gs`. A write of `0x63` into `fs` stays when the base is 0. WHPX refuses a selector other than `0` or `0x2b` and sends `SIGSEGV` on the next return to user mode. |
+| Every guest | The Sentry keeps its own copy of `ds` and `es`. No platform updates it from the hardware. A task that loads `0x2b` into `ds` reads `ds=0` through `PTRACE_GETREGS` on WHPX and systrap. |
+| Every guest | A tracer can store any selector with RPL 3 in `ds`, `es`, `fs`, or `gs`. A write of `0x63` into `fs` stays when the base is 0 and the real selector is nonzero. WHPX refuses a selector other than `0` or `0x2b` and sends `SIGSEGV` on the next return to user mode. |
+| Every guest that can checkpoint | Under a `PTRACE_SYSCALL` tracer, the enter stop clears the restart bypass of a checkpoint. The filters then run on the number that the tracer leaves, `restart_syscall` by default. Under `PTRACE_SYSEMU`, neither the filters nor the call run. An untraced task keeps the bypass. Android refuses checkpoints, so the effect does not reach Android. |
 | Every guest | A bpffs rename of a directory onto an existing empty directory returns `EEXIST`. |
 | Every guest | A bpffs rename of one name onto another name of the same node returns `EEXIST`. |
 | Every guest | Two hostfs tests fail inside a gvx Linux guest (a sandbox that runs the Go tests): `TestListingReportsTypeAndInodeOfEveryEntry` and `TestDirectoryLinkCountFollowsSubdirectories`. The `readdir` inode differs from the `lstat` inode, and a folder link count stays 2 after a new subfolder. A recorded run shows that both tests pass on Linux under WSL. No run on this branch repeats that result. |
@@ -329,13 +332,21 @@ The other differences follow.
 
 ## Changes for Every Guest (Reference Module)
 
-These changes apply to every guest, including guests that run without `-android-devices`. Each row names the Linux rule or man page for the change. Rows that name no man page say so.
+These changes apply to every guest, including guests that run without `-android-devices`. Each row names the Linux rule or man page for the change. Rows that name no man page say so. Some rows name a run on Linux 6.18. Those runs used the WSL2 kernel `6.18.33.2` on 2026-12-14 and 2026-12-21, without a sandbox.
 
 | Change | Linux rule or man page |
 | :--- | :--- |
-| In ext4lite, unlink, rmdir, and rename of a missing name give `ENOENT` before the write permission test. A read-only volume gives `EROFS` first. | `unlink(2)`, `rmdir(2)`, and `rename(2)` list both errors. Follows the behavior of Linux. No man page verifies the order. |
+| At the `PTRACE_EVENT_SECCOMP` stop of a vsyscall, `orig_rax` holds the number of the vsyscall, and `rax` holds `-ENOSYS`. After the stop, the seccomp filters run again on the arguments that the tracer left. `SECCOMP_RET_TRACE` then acts as `SECCOMP_RET_ALLOW`. System calls already follow these rules. | `ptrace(2)` documents the order of the `PTRACE_EVENT_SECCOMP` stops since Linux 4.8. `seccomp(2)`, `SECCOMP_RET_TRACE`. The [seccomp filter document](https://docs.kernel.org/userspace-api/seccomp_filter.html) of Linux describes `orig_rax` in its section Caveats. |
+| A vsyscall that seccomp denies returns to its caller with the result of the filter. A vsyscall that the tracer skips with `orig_rax` -1 returns with the result of the tracer. Before, the thread faulted on the vsyscall page again, without an end. | `seccomp(2)`, `SECCOMP_RET_ERRNO`, for the errno. The [seccomp filter document](https://docs.kernel.org/userspace-api/seccomp_filter.html) says that Linux emulates the `ret` instruction of the vsyscall. |
+| When the kernel reaps the last other thread of a traced group leader, the leader repeats its exit notices. The tracer receives a queue notice and `SIGCHLD` again. An untraced leader sends one notice. When no tracer is left, a parent that ignores `SIGCHLD` gets no zombie. | `ptrace(2)`, death under ptrace. No source confirms the verbatim wording. `wait(2)`, NOTES, for the ignored `SIGCHLD`. The probe `exitprobe` passes on Linux 6.18. |
+| The Sentry ignores a tracer write of the made-up TLS selector (`0x6b` for `gs`, `0x63` for `fs`), also when the real selector is 0. | `ptrace(2)`, `PTRACE_SETREGS`, copies the registers. Follows the behavior of Linux. No man page verifies the selector rule. |
+| At signal delivery, the handler starts with `ds` and `es` unchanged when they are 0 or `0x2b` (`userDS`). The Sentry sets any other value to 0. | Follows the behavior of Linux. No man page verifies this rule. The signal case of `segprobe` passes on Linux 6.18. |
+| In overlay and hostfs, unlink, rmdir, and rename of a missing name give `ENOENT` before the write permission test. A read-only mount still gives `EROFS` first. A plain tmpfs mount keeps the upstream order and gives `EACCES`. | `unlink(2)`, `rmdir(2)`, and `rename(2)` list both errors. No man page gives the order. Tmpfs on Linux 6.18 has the same order. |
+| In ext4lite, unlink, rmdir, and rename of a missing name give `ENOENT` before the write permission test. A read-only volume gives `EROFS` first. | `unlink(2)`, `rmdir(2)`, and `rename(2)` list both errors. No man page gives the order. Ext4 on Linux 6.18 has the same order. |
+| In overlay, rmdir of `.` gives `EINVAL`, and rmdir of `..` gives `ENOTEMPTY`. Unlink of `.` or `..` gives `EISDIR`. These errors take precedence over `EROFS`. | `rmdir(2)`: `EINVAL` for `.`, and `ENOTEMPTY` for `..`. `unlink(2)`: `EISDIR` for a directory. A read-only overlay on Linux 6.18 gives the same errors. |
 | The ext4lite volume accepts and stores the `system.posix_acl_access` and `system.posix_acl_default` names. The access ACL takes part in permission decisions, and a new file takes the default ACL of its folder. The umask applies first and masks the inherited ACL. | `acl(5)`, the owner, named user, group, and other classes. No man page verifies default ACL support on ext4. |
 | The owner of an ext4lite node does not read its ACL, so a damaged xattr block does not block the owner path walk. Other callers read the ACL and fail with `EUCLEAN` on a damaged block. | `acl(5)`, owner class: only the `ACL_USER_OBJ` entry decides access. |
+| In ext4lite, unlink of a name with a trailing slash gives `EISDIR` for a directory and `ENOTDIR` for any other entry. The test runs after the lookup and before the write permission test. | `unlink(2)` lists both errors. No man page gives the order against `EACCES`. Ext4 on Linux 6.18 has the same order. |
 | In ext4lite, `listxattr` skips an on-disk entry with an empty name. The two POSIX ACL entries keep their empty names. | Follows the behavior of Linux. No man page verifies this rule. |
 | A connected `SOCK_SEQPACKET` socket gets the peer credentials of the client at connect, as `SOCK_STREAM` does. | `unix(7)` gives the `SO_PEERCRED` credentials in effect at `connect`, `listen`, or `socketpair`. The page does not name `SOCK_SEQPACKET`. |
 | `/proc/[pid]/stat` field 28 (`startstack`) reports the start of the argument strings, for a reader that can trace the task. It reports 0 when the reader cannot trace the task or the task has no memory manager. The stat files in `/proc/[pid]/task` report 0. | `proc_pid_stat(5)` defines field 28 as the bottom of the stack. The value does not match that text. The intended meaning remains open. |
@@ -398,6 +409,9 @@ The tests below run the probe programs of `internal/acceptprog` in a guest, and 
 
 | Area | Tests | Probe |
 | :--- | :--- | :--- |
+| Segment selectors | `TestE2ESegmentSelectorProbe` (skips on hosts other than `amd64`) | `segprobe` |
+| Vsyscall under seccomp | `TestE2EVsyscallProbe` (skips on hosts other than `amd64`) | `vsyscallprobe` |
+| Group exit | `TestE2EExitProbe` | `exitprobe` |
 | Device listing | `TestE2EAndroidDeviceListing` | `devlistprobe` |
 | Loop devices | `TestE2ELoopProbe`, `TestE2ELoopOff` | `loopprobe` |
 | BPF | `TestE2EBPFProbe`, `TestE2EBPFOff` | `bpfprobe` |
