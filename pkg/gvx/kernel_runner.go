@@ -35,6 +35,7 @@ import (
 	"z.gfire.dev/gvx/pkg/log"
 	"z.gfire.dev/gvx/pkg/memutil"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/cgroup2fs"
+	"z.gfire.dev/gvx/pkg/sentry/fsimpl/proc"
 	"z.gfire.dev/gvx/pkg/sentry/inet"
 	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
@@ -837,6 +838,11 @@ func (s *Sandbox) executeActiveKernel(ctx context.Context, k *kernel.Kernel, tg 
 	defer s.clearRunningKernel()
 	defer s.clearActiveKernel()
 	defer stopGuard()
+	// The memory log logs only at debug level. It ends before the memory file is destroyed.
+	stopMemoryLog := startMemoryLog(ctx, log.IsLogging(log.Debug), memoryLogInterval, memoryLogSampler(mf))
+	defer stopMemoryLog()
+	// The pressure monitor ends before the memory file is destroyed.
+	defer proc.StopPressureMonitor(k)
 	s.emitEvent("sandbox", "started", nil)
 
 	doneCh := make(chan struct{})
