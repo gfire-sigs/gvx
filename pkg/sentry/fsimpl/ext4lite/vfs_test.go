@@ -42,7 +42,7 @@ import (
 // env is an ext4lite mount that the tests drive through the VFS layer, the way
 // the guest kernel drives it.
 type env struct {
-	t      *testing.T
+	t      testing.TB
 	ctx    gvcontext.Context
 	creds  *auth.Credentials
 	vfsObj *vfs.VirtualFilesystem
@@ -92,14 +92,14 @@ func fakeClock() func() time.Time {
 }
 
 // newEnv formats a new volume in a temporary directory and mounts it.
-func newEnv(t *testing.T) *env {
+func newEnv(t testing.TB) *env {
 	t.Helper()
 	return openEnv(t, filepath.Join(t.TempDir(), "vol.ext4"), VolumeOptions{}, vfs.MountOptions{})
 }
 
 // openEnv opens the image at path, which the call creates when it is missing,
 // and mounts it.
-func openEnv(t *testing.T, path string, vopts VolumeOptions, mopts vfs.MountOptions) *env {
+func openEnv(t testing.TB, path string, vopts VolumeOptions, mopts vfs.MountOptions) *env {
 	t.Helper()
 	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
@@ -113,7 +113,7 @@ func openEnv(t *testing.T, path string, vopts VolumeOptions, mopts vfs.MountOpti
 	return mountVolume(t, vol, path, mopts)
 }
 
-func mountVolume(t *testing.T, vol *Volume, path string, mopts vfs.MountOptions) *env {
+func mountVolume(t testing.TB, vol *Volume, path string, mopts vfs.MountOptions) *env {
 	t.Helper()
 	vol.v.assertGate.Store(true)
 	ctx := gvcontext.Background()
@@ -925,7 +925,9 @@ func TestXattr(t *testing.T) {
 	wantErrno(t, "get into a small buffer", err, linuxerr.ERANGE)
 	_, err = get("user.missing")
 	wantErrno(t, "get of a missing attribute", err, linuxerr.ENODATA)
-	wantErrno(t, "unsupported namespace", set("system.posix_acl_access", "x", 0), linuxerr.EOPNOTSUPP)
+	wantErrno(t, "unsupported namespace", set("system.foo", "x", 0), linuxerr.EOPNOTSUPP)
+	// The ACL names are accepted now. A value that is not an ACL gives EINVAL.
+	wantErrno(t, "malformed POSIX ACL", set("system.posix_acl_access", "x", 0), linuxerr.EINVAL)
 
 	// The attributes of a file share one 4 KiB block.
 	wantErrno(t, "value above the block", set("user.big", strings.Repeat("v", 5000), 0), linuxerr.ENOSPC)
@@ -1839,4 +1841,44 @@ func TestTruncateNeedsWritePermission(t *testing.T) {
 	// Truncating a directory fails.
 	e.mustMkdir("d")
 	wantErrno(t, "truncate of a directory", e.setStat("d", linux.Statx{Mask: linux.STATX_SIZE, Size: 0}), linuxerr.EISDIR)
+}
+
+// addEmptyNameXattr stores an entry with the index of user attributes and an empty name on the
+// file p. The entry sits beside the attributes that p already has.
+func addEmptyNameXattr(t *testing.T, e *env, p string) {
+	t.Helper()
+	n := e.nodeOf(p)
+	defer e.vol.v.putNode(n)
+	n.v.gate.enterInner()
+	defer n.v.gate.exit()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	xa, err := n.xattrsLocked()
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := append(append([]xattrEntry(nil), xa.entries...), xattrEntry{index: xattrIndexUser, value: []byte("v")})
+	if err := n.installXattrsLocked(next, allocReuseHeld); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestXattrListSkipsEntryWithEmptyName stores an entry with an empty name beside user.a, and it
+// mounts the volume again. The listing gives user.a only. It does not give "user." for the entry.
+func TestXattrListSkipsEntryWithEmptyName(t *testing.T) {
+	e := newEnv(t)
+	e.writeFile("f", []byte("x"))
+	if err := e.vfsObj.SetXattrAt(e.ctx, e.creds, e.fpop("f"), &vfs.SetXattrOptions{Name: "user.a", Value: "alpha"}); err != nil {
+		t.Fatal(err)
+	}
+	addEmptyNameXattr(t, e, "f")
+	e.unmount()
+	e = openEnv(t, e.path, VolumeOptions{}, vfs.MountOptions{})
+	names, err := e.vfsObj.ListXattrAt(e.ctx, e.creds, e.fpop("f"), 1<<16)
+	if err != nil {
+		t.Fatalf("ListXattrAt: %v", err)
+	}
+	if len(names) != 1 || names[0] != "user.a" {
+		t.Fatalf("ListXattrAt = %q, want [user.a]", names)
+	}
 }

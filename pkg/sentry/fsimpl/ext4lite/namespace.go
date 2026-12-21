@@ -40,6 +40,10 @@ func (i *inode) newOwner(creds *auth.Credentials) (auth.KUID, auth.KGID, bool) {
 // writes the content of the node before the node becomes visible. When any step
 // fails, the engine frees the node, because it has no link.
 func (fs *filesystem) newChildLocked(parent *dentry, name string, mode uint16, uid auth.KUID, gid auth.KGID, rdev uint32, init func(n *node) error, policy allocPolicy) (*inode, error) {
+	mode, access, def, err := parent.inode.inheritedACLs(mode)
+	if err != nil {
+		return nil, err
+	}
 	n, err := fs.v.newNodePolicy(mode, uint32(uid), uint32(gid), rdev, fs.now(), policy)
 	if err != nil {
 		return nil, toWriteOpErr(err)
@@ -50,6 +54,9 @@ func (fs *filesystem) newChildLocked(parent *dentry, name string, mode uint16, u
 		n.mu.Unlock()
 		fs.v.putNode(n)
 		return nil, toWriteOpErr(err)
+	}
+	if err := installInheritedACLs(n, access, def, policy); err != nil {
+		return fail(err)
 	}
 	if init != nil {
 		if err := init(n); err != nil {
@@ -219,6 +226,21 @@ func (fs *filesystem) MknodAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
 	})
 }
 
+// checkWritable returns EROFS when the volume or the mount refuses writes. The
+// namespace calls run it before the name lookup, because Linux reports EROFS
+// before ENOENT. It takes no lasting writer reference: beginWrite takes the
+// real one after the lookup.
+func (fs *filesystem) checkWritable(mnt *vfs.Mount) error {
+	if fs.readOnly {
+		return linuxerr.EROFS
+	}
+	if err := mnt.CheckBeginWrite(); err != nil {
+		return err
+	}
+	mnt.EndWrite()
+	return nil
+}
+
 // mayDelete reports whether creds may remove child from parent.
 func mayDelete(creds *auth.Credentials, parent, child *inode) error {
 	if err := parent.checkPermissions(creds, vfs.MayWrite|vfs.MayExec); err != nil {
@@ -241,16 +263,20 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 	}
 	creds := rp.Credentials()
 	// Linux looks up the name before it checks the write permission of the
-	// parent, so a name that is too long fails first.
+	// parent, so a name that is too long fails first. The write permission
+	// comes after the lookup, in mayDelete.
 	name := rp.Component()
 	if len(name) > maxNameLen {
 		return linuxerr.ENAMETOOLONG
 	}
-	if err := parent.inode.checkPermissions(creds, vfs.MayWrite|vfs.MayExec); err != nil {
+	if err := parent.inode.checkPermissions(creds, vfs.MayExec); err != nil {
 		return err
 	}
 	if name == "." || name == ".." {
 		return linuxerr.EISDIR
+	}
+	if err := fs.checkWritable(rp.Mount()); err != nil {
+		return err
 	}
 	child, err := fs.lookupChildLocked(parent, name)
 	if err != nil {
@@ -302,7 +328,7 @@ func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 	if len(name) > maxNameLen {
 		return linuxerr.ENAMETOOLONG
 	}
-	if err := parent.inode.checkPermissions(creds, vfs.MayWrite|vfs.MayExec); err != nil {
+	if err := parent.inode.checkPermissions(creds, vfs.MayExec); err != nil {
 		return err
 	}
 	if name == "." {
@@ -310,6 +336,9 @@ func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 	}
 	if name == ".." {
 		return linuxerr.ENOTEMPTY
+	}
+	if err := fs.checkWritable(rp.Mount()); err != nil {
+		return err
 	}
 	child, err := fs.lookupChildLocked(parent, name)
 	if err != nil {
@@ -413,7 +442,9 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	return fs.writeOp(mnt, func(policy allocPolicy) error {
 		creds := rp.Credentials()
 		oldParent := oldParentVD.Dentry().Impl().(*dentry)
-		if err := oldParent.inode.checkPermissions(creds, vfs.MayWrite|vfs.MayExec); err != nil {
+		// The write permission of the old parent comes after the lookup of the
+		// source name, in mayDelete, as Linux does.
+		if err := oldParent.inode.checkPermissions(creds, vfs.MayExec); err != nil {
 			return err
 		}
 		renamed, err := fs.lookupChildLocked(oldParent, oldName)
