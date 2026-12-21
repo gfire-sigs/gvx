@@ -169,6 +169,11 @@ func TestBoundaryAllowListsFollowSpecTable(t *testing.T) {
 			bad:     []string{m + "pkg/sentry/kernel", m + "pkg/sentry/vfs"},
 		},
 		{
+			name: "evdev core uses linuxerr and sync only", file: "pkg/sentry/devices/input/evdev/client.go",
+			imports: []string{"encoding/binary", "slices", m + "pkg/errors/linuxerr", m + "pkg/sync"},
+			bad:     []string{m + "pkg/sentry/kernel", m + "pkg/sentry/vfs", m + "pkg/sentry/memmap", m + "pkg/usermem", m + "pkg/gvx"},
+		},
+		{
 			name: "dma heap device uses the VFS and tmpfs", file: "pkg/sentry/devices/dmaheap/dmaheap.go",
 			imports: []string{m + "pkg/sentry/fsimpl/tmpfs", m + "pkg/sentry/vfs", m + "pkg/sentry/kernel", m + "pkg/sentry/kernel/auth", m + "pkg/sentry/usage", m + "pkg/sentry/arch", m + "pkg/abi/linux", m + "pkg/errors/linuxerr", m + "pkg/hostarch", m + "pkg/context", m + "pkg/usermem"},
 			bad:     []string{m + "pkg/sentry/platform/systrap", m + "pkg/gvx", m + "pkg/sentry/pgalloc"},
