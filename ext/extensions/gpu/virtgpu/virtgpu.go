@@ -28,6 +28,7 @@ import (
 	"z.gfire.dev/gvx/pkg/gvx/shm"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
+	"z.gfire.dev/gvx/pkg/sentry/ktime"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/sync"
 	"z.gfire.dev/gvx/pkg/usermem"
@@ -101,6 +102,17 @@ type Device struct {
 
 	// lastFenceID is the last fence ID that submit allocated.
 	lastFenceID atomicbitops.Uint64
+
+	// guestClock returns the CLOCK_MONOTONIC clock of the guest for the
+	// context of an ioctl. A fence records its signal time on that clock.
+	// Register sets kernelMonotonicClock. Tests replace it before the first
+	// open of the node, and it never changes after that.
+	guestClock func(context.Context) ktime.Clock
+
+	// syncFileRegisterHook runs in newSyncFile for each active fence, after
+	// the first reading of its state and before the registration of the
+	// callback. Only tests set it, before they make the sync file.
+	syncFileRegisterHook func(f *fence)
 
 	// lost is set once, when the renderer is lost. It is never cleared.
 	lost atomicbitops.Bool
@@ -187,6 +199,7 @@ func RegisterWithImporter(vfsObj *vfs.VirtualFilesystem, r Renderer, imp *shm.Im
 		contexts:     make(map[uint32]*fileContext),
 		blobs:        map[*blob]struct{}{},
 		importer:     imp,
+		guestClock:   kernelMonotonicClock,
 	}
 	if err := vfsObj.RegisterDevice(vfs.CharDevice, DRMMajor, RenderMinor, d, &vfs.RegisterDeviceOptions{
 		GroupName: "drm",
