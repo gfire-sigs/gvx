@@ -25,7 +25,7 @@ import (
 // eventSender holds the event sender of a table. The table keeps it behind an
 // atomic pointer, so a send reads the sender without a lock.
 type eventSender struct {
-	fn func(ctx context.Context, fields []string)
+	fn func(ctx context.Context, fields []string) (wait func(context.Context))
 }
 
 // SetEventSender sets the function that sends one kernel event of an input
@@ -33,12 +33,18 @@ type eventSender struct {
 // sequence number, so that all events of the sandbox share one sequence. A nil fn
 // removes the sender, and then the table drops its events.
 //
+// The function returns a wait function for the event, or nil. The wait function
+// blocks until each reader of the event took it, for a limited time. Only the
+// create call of /dev/uinput runs it, after both add events.
+//
 // The table never holds its own lock mu while it calls the sender. A Resend holds
 // the send lock of its device, for reading, while it calls the sender. The lock
 // order is Handle.sendMu (read), then the mutex of the uevent sender, then the
 // multicast lock of the network namespace. The sender must not call Resend or
-// RemoveThen of the same device.
-func (r *Registry) SetEventSender(fn func(ctx context.Context, fields []string)) {
+// RemoveThen of the same device. A caller runs a wait function without any of
+// these locks, without the lock of its /dev/uinput file, and after the end of
+// its turn.
+func (r *Registry) SetEventSender(fn func(ctx context.Context, fields []string) (wait func(context.Context))) {
 	if fn == nil {
 		r.sender.Store(nil)
 		return
@@ -49,19 +55,23 @@ func (r *Registry) SetEventSender(fn func(ctx context.Context, fields []string))
 // sendUevents sends the two events of action for the device of h. The remove
 // action sends the event of the event file first, then the event of the input
 // device. Every other action sends the input device first.
-func (r *Registry) sendUevents(ctx context.Context, action string, h *Handle) {
+//
+// It returns the wait function of the second event, or nil. A reader gets the
+// datagrams of a socket in order. So a reader that took the second event took
+// the first event too. For an add action, the second event names the event file,
+// and its reader makes the node of the file.
+func (r *Registry) sendUevents(ctx context.Context, action string, h *Handle) (wait func(context.Context)) {
 	s := r.sender.Load()
 	if s == nil {
-		return
+		return nil
 	}
 	input, event := UeventFields(action, h.deviceInfo())
 	if action == "remove" {
 		s.fn(ctx, event)
-		s.fn(ctx, input)
-		return
+		return s.fn(ctx, input)
 	}
 	s.fn(ctx, input)
-	s.fn(ctx, event)
+	return s.fn(ctx, event)
 }
 
 // deviceInfo returns the description of the device of h. The Caps field shares

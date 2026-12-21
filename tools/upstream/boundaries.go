@@ -1257,6 +1257,8 @@ var boundaryExceptions = []importException{
 	{[]string{"pkg/sentry/fsimpl/binderfs"}, "pkg/refs", "binderfs directory nodes count references with refs.RefCounter"},
 	// Android guest netlink: the SO_TIMESTAMP getter returns the result type of GetSockOpt.
 	{[]string{"pkg/sentry/socket/netlink"}, "pkg/marshal", "the Android SO_TIMESTAMP getter returns marshal.Marshallable, as GetSockOpt does"},
+	// The read progress of a uevent socket reads the readiness mask of Readiness.
+	{[]string{"pkg/sentry/socket/netlink"}, "pkg/waiter", "the read progress of a uevent socket reads the waiter.EventMask of Readiness"},
 }
 
 // boundaryTestExceptions apply to _test.go files only.
@@ -1350,6 +1352,7 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/socket/netlink/uevent"}, "pkg/sentry/vfs", "uevent kernel fixture mounts the root file system through the VFS"},
 	{[]string{"pkg/sentry/socket/netlink/uevent"}, "pkg/sentry/ktime", "uevent unit tests pass a zero deadline to RecvMsg"},
 	{[]string{"pkg/sentry/socket/netlink/uevent"}, "pkg/abi/linux/errno", "uevent unit tests assert Linux errno constants"},
+	{[]string{"pkg/sentry/socket/netlink/uevent"}, "pkg/waiter", "uevent unit tests poll a socket with Readiness"},
 	{[]string{"pkg/sentry/socket/netfilter", "pkg/tcpip/transport/tcp", "tools/gostateify"}, "pkg/state", "stateify round-trip unit tests serialize and restore structs with pkg/state"},
 	{[]string{"pkg/sentry/pgalloc"}, "pkg/sentry/state/stateio", "save and restore unit tests construct stateio async page streams"},
 	{[]string{"pkg/sentry/pgalloc"}, "pkg/compressio", "save and restore unit tests round-trip streams through compressio"},

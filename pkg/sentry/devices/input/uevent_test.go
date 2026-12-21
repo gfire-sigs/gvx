@@ -41,11 +41,12 @@ type ueventLog struct {
 	list [][]string
 }
 
-// send is the event sender of a table.
-func (l *ueventLog) send(_ context.Context, fields []string) {
+// send is the event sender of a table. It returns no wait function.
+func (l *ueventLog) send(_ context.Context, fields []string) func(context.Context) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.list = append(l.list, slices.Clone(fields))
+	return nil
 }
 
 // all returns the events that the log holds.

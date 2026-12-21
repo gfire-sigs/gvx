@@ -101,8 +101,9 @@ func TestAndroidExtensionRegistersInputDevices(t *testing.T) {
 // serves sendFields and the disk events.
 func TestUeventSendFieldsAppendsSeqnum(t *testing.T) {
 	var payloads [][]byte
-	s := newUeventSenderEmit(func(_ gvcontext.Context, payload []byte) {
+	s := newUeventSenderEmit(func(_ gvcontext.Context, payload []byte) func(gvcontext.Context) {
 		payloads = append(payloads, payload)
+		return nil
 	})
 	fields := []string{"add@/devices/virtual/input/input0", "ACTION=add"}
 	s.sendFields(nil, fields)
@@ -149,7 +150,7 @@ func TestUeventSendersKeepSeqnumInEmitOrder(t *testing.T) {
 	var mu sync.Mutex
 	var seqs []uint64
 	var bad []string
-	s := newUeventSenderEmit(func(_ gvcontext.Context, payload []byte) {
+	s := newUeventSenderEmit(func(_ gvcontext.Context, payload []byte) func(gvcontext.Context) {
 		// A goroutine that delivers out of turn shows when another goroutine runs here.
 		runtime.Gosched()
 		seq, ok := seqnumOf(payload)
@@ -159,6 +160,7 @@ func TestUeventSendersKeepSeqnumInEmitOrder(t *testing.T) {
 			bad = append(bad, string(payload))
 		}
 		seqs = append(seqs, seq)
+		return nil
 	})
 
 	const procs, rounds = 8, 300
@@ -230,10 +232,11 @@ func newAndroidInputRig(t *testing.T) *androidInputRig {
 	// The extension makes the one sender of the sandbox in AttachKernel. The test
 	// replaces its delivery function before the attach, so the payloads stay in the test.
 	bound := bindAndroidTestExtension(t)
-	bound.emit = func(_ gvcontext.Context, payload []byte) {
+	bound.emit = func(_ gvcontext.Context, payload []byte) func(gvcontext.Context) {
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		r.payloads = append(r.payloads, payload)
+		return nil
 	}
 	if err := bound.AttachKernel(context.Background(), &KernelEnv{VFS: vfsObj}); err != nil {
 		t.Fatalf("AttachKernel: %v", err)

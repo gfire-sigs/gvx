@@ -76,8 +76,9 @@ type androidBound struct {
 
 	// emit replaces the delivery of the uevents when it is not nil. The sandbox
 	// never sets it, so the events go to the sockets of the root network
-	// namespace. A test sets it before AttachKernel, to keep the events.
-	emit func(ctx gvcontext.Context, payload []byte)
+	// namespace. A test sets it before AttachKernel, to keep the events. It returns
+	// the wait function of the event, or nil.
+	emit func(ctx gvcontext.Context, payload []byte) (wait func(gvcontext.Context))
 }
 
 // NeedsHelperSpawn implements BoundExtension.NeedsHelperSpawn. The extension

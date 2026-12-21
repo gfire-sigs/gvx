@@ -56,7 +56,7 @@ func TestUeventSenderSeqnumRisesUnderConcurrency(t *testing.T) {
 	var mu sync.Mutex
 	var payloads [][]byte
 	var calls atomic.Int64
-	s := newUeventSenderEmit(func(_ gvcontext.Context, payload []byte) {
+	s := newUeventSenderEmit(func(_ gvcontext.Context, payload []byte) func(gvcontext.Context) {
 		// Yield on every other call. A sender that delivers outside its mutex lets
 		// another goroutine record first.
 		if calls.Add(1)%2 == 1 {
@@ -65,6 +65,7 @@ func TestUeventSenderSeqnumRisesUnderConcurrency(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		payloads = append(payloads, payload)
+		return nil
 	})
 
 	const procs, rounds = 8, 100

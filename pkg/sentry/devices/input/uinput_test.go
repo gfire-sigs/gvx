@@ -1330,7 +1330,7 @@ func TestUinputUeventsAreNotSentUnderALock(t *testing.T) {
 	var seenBy []seen
 	var fileOpen atomic.Bool
 	fileOpen.Store(true)
-	f.reg.SetEventSender(func(_ context.Context, fields []string) {
+	f.reg.SetEventSender(func(_ context.Context, fields []string) func(context.Context) {
 		devices := len(f.reg.Devices())
 		s := seen{devices: devices}
 		if fileOpen.Load() {
@@ -1350,6 +1350,7 @@ func TestUinputUeventsAreNotSentUnderALock(t *testing.T) {
 		mu.Lock()
 		seenBy = append(seenBy, s)
 		mu.Unlock()
+		return nil
 	})
 	var createErr, destroyErr error
 	within(t, "the create call", func() { _, _, createErr = r.call(uicDevCreate, nil) })
@@ -1396,6 +1397,97 @@ func TestUinputUeventsAreNotSentUnderALock(t *testing.T) {
 	}
 }
 
+// heldLocks returns the names of the locks that the caller finds held. It tests
+// four locks:
+//   - the lock of the file ufd
+//   - the turn of its last call
+//   - the send lock of its device
+//   - the lock of the table reg
+//
+// It takes each free lock and releases it at once.
+//
+// +checklocksignore: TryLock holds the lock when it reports true.
+func heldLocks(ufd *uinputFD, reg *Registry) []string {
+	var held []string
+	if !ufd.mu.TryLock() {
+		held = append(held, "file")
+	} else {
+		select {
+		case <-ufd.turn:
+		default:
+			held = append(held, "turn")
+		}
+		if h := ufd.device; h != nil {
+			if !h.sendMu.TryLock() {
+				held = append(held, "send lock of the device")
+			} else {
+				h.sendMu.Unlock()
+			}
+		}
+		ufd.mu.Unlock()
+	}
+	if !reg.mu.TryLock() {
+		held = append(held, "table")
+	} else {
+		reg.mu.Unlock()
+	}
+	return held
+}
+
+// TestUinputCreateWaitsAfterBothAddEvents verifies the wait of the create call.
+// The sender gives a wait function for each event. The create call runs the wait
+// function of the second add event once, after both add events left. The wait
+// function then finds no held lock. It tests the lock of the file, the lock of
+// the table, and the send lock of the device. The turn of the call has also
+// ended. The destroy call and a Resend run no wait function.
+func TestUinputCreateWaitsAfterBothAddEvents(t *testing.T) {
+	f := newUinputFixture(t)
+	r := f.newRig(t)
+	r.setUpSmall()
+	ufd := r.fd.Impl().(*uinputFD)
+
+	var mu sync.Mutex
+	var log []string
+	add := func(s string) {
+		mu.Lock()
+		defer mu.Unlock()
+		log = append(log, s)
+	}
+	// free reports each lock that the wait function finds held.
+	free := func() string {
+		if held := heldLocks(ufd, f.reg); len(held) > 0 {
+			return "held " + strings.Join(held, ", ")
+		}
+		return "no lock"
+	}
+	f.reg.SetEventSender(func(_ context.Context, fields []string) func(context.Context) {
+		head := fields[0]
+		add(head)
+		return func(context.Context) { add("wait " + head + " " + free()) }
+	})
+
+	r.must(uicDevCreate, nil)
+	if err := f.reg.Resend(context.Background(), "input0", "change"); err != nil {
+		t.Fatalf("Resend: %v", err)
+	}
+	r.must(uicDevDestroy, nil)
+
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{
+		"add@/devices/virtual/input/input0",
+		"add@/devices/virtual/input/input0/event0",
+		"wait add@/devices/virtual/input/input0/event0 no lock",
+		"change@/devices/virtual/input/input0",
+		"change@/devices/virtual/input/input0/event0",
+		"remove@/devices/virtual/input/input0/event0",
+		"remove@/devices/virtual/input/input0",
+	}
+	if !slices.Equal(log, want) {
+		t.Errorf("the sender log is\n%s\nwant\n%s", strings.Join(log, "\n"), strings.Join(want, "\n"))
+	}
+}
+
 func TestUinputEventsKeepTheirOrderAcrossCalls(t *testing.T) {
 	f := newUinputFixture(t)
 	r := f.newRig(t)
@@ -1415,12 +1507,12 @@ func TestUinputEventsKeepTheirOrderAcrossCalls(t *testing.T) {
 	// events of the destroy call can overtake the events of the create call when
 	// the destroy call does not wait for its turn.
 	var first atomic.Bool
-	f.reg.SetEventSender(func(ctx context.Context, fields []string) {
+	f.reg.SetEventSender(func(ctx context.Context, fields []string) func(context.Context) {
 		if first.CompareAndSwap(false, true) {
 			close(entered)
 			<-release
 		}
-		log.send(ctx, fields)
+		return log.send(ctx, fields)
 	})
 	createDone := make(chan error, 1)
 	go func() {
