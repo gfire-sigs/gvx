@@ -991,6 +991,13 @@ var boundaryRules = []importRule{
 		forbiddenProd: []string{"pkg/sentry/platform/*"},
 	},
 	{
+		pkg:           "pkg/sentry/socket/netlink/uevent",
+		tier:          Tier2Sibling,
+		allowed:       []string{"pkg/abi/linux", "pkg/context", "pkg/sentry/inet", "pkg/sentry/kernel", "pkg/sentry/socket/netlink", "pkg/sentry/socket/netlink/nlmsg", "pkg/syserr"},
+		forbidden:     append([]string{xSysWindows}, append(slices.Clone(platformSiblings), tier2UpperBans...)...),
+		forbiddenProd: []string{"pkg/sentry/platform/*"},
+	},
+	{
 		pkg:       "pkg/sentry/socket/netlink/netfilter",
 		tier:      Tier2Sibling,
 		allowed:   []string{"internal/weakmap", "pkg/abi/linux", "pkg/context", "pkg/ipset", "pkg/log", "pkg/marshal/primitive", "pkg/sentry/kernel", "pkg/sentry/socket/netlink", "pkg/sentry/socket/netlink/nlmsg", "pkg/sentry/socket/netstack", "pkg/syserr", "pkg/tcpip/*"},
@@ -1263,6 +1270,16 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/socket/netlink"}, "pkg/sentry/limits", "netlink kernel fixture sets process resource limits"},
 	{[]string{"pkg/sentry/socket/netlink"}, "pkg/sentry/usage", "netlink kernel fixture passes memory accounting to pgalloc.MemoryFile"},
 	{[]string{"pkg/sentry/socket/netlink"}, "pkg/sentry/vfs", "netlink kernel fixture mounts the root file system through the VFS"},
+	{[]string{"pkg/sentry/socket/netlink"}, "pkg/sentry/ktime", "netlink unit tests pass a zero deadline to RecvMsg"},
+	{[]string{"pkg/sentry/socket/netlink"}, "pkg/sentry/socket", "netlink unit tests read the control messages that RecvMsg returns"},
+	{[]string{"pkg/sentry/socket/netlink/uevent"}, "pkg/abi", "uevent kernel fixture registers an empty Linux syscall table for the loader"},
+	{[]string{"pkg/sentry/socket/netlink/uevent"}, "pkg/hostarch", "uevent kernel fixture sizes the platform address range with hostarch"},
+	{[]string{"pkg/sentry/socket/netlink/uevent"}, "pkg/sentry/arch", "uevent kernel fixture sets the host architecture for guest registers"},
+	{[]string{"pkg/sentry/socket/netlink/uevent"}, "pkg/sentry/limits", "uevent kernel fixture sets process resource limits"},
+	{[]string{"pkg/sentry/socket/netlink/uevent"}, "pkg/sentry/usage", "uevent kernel fixture passes memory accounting to pgalloc.MemoryFile"},
+	{[]string{"pkg/sentry/socket/netlink/uevent"}, "pkg/sentry/vfs", "uevent kernel fixture mounts the root file system through the VFS"},
+	{[]string{"pkg/sentry/socket/netlink/uevent"}, "pkg/sentry/ktime", "uevent unit tests pass a zero deadline to RecvMsg"},
+	{[]string{"pkg/sentry/socket/netlink/uevent"}, "pkg/abi/linux/errno", "uevent unit tests assert Linux errno constants"},
 	{[]string{"pkg/sentry/socket/netfilter", "pkg/tcpip/transport/tcp", "tools/gostateify"}, "pkg/state", "stateify round-trip unit tests serialize and restore structs with pkg/state"},
 	{[]string{"pkg/sentry/pgalloc"}, "pkg/sentry/state/stateio", "save and restore unit tests construct stateio async page streams"},
 	{[]string{"pkg/sentry/pgalloc"}, "pkg/compressio", "save and restore unit tests round-trip streams through compressio"},
@@ -1332,7 +1349,7 @@ var boundaryTestExceptions = []importException{
 var androidDevicePkgs = []string{"pkg/sentry/devices/binder", "pkg/sentry/devices/ashmem", "pkg/sentry/fsimpl/binderfs"}
 
 // kernelFixturePkgs lists the packages that have a copy of the kernel task fixture of ashmem.
-var kernelFixturePkgs = []string{"pkg/sentry/syscalls/linux", "pkg/sentry/fsimpl/proc", "pkg/sentry/socket/netlink"}
+var kernelFixturePkgs = []string{"pkg/sentry/syscalls/linux", "pkg/sentry/fsimpl/proc", "pkg/sentry/socket/netlink", "pkg/sentry/socket/netlink/uevent"}
 
 func exceptionApplies(ex importException, pkg, imp string) bool {
 	return slices.Contains(ex.pkgs, pkg) && matchImportPattern(ex.prefix, imp)

@@ -112,3 +112,23 @@ func (s *Socket) getTimestampXplat(t *kernel.Task) (marshal.Marshallable, *syser
 	}
 	return &flag, nil
 }
+
+// joinGroupsXplat joins the multicast groups of a bind on the guest of t.
+// An Android guest lets a uevent socket join any group mask. The socket stores
+// the mask and joins the table, so Broadcast reaches it. Other sockets and
+// other guests call joinGroups with the groups of bindGroupsXplat.
+//
+// preconditions: the netlink multicast table is locked.
+func (s *Socket) joinGroupsXplat(t *kernel.Task, groups uint64) *syserr.Error {
+	if !androidGuest(t) || s.Protocol() != linux.NETLINK_KOBJECT_UEVENT {
+		return s.joinGroups(s.bindGroupsXplat(t, groups))
+	}
+	oldGroups := s.groups.Load()
+	s.groups.Store(groups)
+	if oldGroups == 0 && groups != 0 {
+		s.netns.NetlinkMcastTable().AddSocket(s)
+	} else if oldGroups != 0 && groups == 0 {
+		s.netns.NetlinkMcastTable().RemoveSocket(s)
+	}
+	return nil
+}
