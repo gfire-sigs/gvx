@@ -45,17 +45,35 @@ type blockDirKey int
 const (
 	byDiskName blockDirKey = iota
 	byDiskNumber
+	// byNamedDiskName lists only the named disks, by name. It is the key of
+	// /sys/devices/virtual/block.
+	byNamedDiskName
 )
 
 func (k blockDirKey) format(d *blockdev.Device) string {
 	switch k {
-	case byDiskName:
+	case byDiskName, byNamedDiskName:
 		return d.Name
 	case byDiskNumber:
 		return fmt.Sprintf("%d:%d", d.Major, d.Minor)
 	default:
 		return ""
 	}
+}
+
+// disksOf returns the disks that a directory with key k lists, in the order of
+// all. The directory of byNamedDiskName lists only the named disks.
+func (k blockDirKey) disksOf(all []*blockdev.Device) []*blockdev.Device {
+	if k != byNamedDiskName {
+		return all
+	}
+	var named []*blockdev.Device
+	for _, d := range all {
+		if d.Named() {
+			named = append(named, d)
+		}
+	}
+	return named
 }
 
 // blockDisks returns the disks of the kernel of the reader.
@@ -87,7 +105,7 @@ func (fs *filesystem) newBlockListDir(ctx context.Context, creds *auth.Credentia
 // Lookup implements kernfs.Inode.Lookup.
 func (d *blockListDir) Lookup(ctx context.Context, name string) (kernfs.Inode, error) {
 	registry := blockDisks(ctx)
-	for _, disk := range registry.Devices() {
+	for _, disk := range d.key.disksOf(registry.Devices()) {
 		if d.key.format(disk) == name {
 			return d.fs.newDiskDir(ctx, d.creds, registry, disk), nil
 		}
@@ -97,7 +115,7 @@ func (d *blockListDir) Lookup(ctx context.Context, name string) (kernfs.Inode, e
 
 // IterDirents implements kernfs.inodeDirectory.IterDirents.
 func (d *blockListDir) IterDirents(ctx context.Context, mnt *vfs.Mount, cb vfs.IterDirentsCallback, offset, relOffset int64) (int64, error) {
-	disks := blockDisks(ctx).Devices()
+	disks := d.key.disksOf(blockDisks(ctx).Devices())
 	base := offset - relOffset
 	for i := int(relOffset); i < len(disks); i++ {
 		dirent := vfs.Dirent{
@@ -147,6 +165,8 @@ const (
 	diskFileConstant diskFileKind = iota
 	diskFileSize
 	diskFileStat
+	// diskFileReadOnly reads the read-only function of a named disk on each read.
+	diskFileReadOnly
 )
 
 // diskFile is a file of a disk directory.
@@ -183,6 +203,17 @@ func (f *diskFile) Generate(ctx context.Context, buf *bytes.Buffer) error {
 		}
 		writeDiskStat(buf, disk.Stats.Snapshot())
 		return nil
+	case diskFileReadOnly:
+		disk := blockDisks(ctx).Find(f.diskName)
+		if disk == nil {
+			return linuxerr.ENOENT
+		}
+		if disk.IsReadOnly() {
+			buf.WriteString("1\n")
+		} else {
+			buf.WriteString("0\n")
+		}
+		return nil
 	default:
 		return linuxerr.EINVAL
 	}
@@ -211,28 +242,81 @@ func writeDiskStat(buf *bytes.Buffer, s blockdev.Snapshot) {
 	buf.WriteByte('\n')
 }
 
-func (fs *filesystem) newDiskDir(ctx context.Context, creds *auth.Credentials, registry *blockdev.Registry, disk *blockdev.Device) kernfs.Inode {
+// roFile returns the ro file of disk. A named disk asks its read-only function
+// on each read. A virtio disk keeps the value of its ReadOnly field.
+func (fs *filesystem) roFile(ctx context.Context, creds *auth.Credentials, disk *blockdev.Device) kernfs.Inode {
+	if disk.Named() {
+		return fs.newDiskFile(ctx, creds, diskFileReadOnly, disk.Name, "")
+	}
 	readOnly := "0"
 	if disk.ReadOnly {
 		readOnly = "1"
 	}
+	return fs.constantDiskFile(ctx, creds, readOnly)
+}
+
+// queueContents returns the files of the queue directory of disk. A named disk
+// has a writable scheduler, read_ahead_kb, and nr_requests.
+func (fs *filesystem) queueContents(ctx context.Context, creds *auth.Credentials, disk *blockdev.Device) map[string]kernfs.Inode {
+	var scheduler kernfs.Inode
+	if disk.Named() {
+		scheduler = fs.newNamedDiskFile(ctx, creds, namedDiskScheduler, disk.Name)
+	} else {
+		scheduler = fs.constantDiskFile(ctx, creds, "[none]")
+	}
 	sectorSize := strconv.Itoa(blockdev.SectorSize)
+	contents := map[string]kernfs.Inode{
+		"scheduler":           scheduler,
+		"rotational":          fs.constantDiskFile(ctx, creds, "0"),
+		"logical_block_size":  fs.constantDiskFile(ctx, creds, sectorSize),
+		"physical_block_size": fs.constantDiskFile(ctx, creds, sectorSize),
+		"hw_sector_size":      fs.constantDiskFile(ctx, creds, sectorSize),
+	}
+	if disk.Named() {
+		contents["read_ahead_kb"] = fs.newNamedDiskFile(ctx, creds, namedDiskReadAheadKB, disk.Name)
+		contents["nr_requests"] = fs.newNamedDiskFile(ctx, creds, namedDiskNrRequests, disk.Name)
+	}
+	return contents
+}
+
+// addNamedBlockDir adds /sys/devices/virtual/block to devicesSub, the entries
+// of /sys/devices. The directory exists only when the registry of the kernel
+// holds a named disk at the time of the mount. It lists the named disks.
+//
+// A restore needs no code here. A checkpoint is refused for a sandbox with
+// Android devices, and the loop devices that make the named disks are Android
+// devices.
+func (fs *filesystem) addNamedBlockDir(ctx context.Context, creds *auth.Credentials, devicesSub map[string]kernfs.Inode) {
+	if len(byNamedDiskName.disksOf(blockDisks(ctx).Devices())) == 0 {
+		return
+	}
+	block := fs.newBlockListDir(ctx, creds, byNamedDiskName)
+	virtual, ok := devicesSub["virtual"]
+	if !ok {
+		devicesSub["virtual"] = fs.newDir(ctx, creds, defaultSysDirMode, map[string]kernfs.Inode{"block": block})
+		return
+	}
+	// The DMI code creates the virtual directory with only the dmi entry, so
+	// "block" is a new name. Populate takes the reference on block and adds the
+	// link count, as newDir does. Insert would keep the reference of the caller.
+	d := virtual.(*dir)
+	d.IncLinks(d.OrderedChildren.Populate(map[string]kernfs.Inode{"block": block}))
+}
+
+func (fs *filesystem) newDiskDir(ctx context.Context, creds *auth.Credentials, registry *blockdev.Registry, disk *blockdev.Device) kernfs.Inode {
 	contents := map[string]kernfs.Inode{
 		"dev":  fs.constantDiskFile(ctx, creds, fmt.Sprintf("%d:%d", disk.Major, disk.Minor)),
 		"size": fs.newDiskFile(ctx, creds, diskFileSize, disk.Name, ""),
 		// The line has the 17 fields of Linux 5.5 and later, each padded to 8 characters.
 		"stat":             fs.newDiskFile(ctx, creds, diskFileStat, disk.Name, ""),
-		"ro":               fs.constantDiskFile(ctx, creds, readOnly),
+		"ro":               fs.roFile(ctx, creds, disk),
 		"removable":        fs.constantDiskFile(ctx, creds, "0"),
 		"hidden":           fs.constantDiskFile(ctx, creds, "0"),
 		"alignment_offset": fs.constantDiskFile(ctx, creds, "0"),
-		"queue": fs.newDir(ctx, creds, defaultSysDirMode, map[string]kernfs.Inode{
-			"scheduler":           fs.constantDiskFile(ctx, creds, "[none]"),
-			"rotational":          fs.constantDiskFile(ctx, creds, "0"),
-			"logical_block_size":  fs.constantDiskFile(ctx, creds, sectorSize),
-			"physical_block_size": fs.constantDiskFile(ctx, creds, sectorSize),
-			"hw_sector_size":      fs.constantDiskFile(ctx, creds, sectorSize),
-		}),
+		"queue":            fs.newDir(ctx, creds, defaultSysDirMode, fs.queueContents(ctx, creds, disk)),
+	}
+	if disk.Named() {
+		contents["uevent"] = fs.newNamedDiskFile(ctx, creds, namedDiskUevent, disk.Name)
 	}
 	d := &diskDir{
 		diskName: disk.Name,
