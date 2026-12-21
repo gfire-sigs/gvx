@@ -1885,6 +1885,9 @@ func (s *Stack) FindRouteFlow(flow RouteFlow, id tcpip.NICID, localAddr, remoteA
 			if !ok || !nic.Enabled() {
 				continue
 			}
+			if route.RouteType() == tcpip.RouteTypeLocal {
+				return s.localTypeRouteRLocked(localAddr, remoteAddr, netProto) // +checklocksforce: the loop body runs with s.mu held
+			}
 
 			if id == 0 || id == route.NIC {
 				if addressEndpoint := s.getAddressEP(nic, localAddr, remoteAddr, route.SourceHint, netProto); addressEndpoint != nil {

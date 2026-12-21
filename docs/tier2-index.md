@@ -360,6 +360,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/tcpip/stack/hostaddr_xplat.go` | The reverse path check asks for each received packet whether the source address belongs to the host. |
 | `pkg/tcpip/stack/iptables_target_xplat.go` | An InterfaceTarget is a Target that logs the interfaces of a packet. |
 | `pkg/tcpip/stack/listening_ports_xplat.go` | BoundEndpoint identifies a local transport endpoint registered in a Stack. |
+| `pkg/tcpip/stack/local_route_xplat.go` | Local routes (RTN_LOCAL) deliver packets to this host whatever their destination address. |
 | `pkg/tcpip/stack/nat_bandwidth_xplat.go` | NATRelayOwner identifies packets and endpoints of one private NAT stack. |
 | `pkg/tcpip/stack/neighbor_gc_xplat.go` | This file limits dynamic entries in neighbor tables as neigh_alloc and neigh_forced_gc in Linux net/core/neighbour.c do. |
 | `pkg/tcpip/stack/neighbor_xplat.go` | NeighborLookup returns the entry for addr in the neighbor table of a NIC. |
