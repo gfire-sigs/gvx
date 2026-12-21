@@ -116,6 +116,7 @@
   stdin -> /proc/self/fd/0
   stdout -> /proc/self/fd/1
   tty dev=5:0
+  uinput dev=10:223
   urandom dev=1:9
   zero dev=1:5
 == DIR /dev/dma_heap
@@ -125,6 +126,7 @@ Character devices:
   1 mem
   5 tty
  10 misc
+ 13 input
 254 dma_heap
 
 Block devices:
@@ -292,6 +294,7 @@ ATTACH loop0 bound: ok
   stdin -> /proc/self/fd/0
   stdout -> /proc/self/fd/1
   tty dev=5:0
+  uinput dev=10:223
   urandom dev=1:9
   zero dev=1:5
 == DIR /dev/dma_heap
@@ -301,6 +304,7 @@ Character devices:
   1 mem
   5 tty
  10 misc
+ 13 input
 254 dma_heap
 
 Block devices:

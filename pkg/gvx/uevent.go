@@ -28,14 +28,16 @@ import (
 // sandbox. The sender adds one before each event, so the first event has 1001.
 const ueventSeqnumBase = 1000
 
-// ueventSender sends the kernel events of the named disks of one sandbox. The
-// sequence counter belongs to the sandbox, so each sandbox counts its events on
-// its own.
+// ueventSender sends the kernel events of the named disks and of the input
+// devices of one sandbox. The sequence counter belongs to the sandbox, so each
+// sandbox counts its events on its own, and the disks and the input devices
+// share one sequence.
 //
 // The mutex mu holds the sequence number and the delivery of one event. So the
 // sockets receive the events in the order of their sequence numbers. The lock
 // order is the event-order mutex of loopdev, then mu, then the multicast table
-// lock of the namespace, which uevent.Broadcast takes.
+// lock of the namespace, which uevent.Broadcast takes. The input devices call
+// the sender without a lock.
 type ueventSender struct {
 	// mu orders the events of the sandbox.
 	mu sync.Mutex
@@ -78,6 +80,16 @@ func (s *ueventSender) send(ctx context.Context, d *blockdev.Device, action stri
 	s.emit(ctx, buildBlockUevent(action, d.Name, d.Major, d.Minor, s.seqnum))
 }
 
+// sendFields sends the event that has the given fields, and it appends the field
+// SEQNUM. It is the event sender of input.Registry.SetEventSender. The mutex
+// covers the sequence number and the delivery, as in send. It does not change fields.
+func (s *ueventSender) sendFields(ctx context.Context, fields []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.seqnum++
+	s.emit(ctx, buildUevent(fields, s.seqnum))
+}
+
 // buildBlockUevent returns the kernel event of the block disk name with the
 // device numbers major and minor. The first field is ACTION@DEVPATH. Each
 // variable follows it as KEY=VALUE. Every field ends with a zero byte.
@@ -92,12 +104,19 @@ func buildBlockUevent(action, name string, major, minor uint32, seqnum uint64) [
 		"MINOR=" + strconv.FormatUint(uint64(minor), 10),
 		"DEVNAME=" + name,
 		"DEVTYPE=disk",
-		"SEQNUM=" + strconv.FormatUint(seqnum, 10),
 	}
+	return buildUevent(fields, seqnum)
+}
+
+// buildUevent returns the payload of the kernel event with the given fields. The
+// last field is SEQNUM with seqnum. Every field ends with a zero byte.
+func buildUevent(fields []string, seqnum uint64) []byte {
 	var payload []byte
 	for _, f := range fields {
 		payload = append(payload, f...)
 		payload = append(payload, 0)
 	}
-	return payload
+	payload = append(payload, "SEQNUM="...)
+	payload = strconv.AppendUint(payload, seqnum, 10)
+	return append(payload, 0)
 }
