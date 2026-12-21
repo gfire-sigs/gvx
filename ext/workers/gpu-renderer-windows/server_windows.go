@@ -222,6 +222,9 @@ type config struct {
 	logf func(format string, args ...any)
 	// now is the clock of the log limiter. Nil selects time.Now.
 	now func() time.Time
+	// limit is the limiter of the lines that a guest can cause. The worker shares it with its compiler
+	// client. Nil selects a new limiter over logf and now.
+	limit *logLimiter
 }
 
 // capset is one capability set that the worker serves.
@@ -295,9 +298,13 @@ func serve(in io.Reader, out io.Writer, cfg config) (err error) {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
-	now := cfg.now
-	if now == nil {
-		now = time.Now
+	limit := cfg.limit
+	if limit == nil {
+		now := cfg.now
+		if now == nil {
+			now = time.Now
+		}
+		limit = newLogLimiter(logf, now)
 	}
 	maxContexts := cfg.maxContexts
 	if maxContexts <= 0 {
@@ -312,7 +319,7 @@ func serve(in io.Reader, out io.Writer, cfg config) (err error) {
 		in:          bufio.NewReaderSize(in, readBufferBytes),
 		out:         out,
 		logf:        logf,
-		limit:       newLogLimiter(logf, now),
+		limit:       limit,
 		root:        root,
 		maxContexts: maxContexts,
 		ctxs:        make(map[uint32]*guestContext),

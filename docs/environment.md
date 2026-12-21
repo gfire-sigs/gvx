@@ -34,7 +34,7 @@ These variables configure or trace a running sandbox.
 | `GVX_SYSTRAP_STUBHOST` | The Windows `systrap` platform | Marks the re-executed process running the Windows `systrap` stub host loop. | `pkg/sentry/platform/systrap/stubhost_windows.go` |
 | `GVX_HVF_SIGNED` | The `hvf` platform | Marks the re-executed binary carrying the hypervisor entitlement to prevent re-signing. Setting any value before launch disables self-signing. | `pkg/sentry/platform/hvf/entitlement_darwin.go`, `pkg/sentry/platform/hvf/entitlement_darwin_test.go` |
 | `GVX_HVF_TEMP_DIR` | The `hvf` platform | Temporary directory holding the self-signed binary. | `pkg/sentry/platform/hvf/entitlement_darwin.go` |
-| `GVX_HELPER_HANDLES` | The Windows helper spawn of gvx | Lists the inherited handles of a helper process in decimal, separated by commas. The GPU renderer worker for Windows finds its pipes there. | `pkg/gvx/helperhandles/helperhandles.go`, `ext/workers/gpu-renderer-windows/main_windows.go`, `ext/workers/gpu-renderer-windows/program_windows_test.go`, `ext/extensions/gpu/client/client_windows_test.go`, `pkg/gvx/helper_proc_windows_test.go` |
+| `GVX_HELPER_HANDLES` | The Windows helper spawn of gvx | Lists the inherited handles of a helper process in decimal, separated by commas. The GPU renderer worker for Windows finds its pipes there. | `pkg/gvx/helperhandles/helperhandles.go`, `ext/workers/gpu-renderer-windows/main_windows.go`, `ext/workers/gpu-renderer-windows/program_windows_test.go`, `ext/workers/gpu-renderer-windows/compiler_windows_test.go`, `ext/extensions/gpu/client/client_windows_test.go`, `pkg/gvx/helper_proc_windows_test.go` |
 
 ---
 

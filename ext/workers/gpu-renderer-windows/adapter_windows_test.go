@@ -35,6 +35,8 @@ const fakeHardwareName = "test hardware adapter"
 type fakeAdapters struct {
 	hardwareErr error
 	warpErr     error
+	// compile is the compile option of each device. Nil compiles in the test process.
+	compile func(src, entry, target string) ([]byte, error)
 
 	mu    sync.Mutex
 	calls []bool // the warp flag of each call
@@ -50,7 +52,7 @@ func (f *fakeAdapters) open(warp bool, maxDecoders int) (decoder, string, error)
 	case warp && f.warpErr != nil:
 		return nil, "", f.warpErr
 	}
-	root, name, err := openWARP(maxDecoders)
+	root, name, err := openDevice(true, maxDecoders, f.compile)
 	if err != nil {
 		return nil, "", err
 	}
@@ -89,7 +91,8 @@ func TestWorkerOpensTheHardwareAdapter(t *testing.T) {
 // writes the reason in one log line, opens WARP, and replays a draw on it.
 func TestWorkerOpensWARPAfterAHardwareFailure(t *testing.T) {
 	const reason = "no hardware adapter in this test"
-	f := &fakeAdapters{hardwareErr: errors.New(reason)}
+	cl, _ := newTestCompiler(t, "worker", nil)
+	f := &fakeAdapters{hardwareErr: errors.New(reason), compile: cl.compile}
 	logs := &lineLog{}
 	c := startServer(t, config{open: openAdapter(f.open, false, logs.logf), logf: logs.logf})
 	c.handshake()
@@ -165,7 +168,7 @@ func hardwareAdapter(t *testing.T) string {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 		var root decoder
-		root, name, err = openDevice(false, 1)
+		root, name, err = openDevice(false, 1, nil)
 		if err == nil {
 			root.Close()
 		}

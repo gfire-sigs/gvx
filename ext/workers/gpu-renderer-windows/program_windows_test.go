@@ -18,7 +18,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -33,11 +35,25 @@ import (
 	"z.gfire.dev/gvx/pkg/gvx/shm"
 )
 
-// TestMain runs the test binary as the worker when the spawn of a test asks for it.
-// The worker then reads its pipes from GVX_HELPER_HANDLES.
+// TestMain runs the test binary as the worker, or as a role of the compiler process, when the spawn of a
+// test asks for it. The worker role with the compiler argument is the compiler process of a user. In
+// that case testCompilerRoleEnv can name another role. An unknown role ends the binary, so a child never
+// runs the tests. The worker reads its pipes from GVX_HELPER_HANDLES.
 func TestMain(m *testing.M) {
-	if os.Getenv(workerRoleEnv) == "worker" {
-		os.Exit(runWorker(os.Args[1:], os.Getenv(helperhandles.Env), os.Stderr))
+	role := os.Getenv(workerRoleEnv)
+	if role == "worker" {
+		other := os.Getenv(testCompilerRoleEnv)
+		if other == "" || !slices.Equal(os.Args[1:], []string{compilerArg}) {
+			os.Exit(runWorker(os.Args[1:], os.Getenv(helperhandles.Env), os.Stderr))
+		}
+		role = other
+	}
+	if run, ok := compilerRoles[role]; ok {
+		os.Exit(run())
+	}
+	if role != "" {
+		fmt.Fprintf(os.Stderr, "unknown test role %q\n", role)
+		os.Exit(2)
 	}
 	os.Exit(m.Run())
 }
@@ -104,6 +120,7 @@ func TestProgramRefusesBadArguments(t *testing.T) {
 		{"--memory-limit=-1"},
 		{"--memory-limit=12x"},
 		{"--test-stall-fences"},
+		{"--compiler", "--mode=virgl"},
 	}
 	for _, args := range cases {
 		t.Run(strings.Join(args, " "), func(t *testing.T) {
@@ -187,17 +204,24 @@ func (s *eventSink) waitFence(t *testing.T, want uint64) {
 // startRealClient starts the worker through the client of the sandbox.
 func startRealClient(t *testing.T, mode gpuproto.Mode) (*gpurender.Client, *spawner, error) {
 	t.Helper()
+	return startRealClientEnv(t, mode, nil)
+}
+
+// startRealClientEnv is startRealClient with the variables env added to the environment of the worker.
+func startRealClientEnv(t *testing.T, mode gpuproto.Mode, env []string) (*gpurender.Client, *spawner, error) {
+	t.Helper()
 	exe, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
 	}
 	sp := newSpawner(t)
+	sp.env = env
 	c, err := gpurender.Start(context.Background(), gpurender.Options{
 		Path:           exe,
 		Mode:           mode,
 		MemoryLimit:    1 << 30,
 		SpawnHelper:    sp.spawn,
-		Log:            func(line string) { t.Log("worker: " + line) },
+		Log:            func(line string) { sp.logs.logf("%s", line); t.Log("worker: " + line) },
 		StartTimeout:   waitLong,
 		RequestTimeout: waitLong,
 		SubmitTimeout:  waitLong,
@@ -526,8 +550,9 @@ func (g *clientTarget) submit(ctxID uint32, cmd []byte, fenceID uint64) {
 }
 
 // TestWorkerDrawsUnderTheConfinementOfTheSandbox replays a Mesa recording that draws a triangle. The
-// worker runs with the spawn of a sandbox. So the draw loads the shader compiler and runs the pipeline
-// under the Job Object and the low-integrity token. The pixels must match the recording.
+// worker runs with the spawn of a sandbox. So the worker starts its compiler process inside the Job Object
+// at the untrusted integrity level, and the draw compiles the pipeline there. The pixels must match the
+// recording.
 func TestWorkerDrawsUnderTheConfinementOfTheSandbox(t *testing.T) {
 	c, sp, err := startRealClient(t, gpuproto.ModeVirgl)
 	if err != nil {
@@ -537,8 +562,57 @@ func TestWorkerDrawsUnderTheConfinementOfTheSandbox(t *testing.T) {
 	sink := newEventSink()
 	c.SetEventSink(sink)
 	replayRecording(t, &clientTarget{t: t, c: c, sink: sink, views: make(map[uint32][]byte)}, limitedTriangle)
+	compilerPID(t, &sp.logs)
 	if err := c.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}
 	sp.waitExit(pid)
+}
+
+// compilerPID returns the process ID of the one compiler process that the log lines name.
+func compilerPID(t *testing.T, logs *lineLog) uint32 {
+	t.Helper()
+	var pids []uint32
+	for _, line := range logs.all() {
+		_, rest, ok := strings.Cut(line, "compiler process ")
+		var pid uint32
+		if _, err := fmt.Sscanf(rest, "%d started", &pid); ok && err == nil {
+			pids = append(pids, pid)
+		}
+	}
+	if len(pids) != 1 {
+		t.Fatalf("the log names %d compiler processes %v, want 1; log %q", len(pids), pids, logs.all())
+	}
+	return pids[0]
+}
+
+// TestCompilerEndsWithTheHelperJob draws with the worker under the spawn of a sandbox, so the worker
+// starts its compiler process. The compiler process stays in the helper job of the worker. So the end of
+// that job ends the compiler process too.
+func TestCompilerEndsWithTheHelperJob(t *testing.T) {
+	c, sp, err := startRealClient(t, gpuproto.ModeVirgl)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	sink := newEventSink()
+	c.SetEventSink(sink)
+	replayRecording(t, &clientTarget{t: t, c: c, sink: sink, views: make(map[uint32][]byte)}, limitedTriangle)
+	proc, err := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, compilerPID(t, &sp.logs))
+	if err != nil {
+		t.Fatalf("open the compiler process: %v", err)
+	}
+	defer windows.CloseHandle(proc)
+	if self := integrityOf(t, proc); self != untrustedIntegrity {
+		t.Errorf("the compiler process runs at integrity level %s, want %s", self, untrustedIntegrity)
+	}
+
+	sp.mu.Lock()
+	hp := sp.procs[c.PID()]
+	sp.mu.Unlock()
+	if err := hp.Kill(); err != nil {
+		t.Fatalf("Kill: %v", err)
+	}
+	if event, err := windows.WaitForSingleObject(proc, uint32(waitLong.Milliseconds())); err != nil || event != windows.WAIT_OBJECT_0 {
+		t.Fatalf("the compiler process runs after the end of the helper job: %#x, %v", event, err)
+	}
 }
