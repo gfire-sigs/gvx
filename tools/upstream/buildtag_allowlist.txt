@@ -134,6 +134,7 @@ seam pkg/sentry/socket/netstack/stack.go
 seam pkg/sentry/socket/netstack/netstack_state.go
 seam pkg/sentry/socket/netstack/netstack_state_autogen.go
 # Content seam: RTM_GETLINK reports IFLA_STATS64 (pkg/sentry/socket/netlink/route/link_stats_xplat.go).
+# Content seam: RTM_GETADDR reports IFA_FLAGS and IFA_CACHEINFO for every guest (AddAddrMessage in pkg/sentry/socket/netlink/route/protocol.go).
 seam pkg/sentry/socket/netlink/route/protocol.go
 # Content seam: cgroup2 memory.stat, memory.events counters, and the enforcement of memory.max
 # (pkg/sentry/fsimpl/cgroup2fs/memory_xplat.go).
@@ -199,6 +200,8 @@ seam pkg/tcpip/transport/tcp/snd.go
 # (pkg/sentry/socket/netfilter/ipset_sockopt_xplat.go).
 # AF_PACKET GetSockName, nonBlockingRead, and SendMsg delegate sockaddr_ll encoding
 # and validation to pkg/sentry/socket/netstack/packet_sockname_xplat.go.
+# An Android guest accepts ioctl(SIOCSIFADDR) and ioctl(SIOCSIFNETMASK) to set the IPv4 address of a link
+# (pkg/sentry/socket/netstack/ifaddr_xplat.go).
 seam pkg/sentry/socket/netstack/netstack.go
 # Content seam: AddressAndFamily delegates AF_PACKET sockaddr_ll decoding to
 # pkg/sentry/socket/packet_addr_xplat.go so 12 + sll_halen buffers decode cleanly.
@@ -211,11 +214,15 @@ seam pkg/sentry/socket/netstack/packetmmap/endpoint.go
 # /sys/block, /sys/class/block, and /sys/dev/block list the disks of the sandbox
 # (pkg/sentry/fsimpl/sys/blockclass_xplat.go).
 # /sys/devices/system/node/node0/cpuN links each CPU (pkg/sentry/fsimpl/sys/numa_xplat.go).
+# /sys/devices/virtual/block lists the named disks, which exist only with Android devices
+# (addNamedBlockDir in pkg/sentry/fsimpl/sys/blockclass_xplat.go).
 seam pkg/sentry/fsimpl/sys/sys.go
 # /proc/diskstats and /proc/partitions list the disks of the sandbox
 # (pkg/sentry/fsimpl/proc/diskstats_xplat.go).
 # Field 28 (startstack) of /proc/[pid]/stat holds the start of the argument strings for
 # every guest (newTaskInodeWithStartStack in pkg/sentry/fsimpl/proc/stat_xplat.go).
+# /proc/pressure, /proc/vmstat, and /proc/zoneinfo exist for an Android guest only
+# (addPressureDir in pkg/sentry/fsimpl/proc/pressure_xplat.go).
 seam pkg/sentry/fsimpl/proc/tasks.go
 # /proc/mounts and mountinfo show the device of a file system on a disk as the mount source
 # (pkg/sentry/vfs/mount_source_xplat.go). mountHasExpectedRefs accepts callerRefs so
@@ -293,8 +300,11 @@ seam pkg/sentry/socket/netlink/netfilter/protocol.go
 # sends no acknowledgement after an error message that a handler wrote itself, as the subsystem
 # IPSET does (pkg/sentry/socket/netlink/netfilter/ipset_xplat.go). A checkpoint records a dump in
 # progress in the dumpResume field, and the restored socket ends it with NLMSG_DONE and
-# NLM_F_DUMP_INTR. Socket defines beforeSave and afterLoad hooks that call dump_xplat.go, and
-# stateify emits those calls and dumpResume into netlink_state_autogen.go.
+# NLM_F_DUMP_INTR. The socket.go seams add the field and the beforeSave and afterLoad hooks that
+# call dump_xplat.go. The generator emits the hooks and the field into netlink_state_autogen.go.
+# An Android guest changes the bind groups, the membership of NETLINK_ROUTE, SO_TIMESTAMP, and the
+# source group of a uevent datagram. Other guests keep the result of main
+# (pkg/sentry/socket/netlink/android_xplat.go, pkg/sentry/socket/netlink/kernel_datagram_xplat.go).
 #
 # Multicast group seams: supportedGroups includes RTNLGRP_IPV4_RULE and RTNLGRP_IPV6_RULE, and
 # joinGroups, joinGroup, and leaveGroup validate groups against joinableGroups (groups_xplat.go).
