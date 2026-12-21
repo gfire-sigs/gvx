@@ -442,6 +442,14 @@ var boundaryRules = []importRule{
 		forbidden:     tier2UpperBans,
 		forbiddenProd: []string{"pkg/sentry/platform/*"},
 	},
+	// The BPF map types use the standard library and linuxerr only.
+	{
+		pkg:           "pkg/sentry/bpfmap",
+		tier:          Tier1Additive,
+		allowed:       []string{"pkg/errors/linuxerr"},
+		forbidden:     tier2UpperBans,
+		forbiddenProd: []string{"pkg/sentry/platform/*"},
+	},
 	{
 		pkg:           "pkg/sentry/fsimpl/binderfs",
 		tier:          Tier1Additive,
@@ -892,7 +900,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/sentry/fsimpl/sys",
 		tier:      Tier2Sibling,
-		allowed:   []string{"internal/weakmap", "pkg/abi/linux", "pkg/atomicbitops", "pkg/context", "pkg/errors/linuxerr", "pkg/hostarch", "pkg/ipset", "pkg/sentry/blockdev", "pkg/sentry/fsimpl/kernfs", "pkg/sentry/inet", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/socket/netfilter", "pkg/sentry/socket/netstack", "pkg/sentry/vfs", "pkg/tcpip/*", "pkg/usermem"},
+		allowed:   []string{"internal/weakmap", "pkg/abi/linux", "pkg/atomicbitops", "pkg/context", "pkg/errors/linuxerr", "pkg/fspath", "pkg/hostarch", "pkg/ipset", "pkg/sentry/blockdev", "pkg/sentry/fsimpl/kernfs", "pkg/sentry/inet", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/socket/netfilter", "pkg/sentry/socket/netstack", "pkg/sentry/vfs", "pkg/tcpip/*", "pkg/usermem"},
 		forbidden: append([]string{xSysWindows, "pkg/sentry/platform/*"}, tier2UpperBans...),
 	},
 	{
@@ -1061,7 +1069,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/sentry/syscalls/linux",
 		tier:      Tier2Sibling,
-		allowed:   []string{"internal/weakmap", "pkg/abi/linux", "pkg/errors/linuxerr", "pkg/hostarch", "pkg/marshal/primitive", "pkg/sentry/arch", "pkg/sentry/iouring", "pkg/sentry/kernel", "pkg/sentry/kernel/version", "pkg/sentry/ktime", "pkg/sentry/limits", "pkg/sentry/socket", "pkg/sentry/socket/control", "pkg/sentry/syscalls", "pkg/sentry/usage", "pkg/sentry/vfs", "pkg/state", "pkg/syserr", "pkg/usermem", "pkg/waiter"},
+		allowed:   []string{"internal/weakmap", "pkg/abi/linux", "pkg/context", "pkg/errors/linuxerr", "pkg/fspath", "pkg/hostarch", "pkg/marshal/primitive", "pkg/sentry/arch", "pkg/sentry/bpfmap", "pkg/sentry/fsimpl/sys", "pkg/sentry/iouring", "pkg/sentry/kernel", "pkg/sentry/kernel/version", "pkg/sentry/ktime", "pkg/sentry/limits", "pkg/sentry/socket", "pkg/sentry/socket/control", "pkg/sentry/syscalls", "pkg/sentry/usage", "pkg/sentry/vfs", "pkg/state", "pkg/syserr", "pkg/usermem", "pkg/waiter"},
 		forbidden: append([]string{xSysWindows}, tier2UpperBans...),
 	},
 	{
@@ -1377,6 +1385,7 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/fsimpl/ext4ro"}, "pkg/fspath", "ext4ro kernel fixture parses the paths that the VFS resolves"},
 	{[]string{"pkg/sentry/fsimpl/ext4ro"}, "pkg/hostarch", "ext4ro kernel fixture sizes mappings with the host page size"},
 	{[]string{"pkg/sentry/fsimpl/ext4ro"}, "pkg/sentry/arch", "ext4ro kernel fixture sets the host architecture for the syscall table"},
+	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/fsimpl/lock", "BPF record lock tests name the lock type and the byte range of a POSIX lock"},
 }
 
 // androidDevicePkgs lists the Android guest device packages that have unit tests.

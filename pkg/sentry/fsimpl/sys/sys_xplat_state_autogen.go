@@ -126,6 +126,52 @@ func (f *diskFile) StateLoad(ctx context.Context, stateSourceObject state.Source
 	stateSourceObject.LoadString(3, &f.constant)
 }
 
+func (n *bpfObjectNode) StateTypeName() string {
+	return "pkg/sentry/fsimpl/sys.bpfObjectNode"
+}
+
+func (n *bpfObjectNode) StateFields() []string {
+	return []string{
+		"InodeNotDirectory",
+		"InodeNotSymlink",
+		"InodeAlwaysValid",
+		"InodeAttrs",
+		"InodeNotAnonymous",
+		"InodeFSOwned",
+		"InodeWatches",
+		"refs",
+	}
+}
+
+func (n *bpfObjectNode) beforeSave() {}
+
+// +checklocksignore
+func (n *bpfObjectNode) StateSave(stateSinkObject state.Sink) {
+	n.beforeSave()
+	stateSinkObject.Save(0, &n.InodeNotDirectory)
+	stateSinkObject.Save(1, &n.InodeNotSymlink)
+	stateSinkObject.Save(2, &n.InodeAlwaysValid)
+	stateSinkObject.Save(3, &n.InodeAttrs)
+	stateSinkObject.Save(4, &n.InodeNotAnonymous)
+	stateSinkObject.Save(5, &n.InodeFSOwned)
+	stateSinkObject.Save(6, &n.InodeWatches)
+	stateSinkObject.Save(7, &n.refs)
+}
+
+func (n *bpfObjectNode) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (n *bpfObjectNode) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &n.InodeNotDirectory)
+	stateSourceObject.Load(1, &n.InodeNotSymlink)
+	stateSourceObject.Load(2, &n.InodeAlwaysValid)
+	stateSourceObject.Load(3, &n.InodeAttrs)
+	stateSourceObject.Load(4, &n.InodeNotAnonymous)
+	stateSourceObject.Load(5, &n.InodeFSOwned)
+	stateSourceObject.Load(6, &n.InodeWatches)
+	stateSourceObject.Load(7, &n.refs)
+}
+
 func (t *BPFFilesystemType) StateTypeName() string {
 	return "pkg/sentry/fsimpl/sys.BPFFilesystemType"
 }
@@ -460,6 +506,7 @@ func init() {
 	state.RegisterNoHooks((*diskDir)(nil))
 	state.Register((*diskFileKind)(nil))
 	state.RegisterNoHooks((*diskFile)(nil))
+	state.RegisterNoHooks((*bpfObjectNode)(nil))
 	state.RegisterNoHooks((*BPFFilesystemType)(nil))
 	state.RegisterNoHooks((*bpfFilesystem)(nil))
 	state.RegisterNoHooks((*bpfDir)(nil))

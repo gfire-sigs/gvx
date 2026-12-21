@@ -15,6 +15,8 @@
 package sys
 
 import (
+	"strings"
+
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
@@ -24,9 +26,10 @@ import (
 )
 
 // Linux creates the empty directory /sys/fs/bpf at boot. User space mounts
-// bpffs on it. Gvx has no BPF objects to pin, so the filesystem type "bpf"
-// holds directories only. Programs that mount bpffs, such as the Calico
-// init container, see the magic number and the mount entry of Linux.
+// bpffs on it. The filesystem type "bpf" holds directories and the regular
+// files of pinned BPF objects. Only the pin command of Android guests creates
+// a regular file. Programs that mount bpffs, such as the Calico init
+// container, see the magic number and the mount entry of Linux.
 
 const (
 	// BPFName is the name of the bpffs filesystem type.
@@ -84,7 +87,8 @@ func (*bpfFilesystem) MountOptions() string {
 	return ""
 }
 
-// bpfDir is a directory of bpffs. Users create and remove directories in it.
+// bpfDir is a directory of bpffs. Users create and remove directories in it. The
+// directory also holds the regular files of pinned BPF objects.
 //
 // +stateify savable
 type bpfDir struct {
@@ -143,10 +147,105 @@ func (d *bpfDir) RmDir(ctx context.Context, name string, child kernfs.Inode) err
 	return nil
 }
 
-// Unlink implements kernfs.Inode.Unlink. Directories only exist in bpffs, so
-// unlink fails as on a Linux directory.
-func (*bpfDir) Unlink(context.Context, string, kernfs.Inode) error {
-	return linuxerr.EISDIR
+// Unlink implements kernfs.Inode.Unlink. kernfs rejects directories before this
+// call, so the child is a regular file. The file loses one link.
+func (d *bpfDir) Unlink(ctx context.Context, name string, child kernfs.Inode) error {
+	if err := d.OrderedChildren.Unlink(ctx, name, child); err != nil {
+		return err
+	}
+	if node, ok := child.(*bpfObjectNode); ok {
+		node.DecLinks()
+	}
+	d.TouchCMtime(ctx)
+	return nil
+}
+
+// NewNode implements kernfs.Inode.NewNode. Only PinBPFObject creates a regular file,
+// because it passes the reference of the object in the context. Any other mknod gives
+// EPERM, and so does a name with a dot.
+func (d *bpfDir) NewNode(ctx context.Context, name string, opts vfs.MknodOptions) (kernfs.Inode, error) {
+	pin, ok := ctx.Value(bpfPinKey{}).(bpfPin)
+	if !ok || pin.ref == nil || strings.ContainsRune(name, '.') {
+		return nil, linuxerr.EPERM
+	}
+	child, err := d.OrderedChildren.Inserter(name, func() kernfs.Inode {
+		return d.fs.newBPFObjectNode(ctx, pin, opts.Mode.Permissions())
+	})
+	if err != nil {
+		return nil, err
+	}
+	d.TouchCMtime(ctx)
+	return child, nil
+}
+
+// NewLink implements kernfs.Inode.NewLink. A hard link adds a name for a regular file
+// of bpffs. Directories are not linked, and kernfs rejects them before this call.
+func (d *bpfDir) NewLink(ctx context.Context, name string, target kernfs.Inode) (kernfs.Inode, error) {
+	node, ok := target.(*bpfObjectNode)
+	if !ok {
+		return nil, linuxerr.EPERM
+	}
+	child, err := d.OrderedChildren.Inserter(name, func() kernfs.Inode {
+		// The new dentry takes its own reference and its own link.
+		node.IncRef()
+		node.IncLinks(1)
+		return node
+	})
+	if err != nil {
+		return nil, err
+	}
+	d.TouchCMtime(ctx)
+	return child, nil
+}
+
+// Rename implements kernfs.Inode.Rename. The name newname of dstDir can hold a
+// regular file that the rename replaces. See replaceTarget for the other cases.
+func (d *bpfDir) Rename(ctx context.Context, oldname, newname string, child, dstDir kernfs.Inode) error {
+	dst, ok := dstDir.(*bpfDir)
+	if !ok {
+		return linuxerr.EXDEV
+	}
+	target, err := dst.OrderedChildren.Lookup(ctx, newname)
+	if err == nil {
+		// Lookup returns a reference to the target. Drop it when the rename no
+		// longer uses the target.
+		err = replaceTarget(ctx, dst, newname, child, target)
+		target.DecRef(ctx)
+		if err != nil {
+			return err
+		}
+	}
+	return d.OrderedChildren.Rename(ctx, oldname, newname, child, dstDir)
+}
+
+// replaceTarget validates a rename of child onto the existing name newname of dst.
+// A regular file replaces a regular file of another node, and it removes the replaced
+// name from dst. A regular file onto a directory gives EISDIR, and a directory onto a
+// regular file gives ENOTDIR, as in rename(2). Two directories give EEXIST. So does the
+// same node under two names. These two EEXIST results differ from rename(2). For two
+// directories, rename(2) replaces an empty directory. For the same node, rename(2)
+// succeeds without a change. Android renames only files in bpffs, so replaceTarget
+// keeps both EEXIST results.
+func replaceTarget(ctx context.Context, dst *bpfDir, newname string, child, target kernfs.Inode) error {
+	targetDir := target.Mode().IsDir()
+	childDir := child.Mode().IsDir()
+	switch {
+	case target == child || (targetDir && childDir):
+		return linuxerr.EEXIST
+	case targetDir:
+		return linuxerr.EISDIR
+	case childDir:
+		return linuxerr.ENOTDIR
+	}
+	node, ok := target.(*bpfObjectNode)
+	if !ok {
+		return linuxerr.EEXIST
+	}
+	if err := dst.OrderedChildren.Unlink(ctx, newname, target); err != nil {
+		return err
+	}
+	node.DecLinks()
+	return nil
 }
 
 // bpfMountDir is the empty /sys/fs/bpf directory of sysfs. A mount of bpffs

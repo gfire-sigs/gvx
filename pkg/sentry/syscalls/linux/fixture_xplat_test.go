@@ -229,6 +229,12 @@ func (w *sxWorker) run(fn func(*kernel.Task)) {
 // kernel.
 func newSxFixture(t *testing.T, androidGuest bool) *sxFixture {
 	t.Helper()
+	return newSxFixtureCores(t, androidGuest, 1)
+}
+
+// newSxFixtureCores is newSxFixture with cores application CPUs.
+func newSxFixtureCores(t *testing.T, androidGuest bool, cores uint) *sxFixture {
+	t.Helper()
 	sxEnsureEnv()
 
 	fd, err := memutil.CreateMemFD("sx-test", 0)
@@ -270,7 +276,7 @@ func newSxFixture(t *testing.T, androidGuest bool) *sxFixture {
 		FeatureSet:        cpuid.HostFeatureSet(),
 		Timekeeper:        tk,
 		RootUserNamespace: userNS,
-		ApplicationCores:  1,
+		ApplicationCores:  cores,
 		Vdso:              vdso,
 		VdsoParams:        vdsoParams,
 		RootUTSNamespace:  kernel.NewUTSNamespace("host", "domain", userNS),
