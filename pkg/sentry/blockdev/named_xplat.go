@@ -53,6 +53,27 @@ type NamedOptions struct {
 	// ReadOnly reports whether the Sentry never writes the disk. Each call of
 	// Device.IsReadOnly calls it. Nil means writable.
 	ReadOnly func() bool
+	// Backing returns the state of the file behind the disk. It returns false when
+	// no file is bound, and then the disk has no loop folder. Sysfs calls it under
+	// a lock of its file system, so the function takes no lock of the VFS. Nil
+	// means that the disk has no file.
+	Backing func() (BackingInfo, bool)
+	// BackingPath returns the path of the file behind the disk, as seen from the
+	// root of the reading task. It returns the empty string when the reader cannot
+	// name the file. Sysfs calls it with no lock of its own held. Nil means that the
+	// disk has no path.
+	BackingPath func(ctx gvcontext.Context) (string, error)
+}
+
+// BackingInfo is the state of the file behind a named disk. Sysfs shows it in the
+// loop folder of the disk.
+type BackingInfo struct {
+	// Offset is the byte offset of the disk in the file.
+	Offset uint64
+	// SizeLimit is the size of the disk in bytes. Zero means no limit.
+	SizeLimit uint64
+	// AutoClear, PartScan, and DirectIO are the flags of the disk.
+	AutoClear, PartScan, DirectIO bool
 }
 
 // validateNamed validates the options of AddNamed. It rejects an empty name, a
@@ -90,15 +111,17 @@ func (r *Registry) AddNamed(opts NamedOptions) (*Device, error) {
 		stats = NewStats(nil)
 	}
 	d := &Device{
-		Name:       opts.Name,
-		Major:      opts.Major,
-		Minor:      opts.Minor,
-		Stats:      stats,
-		reg:        r,
-		named:      true,
-		order:      opts.Order,
-		sectorsFn:  opts.Sectors,
-		readOnlyFn: opts.ReadOnly,
+		Name:          opts.Name,
+		Major:         opts.Major,
+		Minor:         opts.Minor,
+		Stats:         stats,
+		reg:           r,
+		named:         true,
+		order:         opts.Order,
+		sectorsFn:     opts.Sectors,
+		readOnlyFn:    opts.ReadOnly,
+		backingFn:     opts.Backing,
+		backingPathFn: opts.BackingPath,
 	}
 	stats.dev.Store(d)
 	r.devices = append(r.devices, d)
@@ -119,6 +142,25 @@ func (d *Device) IsReadOnly() bool {
 		return d.readOnlyFn()
 	}
 	return d.ReadOnly
+}
+
+// Backing returns the state of the file behind d. It returns false when no file
+// is bound, or when d has no backing function. Only a named disk has one.
+func (d *Device) Backing() (BackingInfo, bool) {
+	if d.backingFn == nil {
+		return BackingInfo{}, false
+	}
+	return d.backingFn()
+}
+
+// BackingPath returns the path of the file behind d, as seen from the root of the
+// reader in ctx. It returns the empty string when the reader cannot name the file,
+// or when d has no backing function.
+func (d *Device) BackingPath(ctx gvcontext.Context) (string, error) {
+	if d.backingPathFn == nil {
+		return "", nil
+	}
+	return d.backingPathFn(ctx)
 }
 
 // eventSenderBox holds the event sender of a Registry. The box is behind an

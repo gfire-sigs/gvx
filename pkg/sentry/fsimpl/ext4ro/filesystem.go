@@ -102,6 +102,9 @@ func newFilesystem(ctx context.Context, vfsObj *vfs.VirtualFilesystem, fsType vf
 		return nil, nil, err
 	}
 	fs := &filesystem{backing: b, img: img, devMinor: devMinor}
+	if sb, ok := b.(sourcedBacking); ok {
+		fs.source = sb.Source()
+	}
 	root := fs.buildTree(ctx, nodes)
 	fs.VFSFilesystem().Init(vfsObj, fsType, fs)
 	fs.MaxCachedDentries = defaultMaxCachedDentries
@@ -320,6 +323,22 @@ type filesystem struct {
 	img *image.Image
 	// devMinor is the anonymous device minor of the mount. st_dev reports it.
 	devMinor uint32
+	// source is the mount source of the file system. It is empty when the backing
+	// names no device.
+	source string
+}
+
+// sourcedBacking is a Backing that names the device of its image. The file system
+// reports that name as its mount source.
+type sourcedBacking interface {
+	// Source returns the source string of the mount, such as /dev/block/loop7.
+	Source() string
+}
+
+// MountSource implements vfs.MountSourceProvider.MountSource. It returns the source
+// string that mount(2) received, or the empty string when the backing names no device.
+func (fs *filesystem) MountSource() string {
+	return fs.source
 }
 
 // Release implements vfs.FilesystemImpl.Release. It releases the tree, then it frees
