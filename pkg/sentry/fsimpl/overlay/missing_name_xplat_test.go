@@ -269,3 +269,14 @@ func TestUnlinkWithTrailingSlashReturnsENOTDIRWithoutWritePermission(t *testing.
 	wantMissingNameErrno(t, "unlink of a file with a trailing slash", m.unlink(m.user, "dir/file/"), linuxerr.ENOTDIR)
 	wantMissingNameErrno(t, "unlink of a directory with a trailing slash", m.unlink(m.user, "dir/sub/"), linuxerr.EISDIR)
 }
+
+// TestReadOnlyMountGivesDotNameErrnoBeforeEROFS verifies that unlink of "." gives EISDIR, and
+// that rmdir of "." gives EINVAL, on a read-only mount. unlink(2) and rmdir(2) give these errors,
+// so the dot names give their errno before the read-only test.
+func TestReadOnlyMountGivesDotNameErrnoBeforeEROFS(t *testing.T) {
+	m := newMissingNameOverlay(t, auth.RootKUID, 0o555, true)
+	user := m.user
+	wantMissingNameErrno(t, "unlink of dot", m.unlink(user, "dir/."), linuxerr.EISDIR)
+	wantMissingNameErrno(t, "rmdir of dot", m.rmdir(user, "dir/."), linuxerr.EINVAL)
+	wantMissingNameErrno(t, "rmdir of dot-dot", m.rmdir(user, "dir/.."), linuxerr.ENOTEMPTY)
+}
