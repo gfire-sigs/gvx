@@ -250,6 +250,45 @@ func (f *maxSetsFile) StateLoad(ctx context.Context, stateSourceObject state.Sou
 	stateSourceObject.Load(0, &f.DynamicBytesFile)
 }
 
+func (n *namedDiskFileKind) StateTypeName() string {
+	return "pkg/sentry/fsimpl/sys.namedDiskFileKind"
+}
+
+func (n *namedDiskFileKind) StateFields() []string {
+	return nil
+}
+
+func (f *namedDiskFile) StateTypeName() string {
+	return "pkg/sentry/fsimpl/sys.namedDiskFile"
+}
+
+func (f *namedDiskFile) StateFields() []string {
+	return []string{
+		"DynamicBytesFile",
+		"kind",
+		"diskName",
+	}
+}
+
+func (f *namedDiskFile) beforeSave() {}
+
+// +checklocksignore
+func (f *namedDiskFile) StateSave(stateSinkObject state.Sink) {
+	f.beforeSave()
+	stateSinkObject.Save(0, &f.DynamicBytesFile)
+	stateSinkObject.SaveInt(1, (*int)(&f.kind))
+	stateSinkObject.SaveString(2, &f.diskName)
+}
+
+func (f *namedDiskFile) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (f *namedDiskFile) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &f.DynamicBytesFile)
+	stateSourceObject.LoadInt(1, (*int)(&f.kind))
+	stateSourceObject.LoadString(2, &f.diskName)
+}
+
 func (d *netClassDir) StateTypeName() string {
 	return "pkg/sentry/fsimpl/sys.netClassDir"
 }
@@ -426,6 +465,8 @@ func init() {
 	state.RegisterNoHooks((*bpfDir)(nil))
 	state.RegisterNoHooks((*bpfMountDir)(nil))
 	state.RegisterNoHooks((*maxSetsFile)(nil))
+	state.Register((*namedDiskFileKind)(nil))
+	state.RegisterNoHooks((*namedDiskFile)(nil))
 	state.RegisterNoHooks((*netClassDir)(nil))
 	state.RegisterNoHooks((*netLinkDir)(nil))
 	state.Register((*netLinkFileKind)(nil))
