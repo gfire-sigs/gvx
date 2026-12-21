@@ -19,6 +19,7 @@ import (
 	"os"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -59,12 +60,33 @@ type fixedClock struct{}
 func (fixedClock) Now() ktime.Time                     { return ktime.FromNanoseconds(1_700_000_000_000_000_000) }
 func (fixedClock) NewTimer(ktime.Listener) ktime.Timer { panic("fixedClock has no timers") }
 
+// Each reading of a stepClock is stepClockStep after the reading before. The
+// first reading is near stepClockBase, far from the host clocks. So a host
+// time is outside each interval between two readings.
+const (
+	stepClockBase = int64(1) << 56
+	stepClockStep = int64(1000)
+)
+
+// stepClock is the CLOCK_MONOTONIC clock of the guest in the package tests.
+type stepClock struct {
+	n atomic.Int64
+}
+
+func (c *stepClock) Now() ktime.Time {
+	return ktime.FromNanoseconds(stepClockBase + c.n.Add(1)*stepClockStep)
+}
+
+func (*stepClock) NewTimer(ktime.Listener) ktime.Timer { panic("stepClock has no timers") }
+
 type testNode struct {
 	dev   *Device
 	vfs   *vfs.VirtualFilesystem
 	root  vfs.VirtualDentry
 	ctx   context.Context
 	creds *auth.Credentials
+	// clock is the guest clock of dev.
+	clock *stepClock
 }
 
 func newTestNode(t *testing.T, r Renderer) *testNode {
@@ -158,6 +180,9 @@ func newTestNodeWithLimits(t *testing.T, r Renderer, lim Limits) *testNode {
 	if err != nil {
 		t.Fatalf("Register: %v", err)
 	}
+	// The test kernel has no timekeeper, so the device reads this clock.
+	clock := &stepClock{}
+	d.guestClock = func(context.Context) ktime.Clock { return clock }
 
 	mntns, err := v.NewMountNamespace(ctx, creds, "", dev.Name, &vfs.MountOptions{}, nil)
 	if err != nil {
@@ -176,6 +201,7 @@ func newTestNodeWithLimits(t *testing.T, r Renderer, lim Limits) *testNode {
 		root:  root,
 		ctx:   ctx,
 		creds: creds,
+		clock: clock,
 	}
 }
 
@@ -311,7 +337,7 @@ func newTestTaskCtx(t *testing.T, base context.Context) *testTaskCtx {
 	// Occupy standard descriptors 0, 1, and 2 so allocated sync_file FDs
 	// start at 3 and RLIMIT_NOFILE=3 exhausts the table.
 	if v, ok := base.Value(ctxTestVFS{}).(*vfs.VirtualFilesystem); ok && v != nil {
-		placeholder, err := newSyncFile(tc, v, &fence{})
+		placeholder, err := newSyncFile(tc, v, nil, "", []*fence{{}})
 		if err != nil {
 			t.Fatalf("newSyncFile(placeholder): %v", err)
 		}

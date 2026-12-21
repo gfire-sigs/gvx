@@ -733,7 +733,7 @@ func TestPrimeRefusals(t *testing.T) {
 	foreignDMA := other.give(b, otherFD)
 
 	// Files of other kinds.
-	syncFile, err := newSyncFile(b.tc, node.vfs, &fence{})
+	syncFile, err := newSyncFile(b.tc, node.vfs, nil, "", []*fence{{}})
 	if err != nil {
 		t.Fatalf("newSyncFile: %v", err)
 	}

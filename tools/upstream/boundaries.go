@@ -1272,6 +1272,7 @@ var boundaryExceptions = []importException{
 
 	// ext/extensions/gpu/virtgpu: EXECBUFFER installs DRM sync_file descriptors into kernel.FDTable.
 	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/sentry/kernel", "EXECBUFFER FENCE_FD_OUT installs sync_file descriptors into kernel.FDTable"},
+	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/sentry/ktime", "input fence waits of EXECBUFFER read the monotonic clock of the kernel as a ktime.Clock"},
 
 	// pkg/sentry/iouring: the execution capability of a goroutine.
 	{[]string{"pkg/sentry/iouring"}, "pkg/goid", "reference drops verify that the caller runs on the task or lane worker goroutine it claims"},
