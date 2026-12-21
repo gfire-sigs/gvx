@@ -700,11 +700,15 @@ type Config struct {
 	// option, the ext4 type serves only the volume mounts of the sandbox. The loop
 	// devices send their kernel events to uevent sockets. The guest also gets the
 	// Android files of /proc: /proc/pressure, /proc/vmstat, /proc/zoneinfo, and
-	// settings under /proc/sys that store a value with no other effect. A sandbox
-	// with this option cannot be checkpointed or restored. The option is off by
-	// default, because it adds kernel surface that a normal guest does not need.
-	// The name "android" is reserved while this option is set. The built-in Android
-	// extension uses that name, so Config.Extensions cannot hold an extension with it.
+	// settings under /proc/sys that store a value with no other effect. The guest
+	// kernel also accepts the bpf(2) commands but runs no program that bpf(2)
+	// loads. It reports the release 5.4.289-gvisor and stores real-time scheduler
+	// policies without effect. It clears two lock bits of PR_SET_SECUREBITS, so the
+	// kernel does not enforce them. A sandbox with this option refuses checkpoint
+	// and restore. The option is off by default, because it adds kernel surface
+	// that a normal guest does not need. While this option is set, the built-in
+	// Android extension reserves the name "android", so Config.Extensions cannot
+	// hold an extension with it.
 	AndroidDevices bool
 
 	// WorkDir is the initial guest working directory (defaults to "/workspace"
