@@ -350,6 +350,10 @@ func (m *Image) ReadAt(i *Inode, p []byte, off int64) (int, error) {
 // run is given by its byte offset in the file and its length in bytes. A run ends at
 // the size of the file. Holes and unwritten extents are skipped. An error of fn stops
 // the walk, and DataRuns returns that error. The file has no runs when its size is zero.
+//
+// The runs of one file hold at most the size of the image in bytes. A valid image never
+// maps one block twice, so a file that maps more gives ErrCorrupt. DataRuns gives that
+// error before it calls fn for the run that passes the size.
 func (m *Image) DataRuns(i *Inode, fn func(off, length uint64) error) error {
 	if i.Mode&modeTypeMask != modeReg {
 		return fmt.Errorf("inode %d is not a regular file: %w", i.Number, ErrUnsupported)
@@ -362,7 +366,7 @@ func (m *Image) DataRuns(i *Inode, fn func(off, length uint64) error) error {
 	if i.Size%bs != 0 {
 		blocks++
 	}
-	var cur uint64
+	var cur, mapped uint64
 	return m.scanRuns(i, 0, blocks, func(run extentRun) error {
 		start := cur
 		cur += run.count
@@ -374,6 +378,12 @@ func (m *Image) DataRuns(i *Inode, fn func(off, length uint64) error) error {
 		if off+length > i.Size {
 			length = i.Size - off
 		}
+		// The bound keeps mapped at most the size of the image, so the subtraction stays positive.
+		if length > uint64(m.size)-mapped {
+			return fmt.Errorf("inode %d maps more than %d data bytes, the size of the image: %w",
+				i.Number, m.size, ErrCorrupt)
+		}
+		mapped += length
 		return fn(off, length)
 	})
 }

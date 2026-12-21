@@ -47,7 +47,10 @@ const (
 //  0. Registry.evMu. add, getFree, and remove hold it from before rule 1 until after the
 //     event is sent. The events of one registry therefore reach the event sender in the
 //     order of the calls, so an add and a remove of one device arrive in order. The open
-//     path of a device does not take it.
+//     path of a device does not take it. A write to a uevent file of the sys package sends its
+//     event without evMu. That event carries no state of the registry, so its place among the
+//     add and remove events is not defined. The sys package cannot take evMu, because an import
+//     of loopdev by sys forms a cycle with the tests of loopdev.
 //  1. Registry.mu. Register, add, getFree, remove, and bind hold it.
 //  2. devicesMu of the VFS. RegisterDevice and UnregisterDevice take it for writing.
 //     vfs.OpenDeviceSpecialFile takes it for reading and calls Open while it holds it.
