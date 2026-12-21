@@ -23,8 +23,9 @@ import (
 // dmaHeapPathname is the path of the DMA heap under /dev.
 const dmaHeapPathname = "dma_heap/system"
 
-// TestDMAHeapRegisteredOnlyWithAndroidDevices verifies that /dev/dma_heap/system
-// exists only in an Android sandbox.
+// TestDMAHeapRegisteredOnlyWithAndroidDevices calls registerKernelVFS, which runs
+// before the mounts. It verifies that /dev/dma_heap/system is registered with the
+// option on and is absent with the option off.
 func TestDMAHeapRegisteredOnlyWithAndroidDevices(t *testing.T) {
 	for _, tc := range []struct {
 		name           string

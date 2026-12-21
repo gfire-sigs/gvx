@@ -218,7 +218,7 @@ These flags configure execution backends, volumes, host lockdown, networking lim
 | `--gpus all` | Pass the host NVIDIA GPUs to the guest through nvproxy (requires a Linux build with `-tags ext_nvproxy,nvproxy` or `-tags ext_all,nvproxy`, Section 4.17). |
 | `--gpu-driver-version VERSION` | Use this supported nvproxy driver version when the host driver is unsupported (overrides `GVX_GPU_DRIVER_VERSION`; requires `--gpus`). |
 | `--gpu-caps LIST` | NVIDIA driver capabilities exposed to the guest, as in `NVIDIA_DRIVER_CAPABILITIES` (default `compute,utility`; requires `--gpus`). |
-| `-android-devices` | Register `binderfs` and the `ashmem` device for Android guests (off by default; checkpoint refuses the sandbox). |
+| `-android-devices` | Register the Android devices for Android guests: `binderfs`, `/dev/ashmem`, `/dev/hw_random`, `/dev/dma_heap/system`, `/dev/loop-control`, and `/dev/loop0` to `/dev/loop7`. It also adds the `ext4` type for loop-device images, the uevent sender of the loop disks, and the `/proc/pressure`, `/proc/vmstat`, and `/proc/zoneinfo` files. Off by default; checkpoint refuses the sandbox. |
 | `-arch ARCH` | Legacy alias for selecting guest architecture (defaults to host CPU architecture). |
 | `--cpu-profile PROFILE` | Limit the CPU features that the guest sees: `host` (default), `portable`, `x86-64-v2`, `x86-64-v3`, `armv8.0`, `armv8.1`, or `armv8.2` (Section 4.16). |
 | `-workspace DIR`, `-ro` | Mount an existing host directory at `/workspace` (optionally read-only). Unlike `-v`, `DIR` must exist. |

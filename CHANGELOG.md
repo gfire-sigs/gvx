@@ -8,7 +8,7 @@ This change adds the binder driver and the ashmem device for Android guests. Bot
 
 ### Features
 
-- **Android guest binder, binderfs, and ashmem devices (`pkg/sentry/devices/binder`, `pkg/sentry/fsimpl/binderfs`, `pkg/sentry/devices/ashmem`, `pkg/rungvx`, `pkg/gvx`)**: Adds `-android-devices` on `rungvx run` and `Config.AndroidDevices`, which register `binderfs` and the `ashmem` device. Checkpoint and restore refuse such a sandbox with `ErrCheckpointAndroidDevices`.
+- **Android guest binder, binderfs, and ashmem devices (`pkg/sentry/devices/binder`, `pkg/sentry/fsimpl/binderfs`, `pkg/sentry/devices/ashmem`, `pkg/rungvx`, `pkg/gvx`)**: Adds `-android-devices` on `rungvx run` and `Config.AndroidDevices`, which register `binderfs`, `/dev/ashmem`, `/dev/hw_random`, `/dev/dma_heap/system`, `/dev/loop-control`, and `/dev/loop0` to `/dev/loop7`. Checkpoint and restore refuse such a sandbox with `ErrCheckpointExtensionUnsupported`.
   - The binder core passes 60 probe cases. Its 184 compared lines match a Linux 7.0.0-44 reference trace on WHPX and systrap.
   - The unmodified `servicemanager` and `service` programs of `redroid/redroid:16.0.0_64only-latest` run over binder (`GVX_E2E_ANDROID=1`).
   - Known differences from Linux remain, such as the lack of priority inheritance. See `docs/android-guest.md` for the list.
