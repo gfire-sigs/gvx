@@ -27,6 +27,7 @@ func (s *Socket) StateFields() []string {
 		"dumpResume",
 		"netns",
 		"groups",
+		"soTimestamp",
 		"bound",
 		"portID",
 		"sendBufferSize",
@@ -51,11 +52,12 @@ func (s *Socket) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(10, &s.dumpResume)
 	stateSinkObject.Save(11, &s.netns)
 	stateSinkObject.Save(12, &s.groups)
-	stateSinkObject.SaveBool(13, &s.bound)
-	stateSinkObject.SaveInt32(14, &s.portID)
-	stateSinkObject.SaveUint32(15, &s.sendBufferSize)
-	stateSinkObject.SaveBool(16, &s.filter)
-	stateSinkObject.SaveUint32(17, &s.nlFlags)
+	stateSinkObject.Save(13, &s.soTimestamp)
+	stateSinkObject.SaveBool(14, &s.bound)
+	stateSinkObject.SaveInt32(15, &s.portID)
+	stateSinkObject.SaveUint32(16, &s.sendBufferSize)
+	stateSinkObject.SaveBool(17, &s.filter)
+	stateSinkObject.SaveUint32(18, &s.nlFlags)
 }
 
 // +checklocksignore
@@ -73,11 +75,12 @@ func (s *Socket) StateLoad(ctx context.Context, stateSourceObject state.Source) 
 	stateSourceObject.Load(10, &s.dumpResume)
 	stateSourceObject.Load(11, &s.netns)
 	stateSourceObject.Load(12, &s.groups)
-	stateSourceObject.LoadBool(13, &s.bound)
-	stateSourceObject.LoadInt32(14, &s.portID)
-	stateSourceObject.LoadUint32(15, &s.sendBufferSize)
-	stateSourceObject.LoadBool(16, &s.filter)
-	stateSourceObject.LoadUint32(17, &s.nlFlags)
+	stateSourceObject.Load(13, &s.soTimestamp)
+	stateSourceObject.LoadBool(14, &s.bound)
+	stateSourceObject.LoadInt32(15, &s.portID)
+	stateSourceObject.LoadUint32(16, &s.sendBufferSize)
+	stateSourceObject.LoadBool(17, &s.filter)
+	stateSourceObject.LoadUint32(18, &s.nlFlags)
 	stateSourceObject.AfterLoadTo(s)
 }
 

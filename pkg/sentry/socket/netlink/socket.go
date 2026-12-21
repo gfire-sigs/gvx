@@ -122,6 +122,10 @@ type Socket struct {
 	// Writing to it requires the per-netns table lock to be held, reading it does not.
 	groups atomicbitops.Uint64
 
+	// soTimestamp is the SO_TIMESTAMP flag that an Android guest stores. Its
+	// getsockopt returns the flag. Other guests reject the option (android_xplat.go).
+	soTimestamp atomicbitops.Bool
+
 	// mu protects the fields below. In lock order it follows the per-netns multicast
 	// table lock.
 	mu sync.Mutex `state:"nosave"`
@@ -523,7 +527,7 @@ func (s *Socket) Bind(t *kernel.Task, sockaddr []byte) *syserr.Error {
 	if a.Groups != 0 {
 		var err *syserr.Error
 		s.netns.NetlinkMcastTable().WithTableLocked(func() {
-			err = s.joinGroups(uint64(a.Groups))
+			err = s.joinGroups(s.bindGroupsXplat(t, uint64(a.Groups)))
 		})
 		if err != nil {
 			return err
@@ -612,6 +616,9 @@ func (s *Socket) GetSockOpt(t *kernel.Task, level int, name int, outPtr hostarch
 		case linux.SO_RCVTIMEO:
 			recvTimeout := linux.NsecToTimeval(s.RecvTimeout())
 			return &recvTimeout, nil
+
+		case linux.SO_TIMESTAMP:
+			return s.getTimestampXplat(t)
 		}
 	case linux.SOL_NETLINK:
 		if v, handled, err := s.getNetlinkSockOpt(name, outLen); handled {
@@ -742,6 +749,9 @@ func (s *Socket) SetSockOpt(t *kernel.Task, level int, name int, opt []byte) *sy
 			}
 			s.SetRecvTimeout(v.ToNsecCapped())
 			return nil
+
+		case linux.SO_TIMESTAMP:
+			return s.setTimestampXplat(t, opt)
 		}
 	case linux.SOL_NETLINK:
 		if handled, err := s.setNetlinkSockOpt(name, opt); handled {
@@ -753,6 +763,9 @@ func (s *Socket) SetSockOpt(t *kernel.Task, level int, name int, opt []byte) *sy
 				return syserr.ErrInvalidArgument
 			}
 			group := hostarch.ByteOrder.Uint32(opt)
+			if done, err := s.membershipXplat(t, group); done {
+				return err
+			}
 			var err *syserr.Error
 			s.netns.NetlinkMcastTable().WithTableLocked(func() {
 				err = s.joinGroup(group)
@@ -764,6 +777,9 @@ func (s *Socket) SetSockOpt(t *kernel.Task, level int, name int, opt []byte) *sy
 				return syserr.ErrInvalidArgument
 			}
 			group := hostarch.ByteOrder.Uint32(opt)
+			if done, err := s.membershipXplat(t, group); done {
+				return err
+			}
 			var err *syserr.Error
 			s.netns.NetlinkMcastTable().WithTableLocked(func() {
 				err = s.leaveGroup(group)

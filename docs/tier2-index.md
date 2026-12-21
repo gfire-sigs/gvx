@@ -277,6 +277,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/socket/netfilter/statistic_matcher_xplat.go` | This file implements the xt_statistic match (iptables "-m statistic"). |
 | `pkg/sentry/socket/netfilter/zz_extensions_xplat.go` | revisionMatchMaker stamps the match revision byte into the marshalled XTEntryMatch header when the underlying matchMaker leaves it at zero. |
 | `pkg/sentry/socket/netlink/ack_xplat.go` | Bitmask flags stored in Socket.nlFlags for SOL_NETLINK boolean options. |
+| `pkg/sentry/socket/netlink/android_xplat.go` | androidRouteGroupMax is the highest multicast group of NETLINK_ROUTE in Linux 6.12, the kernel of Android 16 (RTNLGRP_STATS). |
 | `pkg/sentry/socket/netlink/dump_xplat.go` | This file implements the resumable dump of a netlink socket. |
 | `pkg/sentry/socket/netlink/groups_xplat.go` | silentGroups holds the rtnetlink groups that a socket may join although the sentry sends them no message. |
 | `pkg/sentry/socket/netlink/netfilter/ctnetlink_xplat.go` | This file implements the subsystem NFNL_SUBSYS_CTNETLINK of NETLINK_NETFILTER, which conntrack-tools and the kube-proxy of Kubernetes use to list and delete tracked connections. |
