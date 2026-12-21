@@ -46,16 +46,17 @@ import (
 )
 
 const (
-	childRoleEnv    = "GVX_GPU_TEST_CHILD"
-	childPIDFileEnv = "GVX_GPU_TEST_PIDFILE"
-	grandPIDFileEnv = "GVX_GPU_TEST_GRANDCHILD_PIDFILE"
-	childStderrEnv  = "GVX_GPU_TEST_STDERR"
-	childLogEnv     = "GVX_GPU_TEST_LOG"
-	childFromLenEnv = "GVX_GPU_TEST_FROM_LEN"
-	childLayoutEnv  = "GVX_GPU_TEST_LAYOUT"
-	childStallEnv   = "GVX_GPU_TEST_STALL_MS"
-	testWait        = 20 * time.Second
-	shortTimeout    = 400 * time.Millisecond
+	childRoleEnv        = "GVX_GPU_TEST_CHILD"
+	childPIDFileEnv     = "GVX_GPU_TEST_PIDFILE"
+	grandPIDFileEnv     = "GVX_GPU_TEST_GRANDCHILD_PIDFILE"
+	childStderrEnv      = "GVX_GPU_TEST_STDERR"
+	childLogEnv         = "GVX_GPU_TEST_LOG"
+	childFromLenEnv     = "GVX_GPU_TEST_FROM_LEN"
+	childLayoutEnv      = "GVX_GPU_TEST_LAYOUT"
+	childStallEnv       = "GVX_GPU_TEST_STALL_MS"
+	childAttachStallEnv = "GVX_GPU_TEST_ATTACH_STALL_MS"
+	testWait            = 20 * time.Second
+	shortTimeout        = 400 * time.Millisecond
 )
 
 // The test child is this test binary. TestMain selects the child role from the
@@ -176,9 +177,11 @@ func childTransferLine(req gpuproto.TransferRequest, data []byte) string {
 
 // runTestChild serves the protocol on the inherited pipes and returns the exit
 // code. It exits with 0 when the client closes the request pipe. A role that
-// ends in "+copy" grants the copy feature when the client asks for it.
+// ends in "+copy" grants the copy feature when the client asks for it. The
+// suffix "+attach" grants the copy and the attach feature, and "+attachonly"
+// grants the attach feature alone.
 func runTestChild(role string) int {
-	role, grant := strings.CutSuffix(role, "+copy")
+	role, mask := childGrantMask(role)
 	if path := os.Getenv(childPIDFileEnv); path != "" {
 		_ = os.WriteFile(path, []byte(strconv.Itoa(os.Getpid())), 0o600)
 	}
@@ -223,9 +226,7 @@ func runTestChild(role string) int {
 				return 12
 			}
 			childLog("HELLO features=%d", req.Features)
-			if grant {
-				granted = req.Features & gpuproto.FeatureCopyTransfer
-			}
+			granted = req.Features & mask
 			info := gpuproto.HelloInfo{Mode: req.Mode, Build: "test-child", Caps: childCaps}
 			reply, err := gpuproto.AppendHelloGrant(nil, info, granted)
 			if role == "bad-grant" {
@@ -395,6 +396,21 @@ func childLayout(req gpuproto.ResCreateRequest) (gpuproto.Layout, bool) {
 	}, true
 }
 
+// childGrantMask returns the role without its grant suffix, and the features
+// that the child grants when the client asks for them.
+func childGrantMask(role string) (string, gpuproto.Features) {
+	if r, ok := strings.CutSuffix(role, "+attachonly"); ok {
+		return r, gpuproto.FeatureAttachResource
+	}
+	if r, ok := strings.CutSuffix(role, "+attach"); ok {
+		return r, gpuproto.FeatureCopyTransfer | gpuproto.FeatureAttachResource
+	}
+	if r, ok := strings.CutSuffix(role, "+copy"); ok {
+		return r, gpuproto.FeatureCopyTransfer
+	}
+	return role, 0
+}
+
 // childStalled is true in a test child after it held its first transfer.
 var childStalled bool
 
@@ -437,6 +453,31 @@ func childCopyRequest(role string, out io.Writer, hdr gpuproto.Header, payload [
 		}
 		if childReply(out, hdr, gpuproto.StatusOK, reply) != nil {
 			return 32, true
+		}
+		return 0, true
+	case gpuproto.OpResAttach, gpuproto.OpResDetach:
+		req, err := gpuproto.DecodePayload[gpuproto.ResAttachRequest](payload)
+		if err != nil {
+			return 40, true
+		}
+		childLog("%s ctx=%d res=%d", hdr.Op, hdr.CtxID, req.ResID)
+		if ms, err := strconv.Atoi(os.Getenv(childAttachStallEnv)); err == nil && hdr.Op == gpuproto.OpResAttach {
+			time.Sleep(time.Duration(ms) * time.Millisecond)
+		}
+		switch role {
+		case "refuse-attach":
+			if childReply(out, hdr, gpuproto.StatusInvalid, nil) != nil {
+				return 41, true
+			}
+		case "attach-payload":
+			// A reply that carries data, which the header of an attach reply forbids.
+			if childReply(out, hdr, gpuproto.StatusOK, []byte{1, 2, 3, 4}) != nil {
+				return 42, true
+			}
+		default:
+			if childReply(out, hdr, gpuproto.StatusOK, nil) != nil {
+				return 43, true
+			}
 		}
 		return 0, true
 	case gpuproto.OpResUnref:
@@ -1421,6 +1462,7 @@ func TestStartAsksForTheCopyFeature(t *testing.T) {
 		role string
 		want gpuproto.Features
 	}{
+		{role: "serve+attach", want: gpuproto.FeatureCopyTransfer | gpuproto.FeatureAttachResource},
 		{role: "serve+copy", want: gpuproto.FeatureCopyTransfer},
 		{role: "serve", want: 0},
 	} {
@@ -1430,9 +1472,9 @@ func TestStartAsksForTheCopyFeature(t *testing.T) {
 			if got := gpuproto.Features(c.granted.Load()); got != tc.want {
 				t.Fatalf("granted features = %#x, want %#x", got, tc.want)
 			}
-			// The client asks in both cases. Only the grant differs.
-			if got := readChildLog(t, logPath); !slices.Equal(got, []string{"HELLO features=1"}) {
-				t.Fatalf("child log = %q, want one HELLO that asks for the copy feature", got)
+			// The client asks for both features in every case. Only the grant differs.
+			if got := readChildLog(t, logPath); !slices.Equal(got, []string{"HELLO features=3"}) {
+				t.Fatalf("child log = %q, want one HELLO that asks for the copy and the attach feature", got)
 			}
 			if err := c.CreateContext(context.Background(), 1, gpuproto.CapsetVirgl2, ""); err != nil {
 				t.Fatalf("CreateContext: %v", err)

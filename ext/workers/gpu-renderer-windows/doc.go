@@ -21,6 +21,10 @@
 // requests from the first and writes replies and events to the second. The worker never maps guest
 // memory. Each transfer carries its rows over the pipes.
 //
+// The client can also ask for the attach feature, and the worker grants it. A resource then lives until
+// RES_UNREF, whatever the contexts do. The root decoder of the family holds each resource. RES_ATTACH
+// and RES_DETACH change which guest contexts can use it. The end of a context only detaches it.
+//
 // One goroutine serves the whole decoder family. The goroutine stays on its OS thread, because the
 // Direct3D 11 device needs one thread. That goroutine reads each frame, runs it, and writes the reply.
 //

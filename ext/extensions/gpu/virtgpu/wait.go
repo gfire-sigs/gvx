@@ -16,6 +16,7 @@ package virtgpu
 
 import (
 	"encoding/binary"
+	"time"
 
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
@@ -31,29 +32,44 @@ func (fd *renderFD) wait(ctx context.Context, uio usermem.IO, arg []byte) error 
 	}
 
 	fd.gemMu.Lock()
-	f, ok := fd.gem.lookupFence(req.Handle)
+	fences, ok := fd.gem.lookupFences(req.Handle)
 	fd.gemMu.Unlock()
 	if !ok {
 		return linuxerr.ENOENT
 	}
-	if f == nil || f.signaled.Load() {
+	if len(fences) == 0 {
 		return nil
 	}
 	if req.Flags&virtgpuWaitNoWait != 0 {
 		return linuxerr.EBUSY
 	}
 
+	// The time limit applies to the whole call, not to each fence.
+	left := fd.dev.limits.WaitTimeout
+	for _, f := range fences {
+		var err error
+		if left, err = waitFence(ctx, f, left); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// waitFence blocks until f signals, the timeout passes, or the task gets an
+// interrupt. It returns the time that is left of the timeout.
+func waitFence(ctx context.Context, f *fence, timeout time.Duration) (time.Duration, error) {
 	e, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
 	f.queue.EventRegister(&e)
 	defer f.queue.EventUnregister(&e)
 	if f.signaled.Load() {
-		return nil
+		return timeout, nil
 	}
-	if _, err := ctx.BlockWithTimeout(ch, true, fd.dev.limits.WaitTimeout); err != nil {
+	left, err := ctx.BlockWithTimeout(ch, true, timeout)
+	if err != nil {
 		if linuxerr.Equals(linuxerr.ETIMEDOUT, err) {
-			return linuxerr.EBUSY
+			return 0, linuxerr.EBUSY
 		}
-		return linuxerr.ERESTARTSYS
+		return 0, linuxerr.ERESTARTSYS
 	}
-	return nil
+	return left, nil
 }

@@ -1384,6 +1384,8 @@ var boundaryTestExceptions = []importException{
 	{[]string{"ext/extensions/gpu/virtgpu"}, "ext/extensions/gpu/client", "integration tests for virtgpu drive the host renderer client"},
 	{[]string{"ext/extensions/gpu/virtgpu"}, "ext/extensions/gpu/client/gpurendertest", "integration tests for virtgpu launch the test renderer binary"},
 	{[]string{"ext/extensions/gpu/virtgpu"}, xSysUnix, "Darwin tests for virtgpu allocate host shared-memory descriptors with unix"},
+	{[]string{"ext/extensions/gpu/virtgpu"}, xSysWindows, "Windows tests for virtgpu allocate host shared-memory sections with windows"},
+	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/errors", "ioctl tests for virtgpu declare the expected errno with the errors.Error type"},
 	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/gvx/exttest", "Darwin HVF tests for virtgpu use exttest hypervisor helpers"},
 	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/fspath", "VFS unit tests for virtgpu parse virtual paths with fspath.Parse"},
 	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/memutil", "blob tests for virtgpu map host shared memory with memutil"},

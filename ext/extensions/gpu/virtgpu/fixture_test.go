@@ -26,6 +26,7 @@ import (
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/fspath"
+	"z.gfire.dev/gvx/pkg/gvx/shm"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/memutil"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
@@ -48,8 +49,8 @@ const (
 
 func requireBlobHost(t *testing.T) {
 	t.Helper()
-	if runtime.GOOS != "darwin" {
-		t.Skip("blob views require darwin (blob_other.go stub)")
+	if runtime.GOOS != "darwin" && runtime.GOOS != "windows" && runtime.GOOS != "linux" {
+		t.Skip("blob views require darwin, windows, or linux")
 	}
 }
 
@@ -97,6 +98,19 @@ func (c *isolatedContext) BlockWithTimeout(ch chan struct{}, haveTimeout bool, t
 	}
 }
 
+// testImporter returns the importer of a test node, or nil for the default one.
+// A Linux mapping has the alignment of a Linux page. The production importer
+// expects the alignment of a host page. So a Linux test node uses page alignment.
+func testImporter(lim Limits) *shm.Importer {
+	if runtime.GOOS != "linux" {
+		return nil
+	}
+	return shm.NewImporter(shm.Options{
+		HostMappingAlign: uint64(hostarch.PageSize),
+		QuotaBytes:       lim.withDefaults().BlobBytes,
+	})
+}
+
 func newTestNodeWithLimits(t *testing.T, r Renderer, lim Limits) *testNode {
 	t.Helper()
 
@@ -140,7 +154,7 @@ func newTestNodeWithLimits(t *testing.T, r Renderer, lim Limits) *testNode {
 		AllowUserList:  true,
 	})
 
-	d, err := Register(v, r, lim)
+	d, err := RegisterWithImporter(v, r, testImporter(lim), lim)
 	if err != nil {
 		t.Fatalf("Register: %v", err)
 	}

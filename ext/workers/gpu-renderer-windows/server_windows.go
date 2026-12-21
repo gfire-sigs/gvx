@@ -86,6 +86,8 @@ type decoder interface {
 	NewSibling() (decoder, error)
 	CreateResource(r vtest.ResourceArgs) error
 	UnrefResource(handle uint32) error
+	Attach(handle uint32) error
+	Detach(handle uint32) error
 	Put(t vtest.Transfer, data []byte) error
 	Get(t vtest.Transfer) ([]byte, error)
 	Submit(words []uint32) error
@@ -222,7 +224,8 @@ type capset struct {
 }
 
 // guestContext is the state of one guest context. A context has its own sibling decoder, which holds
-// its objects and the resources that it created.
+// its objects and the resources that it created or attached. With the attach feature, the root
+// decoder holds each resource too.
 type guestContext struct {
 	id   uint32
 	dec  decoder // nil after the context is lost
@@ -230,10 +233,23 @@ type guestContext struct {
 }
 
 // resource is the record of a resource of the worker. The decoder owns the pixels. The shape tells
-// the rows of each transfer.
+// the rows of each transfer. A context reaches the resource only while it is in the attached set,
+// as in the decoder.
+//
+// Without the attach feature, the attached set is the owner alone, and the end of the owner removes
+// the resource. With the feature, the resource lives until RES_UNREF, and the record keeps the
+// owner even after the context ended. The device never reuses a context ID, so the owner ID names
+// one context for the life of the connection.
 type resource struct {
-	owner uint32 // the context that created the resource
-	shape gpuproto.Shape
+	owner    uint32 // the context that created the resource
+	shape    gpuproto.Shape
+	attached map[uint32]struct{} // the contexts that can use the resource
+}
+
+// usableBy reports whether the context is in the attached set.
+func (r *resource) usableBy(ctxID uint32) bool {
+	_, ok := r.attached[ctxID]
+	return ok
 }
 
 // server is the state of one connection.
@@ -425,8 +441,17 @@ func (s *server) dispatch(hdr gpuproto.Header, payload []byte) error {
 		return s.serveResCreate(hdr, payload)
 	case gpuproto.OpTransfer:
 		return s.serveTransfer(hdr, payload)
+	case gpuproto.OpResAttach:
+		return s.serveResAttach(hdr, payload)
+	case gpuproto.OpResDetach:
+		return s.serveResDetach(hdr, payload)
 	}
 	return protocolError("unknown request %s", hdr.Op)
+}
+
+// attaches reports whether the connection has the attach feature.
+func (s *server) attaches() bool {
+	return s.features&gpuproto.FeatureAttachResource != 0
 }
 
 // write writes the parts to the reply pipe. A write error that means a closed pipe wraps errPeerGone.
@@ -476,8 +501,9 @@ func (s *server) event(op gpuproto.Op, ctxID uint32, payload []byte) error {
 	return s.write(head, payload)
 }
 
-// serveHello accepts a client of the virgl mode with the copy feature. It refuses any other client with
-// an error reply, and the client may send HELLO again.
+// serveHello accepts a client of the virgl mode with the copy feature. It grants the attach feature
+// too when the client asks for it. It refuses any other client with an error reply, and the client
+// may send HELLO again.
 func (s *server) serveHello(hdr gpuproto.Header, payload []byte) error {
 	req, err := gpuproto.DecodeHelloRequest(payload)
 	if err != nil {
@@ -498,12 +524,13 @@ func (s *server) serveHello(hdr gpuproto.Header, payload []byte) error {
 	for i, c := range s.capsets {
 		infos[i] = gpuproto.CapsetInfo{ID: c.id, MaxVersion: c.maxVersion, MaxSize: uint32(len(c.data))}
 	}
-	body, err := gpuproto.AppendHelloGrant(nil, gpuproto.HelloInfo{Mode: gpuproto.ModeVirgl, Build: buildName, Caps: infos}, gpuproto.FeatureCopyTransfer)
+	granted := gpuproto.FeatureCopyTransfer | req.Features&gpuproto.FeatureAttachResource
+	body, err := gpuproto.AppendHelloGrant(nil, gpuproto.HelloInfo{Mode: gpuproto.ModeVirgl, Build: buildName, Caps: infos}, granted)
 	if err != nil {
 		return fmt.Errorf("%w: %w", errInit, err)
 	}
 	s.ready = true
-	s.features = gpuproto.FeatureCopyTransfer
+	s.features = granted
 	return s.reply(hdr, gpuproto.StatusOK, body)
 }
 
@@ -549,7 +576,9 @@ func (s *server) serveCtxCreate(hdr gpuproto.Header, payload []byte) error {
 	return s.reply(hdr, gpuproto.StatusOK)
 }
 
-// serveCtxDestroy ends a context and its resources.
+// serveCtxDestroy ends a context. Without the attach feature, it also removes the resources that the
+// context made. With the feature, the resources stay until RES_UNREF, and the context only leaves
+// their attached sets.
 func (s *server) serveCtxDestroy(hdr gpuproto.Header) error {
 	c, ok := s.ctxs[hdr.CtxID]
 	if !ok {
@@ -562,13 +591,16 @@ func (s *server) serveCtxDestroy(hdr gpuproto.Header) error {
 	return s.reply(hdr, gpuproto.StatusOK)
 }
 
-// release closes the decoder of a context. The close removes the resources that the context created.
-// It returns the panic of the decoder.
+// release closes the decoder of a context. Without the attach feature, the close removes the
+// resources that the context created. With the feature, the context only leaves the attached set of
+// each resource, and the resources stay until RES_UNREF. It returns the panic of the decoder.
 func (s *server) release(c *guestContext) *decoderPanic {
 	for id, r := range s.res {
-		if r.owner == c.id {
+		if !s.attaches() && r.owner == c.id {
 			delete(s.res, id)
+			continue
 		}
+		delete(r.attached, c.id)
 	}
 	if c.dec == nil {
 		return nil
@@ -589,23 +621,106 @@ func (s *server) serveBlobCreate(hdr gpuproto.Header, payload []byte) error {
 // serveResUnref removes a resource. Only the context that created a resource removes it. A request of
 // another context gets OK and changes nothing. A request for an unknown resource gets OK, too, as on the
 // renderer of macOS.
+//
+// With the attach feature, the request names the creator even after the creator ended, and the
+// removal reaches every context that attached the resource. The root decoder holds each resource, so
+// the root removes it for the whole family.
 func (s *server) serveResUnref(hdr gpuproto.Header, payload []byte) error {
 	req, err := gpuproto.DecodePayload[gpuproto.ResUnrefRequest](payload)
 	if err != nil {
 		return protocolError("%v", err)
 	}
-	if r, ok := s.res[req.ResID]; ok && r.owner == hdr.CtxID {
-		delete(s.res, req.ResID)
-		if owner := s.ctxs[r.owner]; owner != nil && owner.dec != nil {
-			err := call("UnrefResource", func() error { return owner.dec.UnrefResource(req.ResID) })
-			if p := asPanic(err); p != nil {
-				return s.endOnPanic(hdr, owner, p)
-			}
-			if err != nil {
-				s.limit.log("unref", "context %d: unref resource %d: %v", owner.id, req.ResID, err)
-			}
+	r, ok := s.res[req.ResID]
+	if !ok || r.owner != hdr.CtxID {
+		return s.reply(hdr, gpuproto.StatusOK)
+	}
+	delete(s.res, req.ResID)
+	owner := s.ctxs[r.owner]
+	switch {
+	case s.attaches():
+		err := call("UnrefResource", func() error { return s.root.UnrefResource(req.ResID) })
+		if p := asPanic(err); p != nil {
+			return s.endOnPanic(hdr, owner, p)
+		}
+		if err != nil {
+			s.limit.log("unref", "context %d: unref resource %d: %v", r.owner, req.ResID, err)
+		}
+	case owner != nil && owner.dec != nil:
+		err := call("UnrefResource", func() error { return owner.dec.UnrefResource(req.ResID) })
+		if p := asPanic(err); p != nil {
+			return s.endOnPanic(hdr, owner, p)
+		}
+		if err != nil {
+			s.limit.log("unref", "context %d: unref resource %d: %v", owner.id, req.ResID, err)
 		}
 	}
+	return s.reply(hdr, gpuproto.StatusOK)
+}
+
+// serveResAttach makes a resource usable in one more context. The context must be live and the
+// resource must exist. A second request for the same pair gets OK.
+func (s *server) serveResAttach(hdr gpuproto.Header, payload []byte) error {
+	req, err := gpuproto.DecodePayload[gpuproto.ResAttachRequest](payload)
+	if err != nil {
+		return protocolError("%v", err)
+	}
+	if !s.attaches() {
+		return protocolError("%s without the attach feature", hdr.Op)
+	}
+	if req.Reserved != 0 {
+		return s.reply(hdr, gpuproto.StatusInvalid)
+	}
+	c, status := s.liveContext(hdr.CtxID)
+	if c == nil {
+		return s.reply(hdr, status)
+	}
+	r, ok := s.res[req.ResID]
+	if !ok {
+		return s.reply(hdr, gpuproto.StatusInvalid)
+	}
+	if r.usableBy(c.id) {
+		return s.reply(hdr, gpuproto.StatusOK)
+	}
+	err = call("Attach", func() error { return c.dec.Attach(req.ResID) })
+	if p := asPanic(err); p != nil {
+		return s.endOnPanic(hdr, c, p)
+	}
+	if err != nil {
+		s.limit.log("attach", "context %d: attach resource %d: %v", c.id, req.ResID, err)
+		return s.reply(hdr, gpuproto.StatusIO)
+	}
+	r.attached[c.id] = struct{}{}
+	return s.reply(hdr, gpuproto.StatusOK)
+}
+
+// serveResDetach ends the use of a resource in one context. The resource stays. A request that
+// names an unknown resource, context, or pair gets OK and changes nothing. The device sends such a
+// request after the context or the resource ended.
+func (s *server) serveResDetach(hdr gpuproto.Header, payload []byte) error {
+	req, err := gpuproto.DecodePayload[gpuproto.ResAttachRequest](payload)
+	if err != nil {
+		return protocolError("%v", err)
+	}
+	if !s.attaches() {
+		return protocolError("%s without the attach feature", hdr.Op)
+	}
+	if req.Reserved != 0 {
+		return s.reply(hdr, gpuproto.StatusInvalid)
+	}
+	r, ok := s.res[req.ResID]
+	c := s.ctxs[hdr.CtxID]
+	if !ok || c == nil || c.dec == nil || !r.usableBy(c.id) {
+		return s.reply(hdr, gpuproto.StatusOK)
+	}
+	err = call("Detach", func() error { return c.dec.Detach(req.ResID) })
+	if p := asPanic(err); p != nil {
+		return s.endOnPanic(hdr, c, p)
+	}
+	if err != nil {
+		s.limit.log("detach", "context %d: detach resource %d: %v", c.id, req.ResID, err)
+		return s.reply(hdr, gpuproto.StatusIO)
+	}
+	delete(r.attached, c.id)
 	return s.reply(hdr, gpuproto.StatusOK)
 }
 
@@ -665,7 +780,22 @@ func (s *server) serveResCreate(hdr gpuproto.Header, payload []byte) error {
 		s.limit.log("create", "context %d: create resource %d: %v", c.id, req.ResID, err)
 		return s.reply(hdr, gpuproto.StatusNoMemory)
 	}
-	s.res[req.ResID] = &resource{owner: c.id, shape: shape}
+	if s.attaches() {
+		// The root decoder holds the resource until RES_UNREF, so it outlives the contexts that use it.
+		err = call("Attach", func() error { return s.root.Attach(req.ResID) })
+		if p := asPanic(err); p != nil {
+			return s.endOnPanic(hdr, c, p)
+		}
+		if err != nil {
+			s.limit.log("create", "context %d: hold resource %d: %v", c.id, req.ResID, err)
+			err = call("UnrefResource", func() error { return c.dec.UnrefResource(req.ResID) })
+			if p := asPanic(err); p != nil {
+				return s.endOnPanic(hdr, c, p)
+			}
+			return s.reply(hdr, gpuproto.StatusIO)
+		}
+	}
+	s.res[req.ResID] = &resource{owner: c.id, shape: shape, attached: map[uint32]struct{}{c.id: {}}}
 	head := gpuproto.ResCreateReply{HostSize: shape.BackingSize(), FDType: gpuproto.FDTypeShm}
 	return s.reply(hdr, gpuproto.StatusOK, gpuproto.AppendResCreateLayout(nil, head, layout))
 }
@@ -703,7 +833,7 @@ func (s *server) serveTransfer(hdr gpuproto.Header, payload []byte) error {
 		return s.reply(hdr, gpuproto.StatusInvalid)
 	}
 	r, ok := s.res[t.ResID]
-	if !ok || r.owner != c.id {
+	if !ok || !r.usableBy(c.id) {
 		return s.reply(hdr, gpuproto.StatusInvalid)
 	}
 	rows, err := r.shape.TransferRows(t)
@@ -786,8 +916,9 @@ func (s *server) serveSubmit(hdr gpuproto.Header, payload []byte) error {
 }
 
 // loseContext ends a context after a decode error. The context stays in the table until the client
-// destroys it, and it refuses new work. The decoder closes at once, so the resources of the context
-// leave the GPU memory.
+// destroys it, and it refuses new work. The decoder closes at once. Without the attach feature, the
+// resources of the context leave the GPU memory then. With the feature, they stay until RES_UNREF,
+// and the context only leaves their attached sets.
 func (s *server) loseContext(req gpuproto.Header, c *guestContext, cause error) error {
 	s.limit.log("context lost", "context %d lost: %v", c.id, cause)
 	c.lost = true

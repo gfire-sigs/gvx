@@ -576,7 +576,7 @@ func validateReply(cl *call, hdr gpuproto.Header, payload []byte) (validatedRepl
 			return validatedReply{}, fmt.Errorf("GET_CAPSET payload length %d, want %d", len(payload), cl.expectCapsetSize)
 		}
 		return validatedReply{}, nil
-	case gpuproto.OpCtxCreate, gpuproto.OpCtxDestroy, gpuproto.OpResUnref, gpuproto.OpSubmit:
+	case gpuproto.OpCtxCreate, gpuproto.OpCtxDestroy, gpuproto.OpResUnref, gpuproto.OpSubmit, gpuproto.OpResAttach, gpuproto.OpResDetach:
 		if len(payload) != 0 {
 			return validatedReply{}, fmt.Errorf("%s reply payload length %d, want 0", hdr.Op, len(payload))
 		}

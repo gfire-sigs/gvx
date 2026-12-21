@@ -88,6 +88,11 @@ type Device struct {
 	modes   modeMask
 	capsets uint64 // bit n set: Device serves capset n (VIRTGPU_PARAM_SUPPORTED_CAPSET_IDs)
 
+	// sharer is the renderer as a ResourceSharer when it granted the attachment of
+	// resources in virgl mode, and nil otherwise. It never changes after Register.
+	// Only a device with a sharer serves PRIME.
+	sharer ResourceSharer
+
 	// lastCtxID is the last context ID that allocCtxID returned.
 	lastCtxID atomicbitops.Uint32
 
@@ -164,6 +169,10 @@ func RegisterWithImporter(vfsObj *vfs.VirtualFilesystem, r Renderer, imp *shm.Im
 		}
 		capsets |= uint64(1) << id
 	}
+	var sharer ResourceSharer
+	if s, ok := r.(ResourceSharer); ok && mode == gpuproto.ModeVirgl && s.SharesResources() {
+		sharer = s
+	}
 	lim = lim.withDefaults()
 	d := &Device{
 		vfs:          vfsObj,
@@ -171,6 +180,7 @@ func RegisterWithImporter(vfsObj *vfs.VirtualFilesystem, r Renderer, imp *shm.Im
 		mode:         mode,
 		modes:        modes,
 		capsets:      capsets,
+		sharer:       sharer,
 		limits:       lim,
 		budget:       blobBudget{limit: lim.BlobBytes},
 		submitBudget: submitByteBudget{limit: lim.SubmitBytes},
@@ -253,9 +263,7 @@ func (fd *renderFD) Release(ctx context.Context) {
 
 	c := fd.ctx.Load()
 	for _, o := range objs {
-		if c != nil {
-			fd.dev.unrefResource(c.id, o.resID)
-		}
+		fd.dev.releaseHandle(c, o)
 		if o.blob != nil {
 			o.blob.decOwner()
 		} else if o.accounted != 0 {

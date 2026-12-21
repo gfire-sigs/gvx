@@ -77,8 +77,18 @@ const (
 	// most MaxTransferBytes in total.
 	FeatureCopyTransfer Features = 1 << 0
 
+	// FeatureAttachResource lets a resource outlive the context that made it
+	// and lets other contexts use it. It adds the requests RES_ATTACH and
+	// RES_DETACH. With it, a resource lives until RES_UNREF, and RES_UNREF
+	// must name the context that made the resource, which can be gone by then.
+	// RES_ATTACH makes a resource usable in one more context, and RES_DETACH
+	// ends that use. CTX_DESTROY and CTX_LOST end the use of the context, but
+	// they do not remove a resource. A renderer that grants this feature also
+	// grants FeatureCopyTransfer. The C renderer of macOS knows nothing of it.
+	FeatureAttachResource Features = 1 << 1
+
 	// KnownFeatures is the set of every defined feature.
-	KnownFeatures = FeatureCopyTransfer
+	KnownFeatures = FeatureCopyTransfer | FeatureAttachResource
 )
 
 const (
@@ -238,6 +248,14 @@ const (
 	OpTransfer    Op = 12 // request and reply
 )
 
+// The two requests of FeatureAttachResource. A connection that did not
+// negotiate the feature refuses them. They are not part of allOps, so the
+// generated C header names neither of them.
+const (
+	OpResAttach Op = 13 // request and reply
+	OpResDetach Op = 14 // request and reply
+)
+
 type opEntry struct {
 	op   Op
 	name string
@@ -258,9 +276,20 @@ var allOps = []opEntry{
 	{OpTransfer, "TRANSFER"},
 }
 
+// featureOps names the requests of FeatureAttachResource.
+var featureOps = []opEntry{
+	{OpResAttach, "RES_ATTACH"},
+	{OpResDetach, "RES_DETACH"},
+}
+
 // String returns the protocol name of o, such as "BLOB_CREATE", or "OP(n)".
 func (o Op) String() string {
 	for _, entry := range allOps {
+		if entry.op == o {
+			return entry.name
+		}
+	}
+	for _, entry := range featureOps {
 		if entry.op == o {
 			return entry.name
 		}
@@ -269,9 +298,14 @@ func (o Op) String() string {
 }
 
 // IsRequest reports whether o is a request operation: OpHello to OpSubmit,
-// OpTestConfine, OpResCreate, or OpTransfer.
+// OpTestConfine, OpResCreate, OpTransfer, OpResAttach, or OpResDetach.
 func (o Op) IsRequest() bool {
-	return (o >= OpHello && o <= OpSubmit) || o == OpTestConfine || o == OpResCreate || o == OpTransfer
+	return (o >= OpHello && o <= OpSubmit) || o == OpTestConfine || o == OpResCreate || o == OpTransfer || o.isAttachOp()
+}
+
+// isAttachOp reports whether o is a request of FeatureAttachResource.
+func (o Op) isAttachOp() bool {
+	return o == OpResAttach || o == OpResDetach
 }
 
 // IsEvent reports whether o is an event operation.
@@ -408,6 +442,8 @@ func maxRequestPayload(op Op, f Features) uint32 {
 		return uint32(PayloadSize[BlobCreateRequest]())
 	case OpResUnref:
 		return uint32(PayloadSize[ResUnrefRequest]())
+	case OpResAttach, OpResDetach:
+		return uint32(PayloadSize[ResAttachRequest]())
 	case OpSubmit:
 		return uint32(PayloadSize[SubmitRequest]() + MaxSubmitBytes)
 	case OpResCreate:
@@ -486,6 +522,9 @@ func validateToRenderer(h Header, f Features) (Header, error) {
 	if !h.Op.IsRequest() {
 		return Header{}, fmt.Errorf("%w: op %s is not a request", ErrMalformed, h.Op)
 	}
+	if h.Op.isAttachOp() && f&FeatureAttachResource == 0 {
+		return Header{}, fmt.Errorf("%w: request %s needs the attach feature", ErrMalformed, h.Op)
+	}
 	if h.Seq == 0 {
 		return Header{}, fmt.Errorf("%w: request %s has seq 0", ErrMalformed, h.Op)
 	}
@@ -539,6 +578,9 @@ func validateReply(h Header, f Features) (Header, error) {
 	if !h.Op.IsRequest() {
 		return Header{}, fmt.Errorf("%w: reply op %s is not a request op", ErrMalformed, h.Op)
 	}
+	if err := validateAttachReply(h, f); err != nil {
+		return Header{}, err
+	}
 	if h.Seq == 0 {
 		return Header{}, fmt.Errorf("%w: reply %s has seq 0", ErrMalformed, h.Op)
 	}
@@ -563,4 +605,19 @@ func validateReply(h Header, f Features) (Header, error) {
 		return Header{}, fmt.Errorf("%w: reply %s has FlagFD set, and the connection copies transfers", ErrMalformed, h.Op)
 	}
 	return h, nil
+}
+
+// validateAttachReply validates the rules that only the replies of
+// FeatureAttachResource have. It accepts every other reply.
+func validateAttachReply(h Header, f Features) error {
+	if !h.Op.isAttachOp() {
+		return nil
+	}
+	if f&FeatureAttachResource == 0 {
+		return fmt.Errorf("%w: reply %s needs the attach feature", ErrMalformed, h.Op)
+	}
+	if h.PayloadLen != 0 {
+		return fmt.Errorf("%w: reply %s has payload_len %d, want 0", ErrMalformed, h.Op, h.PayloadLen)
+	}
+	return nil
 }

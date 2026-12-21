@@ -38,6 +38,12 @@
 // host. Shape.TransferRows gives the rows for both sides. The renderer never
 // maps guest memory.
 //
+// The client can also ask for FeatureAttachResource, and the renderer grants it
+// in the HELLO reply together with the copy feature. A resource then lives
+// until RES_UNREF, whatever contexts come and go. RES_ATTACH lets one more
+// context use the resource, and RES_DETACH ends that use. The C header has no
+// name for the feature or for these two requests.
+//
 // The renderer is untrusted. A receiver rejects a message that breaks any
 // rule of ParseHeader or of the payload decoders, and then stops using the
 // connection.

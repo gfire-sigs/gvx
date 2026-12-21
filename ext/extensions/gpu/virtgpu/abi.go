@@ -346,3 +346,43 @@ var (
 	cmdVirtgpuResourceCreateBlob = linux.IOWR(drmIoctlBase, nrVirtgpuResourceCreateBlob, uint32(unsafe.Sizeof(virtgpuResourceCreateBlob{})))
 	cmdVirtgpuContextInit        = linux.IOWR(drmIoctlBase, nrVirtgpuContextInit, uint32(unsafe.Sizeof(virtgpuContextInit{})))
 )
+
+// drmPrimeHandle is struct drm_prime_handle.
+type drmPrimeHandle struct {
+	Handle uint32
+	Flags  uint32
+	FD     int32
+}
+
+// Flags of PRIME_HANDLE_TO_FD. They have the values of O_CLOEXEC and O_RDWR, and
+// they apply to the new descriptor and its file.
+const (
+	drmCloexec = 0x80000 // DRM_CLOEXEC
+	drmRdwr    = 0x2     // DRM_RDWR
+)
+
+// Values of DRM_CAP_PRIME.
+const (
+	drmPrimeCapImport = 1 // DRM_PRIME_CAP_IMPORT
+	drmPrimeCapExport = 2 // DRM_PRIME_CAP_EXPORT
+)
+
+// dmaBufIoctlType is the ioctl type of a DMA buffer file. Request 0 of that
+// type is DMA_BUF_IOCTL_SYNC.
+const dmaBufIoctlType = 'b'
+
+// dmaBufSync is struct dma_buf_sync, the argument of DMA_BUF_IOCTL_SYNC. Its one
+// member holds the access flags. The device reads it and uses no flag.
+type dmaBufSync struct {
+	Flags uint64
+}
+
+// cmdDMABufSync is DMA_BUF_IOCTL_SYNC: the argument goes to the device, and it
+// has the 8 bytes of dmaBufSync.
+var cmdDMABufSync = linux.IOW(dmaBufIoctlType, 0, uint32(unsafe.Sizeof(dmaBufSync{})))
+
+// Requests of the two PRIME calls. The sizes and numbers match drm_prime_handle.
+var (
+	cmdPrimeHandleToFD = linux.IOWR(drmIoctlBase, nrPrimeHandleToFD, uint32(unsafe.Sizeof(drmPrimeHandle{})))
+	cmdPrimeFDToHandle = linux.IOWR(drmIoctlBase, nrPrimeFDToHandle, uint32(unsafe.Sizeof(drmPrimeHandle{})))
+)
