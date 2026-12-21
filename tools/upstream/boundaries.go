@@ -1309,6 +1309,12 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/fsimpl/proc"}, "pkg/abi", "the proc kernel fixture registers an empty Linux syscall table for the loader"},
 	{[]string{"pkg/sentry/fsimpl/proc"}, "pkg/sentry/arch", "the proc kernel fixture sets the host architecture for the syscall table and guest registers"},
 	{[]string{"pkg/sentry/fsimpl/proc"}, "pkg/sentry/usage", "the proc kernel fixture passes memory accounting to pgalloc.MemoryFile"},
+	{[]string{"pkg/sentry/vfs"}, "pkg/abi/linux", "vfs permission tests pass linux.FileMode values to CheckXattrPermissions"},
+	{[]string{"pkg/sentry/vfs"}, "pkg/errors", "vfs permission tests compare errors.Error values returned by CheckXattrPermissions"},
+	{[]string{"pkg/sentry/vfs"}, "pkg/errors/linuxerr", "vfs permission tests compare linuxerr values returned by CheckXattrPermissions"},
+	{[]string{"pkg/sentry/vfs"}, "pkg/sentry/kernel/auth", "vfs permission tests build auth.Credentials values for CheckXattrPermissions"},
+	{[]string{"pkg/sentry/fsimpl/overlay"}, "pkg/errors", "overlay xattr tests compare errors.Error values returned by VFS"},
+	{[]string{"pkg/sentry/fsimpl/overlay"}, "pkg/errors/linuxerr", "overlay xattr tests compare linuxerr values returned by VFS"},
 }
 
 // androidDevicePkgs lists the Android guest device packages that have unit tests.

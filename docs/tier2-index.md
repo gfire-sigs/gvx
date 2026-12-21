@@ -343,6 +343,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/usage/memory_xplat.go` | NewMemoryLocked returns an accounting that no file backs. |
 | `pkg/sentry/vfs/file_description_xplat.go` | TryDecRefNotLast drops one reference of fd unless it is the last. |
 | `pkg/sentry/vfs/mount_source_xplat.go` | MountSourceProvider is implemented by file systems that sit on a block device. |
+| `pkg/sentry/vfs/xattr_xplat.go` | xattrSELinux is the extended attribute that holds the SELinux label of a file. |
 | `pkg/sighandling/sighandling_darwin.go` | IgnoreChildStop sets the SA_NOCLDSTOP flag, causing child processes to not generate SIGCHLD when they stop. |
 | `pkg/sync/futex_darwin.go` | XNU operation codes from bsd/sys/ulock.h. |
 | `pkg/sync/futex_darwin_amd64.s` | No file comment. |

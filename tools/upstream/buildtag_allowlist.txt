@@ -226,6 +226,9 @@ seam pkg/sentry/vfs/propagation.go
 # limit sets for its own kernel (pkg/sentry/kernel/total_memory_xplat.go).
 seam pkg/sentry/fsimpl/proc/tasks_files.go
 
+# Content seam: the owner may set security.selinux, as on Linux with SELinux and without a policy; all guests (pkg/sentry/vfs/xattr_xplat.go).
+seam pkg/sentry/vfs/permissions.go
+
 # Content seams: the kernel log and conntrack limits (GVXIP-005, P1).
 # A target that logs the interfaces of a packet runs through InterfaceTarget
 # (pkg/tcpip/stack/iptables_target_xplat.go). The seam is one call in checkRule.
