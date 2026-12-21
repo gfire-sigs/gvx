@@ -34,6 +34,7 @@ func TestClassifyFilePartitionsThreeIsolationTiers(t *testing.T) {
 		{name: "tier1 binder glue", path: "pkg/sentry/devices/binder/device.go", want: Tier1Additive},
 		{name: "tier1 binder core", path: "pkg/sentry/devices/binder/bcore/transact.go", want: Tier1Additive},
 		{name: "tier1 ashmem device", path: "pkg/sentry/devices/ashmem/ashmem.go", want: Tier1Additive},
+		{name: "tier1 loopdev abi", path: "pkg/sentry/devices/loopdev/abi.go", want: Tier1Additive},
 		{name: "tier1 binderfs", path: "pkg/sentry/fsimpl/binderfs/binderfs.go", want: Tier1Additive},
 		{name: "tier3 memdev stays upstream", path: "pkg/sentry/devices/memdev/null.go", want: Tier3Upstream},
 		{name: "tier1 internal helpers", path: "internal/testelf/elf.go", want: Tier1Additive},

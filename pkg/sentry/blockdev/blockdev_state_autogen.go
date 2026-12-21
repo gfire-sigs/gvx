@@ -31,6 +31,8 @@ func (d *Device) StateFields() []string {
 		"index",
 		"sectors",
 		"sectorsHandler",
+		"named",
+		"order",
 	}
 }
 
@@ -47,6 +49,8 @@ func (d *Device) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.SaveInt(5, &d.index)
 	stateSinkObject.SaveUint64(6, &d.sectors)
 	stateSinkObject.SaveUint32(7, (*uint32)(&d.sectorsHandler))
+	stateSinkObject.SaveBool(8, &d.named)
+	stateSinkObject.SaveInt(9, &d.order)
 }
 
 func (d *Device) afterLoad(context.Context) {}
@@ -61,6 +65,8 @@ func (d *Device) StateLoad(ctx context.Context, stateSourceObject state.Source) 
 	stateSourceObject.LoadInt(5, &d.index)
 	stateSourceObject.LoadUint64(6, &d.sectors)
 	stateSourceObject.LoadUint32(7, (*uint32)(&d.sectorsHandler))
+	stateSourceObject.LoadBool(8, &d.named)
+	stateSourceObject.LoadInt(9, &d.order)
 }
 
 func (r *Registry) StateTypeName() string {

@@ -392,7 +392,7 @@ var boundaryRules = []importRule{
 		allowed:   []string{"pkg/sentry/vfs", "pkg/abi/linux", "pkg/state", "pkg/sync"},
 		forbidden: append([]string{"pkg/sentry/platform/*"}, tier2UpperBans...),
 	},
-	// Android guest devices (binder core, binder glue, ashmem, binderfs).
+	// Android guest devices (binder core, binder glue, ashmem, loop devices, binderfs).
 	// The core is pure protocol code and never imports the Sentry.
 	// The glue and the file systems forbid the platform engines in production code only.
 	{
@@ -414,6 +414,14 @@ var boundaryRules = []importRule{
 		tier:          Tier1Additive,
 		subtree:       true,
 		allowed:       []string{"pkg/abi/linux", "pkg/sync", "pkg/sentry/arch", "pkg/sentry/fsimpl/tmpfs", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/vfs"},
+		forbidden:     tier2UpperBans,
+		forbiddenProd: []string{"pkg/sentry/platform/*"},
+	},
+	{
+		pkg:           "pkg/sentry/devices/loopdev",
+		tier:          Tier1Additive,
+		subtree:       true,
+		allowed:       []string{"pkg/abi/linux", "pkg/context", "pkg/errors/linuxerr", "pkg/hostarch", "pkg/sentry/arch", "pkg/sentry/blockdev", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/memmap", "pkg/sentry/vfs", "pkg/sync", "pkg/usermem"},
 		forbidden:     tier2UpperBans,
 		forbiddenProd: []string{"pkg/sentry/platform/*"},
 	},
@@ -1097,6 +1105,7 @@ var sentryAPIUsers = []string{
 	"pkg/sentry/fsimpl/fsutilx",
 	"pkg/sentry/devices/binder",
 	"pkg/sentry/devices/ashmem",
+	"pkg/sentry/devices/loopdev",
 	"pkg/sentry/fsimpl/binderfs",
 	"pkg/sentry/platform/whpx",
 	"pkg/sentry/platform/hvf",
@@ -1346,7 +1355,7 @@ var boundaryTestExceptions = []importException{
 }
 
 // androidDevicePkgs lists the Android guest device packages that have unit tests.
-var androidDevicePkgs = []string{"pkg/sentry/devices/binder", "pkg/sentry/devices/ashmem", "pkg/sentry/fsimpl/binderfs"}
+var androidDevicePkgs = []string{"pkg/sentry/devices/binder", "pkg/sentry/devices/ashmem", "pkg/sentry/devices/loopdev", "pkg/sentry/fsimpl/binderfs"}
 
 // kernelFixturePkgs lists the packages that have a copy of the kernel task fixture of ashmem.
 var kernelFixturePkgs = []string{"pkg/sentry/syscalls/linux", "pkg/sentry/fsimpl/proc", "pkg/sentry/socket/netlink", "pkg/sentry/socket/netlink/uevent"}
