@@ -1287,6 +1287,16 @@ var boundaryExceptions = []importException{
 
 // boundaryTestExceptions apply to _test.go files only.
 var boundaryTestExceptions = []importException{
+	{[]string{"pkg/sentry/kernel"}, "pkg/bpf", "seccomp order tests build a syscall filter"},
+	{[]string{"pkg/sentry/kernel"}, "pkg/cpuid", "seccomp order tests initialize the CPU features of the arch context"},
+	{[]string{"pkg/sentry/kernel"}, "pkg/sentry/arch", "seccomp order tests build the registers of a task"},
+	{[]string{"pkg/sentry/kernel"}, "pkg/context", "vsyscall tests build the memory manager of a task"},
+	{[]string{"pkg/sentry/kernel"}, "pkg/memutil", "vsyscall tests create the memory file that backs the stack of a task"},
+	{[]string{"pkg/sentry/kernel"}, "pkg/sentry/limits", "vsyscall tests give the memory manager its limits"},
+	{[]string{"pkg/sentry/kernel"}, "pkg/sentry/memmap", "vsyscall tests map the stack of a task"},
+	{[]string{"pkg/sentry/kernel"}, "pkg/sentry/mm", "vsyscall tests read the return address from the stack of a task"},
+	{[]string{"pkg/sentry/kernel"}, "pkg/sentry/pgalloc", "vsyscall tests allocate the pages of the stack of a task"},
+	{[]string{"pkg/sentry/kernel"}, "pkg/usermem", "vsyscall tests write the return address to the stack of a task"},
 	{[]string{"pkg/sentry/devices/loopdev"}, "pkg/sentry/fsimpl/sys", "loop tests read the loop folder through the sysfs mount"},
 	{[]string{"internal/gvxshim"}, "github.com/containerd/containerd/v2/*", "interop tests exercise the pinned containerd lifecycle"},
 	{[]string{"internal/gvxshim"}, "github.com/containerd/typeurl/v2", "interop tests marshal an OCI specification"},

@@ -165,6 +165,10 @@ seam pkg/sentry/kernel/task.go
 # registered pre-exec, exec, and exit hooks (pkg/sentry/kernel/task_exit_hook_xplat.go).
 # Unhandled user faults pass signal number, address, access type, and page presence to
 # arch.Context64.SetFaultAccess (pkg/sentry/arch/signal_fault_xplat.go).
+# An instruction fetch fault on the vsyscall page calls emulateVsyscall
+# (pkg/sentry/kernel/seccomp_vsyscall_xplat.go). Linux 4.8 and later run the seccomp filters again
+# after the PTRACE_EVENT_SECCOMP stop (seccomp(2)), so a tracer cannot change the arguments of a
+# vsyscall to escape the filters.
 seam pkg/sentry/kernel/task_run.go
 seam pkg/sentry/kernel/task_sched.go
 # Timekeeper tracks lastRefreshResets and resetCounter across update and
