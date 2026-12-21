@@ -860,7 +860,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:           "pkg/sentry/fsimpl/proc",
 		tier:          Tier2Sibling,
-		allowed:       []string{"pkg/abi/linux", "pkg/atomicbitops", "pkg/context", "pkg/errors/linuxerr", "pkg/hostarch", "pkg/sentry/blockdev", "pkg/sentry/fsimpl/kernfs", "pkg/sentry/inet", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/socket/netstack", "pkg/sentry/vfs", "pkg/state", "pkg/sync", "pkg/tcpip/*", "pkg/usermem"},
+		allowed:       []string{"pkg/abi/linux", "pkg/atomicbitops", "pkg/context", "pkg/errors/linuxerr", "pkg/hostarch", "pkg/sentry/blockdev", "pkg/sentry/fsimpl/kernfs", "pkg/sentry/inet", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/socket/netstack", "pkg/sentry/vfs", "pkg/state", "pkg/sync", "pkg/tcpip/*", "pkg/usermem", "pkg/waiter"},
 		forbidden:     append([]string{xSysWindows}, append(slices.Clone(platformSiblings), tier2UpperBans...)...),
 		forbiddenProd: []string{"pkg/sentry/platform/*"},
 	},
