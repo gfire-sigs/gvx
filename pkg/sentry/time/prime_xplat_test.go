@@ -629,7 +629,7 @@ func TestPrimedCalibratedClocksAMD64BootS2IdleDoesNotPoisonLearnedFreq(t *testin
 	if !res4.MonotonicOk {
 		t.Fatalf("steady verification failed: %+v", res4)
 	}
-	if freqDeviatesBeyond(p.learnedFreq.Load(), trueFreq, maxParkedFreqDeviationDiv) {
+	if freqDeviatesBeyond(p.learnedFreq.Load(), trueFreq) {
 		t.Fatalf("recovered learnedFreq = %d, want within 1%% of %d", p.learnedFreq.Load(), trueFreq)
 	}
 }
@@ -717,7 +717,7 @@ func TestPrimedCalibratedClocksAMD64LearnedFreqSelfHealsWhenWrong(t *testing.T) 
 	if !res4.MonotonicOk {
 		t.Fatalf("recovery steady update failed: %+v", res4)
 	}
-	if freqDeviatesBeyond(p.learnedFreq.Load(), trueFreq, maxParkedFreqDeviationDiv) {
+	if freqDeviatesBeyond(p.learnedFreq.Load(), trueFreq) {
 		t.Fatalf("self-healed learnedFreq = %d, want near %d", p.learnedFreq.Load(), trueFreq)
 	}
 }
@@ -894,29 +894,27 @@ func TestPrimedCalibratedClocksParkedWakeSingleLockNeverExposesDistortedFreq(t *
 	stop := make(chan struct{})
 	var badFreq atomic.Uint64
 	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		for {
 			select {
 			case <-stop:
 				return
 			default:
 				if params, ready := p.inner.monotonic.Params(); ready {
-					if freqDeviatesBeyond(params.Frequency, trueFreq, maxParkedFreqDeviationDiv) {
+					if freqDeviatesBeyond(params.Frequency, trueFreq) {
 						badFreq.Store(params.Frequency)
 						return
 					}
 				}
 			}
 		}
-	}()
+	})
 
 	res := p.Update(true)
 	close(stop)
 	wg.Wait()
 
-	if !res.MonotonicOk || freqDeviatesBeyond(res.Monotonic.Frequency, trueFreq, maxParkedFreqDeviationDiv) {
+	if !res.MonotonicOk || freqDeviatesBeyond(res.Monotonic.Frequency, trueFreq) {
 		t.Fatalf("parked wake result = %+v, want frequency near %d", res.Monotonic, trueFreq)
 	}
 	if got := badFreq.Load(); got != 0 {
@@ -1039,7 +1037,7 @@ func TestPrimedCalibratedClocksAMD64UnprimedSecondaryClockGuardsNTPStep(t *testi
 	if !res.MonotonicOk || !res.RealtimeOk {
 		t.Fatalf("second update failed: %+v", res)
 	}
-	if freqDeviatesBeyond(res.Realtime.Frequency, trueFreq, maxParkedFreqDeviationDiv) {
+	if freqDeviatesBeyond(res.Realtime.Frequency, trueFreq) {
 		t.Fatalf("realtime Frequency = %d Hz after NTP step, want near %d Hz", res.Realtime.Frequency, trueFreq)
 	}
 }

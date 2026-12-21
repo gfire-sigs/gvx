@@ -568,43 +568,42 @@ func (p *PrimedCalibratedClocks) resetAllCoreLocked(reason string, countReset bo
 // +checklocksexclude:p.inner.monotonic.mu
 // +checklocksexclude:p.inner.realtime.mu
 // +checklocksexclude:p.inner.monotonicRaw.mu
-func (p *PrimedCalibratedClocks) resetDivergedClock(id ClockID, params Parameters, msg string, args ...any) bool {
+func (p *PrimedCalibratedClocks) resetDivergedClock(id ClockID, params Parameters, msg string, args ...any) {
 	p.inner.monotonic.mu.Lock()
 	defer p.inner.monotonic.mu.Unlock()
 	p.inner.realtime.mu.Lock()
 	defer p.inner.realtime.mu.Unlock()
 	if p.inner.monotonicRaw != nil {
-		return p.resetDivergedWithRawLocked(id, params, msg, args...)
+		p.resetDivergedWithRawLocked(id, params, msg, args...)
+		return
 	}
 	if !p.resetDivergedPrimaryLocked(id, params, msg, args...) {
-		return false
+		return
 	}
 	p.finishDivergedResetLocked()
-	return true
 }
 
 // +checklocks:p.inner.monotonic.mu
 // +checklocks:p.inner.realtime.mu
 // +checklocksexclude:p.inner.monotonicRaw.mu
-func (p *PrimedCalibratedClocks) resetDivergedWithRawLocked(id ClockID, params Parameters, msg string, args ...any) bool {
+func (p *PrimedCalibratedClocks) resetDivergedWithRawLocked(id ClockID, params Parameters, msg string, args ...any) {
 	p.inner.monotonicRaw.mu.Lock()
 	defer p.inner.monotonicRaw.mu.Unlock()
 	if id == MonotonicRaw {
 		if !p.inner.monotonicRaw.ready || p.inner.monotonicRaw.params != params {
-			return false
+			return
 		}
 		p.inner.monotonicRaw.resetLocked(msg, args...)
 		resetClockLockedIfPopulated(p.inner.monotonic, "sibling calibrated clock diverged")
 		resetClockLockedIfPopulated(p.inner.realtime, "sibling calibrated clock diverged")
 		p.finishDivergedResetLocked()
-		return true
+		return
 	}
 	if !p.resetDivergedPrimaryLocked(id, params, msg, args...) {
-		return false
+		return
 	}
 	resetClockLockedIfPopulated(p.inner.monotonicRaw, "sibling calibrated clock diverged")
 	p.finishDivergedResetLocked()
-	return true
 }
 
 // +checklocks:p.inner.monotonic.mu
@@ -695,6 +694,34 @@ func (p *PrimedCalibratedClocks) updateSecondaryClock(c *CalibratedClock, parked
 	return out.params, out.ok
 }
 
+func measureRangeFrequency(oldest, newest sample) (uint64, string, bool) {
+	if newest.before <= oldest.after || newest.ref <= oldest.ref {
+		return 0, "Non-monotonic clock sample range.", false
+	}
+	minCount := uint64(newest.before - oldest.after)
+	maxCount := uint64(newest.after - oldest.before)
+	refInterval := uint64(newest.ref - oldest.ref)
+	nsPerS := uint64(stdtime.Second.Nanoseconds())
+
+	minHz, minOK := muldiv64(minCount, nsPerS, refInterval)
+	maxHz, maxOK := muldiv64(maxCount, nsPerS, refInterval)
+	if !minOK || !maxOK {
+		return 0, "Unable to update calibrated clock: frequency computation overflowed.", false
+	}
+	measuredFreq := minHz/2 + maxHz/2 + (minHz & maxHz & 1)
+	if measuredFreq == 0 {
+		return 0, "Measured zero clock frequency.", false
+	}
+	return measuredFreq, "", true
+}
+
+func (p *PrimedCalibratedClocks) resolveSeedConfig(fixedSeed uint64, trackLearned bool) (seedFreq uint64, seededFlag *atomic.Bool, wasSeeded bool) {
+	if trackLearned {
+		return p.learnedFreq.Load(), &p.seededFromLearned, p.seededFromLearned.Load()
+	}
+	return fixedSeed, nil, false
+}
+
 // updateClockWithGuard samples and calibrates c under one exclusive c.mu hold.
 // For monotonic on amd64, it reads learnedFreq and seededFromLearned under
 // c.mu so concurrent diverged resets cannot race with re-seeding.
@@ -704,23 +731,14 @@ func (p *PrimedCalibratedClocks) updateClockWithGuard(c *CalibratedClock, parked
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	seedFreq := fixedSeed
-	var seededFlag *atomic.Bool
-	var wasSeeded bool
-	if trackLearned {
-		seedFreq = p.learnedFreq.Load()
-		seededFlag = &p.seededFromLearned
-		wasSeeded = seededFlag.Load()
-	}
+	seedFreq, seededFlag, wasSeeded := p.resolveSeedConfig(fixedSeed, trackLearned)
 	hadRefFreq := seedFreq > 0
 	allowReprimeOnError := hadRefFreq && !wasSeeded
 
 	wasReady := c.ready
 	if err := c.ref.Sample(); err != nil {
 		c.resetLocked("Unable to update calibrated clock: %v.", err)
-		if seededFlag != nil {
-			seededFlag.Store(false)
-		}
+		clearBoolFlag(seededFlag)
 		return clockUpdateResult{wasSeeded: wasSeeded, hadRefFreq: hadRefFreq}
 	}
 
@@ -733,30 +751,12 @@ func (p *PrimedCalibratedClocks) updateClockWithGuard(c *CalibratedClock, parked
 		return clockUpdateResult{wasSeeded: wasSeeded, hadRefFreq: hadRefFreq}
 	}
 
-	if newest.before <= oldest.after || newest.ref <= oldest.ref {
-		c.resetLocked("Non-monotonic clock sample range: cycles %v..%v, ref %v..%v.", oldest.after, newest.before, oldest.ref, newest.ref)
+	measuredFreq, reason, freqOK := measureRangeFrequency(oldest, newest)
+	if !freqOK {
+		c.resetLocked("%s", reason)
 		return reprimeOrResetLocked(c, seedFreq, allowReprimeOnError, seededFlag, wasSeeded, hadRefFreq)
 	}
-
-	minCount := uint64(newest.before - oldest.after)
-	maxCount := uint64(newest.after - oldest.before)
-	refInterval := uint64(newest.ref - oldest.ref)
-	nsPerS := uint64(stdtime.Second.Nanoseconds())
-
-	minHz, minOK := muldiv64(minCount, nsPerS, refInterval)
-	maxHz, maxOK := muldiv64(maxCount, nsPerS, refInterval)
-	if !minOK || !maxOK {
-		c.resetLocked("Unable to update calibrated clock: frequency computation overflowed.")
-		return reprimeOrResetLocked(c, seedFreq, allowReprimeOnError, seededFlag, wasSeeded, hadRefFreq)
-	}
-
-	measuredFreq := minHz/2 + maxHz/2 + (minHz & maxHz & 1)
-	if measuredFreq == 0 {
-		c.resetLocked("Measured zero clock frequency.")
-		return reprimeOrResetLocked(c, seedFreq, allowReprimeOnError, seededFlag, wasSeeded, hadRefFreq)
-	}
-
-	if (parked || !wasReady) && seedFreq > 0 && freqDeviatesBeyond(measuredFreq, seedFreq, maxParkedFreqDeviationDiv) {
+	if (parked || !wasReady) && freqDeviatesBeyond(measuredFreq, seedFreq) {
 		c.resetLocked("Uncorrected clock frequency %d Hz diverged from reference frequency %d Hz.", measuredFreq, seedFreq)
 		return reprimeOrResetLocked(c, seedFreq, allowReprimeOnError, seededFlag, wasSeeded, hadRefFreq)
 	}
@@ -766,22 +766,28 @@ func (p *PrimedCalibratedClocks) updateClockWithGuard(c *CalibratedClock, parked
 		BaseRef:    newest.ref,
 		BaseCycles: newest.after,
 	}, parked)
-	if c.ready {
-		steadyVerified := !parked && wasReady
-		if steadyVerified && seededFlag != nil {
-			seededFlag.Store(false)
-		}
-		return clockUpdateResult{
-			params:         c.params,
-			ok:             true,
-			steadyVerified: steadyVerified,
-			errMag:         c.errorNS.Magnitude(),
-			measuredFreq:   measuredFreq,
-			wasSeeded:      wasSeeded,
-			hadRefFreq:     hadRefFreq,
-		}
+	if !c.ready {
+		return reprimeOrResetLocked(c, seedFreq, allowReprimeOnError, seededFlag, wasSeeded, hadRefFreq)
 	}
-	return reprimeOrResetLocked(c, seedFreq, allowReprimeOnError, seededFlag, wasSeeded, hadRefFreq)
+	steadyVerified := !parked && wasReady
+	if steadyVerified {
+		clearBoolFlag(seededFlag)
+	}
+	return clockUpdateResult{
+		params:         c.params,
+		ok:             true,
+		steadyVerified: steadyVerified,
+		errMag:         c.errorNS.Magnitude(),
+		measuredFreq:   measuredFreq,
+		wasSeeded:      wasSeeded,
+		hadRefFreq:     hadRefFreq,
+	}
+}
+
+func clearBoolFlag(flag *atomic.Bool) {
+	if flag != nil {
+		flag.Store(false)
+	}
 }
 
 // +checklocks:c.mu
@@ -823,7 +829,7 @@ func installSeedLocked(c *CalibratedClock, newest sample, seedFreq uint64, seede
 	}
 }
 
-func freqDeviatesBeyond(got, ref, maxRelDiv uint64) bool {
+func freqDeviatesBeyond(got, ref uint64) bool {
 	if ref == 0 {
 		return false
 	}
@@ -833,7 +839,7 @@ func freqDeviatesBeyond(got, ref, maxRelDiv uint64) bool {
 	} else {
 		diff = ref - got
 	}
-	return diff > ref/maxRelDiv
+	return diff > ref/maxParkedFreqDeviationDiv
 }
 
 // reuseRecentSingleSample guards a clock holding one fresh sample against
@@ -972,6 +978,21 @@ func (p *PrimedCalibratedClocks) checkMonotonicDivergence() {
 	}
 }
 
+func (p *PrimedCalibratedClocks) verifyStaleCalibratedClock(id ClockID, c *CalibratedClock, params Parameters) (int64, error) {
+	samp, err := c.ref.clocks.Sample(c.ref.clockID)
+	if err != nil {
+		return 0, err
+	}
+	if samp.before <= samp.after && sampleDiverged(params, samp) {
+		p.resetDivergedClock(id, params, "Calibrated clock diverged from reference clock.")
+		return int64(samp.ref), nil
+	}
+	if id != Monotonic {
+		p.checkMonotonicDivergence()
+	}
+	return int64(samp.ref), nil
+}
+
 // getCalibratedTimeGuarded reads c and guards against host suspend jumps.
 // It runs a throttled Linux suspend check and a bracketed reference check
 // whenever counter age exceeds maxUnverifiedCalibratedAge.
@@ -1001,10 +1022,6 @@ func (p *PrimedCalibratedClocks) getCalibratedTimeGuarded(id ClockID, c *Calibra
 	staleAge := v < int64(params.BaseRef) || uint64(v)-uint64(params.BaseRef) > uint64(maxUnverifiedCalibratedAge)
 	c.mu.RUnlock()
 
-	if !needSuspendCheck && !staleAge {
-		return v, nil
-	}
-
 	if needSuspendCheck {
 		switch p.checkHostSuspendAndReset(now, baseBefore) {
 		case suspendDetected:
@@ -1017,23 +1034,10 @@ func (p *PrimedCalibratedClocks) getCalibratedTimeGuarded(id ClockID, c *Calibra
 			}
 		}
 	}
-
 	if !staleAge {
 		return v, nil
 	}
-
-	samp, err := c.ref.clocks.Sample(c.ref.clockID)
-	if err != nil {
-		return 0, err
-	}
-	if samp.before <= samp.after && sampleDiverged(params, samp) {
-		p.resetDivergedClock(id, params, "Calibrated clock diverged from reference clock.")
-		return int64(samp.ref), nil
-	}
-	if id != Monotonic {
-		p.checkMonotonicDivergence()
-	}
-	return int64(samp.ref), nil
+	return p.verifyStaleCalibratedClock(id, c, params)
 }
 
 func (p *PrimedCalibratedClocks) clockFor(id ClockID) *CalibratedClock {

@@ -400,10 +400,10 @@ func TestPrimedCalibratedClocksParkedWakeAfterHostSleepPreservesFrequency(t *tes
 				t.Fatalf("post-sleep parked Update not ready: %+v", resWake)
 			}
 			// CLOCK_REALTIME must NOT install a collapsed (~4,443 Hz) or zero frequency.
-			if freqDeviatesBeyond(resWake.Realtime.Frequency, trueFreq, maxParkedFreqDeviationDiv) {
+			if freqDeviatesBeyond(resWake.Realtime.Frequency, trueFreq) {
 				t.Fatalf("post-sleep realtime Frequency = %d Hz, want near %d Hz", resWake.Realtime.Frequency, trueFreq)
 			}
-			if freqDeviatesBeyond(resWake.Monotonic.Frequency, trueFreq, maxParkedFreqDeviationDiv) {
+			if freqDeviatesBeyond(resWake.Monotonic.Frequency, trueFreq) {
 				t.Fatalf("post-sleep monotonic Frequency = %d Hz, want near %d Hz", resWake.Monotonic.Frequency, trueFreq)
 			}
 

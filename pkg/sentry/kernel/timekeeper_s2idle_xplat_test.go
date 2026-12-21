@@ -107,10 +107,7 @@ func (d *syntheticGuestDomain) GuestCycles() (int64, bool) {
 	if !d.ok.Load() {
 		return 0, false
 	}
-	elapsedNS := time.Since(d.start).Nanoseconds()
-	if elapsedNS < 0 {
-		elapsedNS = 0
-	}
+	elapsedNS := max(time.Since(d.start).Nanoseconds(), 0)
 	// Split seconds and nanoseconds to avoid uint64 multiplication overflow.
 	sec := uint64(elapsedNS) / 1_000_000_000
 	rem := uint64(elapsedNS) % 1_000_000_000
@@ -126,6 +123,32 @@ func archKnownOrSyntheticFreq() (freq uint64, known bool) {
 		}
 	}
 	return 1_000_000_000, false
+}
+
+type vdsoSnapshot struct {
+	seq    uint64
+	params vdsoParams
+}
+
+func assertVDSORefreshedAfterS2Idle(t *testing.T, before, after vdsoSnapshot, known bool, freq uint64) {
+	t.Helper()
+	if after.seq%2 != 0 || after.seq <= before.seq {
+		t.Fatalf("VDSO seq did not advance cleanly: before=%d after=%d", before.seq, after.seq)
+	}
+	if known && after.params.monotonicReady != 1 {
+		t.Fatalf("known-freq VDSO monotonicReady = %d after refresh, want 1", after.params.monotonicReady)
+	}
+	if after.params.monotonicReady != 1 {
+		return
+	}
+	minExpectedCycles := before.params.monotonicBaseCycles + int64(3500*freq)
+	if after.params.monotonicBaseCycles < minExpectedCycles {
+		t.Fatalf("VDSO monotonicBaseCycles stale after refresh: before=%d after=%d want>=%d",
+			before.params.monotonicBaseCycles, after.params.monotonicBaseCycles, minExpectedCycles)
+	}
+	if refJump := time.Duration(after.params.monotonicBaseRef - before.params.monotonicBaseRef); refJump > 10*time.Second {
+		t.Fatalf("VDSO monotonicBaseRef jumped by %v, want paused monotonic ref", refJump)
+	}
 }
 
 func TestTimekeeperRealPrimedClocksS2IdleRefreshesVDSOPage(t *testing.T) {
@@ -148,11 +171,9 @@ func TestTimekeeperRealPrimedClocksS2IdleRefreshesVDSOPage(t *testing.T) {
 		t.Fatalf("GetTime before jump: %v", err)
 	}
 	seqBefore, paramsBefore := readVDSOPage(t, tk, vdsoPage)
-	if seqBefore == 0 || seqBefore%2 != 0 {
-		t.Fatalf("initial VDSO seq = %d, want positive even sequence", seqBefore)
-	}
-	if paramsBefore.monotonicReady != 1 {
-		t.Fatalf("initial VDSO monotonicReady = %d, want 1", paramsBefore.monotonicReady)
+	if seqBefore == 0 || seqBefore%2 != 0 || paramsBefore.monotonicReady != 1 {
+		t.Fatalf("initial VDSO state = (seq=%d, ready=%d), want positive even seq and ready=1",
+			seqBefore, paramsBefore.monotonicReady)
 	}
 
 	// Simulate a 1-hour Linux s2idle suspend where guest cycles jump ahead
@@ -174,22 +195,7 @@ func TestTimekeeperRealPrimedClocksS2IdleRefreshesVDSOPage(t *testing.T) {
 	}
 
 	seqAfter, paramsAfter := readVDSOPage(t, tk, vdsoPage)
-	if seqAfter%2 != 0 || seqAfter <= seqBefore {
-		t.Fatalf("VDSO seq did not advance cleanly: before=%d after=%d", seqBefore, seqAfter)
-	}
-	if known && paramsAfter.monotonicReady != 1 {
-		t.Fatalf("known-freq VDSO monotonicReady = %d after refresh, want 1", paramsAfter.monotonicReady)
-	}
-	if paramsAfter.monotonicReady == 1 {
-		minExpectedCycles := paramsBefore.monotonicBaseCycles + int64(3500*freq)
-		if paramsAfter.monotonicBaseCycles < minExpectedCycles {
-			t.Fatalf("VDSO monotonicBaseCycles stale after refresh: before=%d after=%d want>=%d",
-				paramsBefore.monotonicBaseCycles, paramsAfter.monotonicBaseCycles, minExpectedCycles)
-		}
-		if refJump := time.Duration(paramsAfter.monotonicBaseRef - paramsBefore.monotonicBaseRef); refJump > 10*time.Second {
-			t.Fatalf("VDSO monotonicBaseRef jumped by %v, want paused monotonic ref", refJump)
-		}
-	}
+	assertVDSORefreshedAfterS2Idle(t, vdsoSnapshot{seq: seqBefore, params: paramsBefore}, vdsoSnapshot{seq: seqAfter, params: paramsAfter}, known, freq)
 
 	// Verify monotonicLowerBound did not latch ahead.
 	time.Sleep(15 * time.Millisecond)
@@ -428,9 +434,11 @@ func TestTimekeeperConcurrentGetTimeWaitsForVDSORefresh(t *testing.T) {
 	// block until G1 finishes updating [vvar], never returning while VDSO still
 	// publishes stale pre-sleep parameters.
 	g2Done := make(chan struct{})
-	var g2Err error
+	var g2Err atomic.Pointer[error]
 	go func() {
-		_, g2Err = tk.GetTime(sentrytime.Monotonic)
+		if _, err := tk.GetTime(sentrytime.Monotonic); err != nil {
+			g2Err.Store(&err)
+		}
 		close(g2Done)
 	}()
 	joinG2 := sync.OnceFunc(func() {
@@ -441,7 +449,7 @@ func TestTimekeeperConcurrentGetTimeWaitsForVDSORefresh(t *testing.T) {
 
 	select {
 	case <-g2Done:
-		t.Fatalf("concurrent GetTime returned before VDSO refresh completed (err=%v)", g2Err)
+		t.Fatalf("concurrent GetTime returned before VDSO refresh completed (err=%v)", g2Err.Load())
 	case <-time.After(30 * time.Millisecond):
 	}
 
@@ -449,8 +457,8 @@ func TestTimekeeperConcurrentGetTimeWaitsForVDSORefresh(t *testing.T) {
 	if g1Err != nil {
 		t.Fatalf("G1 GetTime: %v", g1Err)
 	}
-	if g2Err != nil {
-		t.Fatalf("G2 GetTime: %v", g2Err)
+	if errPtr := g2Err.Load(); errPtr != nil {
+		t.Fatalf("G2 GetTime: %v", *errPtr)
 	}
 
 	_, paramsAfter := readVDSOPage(t, tk, vdsoPage)
@@ -607,9 +615,11 @@ func TestTimekeeperPrepareUpdateResetBlocksConcurrentGetTime(t *testing.T) {
 	<-enteredPrepare
 
 	gDone := make(chan struct{})
-	var gErr error
+	var gErr atomic.Pointer[error]
 	go func() {
-		_, gErr = tk.GetTime(sentrytime.Monotonic)
+		if _, err := tk.GetTime(sentrytime.Monotonic); err != nil {
+			gErr.Store(&err)
+		}
 		close(gDone)
 	}()
 	joinG := sync.OnceFunc(func() {
@@ -620,14 +630,14 @@ func TestTimekeeperPrepareUpdateResetBlocksConcurrentGetTime(t *testing.T) {
 
 	select {
 	case <-gDone:
-		t.Fatalf("GetTime returned before PrepareUpdate refresh published VDSO (err=%v)", gErr)
+		t.Fatalf("GetTime returned before PrepareUpdate refresh published VDSO (err=%v)", gErr.Load())
 	case <-time.After(30 * time.Millisecond):
 	}
 
 	updatesBeforeRelease := clocks.updates.Load()
 	joinG()
-	if gErr != nil {
-		t.Fatalf("concurrent GetTime: %v", gErr)
+	if errPtr := gErr.Load(); errPtr != nil {
+		t.Fatalf("concurrent GetTime: %v", *errPtr)
 	}
 	if got := tk.lastRefreshResets.Load(); got != 1 {
 		t.Fatalf("lastRefreshResets = %d, want 1", got)
