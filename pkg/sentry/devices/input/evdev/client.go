@@ -97,6 +97,15 @@ func (d *Device) Open(notify func()) (*Client, error) {
 	return c, nil
 }
 
+// HasClients reports whether a client has the device open. A client that Close
+// removed does not count. A destroyed device has no clients, also when a client
+// has not called Close yet, because every call of that client gives ENODEV.
+func (d *Device) HasClients() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return !d.destroyed.Load() && len(d.clients) > 0
+}
+
 // Read returns whole records, at most maxBytes/RecordSize of them. It returns
 // EINVAL for maxBytes below RecordSize, ErrWouldBlock for an empty queue, and
 // ENODEV after Destroy. A closed client gives EBADF.
@@ -125,11 +134,11 @@ func (c *Client) Read(maxBytes int) ([]byte, error) {
 
 // Readiness reports whether a read can finish now, and whether the device is
 // gone. After Destroy both are true, because a read gives ENODEV at once. This
-// is the EPOLLIN, EPOLLERR, and EPOLLHUP of the S1 report, section 8.
+// is the EPOLLIN, EPOLLERR, and EPOLLHUP that a Linux kernel gives.
 //
 // Readiness is per event: a client is readable as soon as one record is queued,
-// also when the record is not the end of a SYN_REPORT frame. The report did not
-// measure this, so it is a choice of gvx.
+// also when the record is not the end of a SYN_REPORT frame. No Linux probe
+// measured this, so it is a choice of gvx.
 func (c *Client) Readiness() (readable, hangup bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
