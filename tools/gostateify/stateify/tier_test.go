@@ -154,6 +154,7 @@ func TestClassifyPackageAndPartition(t *testing.T) {
 		"pkg/sentry/devices/binder",
 		"pkg/sentry/devices/binder/bcore",
 		"pkg/sentry/devices/ashmem",
+		"pkg/sentry/devices/dmaheap",
 		"pkg/sentry/fsimpl/binderfs",
 		"pkg/sentry/devices/loopdev",
 		"pkg/sentry/fsimpl/ext4ro",

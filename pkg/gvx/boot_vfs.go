@@ -28,6 +28,7 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/blockdev"
 	"z.gfire.dev/gvx/pkg/sentry/checkpoint"
 	"z.gfire.dev/gvx/pkg/sentry/devices/ashmem"
+	"z.gfire.dev/gvx/pkg/sentry/devices/dmaheap"
 	"z.gfire.dev/gvx/pkg/sentry/devices/loopdev"
 	"z.gfire.dev/gvx/pkg/sentry/devices/memdev"
 	"z.gfire.dev/gvx/pkg/sentry/devices/ttydev"
@@ -116,6 +117,9 @@ func registerKernelVFS(vfsObj *vfs.VirtualFilesystem, rootNetNS *inet.Namespace,
 		}
 		if err := memdev.RegisterHWRandom(vfsObj); err != nil {
 			return fmt.Errorf("gvx: register hw_random: %w", err)
+		}
+		if _, err := dmaheap.Register(vfsObj); err != nil {
+			return fmt.Errorf("gvx: register dma_heap: %w", err)
 		}
 		blockdev.Of(vfsObj).SetEventSender(newUeventSender(rootNetNS).send)
 	}

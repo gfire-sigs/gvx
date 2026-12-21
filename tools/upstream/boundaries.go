@@ -434,6 +434,16 @@ var boundaryRules = []importRule{
 		forbidden:     tier2UpperBans,
 		forbiddenProd: []string{"pkg/sentry/platform/*"},
 	},
+	// The DMA heap allocates buffers from tmpfs files of the sandbox. The
+	// pages of a buffer are guest memory, so the heap uses no Sentry memory
+	// file directly.
+	{
+		pkg:           "pkg/sentry/devices/dmaheap",
+		tier:          Tier1Additive,
+		allowed:       []string{"pkg/abi/linux", "pkg/sync", "pkg/sentry/arch", "pkg/sentry/fsimpl/tmpfs", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/usage", "pkg/sentry/vfs"},
+		forbidden:     tier2UpperBans,
+		forbiddenProd: []string{"pkg/sentry/platform/*"},
+	},
 	{
 		pkg:           "pkg/sentry/devices/loopdev",
 		tier:          Tier1Additive,
@@ -1130,6 +1140,7 @@ var sentryAPIUsers = []string{
 	"pkg/sentry/fsimpl/fsutilx",
 	"pkg/sentry/devices/binder",
 	"pkg/sentry/devices/ashmem",
+	"pkg/sentry/devices/dmaheap",
 	"pkg/sentry/devices/loopdev",
 	"pkg/sentry/fsimpl/binderfs",
 	"pkg/sentry/platform/whpx",
@@ -1389,7 +1400,7 @@ var boundaryTestExceptions = []importException{
 }
 
 // androidDevicePkgs lists the Android guest device packages that have unit tests.
-var androidDevicePkgs = []string{"pkg/sentry/devices/binder", "pkg/sentry/devices/ashmem", "pkg/sentry/devices/loopdev", "pkg/sentry/fsimpl/binderfs", "pkg/sentry/fsimpl/ext4ro"}
+var androidDevicePkgs = []string{"pkg/sentry/devices/binder", "pkg/sentry/devices/ashmem", "pkg/sentry/devices/dmaheap", "pkg/sentry/devices/loopdev", "pkg/sentry/fsimpl/binderfs", "pkg/sentry/fsimpl/ext4ro"}
 
 // kernelFixturePkgs lists the packages that have a copy of the kernel task fixture of ashmem.
 var kernelFixturePkgs = []string{"pkg/sentry/syscalls/linux", "pkg/sentry/fsimpl/proc", "pkg/sentry/socket/netlink", "pkg/sentry/socket/netlink/uevent"}
