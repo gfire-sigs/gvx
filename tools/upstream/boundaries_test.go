@@ -148,6 +148,26 @@ func TestBoundaryAllowListsFollowSpecTable(t *testing.T) {
 			imports: []string{m + "pkg/sentry/devices/binder", m + "pkg/sentry/fsimpl/kernfs", m + "pkg/sentry/vfs", m + "pkg/refs"},
 			bad:     []string{m + "pkg/sentry/platform/systrap", m + "pkg/gvx", m + "pkg/sentry/devices/binder/bcore"},
 		},
+		{
+			name: "loop devices use the VFS and the block registry", file: "pkg/sentry/devices/loopdev/block.go",
+			imports: []string{m + "pkg/sentry/blockdev", m + "pkg/sentry/vfs", m + "pkg/sentry/memmap", m + "pkg/sentry/kernel", m + "pkg/usermem", m + "pkg/sync", m + "pkg/errors/linuxerr"},
+			bad:     []string{m + "pkg/sentry/platform/systrap", m + "pkg/gvx"},
+		},
+		{
+			name: "ext4 image parser uses the standard library only", file: "pkg/sentry/fsimpl/ext4ro/image/image.go",
+			imports: []string{"encoding/binary", "errors", "io"},
+			bad:     []string{m + "pkg/sentry/vfs", m + "pkg/gvx"},
+		},
+		{
+			name: "ext4ro file system uses the image parser, kernfs, and tmpfs", file: "pkg/sentry/fsimpl/ext4ro/filesystem.go",
+			imports: []string{m + "pkg/sentry/fsimpl/ext4ro/image", m + "pkg/sentry/devices/loopdev", m + "pkg/sentry/fsimpl/kernfs", m + "pkg/sentry/fsimpl/tmpfs", m + "pkg/sentry/vfs", m + "pkg/abi/linux"},
+			bad:     []string{m + "pkg/sentry/platform/systrap", m + "pkg/gvx"},
+		},
+		{
+			name: "bpf map types use linuxerr only", file: "pkg/sentry/bpfmap/map.go",
+			imports: []string{"encoding/binary", m + "pkg/errors/linuxerr"},
+			bad:     []string{m + "pkg/sentry/kernel", m + "pkg/sentry/vfs"},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -297,6 +317,29 @@ func TestBoundaryExt4liteNeverImportsAPlatformBackend(t *testing.T) {
 	}
 	if vs := boundaryCheck(t, "pkg/sentry/fsimpl/ext4lite/x.go", importLines(m+"pkg/sentry/platform/whpx")); len(vs) != 1 {
 		t.Errorf("ext4lite importing a platform backend: %d violations, want 1", len(vs))
+	}
+}
+
+func TestBoundaryExt4roFixtureExceptionsApplyToTestFilesOnly(t *testing.T) {
+	t.Parallel()
+
+	m := modulePrefix
+	fixture := importLines(m+"pkg/hostarch", m+"pkg/sentry/arch")
+	if vs := boundaryCheck(t, "pkg/sentry/fsimpl/ext4ro/fixture_test.go", fixture); len(vs) != 0 {
+		t.Errorf("ext4ro fixture imports in tests flagged: %v", vs)
+	}
+	if vs := boundaryCheck(t, "pkg/sentry/fsimpl/ext4ro/filesystem.go", fixture); len(vs) != 2 {
+		t.Errorf("ext4ro fixture imports in production code: %d violations, want 2", len(vs))
+	}
+}
+
+func TestBoundaryAndroidDevicePkgsHaveTierOneRules(t *testing.T) {
+	t.Parallel()
+
+	for _, pkg := range androidDevicePkgs {
+		if !hasCoveringRule(pkg, Tier1Additive) {
+			t.Errorf("androidDevicePkgs lists %s, which has no Tier 1 boundary rule", pkg)
+		}
 	}
 }
 

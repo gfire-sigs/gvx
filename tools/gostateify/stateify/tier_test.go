@@ -155,6 +155,9 @@ func TestClassifyPackageAndPartition(t *testing.T) {
 		"pkg/sentry/devices/binder/bcore",
 		"pkg/sentry/devices/ashmem",
 		"pkg/sentry/fsimpl/binderfs",
+		"pkg/sentry/devices/loopdev",
+		"pkg/sentry/fsimpl/ext4ro",
+		"pkg/sentry/bpfmap",
 	} {
 		if got := ClassifyPackage(pkg); got != PackageTier1 {
 			t.Fatalf("%s tier = %v, want PackageTier1", pkg, got)
