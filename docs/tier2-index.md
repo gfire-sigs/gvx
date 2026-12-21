@@ -63,6 +63,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/ring0/pagetables/pcids_windows_arm64.go` | GetASIDBits returns 16 on Windows ARM64 CPUs. |
 | `pkg/safecopy/safecopy_xplat.go` | Package safecopy copies data across memory regions and translates fault errors into EFAULT. |
 | `pkg/sentry/arch/fpsimd_layout_xplat.go` | The arm64 fpu.State holds the body of the Linux struct fpsimd_context, without its record header: FPSR, then FPCR, then V0 to V31. |
+| `pkg/sentry/arch/ptrace_amd64_xplat.go` | PtraceSetRegs implements Context.PtraceSetRegs. |
 | `pkg/sentry/arch/signal_amd64_fault_xplat.go` | setFaultInSignalContext fills the trap number and the error code of sc from the recorded fault when info matches it. |
 | `pkg/sentry/arch/signal_arm64_fpsimd_xplat.go` | faultESR returns the ESR_EL1 value for the recorded fault when info matches it, or false when no matching fault is recorded. |
 | `pkg/sentry/arch/signal_fault_xplat.go` | pendingFault records an unhandled user fault until signal frame setup consumes it. |
