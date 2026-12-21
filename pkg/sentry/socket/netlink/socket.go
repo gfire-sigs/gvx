@@ -527,7 +527,7 @@ func (s *Socket) Bind(t *kernel.Task, sockaddr []byte) *syserr.Error {
 	if a.Groups != 0 {
 		var err *syserr.Error
 		s.netns.NetlinkMcastTable().WithTableLocked(func() {
-			err = s.joinGroups(s.bindGroupsXplat(t, uint64(a.Groups)))
+			err = s.joinGroupsXplat(t, uint64(a.Groups))
 		})
 		if err != nil {
 			return err
@@ -832,6 +832,7 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
 	from := &linux.SockAddrNetlink{
 		Family: linux.AF_NETLINK,
 		PortID: 0,
+		Groups: s.recvGroupsXplat(t),
 	}
 	fromLen := uint32(from.SizeBytes())
 
