@@ -136,7 +136,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/kernel/task_interrupt_xplat.go` | ClearSpuriousInterrupt clears a pending interrupt on t when no signal, stop, freeze, kill, exit, or CPU-bandwidth throttle requires t to leave a blocking wait. |
 | `pkg/sentry/kernel/task_pull_state_xplat.go` | PullFullStateChecked captures full platform register and floating-point state for all tasks and returns any platform errors. |
 | `pkg/sentry/kernel/thread_group_events_xplat.go` | SupervisorInfraValue returns the value for sandbox-global non-identity infrastructure keys from k.SupervisorContext(), and nil for every task-identity key (credentials, filesystem root/cwd, ... |
-| `pkg/sentry/kernel/timekeeper_s2idle_xplat.go` | recordClockResetsLocked records the clock's current reset count after a VDSO parameter update. |
+| `pkg/sentry/kernel/timekeeper_s2idle_xplat.go` | Timekeeper refreshes VDSO parameters after clock resets detected during GetTime so post-suspend reads do not wait for the next updater tick. |
 | `pkg/sentry/kernel/total_memory_xplat.go` | reportedTotals caches the total memory that each Kernel reports without retaining dropped Kernels strongly. |
 | `pkg/sentry/loader/elf_sharedpage_xplat.go` | mergeSharedPagePerms grants the union of permissions to any host page that holds parts of two or more PT_LOAD segments. |
 | `pkg/sentry/mm/addrhole_xplat.go` | addressHoles returns the gaps inside the guest address range that no mapping may use, in ascending order. |
@@ -322,7 +322,9 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/time/guest_clock_xplat.go` | GuestCounterDomain maps host hardware counters into a per-sandbox guest counter domain (for example, Windows WHPX virtual TSC or macOS HVF CNTVCT_EL0 domains). |
 | `pkg/sentry/time/prime_amd64_xplat.go` | knownCounterFrequency returns 0 on amd64 because RDTSC frequency is measured from host clock samples rather than read from a fixed system register. |
 | `pkg/sentry/time/prime_arm64_xplat.go` | knownCounterFrequency returns the architectural counter rate from CNTFRQ_EL0. |
-| `pkg/sentry/time/prime_xplat.go` | PrimedCalibratedClocks wraps CalibratedClocks so VDSO timekeeping parameters become ready on the initial startup update instead of waiting one full ApproxUpdateInterval (1 s) for two samples. |
+| `pkg/sentry/time/prime_xplat.go` | PrimedCalibratedClocks primes VDSO clock calibration at startup and guards calibrated reads against counter jumps across host suspend. |
+| `pkg/sentry/time/suspend_linux_xplat.go` | defaultHostSuspendBounds returns bracketed lower and upper bounds on Linux cumulative host suspend time (CLOCK_BOOTTIME - CLOCK_MONOTONIC). |
+| `pkg/sentry/time/suspend_other_xplat.go` | defaultHostSuspendBounds is nil on non-Linux hosts where GuestCounterDomain or sleep-pausing counters track host suspend drift. |
 | `pkg/sentry/time/tsc_darwin_arm64.go` | libSystem exports uint64_t mach_absolute_time(void). |
 | `pkg/sentry/time/tsc_windows.go` | qpcFrequency returns the QueryPerformanceCounter frequency in Hz. |
 | `pkg/sentry/usage/memory_xplat.go` | NewMemoryLocked returns an accounting that no file backs. |

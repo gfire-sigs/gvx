@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+// Timekeeper refreshes VDSO parameters after clock resets detected during
+// GetTime so post-suspend reads do not wait for the next updater tick.
 package kernel
 
 import "time"
@@ -20,33 +22,68 @@ type clockResetCounter interface {
 	ResetCount() uint64
 }
 
-func clockResets(c any) uint64 {
-	if rc, ok := c.(clockResetCounter); ok {
-		return rc.ResetCount()
+type clockUpdatePreparer interface {
+	PrepareUpdate()
+	ClearPreparedUpdate()
+}
+
+type clockVDSOConfig interface {
+	VDSOEnabled() bool
+}
+
+func asClockResetCounter(c any) clockResetCounter {
+	rc, _ := c.(clockResetCounter)
+	return rc
+}
+
+func prepareClockUpdate(c any) {
+	if prep, ok := c.(clockUpdatePreparer); ok {
+		prep.PrepareUpdate()
+	}
+}
+
+func clearClockUpdate(c any) {
+	if prep, ok := c.(clockUpdatePreparer); ok {
+		prep.ClearPreparedUpdate()
+	}
+}
+
+func clockVDSOEnabled(c any) bool {
+	if cfg, ok := c.(clockVDSOConfig); ok {
+		return cfg.VDSOEnabled()
+	}
+	return true
+}
+
+func (t *Timekeeper) clockResets() uint64 {
+	if t.resetCounter != nil {
+		return t.resetCounter.ResetCount()
 	}
 	return 0
 }
 
-// recordClockResetsLocked records the clock's current reset count after a VDSO
-// parameter update.
+// recordClockResetsLocked advances lastRefreshResets to resets after writing
+// updated parameters to the VDSO page.
 //
 // +checklocks:t.updateMu
-func (t *Timekeeper) recordClockResetsLocked() {
-	t.lastRefreshResets = clockResets(t.clocks)
+func (t *Timekeeper) recordClockResetsLocked(resets uint64) {
+	if resets > t.lastRefreshResets.Load() {
+		t.lastRefreshResets.Store(resets)
+	}
 }
 
-// maybeRefreshAfterClockReset immediately refreshes VDSO parameters when a
-// GetTime call detected a clock divergence (for example after Linux s2idle
-// suspend), so guest VDSO reads do not keep using stale pre-sleep parameters
-// until the next 1 Hz updater tick.
-func (t *Timekeeper) maybeRefreshAfterClockReset(resetsBefore uint64, updateInterval time.Duration) {
-	resetsAfter := clockResets(t.clocks)
-	if resetsAfter == resetsBefore {
+// maybeRefreshAfterClockReset refreshes VDSO parameters when GetTime observes
+// an unreflected clock reset. Concurrent GetTime callers wait on updateMu
+// until the refresh finishes publishing updated parameters. Pure guest VDSO
+// reads before any Sentry entry still wait at most one updateInterval.
+func (t *Timekeeper) maybeRefreshAfterClockReset(updateInterval time.Duration) {
+	resetsAfter := t.clockResets()
+	if resetsAfter <= t.lastRefreshResets.Load() {
 		return
 	}
 	t.updateMu.Lock()
 	defer t.updateMu.Unlock()
-	if t.updaterState.Load() == updaterStopped || t.params == nil || resetsAfter <= t.lastRefreshResets {
+	if t.updaterState.Load() == updaterStopped || t.params == nil || resetsAfter <= t.lastRefreshResets.Load() {
 		return
 	}
 	if t.timer != nil {

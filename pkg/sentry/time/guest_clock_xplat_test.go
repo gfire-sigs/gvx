@@ -194,10 +194,14 @@ func TestPrimedCalibratedClocksForDomainGetTimeFallsBackBeforeUpdate(t *testing.
 	}
 
 	// Shift offset upward and bump gen WITHOUT calling Update yet.
+	resetsBeforeShift := clocks.ResetCount()
 	dom.offset.Store(offPos)
 	dom.gen.Store(2)
 	assertNearHost("after positive shift before Update", Monotonic)
 	assertNearHost("after positive shift before Update", Realtime)
+	if got := clocks.ResetCount(); got != resetsBeforeShift+1 {
+		t.Fatalf("ResetCount() after domain shift = %d, want %d", got, resetsBeforeShift+1)
+	}
 	if _, ok := clocks.TSCSnapshot(); ok {
 		t.Fatal("TSCSnapshot() remained ok=true after offset shift before Update")
 	}
@@ -221,6 +225,19 @@ func TestPrimedCalibratedClocksForDomainGetTimeFallsBackBeforeUpdate(t *testing.
 	}
 	if _, err := clocks.GetTime(ClockID(99)); !errors.Is(err, wantErr) {
 		t.Fatalf("GetTime(99) = %v, want %v", err, wantErr)
+	}
+
+	// Starting with ok == false and gen > 0 must not record a calibrated gen or
+	// bump ResetCount on GetTime before Update.
+	disabledDom := newFakeGuestCounterDomain(off1)
+	disabledDom.ok.Store(false)
+	disabledDom.gen.Store(2)
+	disabledClocks := newPrimedCalibratedClocksForDomain(false, disabledDom, hostReader, freq)
+	if _, err := disabledClocks.GetTime(Monotonic); err != nil {
+		t.Fatalf("disabled domain initial GetTime: %v", err)
+	}
+	if got := disabledClocks.ResetCount(); got != 0 {
+		t.Fatalf("ResetCount() for initially disabled domain = %d, want 0", got)
 	}
 }
 

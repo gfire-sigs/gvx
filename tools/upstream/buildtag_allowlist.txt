@@ -166,9 +166,10 @@ seam pkg/sentry/kernel/task.go
 # arch.Context64.SetFaultAccess (pkg/sentry/arch/signal_fault_xplat.go).
 seam pkg/sentry/kernel/task_run.go
 seam pkg/sentry/kernel/task_sched.go
-# Timekeeper refreshes VDSO parameters immediately when GetTime detects a clock
-# reset (pkg/sentry/kernel/timekeeper_s2idle_xplat.go), preventing stale
-# pre-sleep VDSO reads after Linux s2idle suspend.
+# Timekeeper tracks lastRefreshResets and resetCounter across update and
+# endRestore and invokes prepareClockUpdate, clockVDSOEnabled, and
+# maybeRefreshAfterClockReset (pkg/sentry/kernel/timekeeper_s2idle_xplat.go).
+# This clears stale pre-sleep VDSO parameters on the first Sentry entry.
 seam pkg/sentry/kernel/timekeeper.go
 # Content seam: route_localnet of one IPv4 endpoint (pkg/tcpip/network/ipv4/martian_xplat.go).
 # conf/<link>/route_localnet must not change the martian filter of other links.

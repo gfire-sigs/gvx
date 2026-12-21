@@ -143,10 +143,13 @@ type Timekeeper struct {
 	// except for raising updaterState to active on usage
 	updateMu sync.Mutex `state:"nosave"`
 
-	// lastRefreshResets tracks the highest clock ResetCount already reflected in
-	// VDSO parameters by maybeRefreshAfterClockReset.
-	// +checklocks:updateMu
-	lastRefreshResets uint64 `state:"nosave"`
+	// lastRefreshResets tracks the highest clock ResetCount already reflected
+	// in VDSO parameters by update and endRestore.
+	lastRefreshResets atomicbitops.Uint64 `state:"nosave"`
+
+	// resetCounter caches the optional clockResetCounter view of clocks once
+	// set by SetClocks.
+	resetCounter clockResetCounter `state:"nosave"`
 
 	// timer to periodically update the time calibration
 	timer *time.Timer `state:"nosave"`
@@ -236,6 +239,7 @@ func (t *Timekeeper) SetClocks(c sentrytime.Clocks, params *VDSOParamPage) {
 	}
 
 	t.clocks = c
+	t.resetCounter = asClockResetCounter(c)
 
 	// Serve CLOCK_MONOTONIC_RAW as a distinct clock iff the clock source
 	// tracks it (see NewCalibratedClocks). Deriving this from the source keeps
@@ -284,14 +288,24 @@ func (t *Timekeeper) SetClocks(c sentrytime.Clocks, params *VDSOParamPage) {
 //
 // +checklocks:t.updateMu
 func (t *Timekeeper) update(parked bool) {
+	if !clockVDSOEnabled(t.clocks) {
+		resetsAtStart := t.clockResets()
+		_ = t.clocks.Update(parked)
+		t.recordClockResetsLocked(resetsAtStart)
+		return
+	}
+	prepareClockUpdate(t.clocks)
+	resetsAtStart := t.clockResets()
 	// Call Update within a Write block to prevent the VDSO from using the old
 	// params between Update and Write.
 	if err := t.params.Write(func() vdsoParams {
 		return t.vdsoParamsLocked(t.clocks.Update(parked))
 	}); err != nil {
+		clearClockUpdate(t.clocks)
 		log.Warningf("Unable to update VDSO parameter page: %v", err)
+		return
 	}
-	t.recordClockResetsLocked()
+	t.recordClockResetsLocked(resetsAtStart)
 }
 
 // vdsoParamsLocked returns the VDSO parameters for the clock parameters in res.
@@ -521,7 +535,7 @@ func (t *Timekeeper) endRestore() {
 	// Then monotonic time continues from exactly saveMonotonic. A time read
 	// before the update can differ by the clock error that the update
 	// corrects.
-	if err := t.params.Write(func() vdsoParams {
+	applyRestore := func() vdsoParams {
 		res := t.clocks.Update(t.updaterState.Load() == updaterParked)
 		nowMonotonic, nowRealtime := int64(res.Monotonic.BaseRef), int64(res.Realtime.BaseRef)
 		var err error
@@ -541,9 +555,20 @@ func (t *Timekeeper) endRestore() {
 		}
 		t.restoring.Store(false)
 		return t.vdsoParamsLocked(res)
-	}); err != nil {
+	}
+	if !clockVDSOEnabled(t.clocks) {
+		resetsAtStart := t.clockResets()
+		_ = applyRestore()
+		t.recordClockResetsLocked(resetsAtStart)
+		return
+	}
+	prepareClockUpdate(t.clocks)
+	resetsAtStart := t.clockResets()
+	if err := t.params.Write(applyRestore); err != nil {
+		clearClockUpdate(t.clocks)
 		panic("Unable to update VDSO parameter page: " + err.Error())
 	}
+	t.recordClockResetsLocked(resetsAtStart)
 }
 
 // TSCSnapshot returns the clock source's realtime base point in the guest TSC
@@ -586,9 +611,8 @@ func (t *Timekeeper) GetTime(c sentrytime.ClockID) (int64, error) {
 	t.addRef()
 	defer t.release()
 
-	resetsBefore := clockResets(t.clocks)
 	now, err := t.clocks.GetTime(c)
-	t.maybeRefreshAfterClockReset(resetsBefore, sentrytime.ApproxUpdateInterval)
+	t.maybeRefreshAfterClockReset(sentrytime.ApproxUpdateInterval)
 	if err == nil && c == sentrytime.Monotonic {
 		now += t.monotonicOffset
 		for {
