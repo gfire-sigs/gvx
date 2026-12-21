@@ -118,6 +118,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/hostfd/hostfd_windows.go` | No file comment. |
 | `pkg/sentry/inet/namespace_restore_xplat.go` | StackCreatorProvider is an optional interface implemented by Stack values that supply a NetworkStackCreator during namespace creation or restore. |
 | `pkg/sentry/kernel/addrhole_xplat.go` | UserAddressHoles implements platform.AddressHolePlatform. |
+| `pkg/sentry/kernel/android_xplat.go` | androidGuests holds the kernels that run an Android guest. |
 | `pkg/sentry/kernel/cpu_bandwidth_xplat.go` | This file holds the budget of the CPU bandwidth control of cgroup v2 (cpu.max). |
 | `pkg/sentry/kernel/cpu_meter_xplat.go` | cpuMeter measures the wall time in which a task goroutine runs, in the state RunningApp or RunningSys. |
 | `pkg/sentry/kernel/engine_fault_xplat.go` | engineFaults holds the cause of the last engine fault of each kernel weakly, so a kernel dropped by a test frees its entry automatically. |
