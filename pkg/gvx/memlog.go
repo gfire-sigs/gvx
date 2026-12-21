@@ -75,9 +75,20 @@ type memoryLogSample struct {
 	// Linux and macOS it is the allocated blocks of the backing file, which is a
 	// host measure. On Windows it is the known committed span of the accounting,
 	// not a host query. The value is valid only when PgallocUsageUnknown is false.
+	// HostCommitted gives the host value on Windows.
 	PgallocUsage uint64
 	// PgallocUsageUnknown reports that TotalUsage returned an error.
 	PgallocUsageUnknown bool
+	// HostKnown reports that HostCommitted, ProcessPrivate, and
+	// ProcessWorkingSet hold host values. Only Windows sets it.
+	HostKnown bool
+	// HostCommitted is the memory of the memory file that the host reports as
+	// committed. It includes reset pages that keep their commit charge.
+	HostCommitted uint64
+	// ProcessPrivate is the private commit charge of the host process.
+	ProcessPrivate uint64
+	// ProcessWorkingSet is the working set of the host process.
+	ProcessWorkingSet uint64
 }
 
 // memoryLogSampler returns a function that reads one memory line for mf. The
@@ -94,7 +105,7 @@ func memoryLogSampler(mf *pgalloc.MemoryFile) func() memoryLogSample {
 		_ = mf.UpdateUsage(nil)
 		stats, total := mf.Accounting().Copy()
 		pgUsage, pgErr := mf.TotalUsage()
-		return memoryLogSample{
+		s := memoryLogSample{
 			HeapInUse:           metricBytes(rt[metricHeapObjects]),
 			HeapReleased:        metricBytes(rt[metricHeapReleased]),
 			Stacks:              metricBytes(rt[metricHeapStacks]) + metricBytes(rt[metricOSStacks]),
@@ -109,6 +120,13 @@ func memoryLogSampler(mf *pgalloc.MemoryFile) func() memoryLogSample {
 			PgallocUsage:        pgUsage,
 			PgallocUsageUnknown: pgErr != nil,
 		}
+		if hostCommitted, hostPrivate, hostWorkingSet, hostOK := readHostMemory(mf); hostOK {
+			s.HostKnown = true
+			s.HostCommitted = hostCommitted
+			s.ProcessPrivate = hostPrivate
+			s.ProcessWorkingSet = hostWorkingSet
+		}
+		return s
 	}
 }
 
@@ -128,10 +146,15 @@ func formatMemoryLine(s memoryLogSample) string {
 	if s.PgallocUsageUnknown {
 		usage = "unknown"
 	}
-	return fmt.Sprintf("gvx memory: go heap in use %s, go heap released %s, go stacks %s, go sys %s; memory file %s (anonymous %s, tmpfs %s, page cache %s, mapped %s, system %s, ramdiskfs %s), pgalloc usage %s",
+	line := fmt.Sprintf("gvx memory: go heap in use %s, go heap released %s, go stacks %s, go sys %s; memory file %s (anonymous %s, tmpfs %s, page cache %s, mapped %s, system %s, ramdiskfs %s), pgalloc usage %s",
 		mebibytes(s.HeapInUse), mebibytes(s.HeapReleased), mebibytes(s.Stacks), mebibytes(s.Sys),
 		mebibytes(s.FileTotal), mebibytes(s.FileAnonymous), mebibytes(s.FileTmpfs), mebibytes(s.FilePageCache), mebibytes(s.FileMapped),
 		mebibytes(s.FileSystem), mebibytes(s.FileRamdiskfs), usage)
+	if s.HostKnown {
+		line += fmt.Sprintf("; host: memory file committed %s, process private %s, working set %s",
+			mebibytes(s.HostCommitted), mebibytes(s.ProcessPrivate), mebibytes(s.ProcessWorkingSet))
+	}
+	return line
 }
 
 // mebibytes formats n bytes in MiB with one decimal place.
