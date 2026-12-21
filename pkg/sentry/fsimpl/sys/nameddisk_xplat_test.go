@@ -16,6 +16,7 @@ package sys_test
 
 import (
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -570,5 +571,128 @@ func TestNamedDiskSecondWriteOnTheSameFileIsRejected(t *testing.T) {
 		if got := ndMustRead(t, e, f.path); got != afterFirst {
 			t.Errorf("second write %s changed the value from %q to %q", f.path, afterFirst, got)
 		}
+	}
+}
+
+// ndLoopState is the binding state of a loop disk in a test. The disk reads
+// the state on each call, so a test changes it between two reads.
+type ndLoopState struct {
+	bound bool
+	info  blockdev.BackingInfo
+	path  string
+}
+
+// ndLoopOpts returns the options of the named disk loop0 with the binding st.
+func ndLoopOpts(st *ndLoopState) blockdev.NamedOptions {
+	opts := ndLoop0(nil)
+	opts.Backing = func() (blockdev.BackingInfo, bool) { return st.info, st.bound }
+	opts.BackingPath = func(gvcontext.Context) (string, error) { return st.path, nil }
+	return opts
+}
+
+// TestNamedDiskLoopFolderExistsOnlyWhileBound verifies that the loop folder of a
+// named disk appears when the disk is bound, and that it disappears when the
+// binding ends.
+func TestNamedDiskLoopFolderExistsOnlyWhileBound(t *testing.T) {
+	e := newNDEnv(t)
+	st := &ndLoopState{path: "/c.img"}
+	e.addNamed(ndLoopOpts(st))
+	e.mount("")
+
+	if names, err := e.list("/block/loop0"); err != nil || slices.Contains(names, "loop") {
+		t.Fatalf("unbound: list /sys/block/loop0 = %v, %v; want no loop", names, err)
+	}
+	if _, err := e.read("/block/loop0/loop/offset"); err != linuxerr.ENOENT {
+		t.Fatalf("unbound: read offset: %v, want ENOENT", err)
+	}
+
+	st.bound = true
+	if names, err := e.list("/block/loop0"); err != nil || !slices.Contains(names, "loop") {
+		t.Fatalf("bound: list /sys/block/loop0 = %v, %v; want loop", names, err)
+	}
+	if names, err := e.list("/devices/virtual/block/loop0"); err != nil || !slices.Contains(names, "loop") {
+		t.Fatalf("bound: list /sys/devices/virtual/block/loop0 = %v, %v; want loop", names, err)
+	}
+	ndRequireNames(t, e, "/block/loop0", []string{"alignment_offset", "dev", "hidden", "loop", "queue", "removable", "ro", "size", "stat", "uevent"})
+	if got := ndMustRead(t, e, "/block/loop0/loop/offset"); got != "0\n" {
+		t.Fatalf("bound: offset = %q, want %q", got, "0\n")
+	}
+
+	st.bound = false
+	if names, err := e.list("/block/loop0"); err != nil || slices.Contains(names, "loop") {
+		t.Fatalf("cleared: list /sys/block/loop0 = %v, %v; want no loop", names, err)
+	}
+	ndRequireNames(t, e, "/block/loop0", []string{"alignment_offset", "dev", "hidden", "queue", "removable", "ro", "size", "stat", "uevent"})
+	if _, err := e.read("/block/loop0/loop/offset"); err != linuxerr.ENOENT {
+		t.Fatalf("cleared: read offset: %v, want ENOENT", err)
+	}
+}
+
+// TestNamedDiskLoopFilesFormatTheBindingState verifies the text of the six files of
+// the loop folder for a fake binding state. Each read gives the state at the time of
+// the read. The real binding of a loop device is tested in the loopdev package.
+func TestNamedDiskLoopFilesFormatTheBindingState(t *testing.T) {
+	e := newNDEnv(t)
+	st := &ndLoopState{
+		bound: true,
+		path:  "/a b/c.img",
+		info:  blockdev.BackingInfo{Offset: 4096, SizeLimit: 1024, AutoClear: true, DirectIO: true},
+	}
+	e.addNamed(ndLoopOpts(st))
+	e.mount("")
+
+	want := map[string]string{
+		"backing_file": "/a b/c.img\n",
+		"offset":       "4096\n",
+		"sizelimit":    "1024\n",
+		"autoclear":    "1\n",
+		"partscan":     "0\n",
+		"dio":          "1\n",
+	}
+	for name, text := range want {
+		if got := ndMustRead(t, e, "/block/loop0/loop/"+name); got != text {
+			t.Errorf("%s = %q, want %q", name, got, text)
+		}
+	}
+	ndRequireNames(t, e, "/block/loop0/loop", []string{"autoclear", "backing_file", "dio", "offset", "partscan", "sizelimit"})
+
+	st.info.Offset = 512
+	st.info.AutoClear = false
+	if got := ndMustRead(t, e, "/block/loop0/loop/offset"); got != "512\n" {
+		t.Fatalf("after a change: offset = %q, want %q", got, "512\n")
+	}
+	if got := ndMustRead(t, e, "/block/loop0/loop/autoclear"); got != "0\n" {
+		t.Fatalf("after a change: autoclear = %q, want %q", got, "0\n")
+	}
+}
+
+// TestNamedDiskLoopBackingPathWithoutAName verifies that backing_file gives
+// ENOENT when the reader cannot name the file. The other files still read.
+func TestNamedDiskLoopBackingPathWithoutAName(t *testing.T) {
+	e := newNDEnv(t)
+	st := &ndLoopState{bound: true}
+	e.addNamed(ndLoopOpts(st))
+	e.mount("")
+
+	if _, err := e.read("/block/loop0/loop/backing_file"); err != linuxerr.ENOENT {
+		t.Fatalf("read backing_file: %v, want ENOENT", err)
+	}
+	if got := ndMustRead(t, e, "/block/loop0/loop/offset"); got != "0\n" {
+		t.Fatalf("offset = %q, want %q", got, "0\n")
+	}
+}
+
+// TestNamedDiskWithoutBackingHasNoLoopFolder verifies that a named disk without
+// the backing functions has no loop folder.
+func TestNamedDiskWithoutBackingHasNoLoopFolder(t *testing.T) {
+	e := newNDEnv(t)
+	e.addNamed(ndLoop0(nil))
+	e.mount("")
+
+	if names, err := e.list("/block/loop0"); err != nil || slices.Contains(names, "loop") {
+		t.Fatalf("list /sys/block/loop0 = %v, %v; want no loop", names, err)
+	}
+	if _, err := e.read("/block/loop0/loop/offset"); err != linuxerr.ENOENT {
+		t.Fatalf("read offset: %v, want ENOENT", err)
 	}
 }

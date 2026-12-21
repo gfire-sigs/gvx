@@ -143,6 +143,10 @@ type diskDir struct {
 	minor    uint32
 	registry *blockdev.Registry `state:"nosave"`
 	disk     *blockdev.Device   `state:"nosave"`
+	// fs and creds make the loop folder of the disk when a lookup needs it. A
+	// restore leaves them nil, so the disk then has no loop folder.
+	fs    *filesystem       `state:"nosave"`
+	creds *auth.Credentials `state:"nosave"`
 }
 
 var _ kernfs.Inode = (*diskDir)(nil)
@@ -154,6 +158,37 @@ func (d *diskDir) Valid(ctx context.Context, parent *kernfs.Dentry, name string)
 	}
 	got := blockDisks(ctx).Find(d.diskName)
 	return got != nil && got.Major == d.major && got.Minor == d.minor
+}
+
+// Lookup implements kernfs.Inode.Lookup. The loop folder exists only while the disk
+// has a backing file. Every other name is a static file of the disk.
+func (d *diskDir) Lookup(ctx context.Context, name string) (kernfs.Inode, error) {
+	if name == loopDirName && d.fs != nil && diskHasBacking(ctx, d.diskName) {
+		return d.fs.newLoopDir(ctx, d.creds, d.diskName), nil
+	}
+	return d.OrderedChildren.Lookup(ctx, name)
+}
+
+// IterDirents implements kernfs.inodeDirectory.IterDirents. The loop folder is the
+// only entry that the disk folder lists on each read. The static files come first.
+func (d *diskDir) IterDirents(ctx context.Context, mnt *vfs.Mount, cb vfs.IterDirentsCallback, offset, relOffset int64) (int64, error) {
+	var names []string
+	if d.fs != nil && diskHasBacking(ctx, d.diskName) {
+		names = append(names, loopDirName)
+	}
+	base := offset - relOffset
+	for i := int(relOffset); i < len(names); i++ {
+		dirent := vfs.Dirent{
+			Name:    names[i],
+			Type:    linux.DT_DIR,
+			Ino:     d.fs.NextIno(),
+			NextOff: base + int64(i) + 1,
+		}
+		if err := cb.Handle(dirent); err != nil {
+			return base + int64(i), err
+		}
+	}
+	return base + int64(len(names)), nil
 }
 
 // diskFileKind selects how diskFile generates its line.
@@ -324,6 +359,8 @@ func (fs *filesystem) newDiskDir(ctx context.Context, creds *auth.Credentials, r
 		minor:    disk.Minor,
 		registry: registry,
 		disk:     disk,
+		fs:       fs,
+		creds:    creds,
 	}
 	d.InodeAttrs.Init(ctx, creds, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), linux.ModeDirectory|0755)
 	d.OrderedChildren.Init(kernfs.OrderedChildrenOptions{})

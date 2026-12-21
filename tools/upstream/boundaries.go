@@ -1239,6 +1239,7 @@ var boundaryExceptions = []importException{
 
 // boundaryTestExceptions apply to _test.go files only.
 var boundaryTestExceptions = []importException{
+	{[]string{"pkg/sentry/devices/loopdev"}, "pkg/sentry/fsimpl/sys", "loop tests read the loop folder through the sysfs mount"},
 	{[]string{"internal/gvxshim"}, "github.com/containerd/containerd/v2/*", "interop tests exercise the pinned containerd lifecycle"},
 	{[]string{"internal/gvxshim"}, "github.com/containerd/typeurl/v2", "interop tests marshal an OCI specification"},
 	{[]string{"internal/gvxshim"}, "github.com/containerd/errdefs", "interop tests assert unsupported-operation errors"},

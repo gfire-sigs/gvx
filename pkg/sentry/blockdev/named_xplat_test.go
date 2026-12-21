@@ -418,3 +418,34 @@ func TestNamedStatsAccountIOReachesAccountant(t *testing.T) {
 		}
 	}
 }
+
+// TestNamedBackingFunctionsReachTheDisk verifies that the backing functions of a
+// named disk give the state of the disk. A disk without them has no backing file
+// and no path.
+func TestNamedBackingFunctionsReachTheDisk(t *testing.T) {
+	var r Registry
+	want := BackingInfo{Offset: 4096, SizeLimit: 1024, AutoClear: true, DirectIO: true}
+	loop0 := mustAddNamed(t, &r, NamedOptions{
+		Name:        "loop0",
+		Major:       7,
+		Minor:       0,
+		Backing:     func() (BackingInfo, bool) { return want, true },
+		BackingPath: func(gvcontext.Context) (string, error) { return "/a b/c.img", nil },
+	})
+	got, ok := loop0.Backing()
+	if !ok || got != want {
+		t.Fatalf("Backing() = %+v, %v; want %+v, true", got, ok, want)
+	}
+	path, err := loop0.BackingPath(gvcontext.Background())
+	if err != nil || path != "/a b/c.img" {
+		t.Fatalf("BackingPath() = %q, %v; want %q, nil", path, err, "/a b/c.img")
+	}
+
+	loop1 := mustAddNamed(t, &r, NamedOptions{Name: "loop1", Major: 7, Minor: 1})
+	if _, ok := loop1.Backing(); ok {
+		t.Fatalf("Backing() of a disk without the function = true, want false")
+	}
+	if path, err := loop1.BackingPath(gvcontext.Background()); path != "" || err != nil {
+		t.Fatalf("BackingPath() of a disk without the function = %q, %v; want empty, nil", path, err)
+	}
+}

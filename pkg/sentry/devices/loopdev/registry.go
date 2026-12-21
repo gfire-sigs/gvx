@@ -53,7 +53,9 @@ const (
 //     vfs.OpenDeviceSpecialFile takes it for reading and calls Open while it holds it.
 //  3. The mu of blockdev.Registry. AddNamed and Remove take it.
 //  4. blockFile.offMu, the position lock of one open file. Read, Write, and Seek take it.
-//  5. Device.mu. It is a leaf lock: no other lock is taken while it is held.
+//  5. Device.mu. It is a leaf lock: no other lock is taken while it is held. Sysfs calls
+//     Device.backingInfo under a sysfs lock. That order is allowed, because Device.mu
+//     calls nothing else.
 //  6. The locks of a backing file. A path takes them only when no lock of this package is held.
 //
 // The one exception to rule 6 is blockFile.offMu. Read, Write, and Seek hold it during the
@@ -158,12 +160,14 @@ func (r *Registry) attachLocked(vfsObj *vfs.VirtualFilesystem, minor uint32) (*l
 		return nil, err
 	}
 	disk, err := r.disks.AddNamed(blockdev.NamedOptions{
-		Name:     name,
-		Major:    loopMajor,
-		Minor:    minor,
-		Order:    int(minor),
-		Sectors:  lp.sectors,
-		ReadOnly: lp.dev.ReadOnly,
+		Name:        name,
+		Major:       loopMajor,
+		Minor:       minor,
+		Order:       int(minor),
+		Sectors:     lp.sectors,
+		ReadOnly:    lp.dev.ReadOnly,
+		Backing:     lp.dev.backingInfo,
+		BackingPath: lp.backingPath,
 	})
 	if err != nil {
 		vfsObj.UnregisterDevice(vfs.BlockDevice, loopMajor, minor, loopNode{lp: lp})

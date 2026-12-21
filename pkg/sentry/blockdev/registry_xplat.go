@@ -114,6 +114,10 @@ type Device struct {
 	// saved, because a restore drops the named disks.
 	sectorsFn  func() uint64 `state:"nosave"`
 	readOnlyFn func() bool   `state:"nosave"`
+	// backingFn and backingPathFn are the backing functions of a named disk. They
+	// are not saved, like sectorsFn.
+	backingFn     func() (BackingInfo, bool)              `state:"nosave"`
+	backingPathFn func(gvcontext.Context) (string, error) `state:"nosave"`
 }
 
 // IOAccountant receives per-task block I/O events for a VFS.

@@ -15,7 +15,9 @@
 package ext4ro
 
 import (
+	"bytes"
 	"io"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -401,5 +403,76 @@ func TestExt4roFilesystemReadOnlyImage(t *testing.T) {
 	ro, ok := m.mnt.Filesystem().Impl().(interface{ ReadOnlyImage() bool })
 	if !ok || !ro.ReadOnlyImage() {
 		t.Fatalf("the filesystem of the image has no read-only marker")
+	}
+}
+
+// TestExt4roMountSourceIsTheSourceArgument verifies that a loop mount shows the
+// source string of mount(2) in /proc/mounts. The line names the device, not none.
+func TestExt4roMountSourceIsTheSourceArgument(t *testing.T) {
+	f := newExFixture(t)
+	reg := f.loopRegistry(t)
+	f.mkdir(t, "/dev")
+	f.mkdir(t, "/dev/block")
+	f.mkBlockDevice(t, "/dev/block/loop3", 7, 3)
+	b := &exLoopBacking{data: exLoadImage(t, "default4k")}
+	if err := reg.Device(3).Configure(f.sctx, b, loopdev.Info{}, 0); err != nil {
+		t.Fatalf("Configure: %v", err)
+	}
+	fs, root, err := f.getFilesystem(FilesystemType{}, "/dev/block/loop3")
+	if err != nil {
+		t.Fatalf("GetFilesystem(/dev/block/loop3): %v", err)
+	}
+	m := f.attach(t, fs, root)
+
+	var buf bytes.Buffer
+	if err := f.vfsObj.GenerateProcMounts(f.sctx, m.root, &buf); err != nil {
+		t.Fatalf("GenerateProcMounts: %v", err)
+	}
+	t.Logf("/proc/mounts: %s", buf.String())
+	if want := "/dev/block/loop3 / ext4 "; !strings.HasPrefix(buf.String(), want) {
+		t.Fatalf("/proc/mounts = %q, want a line that starts with %q", buf.String(), want)
+	}
+}
+
+// TestExt4roMountSourceEscapesInProcMounts verifies that /proc/mounts escapes the
+// blank, the tab, and the backslash of a mount source, as Linux does: \040, \011,
+// and \134.
+func TestExt4roMountSourceEscapesInProcMounts(t *testing.T) {
+	f := newExFixture(t)
+	reg := f.loopRegistry(t)
+	f.mkdir(t, "/dev")
+	const source = "/dev/a b\tc\\loop4"
+	f.mkBlockDevice(t, source, 7, 4)
+	b := &exLoopBacking{data: exLoadImage(t, "default4k")}
+	if err := reg.Device(4).Configure(f.sctx, b, loopdev.Info{}, 0); err != nil {
+		t.Fatalf("Configure: %v", err)
+	}
+	fs, root, err := f.getFilesystem(FilesystemType{}, source)
+	if err != nil {
+		t.Fatalf("GetFilesystem(%q): %v", source, err)
+	}
+	m := f.attach(t, fs, root)
+
+	var buf bytes.Buffer
+	if err := f.vfsObj.GenerateProcMounts(f.sctx, m.root, &buf); err != nil {
+		t.Fatalf("GenerateProcMounts: %v", err)
+	}
+	if want := `/dev/a\040b\011c\134loop4 / ext4 `; !strings.HasPrefix(buf.String(), want) {
+		t.Fatalf("/proc/mounts = %q, want a line that starts with %q", buf.String(), want)
+	}
+}
+
+// TestExt4roMountSourceWithoutASource verifies that a file system whose backing
+// names no device has the source none in /proc/mounts.
+func TestExt4roMountSourceWithoutASource(t *testing.T) {
+	f := newExFixture(t)
+	m := f.mount(t, &exBacking{data: exLoadImage(t, "default4k")})
+
+	var buf bytes.Buffer
+	if err := f.vfsObj.GenerateProcMounts(f.sctx, m.root, &buf); err != nil {
+		t.Fatalf("GenerateProcMounts: %v", err)
+	}
+	if !strings.HasPrefix(buf.String(), "none / ") {
+		t.Fatalf("/proc/mounts = %q, want a line that starts with %q", buf.String(), "none / ")
 	}
 }

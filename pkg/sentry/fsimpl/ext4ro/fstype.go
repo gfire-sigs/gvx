@@ -82,10 +82,11 @@ func (f FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.VirtualFi
 		return nil, nil, err
 	}
 	b := &loopBacking{
-		dev:  dev,
-		mnt:  mnt,
-		sctx: t.Kernel().SupervisorContext(),
-		size: int64(size),
+		dev:    dev,
+		mnt:    mnt,
+		sctx:   t.Kernel().SupervisorContext(),
+		size:   int64(size),
+		source: source,
 	}
 	return NewFilesystem(ctx, vfsObj, creds, f, b)
 }
@@ -140,6 +141,13 @@ type loopBacking struct {
 	sctx context.Context
 	// size is the capacity of dev when the image was mounted.
 	size int64
+	// source is the source string of the mount, as mount(2) received it.
+	source string
+}
+
+// Source implements sourcedBacking.Source. It returns the source string of the mount.
+func (b *loopBacking) Source() string {
+	return b.source
 }
 
 // ReadAt implements image.Source.ReadAt. It reads the device at off.
