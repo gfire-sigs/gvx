@@ -26,17 +26,81 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/ironpark/ggfx/virgl"
 	"github.com/ironpark/ggfx/virgl/proto"
+	"github.com/ironpark/ggfx/virgl/vtest"
 	"z.gfire.dev/gvx/ext/extensions/gpu/gpuproto"
 )
 
-// recordings are the Mesa streams of the decoder, relative to the directory of the module of ggfx.
-var recordings = []string{
-	"virgl/testdata/clear.stream",
-	"virgl/testdata/triangle.stream",
-	"virgl/testdata/limited/clear.stream",
-	"virgl/testdata/limited/triangle.stream",
-	"virgl/testdata/limited/scene.stream",
+// pixelTolerance returns the largest difference of each byte of the texel at (x, y) of a resource
+// between a TRANSFER_GET reply and the recording.
+type pixelTolerance func(x, y uint32) int
+
+// uniformTolerance gives each texel the tolerance tol.
+func uniformTolerance(tol int) pixelTolerance { return func(_, _ uint32) int { return tol } }
+
+// textureSceneTolerance is the rule of TestTextureStream of the decoder. The texture scene has cells of
+// 16 x 16 pixels. A texel of the four linear cells may differ by 2, and every other texel must be equal.
+func textureSceneTolerance(x, y uint32) int {
+	switch [2]uint32{x / 16, y / 16} {
+	case [2]uint32{1, 0}, [2]uint32{3, 1}, [2]uint32{2, 2}, [2]uint32{0, 3}:
+		return 2
+	}
+	return 0
+}
+
+// arithTolerance is the rule of TestArithStream of the decoder. Row 2 of the 16 x 16 cells holds POW,
+// EX2, and DIV, and a texel there may differ by 2. Every other texel must be equal.
+func arithTolerance(_, y uint32) int {
+	if y/16 == 2 {
+		return 2
+	}
+	return 0
+}
+
+// recording is a Mesa stream of the decoder with the pixel rule of the decoder test that replays it.
+type recording struct {
+	path string // relative to the directory of the module of ggfx
+	tol  pixelTolerance
+}
+
+// limitedTriangle is the triangle of the capsets of the decoder. TestDrawStream allows 2.
+var limitedTriangle = recording{"virgl/testdata/limited/triangle.stream", uniformTolerance(2)}
+
+// recordings are the Mesa streams of the decoder. The comment of each entry names its decoder test.
+var recordings = []recording{
+	{"virgl/testdata/clear.stream", uniformTolerance(2)},         // TestDrawFirstRecordings
+	{"virgl/testdata/triangle.stream", uniformTolerance(2)},      // TestDrawFirstRecordings
+	{"virgl/testdata/limited/clear.stream", uniformTolerance(1)}, // TestClearStream
+	limitedTriangle, // TestDrawStream
+	{"virgl/testdata/limited/scene.stream", uniformTolerance(2)},      // TestDrawScene
+	{"virgl/testdata/limited/texture.stream", textureSceneTolerance},  // TestTextureStream
+	{"virgl/testdata/limited/arith.stream", arithTolerance},           // TestArithStream
+	{"virgl/testdata/limited/integer.stream", uniformTolerance(0)},    // TestIntegerStream
+	{"virgl/testdata/limited/kill.stream", uniformTolerance(0)},       // TestKillStream
+	{"virgl/testdata/limited/branch.stream", uniformTolerance(0)},     // TestBranchStream
+	{"virgl/testdata/limited/loop.stream", uniformTolerance(0)},       // TestLoopStream
+	{"virgl/testdata/limited/deriv.stream", uniformTolerance(0)},      // TestDerivStream
+	{"virgl/testdata/limited/stencil.stream", uniformTolerance(0)},    // TestDepthStencilStreams
+	{"virgl/testdata/limited/depth.stream", uniformTolerance(0)},      // TestDepthStencilStreams
+	{"virgl/testdata/limited/dsclear.stream", uniformTolerance(0)},    // TestDepthStencilStreams
+	{"virgl/testdata/limited/dsafields.stream", uniformTolerance(0)},  // TestDepthStencilStreams
+	{"virgl/testdata/limited/stencilref.stream", uniformTolerance(0)}, // TestDepthStencilStreams
+	{"virgl/testdata/limited/depthtex.stream", uniformTolerance(0)},   // TestDepthStencilStreams
+	{"virgl/testdata/limited/offset.stream", uniformTolerance(0)},     // TestDepthStencilStreams
+	{"virgl/testdata/limited/copysub.stream", uniformTolerance(0)},    // TestBlitStreams
+	{"virgl/testdata/limited/copyimg.stream", uniformTolerance(0)},    // TestBlitStreams
+	{"virgl/testdata/limited/copyrgb.stream", uniformTolerance(0)},    // TestBlitStreams
+	{"virgl/testdata/limited/copypb.stream", uniformTolerance(0)},     // TestBlitStreams
+	{"virgl/testdata/limited/constattr.stream", uniformTolerance(0)},  // TestConstattrStream
+	{"virgl/testdata/limited/ushort2.stream", uniformTolerance(0)},    // TestUshort2Stream
+	{"virgl/testdata/limited/instanced.stream", uniformTolerance(0)},  // TestInstancedStream
+}
+
+// xFormat reports whether a resource of the virgl format f has an X byte. The decoder reads that byte as
+// 255, and virgl_test_server returns the stored byte, so a replay does not compare it with the recording.
+func xFormat(f uint32) bool {
+	return f == proto.FormatB8G8R8X8Unorm || f == proto.FormatR8G8B8X8Unorm
 }
 
 var (
@@ -164,16 +228,18 @@ func (g connTarget) submit(ctxID uint32, cmd []byte, fenceID uint64) {
 
 // replayRecording sends the client messages of a recording to the target. Each message becomes one
 // request of the worker. Each TRANSFER_GET must give the pixels of the recording, with the tolerance of
-// the decoder tests. The recording must make a context, a submit, and a read.
-func replayRecording(t *testing.T, target replayTarget, path string) {
+// the decoder test of the recording. The X byte of a resource of an X format must be 255, and the replay
+// does not compare it with the recording. The recording must make a context, a submit, and a read. The
+// size, the rows, and the texel bytes of each resource come from virgl.LayoutOf, as in the worker.
+func replayRecording(t *testing.T, target replayTarget, r recording) {
 	t.Helper()
-	msgs, err := proto.ReadStream(path)
+	msgs, err := proto.ReadStream(filepath.Join(ggfxDir(t), filepath.FromSlash(r.path)))
 	if err != nil {
 		t.Fatal(err)
 	}
 	var (
-		targets  = map[uint32]uint32{} // resource ID to its target
-		widths   = map[uint32]uint32{}
+		layouts  = map[uint32]virgl.FormatLayout{} // resource ID to the layout of level 0
+		xbytes   = map[uint32]bool{}               // resource IDs of the X formats
 		gets     int
 		submits  int
 		fenceID  uint64
@@ -205,23 +271,32 @@ func replayRecording(t *testing.T, target replayTarget, path string) {
 			w := vtestWords(t, body, 10)
 			req := gpuproto.ResCreateRequest{
 				ResID: w[0], Target: w[1], Format: w[2], Bind: w[3], Width: w[4], Height: w[5],
-				Depth: w[6], ArraySize: w[7], LastLevel: w[8], NrSamples: w[9], Size: uint64(w[4]),
+				Depth: w[6], ArraySize: w[7], LastLevel: w[8], NrSamples: w[9],
 			}
-			if req.Target != proto.TargetBuffer {
-				req.Size = uint64(w[4]) * uint64(w[5]) * 4
+			lay, err := virgl.LayoutOf(vtest.ResourceArgs{
+				Handle: req.ResID, Target: req.Target, Format: req.Format, Bind: req.Bind,
+				Width: req.Width, Height: req.Height, Depth: req.Depth,
+				ArraySize: req.ArraySize, LastLevel: req.LastLevel, Samples: req.NrSamples,
+			})
+			if err != nil {
+				t.Fatalf("message %d: layout of resource %d: %v", i, req.ResID, err)
 			}
+			req.Size = uint64(lay.LayerStride)
 			target.createResource(ctxID, req)
-			targets[req.ResID], widths[req.ResID] = req.Target, req.Width
+			layouts[req.ResID] = lay
+			xbytes[req.ResID] = xFormat(req.Format)
 		case vtestResUnref:
 			target.unref(ctxID, vtestWords(t, body, 1)[0])
 		case vtestTransferPut, vtestTransferGet:
 			w := vtestWords(t, body, 11)
 			res, stride, x, y, bw, bh, size := w[0], w[2], w[4], w[5], w[7], w[8], w[10]
 			bx := gpuproto.Box{X: x, Y: y, Z: w[6], W: bw, H: bh, D: w[9]}
-			texel, offset, rowStride := uint64(4), uint64(y)*uint64(widths[res])*4+uint64(x)*4, uint64(widths[res])*4
-			if targets[res] == proto.TargetBuffer {
-				texel, offset, rowStride = 1, uint64(x), uint64(widths[res])
+			lay, ok := layouts[res]
+			if !ok {
+				t.Fatalf("message %d: transfer of resource %d, which the recording did not create", i, res)
 			}
+			texel, rowStride := uint64(lay.BlockBytes), uint64(lay.Stride)
+			offset := uint64(y)*rowStride + uint64(x)*texel
 			rowBytes := uint64(bw) * texel
 			if id == vtestTransferPut {
 				// The recording lays rows by the stride of the guest. The worker takes rows without
@@ -246,9 +321,19 @@ func replayRecording(t *testing.T, target replayTarget, path string) {
 			if len(got) != len(want) {
 				t.Fatalf("message %d: %d bytes came back, the recording has %d", i, len(got), len(want))
 			}
-			for j := range want {
-				if d := int(got[j]) - int(want[j]); d < -2 || d > 2 {
-					t.Errorf("message %d byte %d: got %d, want %d with a tolerance of 2", i, j, got[j], want[j])
+			for j := range uint64(len(want)) {
+				tx, ty := x+uint32(j%rowBytes/texel), y+uint32(j/rowBytes)
+				if xbytes[res] && j%texel == 3 {
+					if got[j] != 255 {
+						t.Errorf("message %d byte %d of texel (%d, %d): got the X byte %d, want 255", i, j, tx, ty, got[j])
+						break
+					}
+					continue
+				}
+				tol := r.tol(tx, ty)
+				if d := int(got[j]) - int(want[j]); d < -tol || d > tol {
+					t.Errorf("message %d byte %d of texel (%d, %d): got %d, want %d with a tolerance of %d",
+						i, j, tx, ty, got[j], want[j], tol)
 					break
 				}
 			}
@@ -270,10 +355,9 @@ func replayRecording(t *testing.T, target replayTarget, path string) {
 // TestRecordingsReplayThroughSubmit replays each Mesa recording through the protocol of the worker over
 // in-memory pipes.
 func TestRecordingsReplayThroughSubmit(t *testing.T) {
-	root := ggfxDir(t)
-	for _, rel := range recordings {
-		t.Run(rel, func(t *testing.T) {
-			replayRecording(t, connTarget{ready(t)}, filepath.Join(root, filepath.FromSlash(rel)))
+	for _, r := range recordings {
+		t.Run(r.path, func(t *testing.T) {
+			replayRecording(t, connTarget{ready(t)}, r)
 		})
 	}
 }
