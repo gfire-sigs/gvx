@@ -53,10 +53,10 @@ var binderLine = regexp.MustCompile(`^[a-z0-9-]+ (main|server|client) [0-9]+ .*$
 // gateLimit bounds the wait at the output gate of the two sandbox test.
 const gateLimit = time.Minute
 
-// binderOption sets Config.AndroidDevices to on. It reads the value through
+// androidDevicesOption sets Config.AndroidDevices to on. It reads the value through
 // guestSpec.config, the path that the other gates use, so a fault in that path
 // fails these tests too.
-func binderOption(on bool) func(*gvx.Config) {
+func androidDevicesOption(on bool) func(*gvx.Config) {
 	return func(c *gvx.Config) {
 		c.AndroidDevices = guestSpec{androidDevices: on}.config("", nil, nil).AndroidDevices
 	}
@@ -94,9 +94,9 @@ func splitBinderOutput(stdout string) (probe, other []string) {
 	return probe, other
 }
 
-// diffBinderLines compares got with want line by line. It returns the count
+// diffProbeLines compares got with want line by line. It returns the count
 // of different lines and a report of the first ten.
-func diffBinderLines(got, want []string) (int, string) {
+func diffProbeLines(got, want []string) (int, string) {
 	n := max(len(got), len(want))
 	var report strings.Builder
 	diff := 0
@@ -131,7 +131,7 @@ func TestE2EBinderMatchesLinux(t *testing.T) {
 	for _, b := range gateBackends() {
 		t.Run(b.name, func(t *testing.T) {
 			requireBackend(t, b)
-			code, stdout, stderr, err := runHostProgramConfig(t, b.plat, path, binderArgv, nil, binderOption(true))
+			code, stdout, stderr, err := runHostProgramConfig(t, b.plat, path, binderArgv, nil, androidDevicesOption(true))
 			if err != nil {
 				t.Fatalf("run binderprobe on %s: %v\nstdout:\n%s\nstderr:\n%s", b.name, err, stdout, stderr)
 			}
@@ -146,7 +146,7 @@ func TestE2EBinderMatchesLinux(t *testing.T) {
 				}
 				t.Errorf("stdout line is not a probe line: %q", line)
 			}
-			if diff, report := diffBinderLines(got, want); diff > 0 {
+			if diff, report := diffProbeLines(got, want); diff > 0 {
 				t.Errorf("%d different lines on %s (gvx has %d probe lines, Linux has %d):\n%s",
 					diff, b.name, len(got), len(want), report)
 			}
@@ -280,7 +280,7 @@ func runManagerPair(t *testing.T, b gateBackend, path string, argv []string) {
 			// The change routes stdout to the gate writer. The returned stdout
 			// is therefore empty, and the test reads the writer instead.
 			code, _, stderr, err := runHostProgramConfig(t, b.plat, path, argv, nil, func(c *gvx.Config) {
-				binderOption(true)(c)
+				androidDevicesOption(true)(c)
 				c.Stdout = outs[i]
 			})
 			results <- result{index: i, code: code, stderr: stderr, err: err}
@@ -338,7 +338,7 @@ func TestE2EBinderOff(t *testing.T) {
 	for _, b := range gateBackends() {
 		t.Run(b.name, func(t *testing.T) {
 			requireBackend(t, b)
-			code, stdout, stderr, err := runHostProgramConfig(t, b.plat, path, binderArgv, nil, binderOption(false))
+			code, stdout, stderr, err := runHostProgramConfig(t, b.plat, path, binderArgv, nil, androidDevicesOption(false))
 			if err != nil {
 				t.Fatalf("run binderprobe on %s: %v\nstdout:\n%s\nstderr:\n%s", b.name, err, stdout, stderr)
 			}

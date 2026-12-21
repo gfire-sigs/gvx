@@ -693,7 +693,11 @@ type Config struct {
 	AllowBindAttach bool
 
 	// AndroidDevices registers the binder file system and the ashmem device
-	// (/dev/ashmem) for Android guests. A sandbox with this option cannot be
+	// (/dev/ashmem) for Android guests. It also registers the loop devices
+	// (/dev/loop-control and /dev/loop0 to /dev/loop7), and it makes the ext4
+	// file system type mount the images of loop devices. An ext4 mount of a block
+	// source needs a loop device. Without this option, the ext4 type serves only
+	// the volume mounts of the sandbox. A sandbox with this option cannot be
 	// checkpointed or restored. The option is off by default, because it adds
 	// kernel surface that a normal guest does not need.
 	AndroidDevices bool

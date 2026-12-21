@@ -398,7 +398,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:           "pkg/sentry/fsimpl/ext4ro",
 		tier:          Tier1Additive,
-		allowed:       []string{"pkg/abi/linux", "pkg/atomicbitops", "pkg/context", "pkg/errors/linuxerr", "pkg/log", "pkg/sentry/fsimpl/ext4ro/image", "pkg/sentry/fsimpl/kernfs", "pkg/sentry/fsimpl/tmpfs", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/memmap", "pkg/sentry/vfs", "pkg/sync", "pkg/usermem"},
+		allowed:       []string{"pkg/abi/linux", "pkg/atomicbitops", "pkg/context", "pkg/errors/linuxerr", "pkg/fspath", "pkg/log", "pkg/sentry/devices/loopdev", "pkg/sentry/fsimpl/ext4ro/image", "pkg/sentry/fsimpl/kernfs", "pkg/sentry/fsimpl/tmpfs", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/memmap", "pkg/sentry/vfs", "pkg/sync", "pkg/usermem"},
 		forbidden:     tier2UpperBans,
 		forbiddenProd: []string{"pkg/sentry/platform/*"},
 	},
