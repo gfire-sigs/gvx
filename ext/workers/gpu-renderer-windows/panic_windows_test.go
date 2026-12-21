@@ -28,13 +28,28 @@ import (
 
 // faults is the state that the faulting decoders of one test share. A method named in panicIn panics at
 // its next call. A method named in failIn returns an error at its next call.
+//
+// The server calls DeviceLost after it writes the reply of each request. So a test that arms DeviceLost
+// directly can hit the query of an earlier request. The next call of trigger arms triggerPanic and
+// triggerFail instead, so the fault hits the query after the request that reaches trigger.
 type faults struct {
-	mu        sync.Mutex
-	panicIn   string
-	failIn    string
-	panics    int
-	afterEnd  []string // calls that the server made after the panic
-	panicSeen bool
+	mu           sync.Mutex
+	panicIn      string
+	failIn       string
+	trigger      string
+	triggerPanic string
+	triggerFail  string
+	panics       int
+	afterEnd     []string // calls that the server made after the panic
+	panicSeen    bool
+	counts       map[string]int // calls of each method
+}
+
+// calls returns the number of calls of method.
+func (f *faults) calls(method string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.counts[method]
 }
 
 func (f *faults) armPanic(method string) {
@@ -47,6 +62,20 @@ func (f *faults) armFailure(method string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.failIn = method
+}
+
+// armPanicAfter makes method panic at its first call after the next call of trigger.
+func (f *faults) armPanicAfter(trigger, method string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.trigger, f.triggerPanic = trigger, method
+}
+
+// armFailureAfter makes method return an error at its first call after the next call of trigger.
+func (f *faults) armFailureAfter(trigger, method string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.trigger, f.triggerFail = trigger, method
 }
 
 func (f *faults) panicCount() int {
@@ -65,8 +94,21 @@ func (f *faults) callsAfterThePanic() []string {
 // the method.
 func (f *faults) enter(method string) error {
 	f.mu.Lock()
+	if f.counts == nil {
+		f.counts = make(map[string]int)
+	}
+	f.counts[method]++
 	if f.panicSeen {
 		f.afterEnd = append(f.afterEnd, method)
+	}
+	if f.trigger != "" && method == f.trigger {
+		f.trigger = ""
+		if f.triggerPanic != "" {
+			f.panicIn, f.triggerPanic = f.triggerPanic, ""
+		}
+		if f.triggerFail != "" {
+			f.failIn, f.triggerFail = f.triggerFail, ""
+		}
 	}
 	switch method {
 	case f.panicIn:
@@ -148,6 +190,13 @@ func (d faultDecoder) Submit(words []uint32) error {
 		return err
 	}
 	return d.decoder.Submit(words)
+}
+
+func (d faultDecoder) DeviceLost() error {
+	if err := d.f.enter("DeviceLost"); err != nil {
+		return err
+	}
+	return d.decoder.DeviceLost()
 }
 
 func (d faultDecoder) Close() {

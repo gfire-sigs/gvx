@@ -158,6 +158,8 @@ func exitCodeWords(code int) string {
 		return "self-test failed"
 	case gpuproto.ExitMemoryLimit:
 		return "memory limit"
+	case gpuproto.ExitDeviceLost:
+		return "device lost"
 	default:
 		return fmt.Sprintf("exit code %d", code)
 	}

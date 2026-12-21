@@ -204,6 +204,7 @@ const (
 	ExitProtocol    = 5 // the Sentry broke the protocol
 	ExitSelftest    = 6 // --selftest found a failed check
 	ExitMemoryLimit = 7 // the memory watchdog found phys_footprint above the threshold
+	ExitDeviceLost  = 8 // the host removed or reset the GPU device; after one device opened, the renderer opens no other device
 )
 
 // Command-line contract of the renderer.
