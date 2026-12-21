@@ -2,6 +2,16 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [Unreleased]
+
+This change adds the binder driver and the ashmem device for Android guests. Both devices are off by default, and `-android-devices` enables them.
+
+### Features
+
+- **Android guest binder, binderfs, and ashmem devices (`pkg/sentry/devices/binder`, `pkg/sentry/fsimpl/binderfs`, `pkg/sentry/devices/ashmem`, `pkg/rungvx`, `pkg/gvx`)**: Adds `-android-devices` on `rungvx run` and `Config.AndroidDevices`, which register `binderfs` and the `ashmem` device. Checkpoint and restore refuse such a sandbox with `ErrCheckpointAndroidDevices`.
+  - The binder core passes 60 probe cases. Its 184 compared lines match a Linux 7.0.0-44 reference trace on WHPX and systrap.
+  - The unmodified `servicemanager` and `service` programs of `redroid/redroid:16.0.0_64only-latest` run over binder (`GVX_E2E_ANDROID=1`).
+  - Known differences from Linux remain, such as the lack of priority inheritance. See `docs/android-guest.md` for the list.
 ## [v0.42.10012026121400] - 2026-12-20
 
 This release wires the pure-Go `io_uring` guest syscalls behind an opt-in switch (`-io-uring` / `Config.IOUring`), refuses `io_uring` descriptors in `SCM_RIGHTS` with `EINVAL`, adds extra in-guest NAT DNS stub listeners and lowercase `/etc/hosts` aliases, adds extra L3 packet-link NICs alongside NAT `eth0`, adds a `hostfs` `fstatat` fallback for pre-4.11 Linux kernels, and updates the macOS GPU renderer `mesa-source` Homebrew `spirv-tools` pin to `1.4.370.0`. It supersedes tag `v0.42.10002026121400`, whose `gpu-renderer` release build failed before publication due to the upstream Homebrew `spirv-tools` bump. Existing `v0.41.10052026121400` checkpoint archives remain load-compatible when `io_uring` is disabled; sandboxes with `io_uring` enabled write manifest version 4 (`io_uring: true`) and require matching `Config.IOUring.Enabled` on restore.

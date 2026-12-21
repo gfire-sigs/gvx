@@ -150,6 +150,19 @@ func TestClassifyPackageAndPartition(t *testing.T) {
 	if got := ClassifyPackage("tools/gostateify"); got != PackageTier1 {
 		t.Fatalf("tools/gostateify tier = %v, want PackageTier1", got)
 	}
+	for _, pkg := range []string{
+		"pkg/sentry/devices/binder",
+		"pkg/sentry/devices/binder/bcore",
+		"pkg/sentry/devices/ashmem",
+		"pkg/sentry/fsimpl/binderfs",
+	} {
+		if got := ClassifyPackage(pkg); got != PackageTier1 {
+			t.Fatalf("%s tier = %v, want PackageTier1", pkg, got)
+		}
+	}
+	if got := ClassifyPackage("pkg/sentry/devices/memdev"); got != PackageTierShared {
+		t.Fatalf("memdev tier = %v, want PackageTierShared", got)
+	}
 	if got := ClassifyPackage("pkg/sentry/kernel"); got != PackageTierShared {
 		t.Fatalf("kernel tier = %v, want PackageTierShared", got)
 	}

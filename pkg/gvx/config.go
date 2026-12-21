@@ -692,6 +692,12 @@ type Config struct {
 	// In-process hostfs then confines binds using openat2 or openat.
 	AllowBindAttach bool
 
+	// AndroidDevices registers the binder file system and the ashmem device
+	// (/dev/ashmem) for Android guests. A sandbox with this option cannot be
+	// checkpointed or restored. The option is off by default, because it adds
+	// kernel surface that a normal guest does not need.
+	AndroidDevices bool
+
 	// WorkDir is the initial guest working directory (defaults to "/workspace"
 	// when WorkspacePath is set, or "/").
 	WorkDir string

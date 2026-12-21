@@ -284,6 +284,9 @@ func (s *Sandbox) handleCheckpoint(ctx context.Context, stream *control.Stream, 
 	if err := s.checkExtensionCheckpointGuard(); err != nil {
 		return mapControlErr(err)
 	}
+	if err := s.checkAndroidCheckpointGuard(); err != nil {
+		return mapControlErr(err)
+	}
 	if err := s.validateCheckpointDir(req.Dir); err != nil {
 		return err
 	}

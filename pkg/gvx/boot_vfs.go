@@ -27,9 +27,11 @@ import (
 	"z.gfire.dev/gvx/pkg/fspath"
 	"z.gfire.dev/gvx/pkg/sentry/blockdev"
 	"z.gfire.dev/gvx/pkg/sentry/checkpoint"
+	"z.gfire.dev/gvx/pkg/sentry/devices/ashmem"
 	"z.gfire.dev/gvx/pkg/sentry/devices/memdev"
 	"z.gfire.dev/gvx/pkg/sentry/devices/ttydev"
 	"z.gfire.dev/gvx/pkg/sentry/devices/tundev"
+	"z.gfire.dev/gvx/pkg/sentry/fsimpl/binderfs"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/cgroup2fs"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/dev"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/devpts"
@@ -57,7 +59,10 @@ import (
 // types. The Sentry mounts them with GetFilesystemOptions.InternalMount.
 // devtmpfs is also internal-only. Linux restricts devtmpfs mounts to the initial
 // user namespace, and gVisor's devtmpfs assigns device nodes to the caller.
-func registerKernelVFS(vfsObj *vfs.VirtualFilesystem, rootNetNS *inet.Namespace) error {
+//
+// androidDevices adds the binder file system and /dev/ashmem. See
+// Config.AndroidDevices.
+func registerKernelVFS(vfsObj *vfs.VirtualFilesystem, rootNetNS *inet.Namespace, androidDevices bool) error {
 	vfsObj.MustRegisterFilesystemType("erofs", erofs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{})
 	vfsObj.MustRegisterFilesystemType("overlay", overlay.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true})
 	vfsObj.MustRegisterFilesystemType("tmpfs", tmpfs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true})
@@ -90,6 +95,12 @@ func registerKernelVFS(vfsObj *vfs.VirtualFilesystem, rootNetNS *inet.Namespace)
 	if rootNetNS == nil || tundev.IsNetTunSupported(rootNetNS.Stack()) {
 		if err := tundev.Register(vfsObj); err != nil {
 			return fmt.Errorf("gvx: register tun device: %w", err)
+		}
+	}
+	if androidDevices {
+		vfsObj.MustRegisterFilesystemType(binderfs.Name, binderfs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true})
+		if err := ashmem.Register(vfsObj); err != nil {
+			return fmt.Errorf("gvx: register ashmem: %w", err)
 		}
 	}
 	return nil

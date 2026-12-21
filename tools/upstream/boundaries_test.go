@@ -133,6 +133,21 @@ func TestBoundaryAllowListsFollowSpecTable(t *testing.T) {
 			imports: []string{"golang.org/x/sys/windows", "golang.org/x/sys/unix"},
 			bad:     []string{m + "pkg/sentry/vfs", m + "pkg/log"},
 		},
+		{
+			name: "binder core imports protocol packages only", file: "pkg/sentry/devices/binder/bcore/transact.go",
+			imports: []string{"container/heap", "encoding/binary", "sort", m + "pkg/abi/linux", m + "pkg/errors/linuxerr", m + "pkg/sync"},
+			bad:     []string{m + "pkg/sentry/kernel", m + "pkg/sentry/vfs", m + "pkg/sentry/memmap", m + "pkg/usermem", m + "pkg/gvx"},
+		},
+		{
+			name: "binder glue calls the core and the sentry", file: "pkg/sentry/devices/binder/device.go",
+			imports: []string{m + "pkg/sentry/devices/binder/bcore", m + "pkg/sentry/kernel", m + "pkg/sentry/vfs", m + "pkg/usermem", m + "pkg/sentry/memmap"},
+			bad:     []string{m + "pkg/sentry/platform/systrap", m + "pkg/gvx", m + "pkg/hostlockdown"},
+		},
+		{
+			name: "binderfs mounts the binder device", file: "pkg/sentry/fsimpl/binderfs/binderfs.go",
+			imports: []string{m + "pkg/sentry/devices/binder", m + "pkg/sentry/fsimpl/kernfs", m + "pkg/sentry/vfs", m + "pkg/refs"},
+			bad:     []string{m + "pkg/sentry/platform/systrap", m + "pkg/gvx", m + "pkg/sentry/devices/binder/bcore"},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
