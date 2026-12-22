@@ -16,6 +16,7 @@ package proc
 
 import (
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,7 +24,11 @@ import (
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/fspath"
+	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/memmap"
+	"z.gfire.dev/gvx/pkg/sentry/pgalloc"
+	"z.gfire.dev/gvx/pkg/sentry/usage"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/waiter"
 )
@@ -472,4 +477,233 @@ func TestPressureTriggerLimitIsPerSandbox(t *testing.T) {
 
 	fdsB := pressureArmAll(t, ctxB, fb, rootB, pressureMaxTriggers)
 	defer pressureReleaseAll(ctxB, fdsB)
+}
+
+// pressureCountScans counts the scan requests of the monitor of f. The memory
+// file can skip the scan of a request that comes soon after another scan.
+func pressureCountScans(f *pxFixture) *int {
+	scans := new(int)
+	pressureStateOf(f.k).scan = func(k *kernel.Kernel) (uint64, uint64) {
+		*scans++
+		return memoryFill(k)
+	}
+	return scans
+}
+
+// pressureLargeTotal returns ten times the sum of the known use and the size of
+// the memory file of f. No scan can find a fill above 10% of this total.
+func pressureLargeTotal(f *pxFixture) uint64 {
+	known, _ := memoryFill(f.k)
+	return 10 * (known + f.k.MemoryFile().TotalSize())
+}
+
+// pressureSomeRate takes one sample of f at time now, one interval after the
+// previous sample. It returns the rate of the some stall in that interval.
+func pressureSomeRate(f *pxFixture, now time.Time) float64 {
+	s := pressureStateOf(f.k)
+	before := s.snapshot().some.stallUS
+	s.sample(now)
+	return (s.snapshot().some.stallUS - before) / float64(pressureSampleInterval.Microseconds())
+}
+
+// pressureWritePages allocates size bytes of mf and writes each page. The
+// known use does not contain these pages until a scan finds them. The caller
+// releases the range.
+func pressureWritePages(mf *pgalloc.MemoryFile, size uint64) (memmap.FileRange, error) {
+	fr, err := mf.Allocate(size, pgalloc.AllocOpts{Kind: usage.Anonymous})
+	if err != nil {
+		return memmap.FileRange{}, err
+	}
+	blocks, err := mf.MapInternal(fr, hostarch.Write)
+	if err != nil {
+		mf.DecRef(fr)
+		return memmap.FileRange{}, err
+	}
+	for ; !blocks.IsEmpty(); blocks = blocks.Tail() {
+		mem := blocks.Head().ToSlice()
+		for i := 0; i < len(mem); i += int(hostarch.PageSize) {
+			mem[i] = 1
+		}
+	}
+	return fr, nil
+}
+
+// TestPressureNoScanFarBelowStallStart verifies that the monitor makes no scan
+// when the known use and the whole memory file fit into 10% of the total
+// memory. The samples record no stall.
+func TestPressureNoScanFarBelowStallStart(t *testing.T) {
+	f := newPxFixture(t)
+	scans := pressureCountScans(f)
+	f.k.SetReportedMemory(pressureLargeTotal(f))
+
+	pressureRunTicks(f, time.Now(), 30)
+	if *scans != 0 {
+		t.Errorf("30 samples made %d scans, want 0", *scans)
+	}
+	if got := pressureStateOf(f.k).snapshot().some.totalUS(); got != 0 {
+		t.Errorf("some stall = %d, want 0", got)
+	}
+}
+
+// TestPressureScanOnEachSampleOfFullSandbox verifies that the monitor asks for
+// one scan in each sample when the known use fills the total memory. The memory
+// trigger fires at sample 6 and again at sample 16, one window later.
+func TestPressureScanOnEachSampleOfFullSandbox(t *testing.T) {
+	f, ctx, root := pressureAndroid(t)
+	pressureManualTicks(f)
+	scans := pressureCountScans(f)
+	known, _ := memoryFill(f.k)
+	f.k.SetReportedMemory(known)
+
+	fd := pressureOpenRaw(t, ctx, f, root, "/pressure/memory", linux.O_RDWR)
+	defer fd.DecRef(ctx)
+	if _, err := pressureWrite(ctx, fd, "some 500000 1000000"); err != nil {
+		t.Fatalf("trigger write: %v", err)
+	}
+	fired := pressureRunTicks(f, time.Now(), 16, fd)[0]
+	if len(fired) != 2 || fired[0] != 6 || fired[1] != 16 {
+		t.Errorf("memory trigger fired at samples %v, want [6 16]", fired)
+	}
+	if *scans != 16 {
+		t.Errorf("16 samples made %d scans, want 16", *scans)
+	}
+}
+
+// TestPressureScanStartsAboveStallStart verifies the exact limit of the scan.
+// The monitor makes no scan when the known use plus the size of the memory file
+// is 80% of the total memory. It makes a scan when the total is one byte less.
+func TestPressureScanStartsAboveStallStart(t *testing.T) {
+	f := newPxFixture(t)
+	scans := pressureCountScans(f)
+	known, _ := memoryFill(f.k)
+	limit := (known + f.k.MemoryFile().TotalSize()) / 4 * 5
+	now := time.Now()
+	for i, tc := range []struct {
+		name  string
+		total uint64
+		scans int
+	}{
+		{name: "at the limit", total: limit, scans: 0},
+		{name: "above the limit", total: limit - 1, scans: 1},
+	} {
+		f.k.SetReportedMemory(tc.total)
+		*scans = 0
+		pressureSomeRate(f, now.Add(time.Duration(i)*pressureSampleInterval))
+		if *scans != tc.scans {
+			t.Errorf("%s: the sample made %d scans, want %d", tc.name, *scans, tc.scans)
+		}
+	}
+}
+
+// TestPressureScanFindsUnknownPages verifies that the monitor makes a scan when
+// only pages outside the known use fill the sandbox. The known use is at most
+// 67% of the total memory. The written pages are twice the rest, because the
+// host can trim some of them before the scan, and a scan misses a trimmed page.
+func TestPressureScanFindsUnknownPages(t *testing.T) {
+	f := newPxFixture(t)
+	scans := pressureCountScans(f)
+	mf := f.k.MemoryFile()
+	base := time.Now()
+	// The first sample starts the clock of the meter and adds no stall.
+	pressureStateOf(f.k).sample(base)
+
+	known, _ := memoryFill(f.k)
+	written := max(64<<20, known)
+	fr, err := pressureWritePages(mf, written)
+	if err != nil {
+		t.Fatalf("write %d bytes of the memory file: %v", written, err)
+	}
+	defer mf.DecRef(fr)
+	if _, got := mf.Accounting().Copy(); got != known {
+		t.Fatalf("known use = %d after the writes, want %d", got, known)
+	}
+	f.k.SetReportedMemory(known + written/2)
+	// UpdateUsage makes no scan before the delay ends.
+	for delay := mf.CommitScanDelay(); delay > 0; delay = mf.CommitScanDelay() {
+		time.Sleep(delay)
+	}
+
+	*scans = 0
+	rate := pressureSomeRate(f, base.Add(pressureSampleInterval))
+	if *scans != 1 {
+		t.Errorf("the sample made %d scans, want 1", *scans)
+	}
+	if rate <= 0 {
+		t.Errorf("some stall rate = %v, want above 0", rate)
+	}
+}
+
+// TestPressureNoScanDuringAllocations verifies that the monitor makes no scan
+// far below the stall start while two goroutines allocate, write, and free
+// memory. After they stop, the monitor and a full scan give the same stall rate
+// for a large total and for a full sandbox.
+func TestPressureNoScanDuringAllocations(t *testing.T) {
+	const samples = 30
+	f := newPxFixture(t)
+	scans := pressureCountScans(f)
+	mf := f.k.MemoryFile()
+	large := pressureLargeTotal(f)
+	f.k.SetReportedMemory(large)
+
+	stop := make(chan struct{})
+	wrote := make(chan error)
+	var writers sync.WaitGroup
+	stopWriters := sync.OnceFunc(func() {
+		close(stop)
+		writers.Wait()
+	})
+	defer stopWriters()
+	for range 2 {
+		writers.Go(func() {
+			// Each pass writes 4 MiB to 64 MiB and holds the pages until a sample
+			// starts.
+			for n, running := uint64(0), true; running; n++ {
+				fr, err := pressureWritePages(mf, (n%16+1)*(4<<20))
+				select {
+				case wrote <- err:
+					running = err == nil
+				case <-stop:
+					running = false
+				}
+				if err == nil {
+					mf.DecRef(fr)
+				}
+			}
+		})
+	}
+
+	base := time.Now()
+	for i := range samples {
+		if err := <-wrote; err != nil {
+			t.Fatalf("write the memory file: %v", err)
+		}
+		if rate := pressureSomeRate(f, base.Add(time.Duration(i)*pressureSampleInterval)); rate != 0 {
+			t.Errorf("sample %d: some stall rate = %v, want 0", i+1, rate)
+		}
+	}
+	stopWriters()
+	if *scans != 0 {
+		t.Errorf("%d samples made %d scans, want 0", samples, *scans)
+	}
+
+	mf.FlushCommitScan()
+	_, known := mf.Accounting().Copy()
+	for i, tc := range []struct {
+		name  string
+		total uint64
+		scans int
+	}{
+		{name: "large total", total: large, scans: 0},
+		{name: "full sandbox", total: known, scans: 1},
+	} {
+		f.k.SetReportedMemory(tc.total)
+		*scans = 0
+		rate := pressureSomeRate(f, base.Add(time.Duration(samples+i)*pressureSampleInterval))
+		if *scans != tc.scans {
+			t.Errorf("%s: the sample made %d scans, want %d", tc.name, *scans, tc.scans)
+		}
+		if want := someStallRate(memoryFill(f.k)); rate != want {
+			t.Errorf("%s: some stall rate = %v, want %v as after a full scan", tc.name, rate, want)
+		}
+	}
 }
