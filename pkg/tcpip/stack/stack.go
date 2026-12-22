@@ -2385,8 +2385,10 @@ func (s *Stack) Destroy() {
 	s.Wait()
 }
 
-// Pause pauses any protocol level background workers.
+// Pause pauses the timers and any protocol level background workers. No timer
+// callback runs from the return of Pause to Resume.
 func (s *Stack) Pause() {
+	s.pauseTimers()
 	for _, p := range s.transportProtocols {
 		p.proto.Pause()
 	}
@@ -2548,6 +2550,7 @@ func (s *Stack) Resume() {
 		p.proto.Resume()
 	}
 	s.resumeChildStacks()
+	s.resumeTimers()
 }
 
 // RegisterPacketEndpoint registers ep with the stack, causing it to receive

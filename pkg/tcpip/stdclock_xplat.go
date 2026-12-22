@@ -17,6 +17,7 @@ package tcpip
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 )
 
@@ -32,6 +33,26 @@ type hostClock struct {
 	baseTime        time.Time     `state:"nosave"`
 	baseTicks       int64         `state:"nosave"`
 	monotonicOffset MonotonicTime `state:".(MonotonicTime)"`
+
+	// timerGate is read-locked by each active timer callback and write-locked
+	// while the timers are paused.
+	timerGate sync.RWMutex `state:"nosave"`
+
+	// timerPauseMu protects timersPaused and orders PauseTimers calls.
+	timerPauseMu sync.Mutex `state:"nosave"`
+	timersPaused bool       `state:"nosave"`
+}
+
+// TimerPauser is a Clock that can hold back the callbacks of its timers.
+type TimerPauser interface {
+	// PauseTimers waits for the active callbacks to return and holds back every
+	// later callback. It returns false if the timers were already paused. The
+	// caller must not hold a lock that a callback acquires.
+	PauseTimers() bool
+
+	// ResumeTimers runs the callbacks that became due during the pause. Only
+	// the caller whose PauseTimers call returned true may call it.
+	ResumeTimers()
 }
 
 // NewHostClock returns a Clock backed by the finest monotonic host counter.
@@ -42,7 +63,10 @@ func NewHostClock() Clock {
 	}
 }
 
-var _ Clock = (*hostClock)(nil)
+var (
+	_ Clock       = (*hostClock)(nil)
+	_ TimerPauser = (*hostClock)(nil)
+)
 
 // Now implements Clock.Now.
 func (*hostClock) Now() time.Time {
@@ -59,10 +83,37 @@ func (s *hostClock) NowMonotonic() MonotonicTime {
 }
 
 // AfterFunc implements Clock.AfterFunc.
-func (*hostClock) AfterFunc(d time.Duration, f func()) Timer {
+func (s *hostClock) AfterFunc(d time.Duration, f func()) Timer {
 	return &stdTimer{
-		t: time.AfterFunc(d, f),
+		t: time.AfterFunc(d, func() {
+			s.timerGate.RLock()
+			defer s.timerGate.RUnlock()
+			f()
+		}),
 	}
+}
+
+// PauseTimers implements TimerPauser.PauseTimers.
+func (s *hostClock) PauseTimers() bool {
+	s.timerPauseMu.Lock()
+	defer s.timerPauseMu.Unlock()
+	if s.timersPaused {
+		return false
+	}
+	s.timerGate.Lock()
+	s.timersPaused = true
+	return true
+}
+
+// ResumeTimers implements TimerPauser.ResumeTimers.
+func (s *hostClock) ResumeTimers() {
+	s.timerPauseMu.Lock()
+	defer s.timerPauseMu.Unlock()
+	if !s.timersPaused {
+		return
+	}
+	s.timersPaused = false
+	s.timerGate.Unlock() // +checklocksforce: timersPaused is true
 }
 
 func (s *hostClock) saveMonotonicOffset() MonotonicTime {

@@ -38,6 +38,29 @@ func (s *Stack) SetChildStackCallbacks(pause, resume, restore func()) {
 	s.mu.Unlock()
 }
 
+// pauseTimers holds back the timer callbacks of the stack, so a checkpoint can
+// read endpoint, neighbor, and connection tracking state that they change.
+func (s *Stack) pauseTimers() {
+	p, ok := s.clock.(tcpip.TimerPauser)
+	if !ok || !p.PauseTimers() {
+		return
+	}
+	s.mu.Lock()
+	s.fib.ownsTimerPause = true
+	s.mu.Unlock()
+}
+
+// resumeTimers releases the timer callbacks if s paused them.
+func (s *Stack) resumeTimers() {
+	s.mu.Lock()
+	owned := s.fib.ownsTimerPause
+	s.fib.ownsTimerPause = false
+	s.mu.Unlock()
+	if owned {
+		s.clock.(tcpip.TimerPauser).ResumeTimers()
+	}
+}
+
 func (s *Stack) pauseChildStacks() {
 	s.mu.RLock()
 	fn := s.fib.childPause

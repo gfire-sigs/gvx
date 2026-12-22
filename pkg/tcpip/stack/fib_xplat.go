@@ -163,6 +163,11 @@ type fibState struct {
 	childPause   func() `state:"nosave"`
 	childResume  func() `state:"nosave"`
 	childRestore func() `state:"nosave"`
+
+	// ownsTimerPause is true while the timers of the clock are paused by this
+	// stack. Stacks can share a clock, and only the stack that paused the timers
+	// resumes them. It is protected by Stack.mu.
+	ownsTimerPause bool `state:"nosave"`
 }
 
 var (
