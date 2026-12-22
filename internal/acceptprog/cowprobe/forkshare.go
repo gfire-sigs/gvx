@@ -17,6 +17,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -76,18 +77,28 @@ func probeForkShare() (int64, error) {
 	after, err := usedMemory()
 	syscall.Close(done[1])
 	var status syscall.WaitStatus
-	if _, waitErr := syscall.Wait4(int(pid), &status, 0, nil); waitErr != nil || readErr != nil || err != nil {
-		return 0, fmt.Errorf("wait %v, read %v, meminfo %v", waitErr, readErr, err)
+	_, waitErr := syscall.Wait4(int(pid), &status, 0, nil)
+	if err := errors.Join(waitErr, readErr, err); err != nil {
+		return 0, fmt.Errorf("measure the child: %w", err)
 	}
 	if !status.Exited() || status.ExitStatus() != 0 {
 		return 0, fmt.Errorf("the child ended with status %#x", uint32(status))
 	}
-	for i := pageSize; i < len(mem); i += hugeSize {
-		if want := byte(i>>12) | 1; mem[i] != want {
-			return 0, fmt.Errorf("byte %#x of the parent is %#x, want %#x", i, mem[i], want)
-		}
+	if err := parentUnchanged(mem); err != nil {
+		return 0, err
 	}
 	return after - before, nil
+}
+
+// parentUnchanged reports a byte of the parent that the writes of the child
+// changed.
+func parentUnchanged(mem []byte) error {
+	for i := pageSize; i < len(mem); i += hugeSize {
+		if want := byte(i>>12) | 1; mem[i] != want {
+			return fmt.Errorf("byte %#x of the parent is %#x, want %#x", i, mem[i], want)
+		}
+	}
+	return nil
 }
 
 // usedMemory returns MemTotal minus MemFree of /proc/meminfo in bytes.

@@ -33,6 +33,7 @@ const (
 	copyTestUnit = 16 << 10
 	copyTestAddr = hostarch.Addr(0x4000_0000)
 	copyTestLen  = 4 << 20
+	copyTestByte = 0xA5
 )
 
 // smallCopyPlatform is a faultPlatform that asks for small copies.
@@ -97,16 +98,16 @@ func ownedBytes(m *MemoryManager) uint64 {
 	return n
 }
 
-// writeByte makes the write fault of one byte and then writes it. It reports
-// whether the fault copied memory.
-func writeByte(ctx context.Context, t *testing.T, m *MemoryManager, addr hostarch.Addr, b byte) bool {
+// writeByte makes the write fault of one byte and then writes copyTestByte. It
+// reports whether the fault copied memory.
+func writeByte(ctx context.Context, t *testing.T, m *MemoryManager, addr hostarch.Addr) bool {
 	t.Helper()
 	before := ownedBytes(m)
 	if _, err := m.HandleUserFault(ctx, addr, hostarch.Write, 0); err != nil {
 		t.Fatalf("HandleUserFault(write at %#x) = %v", uint64(addr), err)
 	}
 	copied := ownedBytes(m) != before
-	if _, err := m.CopyOut(ctx, addr, []byte{b}, usermem.IOOpts{}); err != nil {
+	if _, err := m.CopyOut(ctx, addr, []byte{copyTestByte}, usermem.IOOpts{}); err != nil {
 		t.Fatalf("CopyOut at %#x: %v", uint64(addr), err)
 	}
 	return copied
@@ -140,12 +141,12 @@ func TestWriteAfterForkCopiesTheUnitOfThePlatform(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, parent, child, content := newForkedPair(t, tc.p, tc.perms)
 			const off = 1<<20 + 5*copyTestPage
-			writeByte(ctx, t, child, copyTestAddr+off, 0xA5)
+			writeByte(ctx, t, child, copyTestAddr+off)
 			if got := ownedBytes(child); got != tc.want {
 				t.Errorf("one write copied %d bytes, want %d", got, tc.want)
 			}
 			checkContent(ctx, t, "parent", parent, content)
-			content[off] = 0xA5
+			content[off] = copyTestByte
 			checkContent(ctx, t, "child", child, content)
 		})
 	}
@@ -172,10 +173,10 @@ func TestWritesInOrderAfterForkGrowTheCopy(t *testing.T) {
 			copies := 0
 			for page := tc.first; page >= 0 && page < pages; page += tc.step {
 				off := page * copyTestPage
-				if writeByte(ctx, t, child, copyTestAddr+hostarch.Addr(off), 0xA5) {
+				if writeByte(ctx, t, child, copyTestAddr+hostarch.Addr(off)) {
 					copies++
 				}
-				want[off] = 0xA5
+				want[off] = copyTestByte
 			}
 			// Copies of a fixed unit need copyTestLen/copyTestUnit = 256 faults.
 			if copies > 24 {
@@ -196,24 +197,24 @@ func TestCopyGrowsOnlyBesidePrivateMemory(t *testing.T) {
 	}
 	t.Run("shared neighbor", func(t *testing.T) {
 		ctx, _, child, _ := newForkedPair(t, smallCopyPlatform{}, hostarch.ReadWrite)
-		writeByte(ctx, t, child, copyTestAddr, 0xA5)
+		writeByte(ctx, t, child, copyTestAddr)
 		grandchild, err := child.Fork(ctx)
 		if err != nil {
 			t.Fatalf("Fork: %v", err)
 		}
 		t.Cleanup(func() { grandchild.DecUsers(ctx) })
-		writeByte(ctx, t, child, copyTestAddr+unit, 0xA5)
+		writeByte(ctx, t, child, copyTestAddr+unit)
 		if got := ownedBytes(child); got != copyTestUnit {
 			t.Errorf("the write beside shared memory copied %d bytes, want %d", got, copyTestUnit)
 		}
 	})
 	t.Run("neighbor behind a hole", func(t *testing.T) {
 		ctx, _, child, _ := newForkedPair(t, smallCopyPlatform{}, hostarch.ReadWrite)
-		writeByte(ctx, t, child, copyTestAddr, 0xA5)
+		writeByte(ctx, t, child, copyTestAddr)
 		if err := child.MUnmap(ctx, copyTestAddr+unit, copyTestUnit); err != nil {
 			t.Fatalf("MUnmap: %v", err)
 		}
-		writeByte(ctx, t, child, copyTestAddr+2*unit, 0xA5)
+		writeByte(ctx, t, child, copyTestAddr+2*unit)
 		if got := ownedBytes(child); got != 2*copyTestUnit {
 			t.Errorf("the child owns %d bytes after two writes, want %d", got, 2*copyTestUnit)
 		}
