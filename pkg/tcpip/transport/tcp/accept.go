@@ -201,7 +201,16 @@ func (l *listenContext) createConnectingEndpoint(s *segment, rcvdSynOpts header.
 		netProto = s.pkt.NetworkProtocolNumber
 	}
 
-	route, err := l.stack.FindRoute(s.pkt.NICID, s.pkt.Network().DestinationAddress(), s.pkt.Network().SourceAddress(), s.pkt.NetworkProtocolNumber, false /* multicastLoop */)
+	flow := stack.RouteFlow{}
+	nicID := s.pkt.NICID
+	if l.listenEP != nil {
+		flow.Mark = l.listenEP.ops.GetMark()
+		if btd := tcpip.NICID(l.listenEP.ops.GetBindToDevice()); btd != 0 {
+			flow.BoundToDevice = true
+			nicID = btd
+		}
+	}
+	route, err := l.stack.FindRouteFlow(flow, nicID, s.pkt.Network().DestinationAddress(), s.pkt.Network().SourceAddress(), s.pkt.NetworkProtocolNumber, false /* multicastLoop */)
 	if err != nil {
 		return nil, err // +checklocksignore
 	}
@@ -561,7 +570,13 @@ func (e *Endpoint) handleListenSegment(ctx *listenContext, s *segment) tcpip.Err
 		}
 
 		net := s.pkt.Network()
-		route, err := e.stack.FindRoute(s.pkt.NICID, net.DestinationAddress(), net.SourceAddress(), s.pkt.NetworkProtocolNumber, false /* multicastLoop */)
+		flow := stack.RouteFlow{Mark: e.ops.GetMark()}
+		nicID := s.pkt.NICID
+		if btd := tcpip.NICID(e.ops.GetBindToDevice()); btd != 0 {
+			flow.BoundToDevice = true
+			nicID = btd
+		}
+		route, err := e.stack.FindRouteFlow(flow, nicID, net.DestinationAddress(), net.SourceAddress(), s.pkt.NetworkProtocolNumber, false /* multicastLoop */)
 		if err != nil {
 			return err
 		}

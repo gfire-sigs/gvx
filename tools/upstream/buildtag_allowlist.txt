@@ -181,6 +181,10 @@ seam pkg/tcpip/network/ipv4/ipv4.go
 # written pages (pkg/sentry/mm/hostwrite_windows.go and hostwrite_xplat.go).
 seam pkg/sentry/mm/io.go
 
+# Content seam: loopback_xmit preserves pkt.Mark in-namespace so fwmark policy
+# routing and RTN_LOCAL delivery observe the outgoing packet mark on loopback RX.
+seam pkg/tcpip/link/loopback/loopback.go
+
 # Content seams: New TCP endpoints start with the keepalive defaults of the stack, which
 # net.ipv4.tcp_keepalive_time, tcp_keepalive_intvl, and tcp_keepalive_probes set
 # (pkg/tcpip/transport/tcp/keepalive_xplat.go and pkg/tcpip/keepalive_xplat.go).

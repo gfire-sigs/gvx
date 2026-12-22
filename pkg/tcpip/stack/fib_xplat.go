@@ -408,6 +408,9 @@ type RouteFlow struct {
 	// Source is the source address of a forwarded packet. A rule that matches
 	// the source address uses it when the lookup has no local address.
 	Source tcpip.Address
+	// BoundToDevice reports that the caller pinned the lookup to a specific NIC
+	// via SO_BINDTODEVICE, so routes on any other NIC must not be selected.
+	BoundToDevice bool
 }
 
 // routeLookup is the state of one lookup through the rules.
@@ -626,6 +629,7 @@ func (s *Stack) InsertRoute(route tcpip.Route, mode RouteInsert) (RouteInsertRes
 		if mode.Replace {
 			route.RouteEntry = first.RouteEntry
 			*first = route
+			s.fib.routesChanged()
 			res.Replaced = true
 			return res, nil
 		}
