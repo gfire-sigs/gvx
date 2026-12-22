@@ -251,7 +251,9 @@ seam pkg/tcpip/stack/conntrack.go
 # A reply that the stack sends for a packet from another NIC uses the weak host model of Linux
 # (pkg/tcpip/stack/route_xplat.go). The seam is one call in FindRoute. The delivery of a forwarded
 # packet to a local address of another NIC lives in pkg/tcpip/network/ipv4/local_delivery_xplat.go
-# (the seam in pkg/tcpip/network/ipv4/ipv4.go).
+# (the seam in pkg/tcpip/network/ipv4/ipv4.go). Pause, Resume, Close, ResetConfig, and ReplaceConfig
+# call clock lifecycle hooks in pkg/tcpip/stack/preserve_restore_xplat.go. These hooks quiesce
+# hostClock timers during save and release paused protocols and clocks on close.
 # save_restore.go preserves policy routes and reseeds the connection-tracking generator after load.
 seam pkg/tcpip/stack/stack.go
 seam pkg/tcpip/stack/save_restore.go
