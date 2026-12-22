@@ -202,6 +202,24 @@ func (s *Stack) SetChildStackCallbacks(pause, resume, restore func()) {
 	s.mu.Unlock()
 }
 
+// AddAsyncLoading registers delta asynchronous transport restore goroutines
+// owned by s.
+func (s *Stack) AddAsyncLoading(delta int) {
+	s.fib.asyncLoading.Add(delta)
+}
+
+// DoneAsyncLoading marks one asynchronous transport restore goroutine owned by
+// s as complete.
+func (s *Stack) DoneAsyncLoading() {
+	s.fib.asyncLoading.Done()
+}
+
+// WaitAsyncLoading waits for every asynchronous transport restore goroutine
+// owned by s to finish.
+func (s *Stack) WaitAsyncLoading() {
+	s.fib.asyncLoading.Wait()
+}
+
 func (s *Stack) pauseChildStacks() {
 	s.mu.RLock()
 	fn := s.fib.childPause

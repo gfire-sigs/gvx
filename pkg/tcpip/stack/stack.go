@@ -2522,7 +2522,7 @@ func (s *Stack) Restore() {
 
 	// Make sure all the endpoints are loaded correctly before resuming the
 	// protocol level background workers.
-	tcpip.AsyncLoading.Wait()
+	s.WaitAsyncLoading()
 
 	// Now restore any protocol level background workers.
 	if s.shouldRestoreProtocols() {

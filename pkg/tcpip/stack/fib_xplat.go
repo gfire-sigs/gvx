@@ -165,6 +165,10 @@ type fibState struct {
 	childPause   func() `state:"nosave"`
 	childResume  func() `state:"nosave"`
 	childRestore func() `state:"nosave"`
+	// asyncLoading tracks asynchronous transport endpoint restore goroutines
+	// belonging to this stack so concurrent multi-sandbox restores never race
+	// on a process-global WaitGroup.
+	asyncLoading sync.WaitGroup `state:"nosave"`
 	// clockPauseMu serializes per-stack clock pause and resume calls.
 	clockPauseMu sync.Mutex `state:"nosave"`
 	// clockPaused reports whether Pause currently holds a pause on s.clock.
