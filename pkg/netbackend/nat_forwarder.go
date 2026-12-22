@@ -224,6 +224,7 @@ type NATForwarder struct {
 	relayOwner     stack.NATRelayOwner
 	packetLink     atomic.Pointer[natBandwidthLink]
 	stubPacketLink atomic.Pointer[natBandwidthLink]
+	hostGate       atomic.Pointer[gatedPausableLink]
 	stubGate       atomic.Pointer[gatedPausableLink]
 	// tcpRelaySem and dnsFlowSem count the running TCP relays and DNS flows.
 	// A nil channel means no limit.
@@ -334,6 +335,9 @@ func (nf *NATForwarder) QuiesceForSave() {
 	}
 	if link := nf.stubPacketLink.Load(); link != nil {
 		link.stop(false)
+	}
+	if gate := nf.hostGate.Load(); gate != nil {
+		gate.drain()
 	}
 	if gate := nf.stubGate.Load(); gate != nil {
 		gate.drain()
@@ -1011,8 +1015,12 @@ func (nf *NATForwarder) Close() error {
 	stubStack := nf.stubStack
 	nf.stubStack = nil
 	stubLink := nf.stubPacketLink.Swap(nil)
+	hostGate := nf.hostGate.Swap(nil)
 	stubGate := nf.stubGate.Swap(nil)
 	nf.mu.Unlock()
+	if nf.paused != nil {
+		nf.paused.Store(true)
+	}
 	nf.cancel()
 	if link := nf.packetLink.Swap(nil); link != nil {
 		link.stop(true)
@@ -1020,8 +1028,11 @@ func (nf *NATForwarder) Close() error {
 	if stubLink != nil {
 		stubLink.stop(true)
 	}
+	if hostGate != nil {
+		hostGate.close()
+	}
 	if stubGate != nil {
-		stubGate.drain()
+		stubGate.close()
 	}
 	nf.wg.Wait()
 	if !wasClosed && nf.stack != nil {
