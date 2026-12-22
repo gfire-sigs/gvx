@@ -1885,8 +1885,11 @@ func (s *Stack) FindRouteFlow(flow RouteFlow, id tcpip.NICID, localAddr, remoteA
 			if !ok || !nic.Enabled() {
 				continue
 			}
+			if flow.BoundToDevice && id != 0 && id != route.NIC {
+				continue
+			}
 			if route.RouteType() == tcpip.RouteTypeLocal {
-				return s.localTypeRouteRLocked(localAddr, remoteAddr, netProto) // +checklocksforce: the loop body runs with s.mu held
+				return s.localTypeRouteRLocked(localAddr, flow.Source, remoteAddr, netProto) // +checklocksforce: the loop body runs with s.mu held
 			}
 
 			if id == 0 || id == route.NIC {

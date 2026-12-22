@@ -50,10 +50,25 @@ func (s *Stack) weakHostRouteRLocked(flow RouteFlow, pinned *nic, localAddr, rem
 	}
 
 	var chosen *tcpip.Route
-	lookup := newRouteLookup(flow, 0, localAddr, remoteAddr, netProto)
+	var localMatch bool
+	outputID := tcpip.NICID(0)
+	if flow.BoundToDevice {
+		outputID = pinned.ID()
+	}
+	lookup := newRouteLookup(flow, outputID, localAddr, remoteAddr, netProto)
 	s.routeMu.RLock()
 	for route := range s.fibRoutes(&lookup) {
 		if nic, ok := s.nics[route.NIC]; !ok || !nic.Enabled() { // +checklocksforce: the loop body runs with s.mu held
+			continue
+		}
+		if flow.BoundToDevice && route.NIC != pinned.ID() {
+			continue
+		}
+		if route.RouteType() == tcpip.RouteTypeLocal {
+			if chosen == nil {
+				localMatch = true
+				break
+			}
 			continue
 		}
 		if route.NIC == pinned.ID() {
@@ -69,6 +84,9 @@ func (s *Stack) weakHostRouteRLocked(flow RouteFlow, pinned *nic, localAddr, rem
 		r = *chosen
 	}
 	s.routeMu.RUnlock()
+	if localMatch {
+		return s.localTypeRouteRLocked(localAddr, flow.Source, remoteAddr, netProto)
+	}
 	if chosen == nil {
 		return nil
 	}
@@ -89,7 +107,7 @@ func (s *Stack) weakHostRouteRLocked(flow RouteFlow, pinned *nic, localAddr, rem
 	// reply of the pod goes out by the routing table until its mark selects
 	// the local route back to ztunnel.
 	sameNIC := outgoing == pinned
-	if !sameNIC && !pinned.IsLoopback() && !isNICForwarding(pinned, netProto) {
+	if !sameNIC && (flow.BoundToDevice || (!pinned.IsLoopback() && !isNICForwarding(pinned, netProto))) {
 		return nil
 	}
 	route := s.findRouteWithLocalAddrFromAnyInterfaceRLocked(outgoing, localAddr, remoteAddr, r.SourceHint, r.Gateway, netProto, multicastLoop, r.MTU)

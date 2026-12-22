@@ -2599,8 +2599,16 @@ func (e *Endpoint) connect(addr tcpip.FullAddress, handshake bool) tcpip.Error {
 		return &tcpip.ErrInvalidEndpointState{}
 	}
 
+	bindToDevice := tcpip.NICID(e.ops.GetBindToDevice())
+	if bindToDevice != 0 {
+		if addr.NIC != 0 && addr.NIC != bindToDevice {
+			return &tcpip.ErrHostUnreachable{}
+		}
+		nicID = bindToDevice
+	}
+
 	// Find a route to the desired destination.
-	r, err := e.stack.FindRouteFlow(stack.RouteFlow{Mark: e.ops.GetMark()}, nicID, e.TransportEndpointInfo.ID.Local.Addr(), addr.Addr, netProto, false /* multicastLoop */)
+	r, err := e.stack.FindRouteFlow(stack.RouteFlow{Mark: e.ops.GetMark(), BoundToDevice: bindToDevice != 0}, nicID, e.TransportEndpointInfo.ID.Local.Addr(), addr.Addr, netProto, false /* multicastLoop */)
 	if err != nil {
 		return err
 	}
