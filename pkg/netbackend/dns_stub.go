@@ -515,14 +515,12 @@ func configureNATLoopbackNIC(s *stack.Stack, nicID tcpip.NICID, nf *NATForwarder
 		cleanup()
 		return err
 	}
-	loAddr := tcpip.ProtocolAddress{
-		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), 8),
-	}
-	if err := s.AddProtocolAddress(nicID, loAddr, stack.AddressProperties{}); err != nil {
-		_ = s.RemoveNIC(nicID)
-		cleanup()
-		return fmt.Errorf("netbackend: add 127.0.0.1/8 to lo: %s", err)
+	for _, loAddr := range loopbackAddrs(s) {
+		if err := s.AddProtocolAddress(nicID, loAddr, stack.AddressProperties{}); err != nil {
+			_ = s.RemoveNIC(nicID)
+			cleanup()
+			return fmt.Errorf("netbackend: add %s to lo: %s", loAddr.AddressWithPrefix, err)
+		}
 	}
 	nf.mu.Lock()
 	if nf.closed {
