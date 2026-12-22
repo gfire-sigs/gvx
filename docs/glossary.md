@@ -15,7 +15,7 @@
 | **`hostfs`** | Pinned host VFS2 driver (`pkg/sentry/fsimpl/hostfs`) anchoring mounts to `os.Root`, encoding incompatible names, and storing POSIX metadata in `.gvx_meta`. See [`components/hostfs.md`](components/hostfs.md). |
 | **`hostlockdown`** | Pre-execution confinement package (`pkg/hostlockdown`) blocking child spawns, unbound file opens, and unauthorized sockets before guest entry. See [`components/hostlockdown.md`](components/hostlockdown.md). |
 | **`hvf`** | The Apple Silicon backend (`pkg/sentry/platform/hvf`), running guest EL0 code via `Hypervisor.framework` with 4 KiB Stage-1 paging. See [`components/hypervisors.md`](components/hypervisors.md). |
-| **Isolation Tiers (1, 2, 3)** | Repository layout separating `gvx` packages (Tier 1), `_windows`/`_darwin`/`_xplat` siblings (Tier 2), and allowlisted upstream patches (Tier 3, `< 5.0%`). |
+| **Isolation Tiers (1, 2, 3)** | Repository layout separating `gvx` packages (Tier 1), `_windows`/`_darwin`/`_xplat` siblings (Tier 2), and allowlisted upstream patches (Tier 3, `< 5.0%` modified code lines). |
 | **Netstack (`pkg/tcpip`)** | gVisor's pure-Go TCP/IP stack providing guest `lo`, `eth0`, bridges, `veth`, legacy `iptables`, `conntrack`, VXLAN, and WireGuard links. |
 | **`netbackend`** | Host networking adapter (`pkg/netbackend`) linking Netstack to unprivileged host sockets (`-net=nat`) or an in-memory `wireguard-go` tunnel (`-net=wg`). See [`components/netbackend.md`](components/netbackend.md). |
 | **OCI Layer Cache** | Host directory storing compiled `.erofs` image layers, manifests, and optional compressed blobs (`-keep-blobs`), administered through `pkg/oci` and `rungvx image`. |
