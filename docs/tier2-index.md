@@ -117,6 +117,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/hostfd/hostfd_windows.go` | No file comment. |
 | `pkg/sentry/inet/namespace_restore_xplat.go` | StackCreatorProvider is an optional interface implemented by Stack values that supply a NetworkStackCreator during namespace creation or restore. |
 | `pkg/sentry/kernel/addrhole_xplat.go` | UserAddressHoles implements platform.AddressHolePlatform. |
+| `pkg/sentry/kernel/copyunit_xplat.go` | CopyUnit implements platform.CopyUnitPlatform. |
 | `pkg/sentry/kernel/cpu_bandwidth_xplat.go` | This file holds the budget of the CPU bandwidth control of cgroup v2 (cpu.max). |
 | `pkg/sentry/kernel/cpu_meter_xplat.go` | cpuMeter measures the wall time in which a task goroutine runs, in the state RunningApp or RunningSys. |
 | `pkg/sentry/kernel/engine_fault_xplat.go` | engineFaults holds the cause of the last engine fault of each kernel weakly, so a kernel dropped by a test frees its entry automatically. |
@@ -141,6 +142,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/kernel/total_memory_xplat.go` | reportedTotals caches the total memory that each Kernel reports without retaining dropped Kernels strongly. |
 | `pkg/sentry/loader/elf_sharedpage_xplat.go` | mergeSharedPagePerms grants the union of permissions to any host page that holds parts of two or more PT_LOAD segments. |
 | `pkg/sentry/mm/addrhole_xplat.go` | addressHoles returns the gaps inside the guest address range that no mapping may use, in ascending order. |
+| `pkg/sentry/mm/copyunit_xplat.go` | copyRangeLocked returns the range to copy when a write to ar breaks copy-on-write in pseg. |
 | `pkg/sentry/mm/gvx_exec_image_xplat.go` | ExecImageAt implements platform.ExecImageProvider.ExecImageAt. |
 | `pkg/sentry/mm/hostwrite_darwin.go` | The macOS platforms map the same pages that the Sentry writes, so these functions do nothing and inline away. |
 | `pkg/sentry/mm/hostwrite_observe_xplat.go` | hostWriteNoter is a memory file that reports Sentry writes. |
@@ -160,6 +162,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/pgalloc/usage_stats_xplat.go` | ErrMemoryFileDestroyed reports that a MemoryFile has started asynchronous destruction and no longer drains pending releases. |
 | `pkg/sentry/platform/addrhole_xplat.go` | AddressHolePlatform is an optional interface of a Platform. |
 | `pkg/sentry/platform/context_error_xplat.go` | Unwrap returns the underlying error so errors.Is and errors.As inspect wrapped causes inside ContextError. |
+| `pkg/sentry/platform/copyunit_xplat.go` | CopyUnitPlatform is an optional interface of a Platform. |
 | `pkg/sentry/platform/exec_image_xplat.go` | MappingKind says what backs the virtual memory area that holds an address. |
 | `pkg/sentry/platform/kvm/machine_nocgo_xplat.go` | init defaults direct kvm.New callers on linux/amd64 to full bounded address space mapping and clamps PhysicalAddressBits to at most 40 bits. |
 | `pkg/sentry/platform/kvm/mmap_defer_amd64_nocgo_xplat.go` | NewDeferredMmap opens KVM on linux/amd64 (!cgo) without mapping the entire address space or installing a SYS_MMAP seccomp trap yet. |

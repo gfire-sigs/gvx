@@ -5,6 +5,7 @@ This file records the observable changes of each `gvx` release. The release work
 ## [Unreleased]
 
 - Windows sandboxes remove the pages of their image files from the working set. The tunable `memory.image.release_interval` (default 1 minute) sets the time between two releases.
+- On WHPX, a write after a `fork` copies 16 KiB instead of up to 2 MiB, so guests with many forked processes use less host memory. Random writes to a large forked memory take longer.
 
 ## [v0.42.10042026121400] - 2026-12-22
 
