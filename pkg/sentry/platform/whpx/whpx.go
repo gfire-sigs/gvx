@@ -491,6 +491,14 @@ func (p *Platform) GlobalMemoryBarrier() error {
 // page-table entries for each contiguous range.
 func (*Platform) MapUnit() uint64 { return 2 << 20 }
 
+var _ platform.CopyUnitPlatform = (*Platform)(nil)
+
+// CopyUnit implements platform.CopyUnitPlatform.CopyUnit. The guest page tables
+// hold 4 KiB entries, so a copy of 16 KiB costs less than a copy of 2 MiB. A
+// guest with many forked processes, such as Android, then keeps most of its
+// memory shared.
+func (*Platform) CopyUnit() uint64 { return 16 << 10 }
+
 // MinUserAddress implements platform.Platform.MinUserAddress.
 func (*Platform) MinUserAddress() hostarch.Addr { return hostarch.Addr(minUserAddr) }
 

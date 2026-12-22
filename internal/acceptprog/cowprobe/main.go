@@ -26,9 +26,13 @@
 // must change the mapping, must keep the other bytes, and must leave the file
 // as it was. The program prints "PASS cow-prefix:DIR" for each directory.
 //
+// The argument fork-share forks a process that writes one byte in each 2 MiB of
+// its memory. The program prints "PASS fork-share:N", where N is the growth of
+// the used guest memory in bytes.
+//
 // Usage:
 //
-//	cowprobe dir=DIR...
+//	cowprobe [fork-share] [dir=DIR...]
 package main
 
 import (
@@ -51,6 +55,16 @@ const (
 func main() {
 	failed := false
 	for _, arg := range os.Args[1:] {
+		if arg == "fork-share" {
+			grown, err := probeForkShare()
+			if err != nil {
+				fmt.Printf("FAIL fork-share: %v\n", err)
+				failed = true
+				continue
+			}
+			fmt.Printf("PASS fork-share:%d\n", grown)
+			continue
+		}
 		dir, ok := strings.CutPrefix(arg, "dir=")
 		if !ok {
 			continue // The runtime passes the program path as an argument.
