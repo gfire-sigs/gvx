@@ -156,6 +156,8 @@ type fibState struct {
 
 	// protocolsStarted tracks whether protocol background workers are active.
 	protocolsStarted atomic.Bool `state:"nosave"`
+	// protocolsPaused tracks whether Pause parked live transport protocols.
+	protocolsPaused atomic.Bool `state:"nosave"`
 	// restoredNICs tracks preserved NICs already restored since load.
 	restoredNICs map[tcpip.NICID]*nic `state:"nosave"`
 	// childPause, childResume, and childRestore propagate lifecycle actions to
@@ -163,6 +165,14 @@ type fibState struct {
 	childPause   func() `state:"nosave"`
 	childResume  func() `state:"nosave"`
 	childRestore func() `state:"nosave"`
+	// clockPauseMu serializes per-stack clock pause and resume calls.
+	clockPauseMu sync.Mutex `state:"nosave"`
+	// clockPaused reports whether Pause currently holds a pause on s.clock.
+	clockPaused bool `state:"nosave"`
+	// extraClocks tracks distinct pausable clocks adopted via ReplaceConfig.
+	extraClocks []pausableClock `state:"nosave"`
+	// nftClock tracks the distinct pausable clock of adopted NFTables.
+	nftClock pausableClock `state:"nosave"`
 }
 
 var (

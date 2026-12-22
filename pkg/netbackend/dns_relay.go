@@ -37,6 +37,8 @@ import (
 	"z.gfire.dev/gvx/pkg/tcpip/network/ipv4"
 	"z.gfire.dev/gvx/pkg/tcpip/network/ipv6"
 	"z.gfire.dev/gvx/pkg/tcpip/stack"
+	"z.gfire.dev/gvx/pkg/tcpip/transport/tcp"
+	"z.gfire.dev/gvx/pkg/waiter"
 )
 
 const (
@@ -468,7 +470,15 @@ func (w *WireGuardEndpoint) dnsRelay(log *slog.Logger) dnsRelay {
 		gvxAddrs = append(gvxAddrs, w.cfg.GuestIPv6.Addr())
 	}
 	stackDial := func(dctx context.Context, network, server string) (net.Conn, error) {
-		return dialStackDNS(dctx, w.stack, network, server)
+		w.mu.Lock()
+		st := w.stack
+		w.mu.Unlock()
+		if st == nil {
+			return nil, errors.New("netbackend: WireGuard stack is not started")
+		}
+		return w.stackDialer.dialConn(dctx, func(ctx context.Context) (net.Conn, error) {
+			return dialStackDNS(ctx, st, network, server)
+		})
 	}
 	var hostDialer net.Dialer
 	dials := []func(context.Context, string, string) (net.Conn, error){
@@ -961,6 +971,8 @@ func admitDNSPayload(ctx context.Context, shaper *BandwidthShaper, dir Bandwidth
 }
 
 // dialStackDNS opens a UDP or TCP connection to server through s on Eth0NICID.
+// TCP endpoints enable zero-timeout SO_LINGER so Close aborts immediately
+// instead of leaving an orphaned FIN_WAIT endpoint on s during checkpoint save.
 func dialStackDNS(ctx context.Context, s *stack.Stack, network, server string) (net.Conn, error) {
 	ap, err := parseDNSServerAddrPort(server)
 	if err != nil {
@@ -979,9 +991,50 @@ func dialStackDNS(ctx context.Context, s *stack.Stack, network, server string) (
 		full.Addr = tcpip.AddrFrom4(addr.As4())
 	}
 	if network == "tcp" {
-		return gonet.DialContextTCP(ctx, s, full, proto)
+		return dialStackTCPAbortOnClose(ctx, s, full, proto)
 	}
 	return gonet.DialUDP(s, nil, &full, proto)
+}
+
+func dialStackTCPAbortOnClose(ctx context.Context, s *stack.Stack, remote tcpip.FullAddress, proto tcpip.NetworkProtocolNumber) (*gonet.TCPConn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var wq waiter.Queue
+	ep, terr := s.NewEndpoint(tcp.ProtocolNumber, proto, &wq)
+	if terr != nil {
+		return nil, errors.New(terr.String())
+	}
+	ep.SocketOptions().SetLinger(tcpip.LingerOption{Enabled: true, Timeout: 0})
+
+	waitEntry, notifyCh := waiter.NewChannelEntry(waiter.WritableEvents)
+	wq.EventRegister(&waitEntry)
+	defer wq.EventUnregister(&waitEntry)
+
+	if err := ctx.Err(); err != nil {
+		ep.Close()
+		return nil, err
+	}
+	terr = ep.Connect(remote)
+	if _, ok := terr.(*tcpip.ErrConnectStarted); ok {
+		select {
+		case <-ctx.Done():
+			ep.Close()
+			return nil, ctx.Err()
+		case <-notifyCh:
+		}
+		terr = ep.LastError()
+	}
+	if terr != nil {
+		ep.Close()
+		return nil, &net.OpError{
+			Op:   "connect",
+			Net:  "tcp",
+			Addr: &net.TCPAddr{IP: net.IP(remote.Addr.AsSlice()), Port: int(remote.Port)},
+			Err:  errors.New(terr.String()),
+		}
+	}
+	return gonet.NewTCPConn(&wq, ep), nil
 }
 
 func parseDNSServerAddrPort(server string) (netip.AddrPort, error) {

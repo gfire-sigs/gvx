@@ -2345,6 +2345,7 @@ func (s *Stack) Close() {
 	for _, p := range s.networkProtocols {
 		p.Close()
 	}
+	s.resumePausedOnClose()
 }
 
 // Wait waits for all transport and link endpoints to halt their worker
@@ -2393,9 +2394,11 @@ func (s *Stack) Destroy() {
 
 // Pause pauses any protocol level background workers.
 func (s *Stack) Pause() {
+	s.pauseClock()
 	for _, p := range s.transportProtocols {
 		p.proto.Pause()
 	}
+	s.markProtocolsPaused(true)
 	s.pauseChildStacks()
 }
 
@@ -2409,6 +2412,7 @@ func (s *Stack) getNICs() map[tcpip.NICID]*nic {
 
 // ResetConfig resets the stack's NICs and ID generator.
 func (s *Stack) ResetConfig() {
+	s.resetConfigClocks()
 	nics := make(map[tcpip.NICID]*nic)
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2429,6 +2433,7 @@ func (s *Stack) ReplaceConfig(st *Stack) {
 
 	nics := st.getNICs()
 
+	defer s.rebindReplacedConfig(st)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.resetPreservedConfigLocked()
@@ -2550,10 +2555,9 @@ func (s *Stack) Resume() {
 	}
 	s.runResumeHooks()
 	// Now resume any protocol level background workers.
-	for _, p := range s.transportProtocols {
-		p.proto.Resume()
-	}
+	s.resumePausedProtocols()
 	s.resumeChildStacks()
+	s.resumeClock()
 }
 
 // RegisterPacketEndpoint registers ep with the stack, causing it to receive

@@ -14,10 +14,174 @@
 
 package stack
 
-import "z.gfire.dev/gvx/pkg/tcpip"
+import (
+	"slices"
+
+	"z.gfire.dev/gvx/pkg/tcpip"
+)
 
 type restorableLinkEndpoint interface {
 	Restore()
+}
+
+type pausableClock interface {
+	Pause()
+	Resume()
+}
+
+func (s *Stack) pauseClock() {
+	s.fib.clockPauseMu.Lock()
+	defer s.fib.clockPauseMu.Unlock()
+	if s.fib.clockPaused {
+		return
+	}
+	if pc, ok := s.clock.(pausableClock); ok {
+		pc.Pause()
+	}
+	for _, pc := range s.fib.extraClocks {
+		pc.Pause()
+	}
+	s.fib.clockPaused = true
+}
+
+func (s *Stack) resumeClock() {
+	s.fib.clockPauseMu.Lock()
+	defer s.fib.clockPauseMu.Unlock()
+	if !s.fib.clockPaused {
+		return
+	}
+	s.fib.clockPaused = false
+	for _, pc := range s.fib.extraClocks {
+		pc.Resume()
+	}
+	if pc, ok := s.clock.(pausableClock); ok {
+		pc.Resume()
+	}
+}
+
+func (s *Stack) markProtocolsPaused(paused bool) {
+	s.fib.protocolsPaused.Store(paused)
+}
+
+func (s *Stack) resumePausedProtocols() {
+	if s.fib.protocolsPaused.Swap(false) {
+		for _, p := range s.transportProtocols {
+			p.proto.Resume()
+		}
+	}
+}
+
+func (s *Stack) resumePausedOnClose() {
+	s.resumePausedProtocols()
+	s.resumeClock()
+}
+
+func (s *Stack) clearExtraClocks() {
+	s.fib.clockPauseMu.Lock()
+	if !s.fib.clockPaused {
+		s.fib.extraClocks = nil
+	}
+	s.fib.clockPauseMu.Unlock()
+}
+
+func (s *Stack) resetConfigClocks() {
+	s.clearExtraClocks()
+	s.mu.Lock()
+	it := s.tables
+	s.mu.Unlock()
+	if it != nil {
+		it.mu.Lock()
+		var itClock tcpip.Clock
+		if !it.modified && s.clock != nil {
+			it.connections.clock = s.clock
+		} else if it.modified && it.connections.clock != s.clock {
+			itClock = it.connections.clock
+		}
+		it.mu.Unlock()
+		s.addExtraClock(itClock)
+	}
+	if s.NFTables() != nil {
+		s.fib.clockPauseMu.Lock()
+		nftClock := s.fib.nftClock
+		s.fib.clockPauseMu.Unlock()
+		s.addExtraPausableClock(nftClock)
+	} else {
+		s.fib.clockPauseMu.Lock()
+		s.fib.nftClock = nil
+		s.fib.clockPauseMu.Unlock()
+	}
+}
+
+func (s *Stack) addExtraPausableClock(pc pausableClock) {
+	if pc == nil || any(pc) == any(s.clock) {
+		return
+	}
+	s.fib.clockPauseMu.Lock()
+	if !slices.Contains(s.fib.extraClocks, pc) {
+		s.fib.extraClocks = append(s.fib.extraClocks, pc)
+		if s.fib.clockPaused {
+			pc.Pause()
+		}
+	}
+	s.fib.clockPauseMu.Unlock()
+}
+
+func (s *Stack) addExtraClock(c tcpip.Clock) {
+	if c == nil || c == s.clock {
+		return
+	}
+	pc, ok := c.(pausableClock)
+	if !ok {
+		return
+	}
+	s.addExtraPausableClock(pc)
+}
+
+func (s *Stack) rebindReplacedConfig(st *Stack) {
+	if st == nil || st == s {
+		return
+	}
+	s.clearExtraClocks()
+	s.mu.Lock()
+	it := s.tables
+	s.mu.Unlock()
+	var itClock tcpip.Clock
+	if it != nil && s.clock != nil {
+		it.mu.Lock()
+		if !it.modified {
+			// Unmodified tables skip ConnTrack and have no reaper, so
+			// rebinding connections.clock is race-free.
+			it.connections.clock = s.clock
+		} else if it.connections.clock != s.clock {
+			itClock = it.connections.clock
+		}
+		it.mu.Unlock()
+	}
+	var stExtras []pausableClock
+	st.fib.clockPauseMu.Lock()
+	if len(st.fib.extraClocks) > 0 {
+		stExtras = slices.Clone(st.fib.extraClocks)
+	}
+	stNFTClock := st.fib.nftClock
+	st.fib.clockPauseMu.Unlock()
+
+	if st.NFTables() != nil {
+		if stNFTClock == nil && st.clock != nil && st.clock != s.clock {
+			stNFTClock, _ = st.clock.(pausableClock)
+		}
+	} else {
+		stNFTClock = nil
+	}
+	s.fib.clockPauseMu.Lock()
+	s.fib.nftClock = stNFTClock
+	s.fib.clockPauseMu.Unlock()
+
+	s.addExtraClock(st.clock)
+	s.addExtraClock(itClock)
+	s.addExtraPausableClock(stNFTClock)
+	for _, pc := range stExtras {
+		s.addExtraPausableClock(pc)
+	}
 }
 
 func (s *Stack) initRestoreState() {

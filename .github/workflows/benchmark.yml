@@ -46,32 +46,20 @@ env:
 jobs:
   bench:
     name: bench ${{ matrix.os }}/${{ matrix.arch }}
-    runs-on: ${{ matrix.runner }}
+    runs-on: >-
+      ${{ matrix.os == 'darwin' && 'macos-15' ||
+          matrix.os == 'windows' && (matrix.arch == 'arm64' && 'windows-11-arm' || 'windows-latest') ||
+          (matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04') }}
     timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: linux
-            arch: amd64
-            runner: ubuntu-24.04
-            allow_no_hv: "0"
-          - os: linux
-            arch: arm64
-            runner: ubuntu-24.04-arm
-            allow_no_hv: "0"
-          - os: windows
-            arch: amd64
-            runner: windows-latest
-            allow_no_hv: "0"
-          - os: windows
-            arch: arm64
-            runner: windows-11-arm
-            allow_no_hv: "1"
+        # Reserve macOS for weekly and manual measurements.
+        os: ${{ fromJSON(github.event_name == 'push' && '["linux","windows"]' || '["linux","windows","darwin"]') }}
+        arch: [amd64, arm64]
+        exclude:
           - os: darwin
-            arch: arm64
-            runner: macos-15
-            allow_no_hv: "1"
+            arch: amd64
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -85,7 +73,7 @@ jobs:
           CGO_ENABLED: "0"
           GVX_E2E_BENCH: "1"
           GVX_E2E_BENCH_REPEAT: ${{ inputs.repeat || '3' }}
-          GVX_ALLOW_NO_HYPERVISOR: ${{ matrix.allow_no_hv }}
+          GVX_ALLOW_NO_HYPERVISOR: ${{ (matrix.os == 'darwin' || (matrix.os == 'windows' && matrix.arch == 'arm64')) && '1' || '0' }}
         run: |
           set -o pipefail
           args=(-count=1 -timeout 25m -v -run TestE2EMicroBench)

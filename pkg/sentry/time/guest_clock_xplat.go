@@ -31,9 +31,9 @@ type GuestCounterDomain interface {
 	CheckCounterDrift()
 }
 
-// GuestCounterReader is an optional extension to GuestCounterDomain for
-// platforms that read the guest counter domain directly in host user space
-// without shifting raw Rdtsc by a cached additive offset.
+// GuestCounterReader is an optional extension to GuestCounterDomain.
+// Platforms implement it to read the guest counter directly in host user space
+// without shifting raw Rdtsc by a cached offset.
 type GuestCounterReader interface {
 	// GuestCycles returns the current counter value in the guest domain and
 	// whether the domain is synchronized.
@@ -137,7 +137,9 @@ func newPrimedCalibratedClocksForDomain(monotonicRawEnabled bool, domain GuestCo
 		domain:    domain,
 	}
 	_, gen, ok := domain.GuestCounterState()
-	p.domainGen.Store(gen)
+	if ok {
+		p.domainGen.Store(gen)
+	}
 	if ok && knownFreq == 0 {
 		samp := captureBootSample(inner.monotonic)
 		p.bootMu.Lock()
@@ -145,16 +147,4 @@ func newPrimedCalibratedClocksForDomain(monotonicRawEnabled bool, domain GuestCo
 		p.bootMu.Unlock()
 	}
 	return p
-}
-
-// +checklocksexclude:c.mu
-func resetClockIfPopulated(c *CalibratedClock, reason string) {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	if c.ready || len(c.ref.samples) > 0 {
-		c.resetLocked("%s", reason)
-	}
-	c.mu.Unlock()
 }
