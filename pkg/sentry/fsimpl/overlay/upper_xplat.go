@@ -31,6 +31,42 @@ func UpperRoot(fs *vfs.Filesystem) (vfs.VirtualDentry, bool) {
 	return ovfs.opts.UpperRoot, true
 }
 
+// HasLayerFilesystemType reports whether fs is an overlay filesystem whose
+// upper layer or any lower layer (recursively through nested overlays) uses a
+// filesystem type with the given name.
+func HasLayerFilesystemType(fs *vfs.Filesystem, name string) bool {
+	if fs == nil {
+		return false
+	}
+	ovfs, ok := fs.Impl().(*filesystem)
+	if !ok {
+		return false
+	}
+	if vdHasLayerType(ovfs.opts.UpperRoot, name) {
+		return true
+	}
+	for _, lower := range ovfs.opts.LowerRoots {
+		if vdHasLayerType(lower, name) {
+			return true
+		}
+	}
+	return false
+}
+
+func vdHasLayerType(vd vfs.VirtualDentry, name string) bool {
+	if !vd.Ok() || vd.Mount() == nil {
+		return false
+	}
+	layerFS := vd.Mount().Filesystem()
+	if layerFS == nil {
+		return false
+	}
+	if layerFS.FilesystemType().Name() == name {
+		return true
+	}
+	return HasLayerFilesystemType(layerFS, name)
+}
+
 // userMountUpperFSNames lists the filesystem type names that a guest overlay
 // mount accepts for its upper layer.
 //

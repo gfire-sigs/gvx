@@ -28,7 +28,19 @@ import (
 	"testing"
 	"time"
 
+	gvcontext "z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/gvx/control"
+	"z.gfire.dev/gvx/pkg/memutil"
+	"z.gfire.dev/gvx/pkg/sentry/fsimpl/overlay"
+	"z.gfire.dev/gvx/pkg/sentry/fsimpl/rpcfs"
+	"z.gfire.dev/gvx/pkg/sentry/fsimpl/tmpfs"
+	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
+	"z.gfire.dev/gvx/pkg/sentry/ktime"
+	"z.gfire.dev/gvx/pkg/sentry/limits"
+	"z.gfire.dev/gvx/pkg/sentry/pgalloc"
+	"z.gfire.dev/gvx/pkg/sentry/uniqueid"
+	"z.gfire.dev/gvx/pkg/sentry/usage"
+	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
 
 func TestCleanRelativeTarName(t *testing.T) {
@@ -38,76 +50,19 @@ func TestCleanRelativeTarName(t *testing.T) {
 		want   string
 		wantOK bool
 	}{
-		{
-			name:   "plain relative path",
-			raw:    "dir/file.txt",
-			want:   "dir/file.txt",
-			wantOK: true,
-		},
-		{
-			name:   "leading slash and redundant separators",
-			raw:    "/./dir//sub/./file.txt",
-			want:   "dir/sub/file.txt",
-			wantOK: true,
-		},
-		{
-			name:   "systemd escaped literal backslashes",
-			raw:    `example/systemd/system/system-systemd\x2dmute\x2dconsole.slice`,
-			want:   `example/systemd/system/system-systemd\x2dmute\x2dconsole.slice`,
-			wantOK: true,
-		},
-		{
-			name:   "backslash in directory and file name",
-			raw:    `dir\one/file\two`,
-			want:   `dir\one/file\two`,
-			wantOK: true,
-		},
-		{
-			name:   "single component containing backslash and dots",
-			raw:    `..\not-traversal`,
-			want:   `..\not-traversal`,
-			wantOK: true,
-		},
-		{
-			name:   "empty",
-			raw:    "",
-			wantOK: false,
-		},
-		{
-			name:   "dot",
-			raw:    ".",
-			wantOK: false,
-		},
-		{
-			name:   "dot slash",
-			raw:    "./",
-			wantOK: false,
-		},
-		{
-			name:   "dotdot",
-			raw:    "..",
-			wantOK: false,
-		},
-		{
-			name:   "leading parent traversal",
-			raw:    "../escape",
-			wantOK: false,
-		},
-		{
-			name:   "nested parent traversal",
-			raw:    "a/../b",
-			wantOK: false,
-		},
-		{
-			name:   "trailing parent traversal",
-			raw:    "a/..",
-			wantOK: false,
-		},
-		{
-			name:   "nul byte",
-			raw:    "dir/bad\x00name",
-			wantOK: false,
-		},
+		{name: "plain relative path", raw: "dir/file.txt", want: "dir/file.txt", wantOK: true},
+		{name: "leading slash and redundant separators", raw: "/./dir//sub/./file.txt", want: "dir/sub/file.txt", wantOK: true},
+		{name: "systemd escaped literal backslashes", raw: `example/systemd/system/system-systemd\x2dmute\x2dconsole.slice`, want: `example/systemd/system/system-systemd\x2dmute\x2dconsole.slice`, wantOK: true},
+		{name: "backslash in directory and file name", raw: `dir\one/file\two`, want: `dir\one/file\two`, wantOK: true},
+		{name: "single component containing backslash and dots", raw: `..\not-traversal`, want: `..\not-traversal`, wantOK: true},
+		{name: "empty", raw: "", wantOK: false},
+		{name: "dot", raw: ".", wantOK: false},
+		{name: "dot slash", raw: "./", wantOK: false},
+		{name: "dotdot", raw: "..", wantOK: false},
+		{name: "leading parent traversal", raw: "../escape", wantOK: false},
+		{name: "nested parent traversal", raw: "a/../b", wantOK: false},
+		{name: "trailing parent traversal", raw: "a/..", wantOK: false},
+		{name: "nul byte", raw: "dir/bad\x00name", wantOK: false},
 	}
 
 	for _, tc := range tests {
@@ -118,6 +73,147 @@ func TestCleanRelativeTarName(t *testing.T) {
 			}
 		})
 	}
+}
+
+func buildTestTarBytes(t *testing.T, writeEntries func(*tar.Writer)) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	writeEntries(tw)
+	if err := tw.Close(); err != nil {
+		t.Fatalf("close tar writer: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func runControlFSImport(ctx context.Context, t *testing.T, client *control.Client, dest string, tarBytes []byte, resp any) error {
+	t.Helper()
+	st, err := client.OpenStream(ctx, control.MethodFSImport, control.FSImportRequest{DestPath: dest})
+	if err != nil {
+		t.Fatalf("fs.import open: %v", err)
+	}
+	defer st.Close()
+	w := st.ChannelWriter(ctx, control.ChannelGeneric, false)
+	if _, err := w.Write(tarBytes); err != nil {
+		t.Fatalf("fs.import write: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("fs.import close writer: %v", err)
+	}
+	return st.WaitResponse(ctx, resp)
+}
+
+func exportControlFSTarEntries(ctx context.Context, t *testing.T, client *control.Client, guestPath string) map[string]string {
+	t.Helper()
+	st, err := client.OpenStream(ctx, control.MethodFSExport, control.FSExportRequest{Path: guestPath})
+	if err != nil {
+		t.Fatalf("fs.export open: %v", err)
+	}
+	defer st.Close()
+	if err := st.WaitResponse(ctx, nil); err != nil {
+		t.Fatalf("fs.export resp: %v", err)
+	}
+	raw, err := io.ReadAll(st.ChannelReader(ctx, control.ChannelGeneric))
+	if err != nil {
+		t.Fatalf("fs.export read: %v", err)
+	}
+	entries := map[string]string{}
+	tr := tar.NewReader(bytes.NewReader(raw))
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			return entries
+		}
+		if err != nil {
+			t.Fatalf("read exported tar: %v", err)
+		}
+		switch hdr.Typeflag {
+		case tar.TypeReg:
+			body, err := io.ReadAll(tr)
+			if err != nil {
+				t.Fatalf("read exported %q: %v", hdr.Name, err)
+			}
+			entries[hdr.Name] = string(body)
+		case tar.TypeLink:
+			entries[hdr.Name] = "link->" + hdr.Linkname
+		}
+	}
+}
+
+func assertGuestFileStat(ctx context.Context, t *testing.T, client *control.Client, guestPath string, wantSize int64) {
+	t.Helper()
+	var resp control.FSStatResponse
+	if err := client.Call(ctx, control.MethodFSStat, control.FSStatRequest{Path: guestPath}, &resp); err != nil {
+		t.Fatalf("fs.stat(%q): %v", guestPath, err)
+	}
+	if !resp.Exists || resp.Type != "file" || resp.Size != wantSize {
+		t.Fatalf("fs.stat(%q) = %+v, want existing file size %d", guestPath, resp, wantSize)
+	}
+}
+
+func startTestRPCFSProxy(ctx context.Context, t *testing.T, client *control.Client, target, serveDir string) (seenBackslash func() []string, stop func()) {
+	t.Helper()
+	root, err := os.OpenRoot(serveDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serveCtx, serveCancel := context.WithCancel(ctx)
+	st, err := client.OpenStream(serveCtx, control.MethodMountServe, control.MountServeRequest{
+		Target: target,
+		Label:  serveDir,
+	})
+	if err != nil {
+		root.Close()
+		serveCancel()
+		t.Fatalf("mount.serve open: %v", err)
+	}
+	if err := st.WaitResponse(serveCtx, nil); err != nil {
+		st.Cancel(nil)
+		root.Close()
+		serveCancel()
+		t.Fatalf("mount.serve wait: %v", err)
+	}
+
+	var (
+		mu             sync.Mutex
+		backslashPaths []string
+	)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			ev, err := st.RecvEvent(serveCtx)
+			if err != nil {
+				return
+			}
+			if ev.Type != "rpcfs.req" {
+				continue
+			}
+			var r control.RPCFSRequest
+			if json.Unmarshal(ev.Data, &r) != nil {
+				continue
+			}
+			if strings.ContainsRune(r.Path, '\\') || strings.ContainsRune(r.NewPath, '\\') {
+				mu.Lock()
+				backslashPaths = append(backslashPaths, r.Op+":"+r.Path+":"+r.NewPath)
+				mu.Unlock()
+			}
+			_ = st.SendEvent(serveCtx, "rpcfs.resp", handleTestRPCFS(root, r))
+		}
+	}()
+
+	seenBackslash = func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), backslashPaths...)
+	}
+	stop = func() {
+		serveCancel()
+		st.Cancel(nil)
+		<-done
+		root.Close()
+	}
+	return seenBackslash, stop
 }
 
 func TestControlFSImportBackslashRoundTrip(t *testing.T) {
@@ -139,63 +235,28 @@ func TestControlFSImportBackslashRoundTrip(t *testing.T) {
 		linkRel = `example/systemd/system/link-systemd\x2dmute\x2dconsole.slice`
 	)
 	payload := []byte("[Unit]\nDescription=Mute Console\n")
-
-	var tarBuf bytes.Buffer
-	tw := tar.NewWriter(&tarBuf)
-	if err := tw.WriteHeader(&tar.Header{
-		Name:     unitRel,
-		Typeflag: tar.TypeReg,
-		Mode:     0o644,
-		Size:     int64(len(payload)),
-	}); err != nil {
-		t.Fatalf("write unit header: %v", err)
-	}
-	if _, err := tw.Write(payload); err != nil {
-		t.Fatalf("write unit payload: %v", err)
-	}
-	if err := tw.WriteHeader(&tar.Header{
-		Name:     linkRel,
-		Typeflag: tar.TypeLink,
-		Linkname: unitRel,
-	}); err != nil {
-		t.Fatalf("write hardlink header: %v", err)
-	}
-	if err := tw.Close(); err != nil {
-		t.Fatalf("close tar writer: %v", err)
-	}
-
-	impSt, err := rs.client.OpenStream(ctx, control.MethodFSImport, control.FSImportRequest{
-		DestPath: "/tmp",
+	tarBytes := buildTestTarBytes(t, func(tw *tar.Writer) {
+		if err := tw.WriteHeader(&tar.Header{Name: unitRel, Typeflag: tar.TypeReg, Mode: 0o644, Size: int64(len(payload))}); err != nil {
+			t.Fatalf("write unit header: %v", err)
+		}
+		if _, err := tw.Write(payload); err != nil {
+			t.Fatalf("write unit payload: %v", err)
+		}
+		if err := tw.WriteHeader(&tar.Header{Name: linkRel, Typeflag: tar.TypeLink, Linkname: unitRel}); err != nil {
+			t.Fatalf("write hardlink header: %v", err)
+		}
 	})
-	if err != nil {
-		t.Fatalf("fs.import open: %v", err)
-	}
-	w := impSt.ChannelWriter(ctx, control.ChannelGeneric, false)
-	if _, err := w.Write(tarBuf.Bytes()); err != nil {
-		t.Fatalf("fs.import write: %v", err)
-	}
-	if err := w.Close(); err != nil {
-		t.Fatalf("fs.import close writer: %v", err)
-	}
+
 	var impResp control.FSImportResponse
-	if err := impSt.WaitResponse(ctx, &impResp); err != nil {
+	if err := runControlFSImport(ctx, t, rs.client, "/tmp", tarBytes, &impResp); err != nil {
 		t.Fatalf("fs.import resp: %v", err)
 	}
-	impSt.Close()
 	if impResp.FilesWritten != 2 {
 		t.Fatalf("FilesWritten = %d, want 2", impResp.FilesWritten)
 	}
 
-	for _, rel := range []string{unitRel, linkRel} {
-		var stResp control.FSStatResponse
-		guestPath := "/tmp/" + rel
-		if err := rs.client.Call(ctx, control.MethodFSStat, control.FSStatRequest{Path: guestPath}, &stResp); err != nil {
-			t.Fatalf("fs.stat(%q): %v", guestPath, err)
-		}
-		if !stResp.Exists || stResp.Type != "file" || stResp.Size != int64(len(payload)) {
-			t.Fatalf("fs.stat(%q) = %+v, want existing file size %d", guestPath, stResp, len(payload))
-		}
-	}
+	assertGuestFileStat(ctx, t, rs.client, "/tmp/"+unitRel, int64(len(payload)))
+	assertGuestFileStat(ctx, t, rs.client, "/tmp/"+linkRel, int64(len(payload)))
 
 	var splitDirResp control.FSStatResponse
 	if err := rs.client.Call(ctx, control.MethodFSStat, control.FSStatRequest{
@@ -207,41 +268,7 @@ func TestControlFSImportBackslashRoundTrip(t *testing.T) {
 		t.Fatalf("backslash was split into directory: %+v", splitDirResp)
 	}
 
-	expSt, err := rs.client.OpenStream(ctx, control.MethodFSExport, control.FSExportRequest{
-		Path: "/tmp/example",
-	})
-	if err != nil {
-		t.Fatalf("fs.export open: %v", err)
-	}
-	if err := expSt.WaitResponse(ctx, nil); err != nil {
-		t.Fatalf("fs.export resp: %v", err)
-	}
-	exportedBytes, err := io.ReadAll(expSt.ChannelReader(ctx, control.ChannelGeneric))
-	expSt.Close()
-	if err != nil {
-		t.Fatalf("fs.export read: %v", err)
-	}
-
-	gotFiles := map[string]string{}
-	tr := tar.NewReader(bytes.NewReader(exportedBytes))
-	for {
-		hdr, err := tr.Next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			t.Fatalf("read exported tar: %v", err)
-		}
-		if hdr.Typeflag == tar.TypeReg {
-			body, err := io.ReadAll(tr)
-			if err != nil {
-				t.Fatalf("read exported %q: %v", hdr.Name, err)
-			}
-			gotFiles[hdr.Name] = string(body)
-		} else if hdr.Typeflag == tar.TypeLink {
-			gotFiles[hdr.Name] = "link->" + hdr.Linkname
-		}
-	}
+	gotFiles := exportControlFSTarEntries(ctx, t, rs.client, "/tmp/example")
 	if gotFiles[unitRel] != string(payload) {
 		t.Fatalf("exported %q = %q, want %q (all entries: %v)", unitRel, gotFiles[unitRel], string(payload), gotFiles)
 	}
@@ -265,82 +292,8 @@ func TestControlFSImportRejectsBackslashOnRPCFS(t *testing.T) {
 	defer cancel()
 
 	serveDir := t.TempDir()
-	root, err := os.OpenRoot(serveDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer root.Close()
-
-	serveCtx, serveCancel := context.WithCancel(ctx)
-	serveSt, err := rs.client.OpenStream(serveCtx, control.MethodMountServe, control.MountServeRequest{
-		Target: "/mnt/proxy",
-		Label:  serveDir,
-	})
-	if err != nil {
-		t.Fatalf("mount.serve open: %v", err)
-	}
-	if err := serveSt.WaitResponse(serveCtx, nil); err != nil {
-		t.Fatalf("mount.serve wait: %v", err)
-	}
-
-	var (
-		seenMu         sync.Mutex
-		backslashPaths []string
-	)
-	loopDone := make(chan struct{})
-	go func() {
-		defer close(loopDone)
-		for {
-			ev, err := serveSt.RecvEvent(serveCtx)
-			if err != nil {
-				return
-			}
-			if ev.Type != "rpcfs.req" {
-				continue
-			}
-			var r control.RPCFSRequest
-			if json.Unmarshal(ev.Data, &r) != nil {
-				continue
-			}
-			if strings.ContainsRune(r.Path, '\\') || strings.ContainsRune(r.NewPath, '\\') {
-				seenMu.Lock()
-				backslashPaths = append(backslashPaths, r.Op+":"+r.Path+":"+r.NewPath)
-				seenMu.Unlock()
-			}
-			resp := handleTestRPCFS(root, r)
-			_ = serveSt.SendEvent(serveCtx, "rpcfs.resp", resp)
-		}
-	}()
-	defer func() {
-		serveCancel()
-		serveSt.Cancel(nil)
-		<-loopDone
-	}()
-
-	runImport := func(dest string, build func(*tar.Writer)) error {
-		var buf bytes.Buffer
-		tw := tar.NewWriter(&buf)
-		build(tw)
-		if err := tw.Close(); err != nil {
-			t.Fatalf("close tar: %v", err)
-		}
-		impSt, err := rs.client.OpenStream(ctx, control.MethodFSImport, control.FSImportRequest{
-			DestPath: dest,
-		})
-		if err != nil {
-			t.Fatalf("fs.import open: %v", err)
-		}
-		w := impSt.ChannelWriter(ctx, control.ChannelGeneric, false)
-		if _, err := w.Write(buf.Bytes()); err != nil {
-			t.Fatalf("fs.import write: %v", err)
-		}
-		if err := w.Close(); err != nil {
-			t.Fatalf("fs.import close writer: %v", err)
-		}
-		err = impSt.WaitResponse(ctx, nil)
-		impSt.Close()
-		return err
-	}
+	seenBackslash, stopProxy := startTestRPCFSProxy(ctx, t, rs.client, "/mnt/proxy", serveDir)
+	defer stopProxy()
 
 	cases := []struct {
 		name  string
@@ -374,29 +327,135 @@ func TestControlFSImportRejectsBackslashOnRPCFS(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			err := runImport(tc.dest, tc.build)
+			err := runControlFSImport(ctx, t, rs.client, tc.dest, buildTestTarBytes(t, tc.build), nil)
 			if !control.IsCode(err, control.CodeInvalidArgument) {
 				t.Fatalf("fs.import err = %v, want INVALID_ARGUMENT", err)
 			}
 		})
 	}
 
-	// Non-backslash import into the same rpcfs mount must still succeed.
-	if err := runImport("/mnt/proxy", func(tw *tar.Writer) {
+	plainTar := buildTestTarBytes(t, func(tw *tar.Writer) {
 		_ = tw.WriteHeader(&tar.Header{Name: "plain.txt", Typeflag: tar.TypeReg, Mode: 0o644, Size: 2})
 		_, _ = tw.Write([]byte("ok"))
-	}); err != nil {
+	})
+	if err := runControlFSImport(ctx, t, rs.client, "/mnt/proxy", plainTar, nil); err != nil {
 		t.Fatalf("plain rpcfs import failed: %v", err)
 	}
 	gotPlain, err := os.ReadFile(filepath.Join(serveDir, "plain.txt"))
 	if err != nil || string(gotPlain) != "ok" {
 		t.Fatalf("host plain.txt = (%q, %v), want ok", gotPlain, err)
 	}
+	if got := seenBackslash(); len(got) != 0 {
+		t.Fatalf("rpcfs server received backslash paths: %v", got)
+	}
+}
 
-	seenMu.Lock()
-	gotBackslashes := append([]string(nil), backslashPaths...)
-	seenMu.Unlock()
-	if len(gotBackslashes) != 0 {
-		t.Fatalf("rpcfs server received backslash paths: %v", gotBackslashes)
+type noopRPCFSClient struct{ rpcfs.Client }
+
+func (noopRPCFSClient) Close() error { return nil }
+
+func newOverlayTestContext(t *testing.T) (gvcontext.Context, *auth.Credentials) {
+	t.Helper()
+	memFD, err := memutil.CreateMemFD("gvx-control-fs-overlay-test", 0)
+	if err != nil {
+		t.Fatalf("CreateMemFD: %v", err)
+	}
+	mf, err := pgalloc.NewMemoryFile(os.NewFile(uintptr(memFD), "gvx-control-fs-overlay-test"), pgalloc.MemoryFileOpts{
+		Accounting: usage.NewMemoryLocked(),
+	})
+	if err != nil {
+		t.Fatalf("NewMemoryFile: %v", err)
+	}
+	t.Cleanup(mf.Destroy)
+
+	creds := auth.NewRootCredentials(auth.NewRootUserNamespace())
+	clock := &ktime.SyntheticClock{}
+	ctx := gvcontext.WithValues(gvcontext.Background(), map[any]any{
+		pgalloc.CtxMemoryFile:      mf,
+		ktime.CtxRealtimeClock:     clock,
+		auth.CtxCredentials:        creds,
+		limits.CtxLimits:           limits.NewLimitSet(),
+		uniqueid.CtxGlobalUniqueID: uint64(1),
+		uniqueid.CtxInotifyCookie:  uint32(1),
+	})
+	return ctx, creds
+}
+
+func mountOverlayForTest(ctx gvcontext.Context, t *testing.T, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, upper, lower vfs.VirtualDentry) vfs.VirtualDentry {
+	t.Helper()
+	mnt, err := vfsObj.MountDisconnected(ctx, creds, "", overlay.Name, &vfs.MountOptions{
+		GetFilesystemOptions: vfs.GetFilesystemOptions{
+			InternalData: overlay.FilesystemOptions{
+				UpperRoot:  upper,
+				LowerRoots: []vfs.VirtualDentry{lower},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("MountDisconnected(overlay): %v", err)
+	}
+	vd := vfs.MakeVirtualDentry(mnt, mnt.Root())
+	vd.IncRef()
+	t.Cleanup(func() {
+		vd.DecRef(ctx)
+		mnt.DecRef(ctx)
+	})
+	return vd
+}
+
+func TestControlFSImportRejectsBackslashOnOverlayOverRPCFS(t *testing.T) {
+	ctx, creds := newOverlayTestContext(t)
+	vfsObj := &vfs.VirtualFilesystem{}
+	if err := vfsObj.Init(ctx); err != nil {
+		t.Fatalf("vfs.Init: %v", err)
+	}
+	t.Cleanup(func() { vfsObj.Release(ctx) })
+	vfsObj.MustRegisterFilesystemType(tmpfs.Name, tmpfs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
+	vfsObj.MustRegisterFilesystemType(overlay.Name, overlay.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
+	vfsObj.MustRegisterFilesystemType(rpcfs.Name, rpcfs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{})
+
+	newTmpfsVD := func() vfs.VirtualDentry {
+		mnt, err := vfsObj.MountDisconnected(ctx, creds, "", tmpfs.Name, &vfs.MountOptions{})
+		if err != nil {
+			t.Fatalf("MountDisconnected(tmpfs): %v", err)
+		}
+		vd := vfs.MakeVirtualDentry(mnt, mnt.Root())
+		vd.IncRef()
+		t.Cleanup(func() {
+			vd.DecRef(ctx)
+			mnt.DecRef(ctx)
+		})
+		return vd
+	}
+
+	rpcFS, rpcRoot, err := rpcfs.NewFilesystem(ctx, vfsObj, noopRPCFSClient{}, "test-rpcfs", true)
+	if err != nil {
+		t.Fatalf("rpcfs.NewFilesystem: %v", err)
+	}
+	rpcMnt := vfsObj.NewDisconnectedMount(rpcFS, rpcRoot, &vfs.MountOptions{})
+	rpcVD := vfs.MakeVirtualDentry(rpcMnt, rpcRoot)
+	rpcVD.IncRef()
+	t.Cleanup(func() {
+		rpcVD.DecRef(ctx)
+		rpcMnt.DecRef(ctx)
+		rpcRoot.DecRef(ctx)
+		rpcFS.DecRef(ctx)
+	})
+
+	ovOverRPC := mountOverlayForTest(ctx, t, vfsObj, creds, newTmpfsVD(), rpcVD)
+	nestedOverRPC := mountOverlayForTest(ctx, t, vfsObj, creds, newTmpfsVD(), ovOverRPC)
+	plainOverlay := mountOverlayForTest(ctx, t, vfsObj, creds, newTmpfsVD(), newTmpfsVD())
+
+	if err := rejectRPCFSBackslash(ovOverRPC, `sym\file.txt`); !control.IsCode(err, control.CodeInvalidArgument) {
+		t.Fatalf("overlay over rpcfs err = %v, want INVALID_ARGUMENT", err)
+	}
+	if err := rejectRPCFSBackslash(nestedOverRPC, `sym\file.txt`); !control.IsCode(err, control.CodeInvalidArgument) {
+		t.Fatalf("nested overlay over rpcfs err = %v, want INVALID_ARGUMENT", err)
+	}
+	if err := rejectRPCFSBackslash(ovOverRPC, "plain.txt"); err != nil {
+		t.Fatalf("overlay over rpcfs plain name err = %v, want nil", err)
+	}
+	if err := rejectRPCFSBackslash(plainOverlay, `system-systemd\x2dconsole.slice`); err != nil {
+		t.Fatalf("plain tmpfs overlay backslash err = %v, want nil", err)
 	}
 }

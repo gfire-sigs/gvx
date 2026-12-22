@@ -548,7 +548,7 @@ func cleanRelativeTarName(raw string) (string, bool) {
 	if strings.ContainsRune(raw, 0) {
 		return "", false
 	}
-	for _, seg := range strings.Split(raw, "/") {
+	for seg := range strings.SplitSeq(raw, "/") {
 		if seg == ".." {
 			return "", false
 		}
@@ -565,7 +565,15 @@ func rejectRPCFSBackslash(vd vfs.VirtualDentry, seg string) error {
 	if !strings.ContainsRune(seg, '\\') {
 		return nil
 	}
-	if mnt := vd.Mount(); mnt != nil && mnt.Filesystem().FilesystemType().Name() == rpcfs.Name {
+	mnt := vd.Mount()
+	if mnt == nil {
+		return nil
+	}
+	fs := mnt.Filesystem()
+	if fs == nil {
+		return nil
+	}
+	if fs.FilesystemType().Name() == rpcfs.Name || overlay.HasLayerFilesystemType(fs, rpcfs.Name) {
 		return control.NewErrorf(control.CodeInvalidArgument, "tar import rejects backslash component %q on rpcfs mount", seg)
 	}
 	return nil
