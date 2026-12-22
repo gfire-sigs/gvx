@@ -4,8 +4,12 @@ This file records the observable changes of each `gvx` release. The release work
 
 ## [Unreleased]
 
-- Windows sandboxes remove the pages of their image files from the working set. The tunable `memory.image.release_interval` (default 1 minute) sets the time between two releases.
-- On WHPX, a write after a `fork` copies 16 KiB instead of up to 2 MiB, so guests with many forked processes use less host memory. Random writes to a large forked memory take longer.
+- Windows sandboxes release resident image pages from the working set periodically. Use `memory.image.release_interval` (default `1m`) to tune the minimum interval.
+- On WHPX, copy-on-write after `fork` copies 16 KiB instead of up to 2 MiB, lowering host memory use in forked guests at the cost of slower random writes over large forked regions.
+- `fs.import` preserves literal backslashes in tar entry paths on Linux-backed mounts and returns `EINVAL` on `rpcfs` (including overlays backed by `rpcfs`).
+- Guest `lo` now has `::1/128` configured alongside `127.0.0.1/8`, including after restore.
+- Fixed a deadlock when restoring checkpoints with active TCP connections in child network namespaces, and fixed cross-sandbox interference during concurrent TCP restores.
+- Netstack supports `RTN_LOCAL` routes in netlink and policy routing, keeping packet marks intact on loopback delivery. Route lookups also respect `SO_BINDTODEVICE`.
 
 ## [v0.42.10042026121400] - 2026-12-22
 
