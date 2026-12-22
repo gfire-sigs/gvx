@@ -16,6 +16,12 @@ This file records the observable changes of each `gvx` release. The release work
   - The touch input needs a control socket that lists `input.touch`. A sandbox with `-android-devices` serves that request.
   - The `replace` line of `cmd/gvx-viewer/go.mod` names a fork of `ggwd` with the touch events for Windows.
   - Measured: In each of three runs of 2026-12-21, the viewer sent two contacts from its window to the Android image. Android reported two pointers, and no touch reached the input device of the VNC server.
+- **Control client with commands (`cmd/gvx-viewer/ctrl`, `cmd/gvx-viewer/gate`)**: The control client of the viewer module runs commands (`exec.start`), imports one file (`fs.import`), and pauses and continues the sandbox. The viewer still sends touch lists only.
+  - The client reads frames up to the `max_frame_bytes` of the server and obeys the credit of each stream. The limit was 64 KiB before, so a larger frame ended the connection.
+  - When the context of a command ends, the client sends `SIGKILL` to its process and waits at most 2 s for the end. The signal does not reach the children of the process.
+  - A frame on a stream that the client never opened ends the connection. The client skipped such a frame before.
+  - `bash cmd/gvx-viewer/gate/android.sh client` runs the client against a small Linux guest. `GVX_RUNGVX` names `rungvx`.
+  - Measured: On 2026-12-23, this gate passed on `windows/amd64` with 3 MiB of output, 3 MiB of input, and an import of 64 MiB. Each SHA-256 value of the guest was equal to the value of the host.
 
 ## [v0.43.10042026122500] - 2026-12-25
 

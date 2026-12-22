@@ -52,7 +52,7 @@ func run(args []string, stderr io.Writer) int {
 
 	var touch *touchSender
 	if cfg.control != "" {
-		c, err := ctrl.Dial(cfg.control)
+		c, err := ctrl.Dial(cfg.control, ctrl.CapTouch)
 		if err != nil {
 			fmt.Fprintf(stderr, "gvx-viewer: %v\n", err)
 			return 1

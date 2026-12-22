@@ -615,10 +615,10 @@ During restore, `gvx.Restore` validates `IOUring.Enabled` equality across manife
 | :--- | :--- |
 | `cmd/gvx-viewer/rfb` | Implements the client side of RFB with the standard library only. It validates every size and rectangle that the server sends. |
 | `cmd/gvx-viewer/screen` | Holds the frame, the damaged regions, the geometry, and the key map. It opens no window. |
-| `cmd/gvx-viewer/ctrl` | Holds its own copy of the `gvx-ctrl/2` frames, for `input.touch` only. It reads the token file, sends `HELLO`, and fails when the server does not list `input.touch`. Each frame has a payload limit of 64 KiB. The handshake and each request with its reply have a deadline of 10 s. |
+| `cmd/gvx-viewer/ctrl` | Holds its own copy of the `gvx-ctrl/2` frames. It sends touch lists, runs commands, imports files, and pauses the sandbox. It reads the token file, sends `HELLO`, and fails when the server does not list each capability that the caller named. It obeys the frame limit of the server and the credit of each stream, and its own frames have a payload limit of 64 KiB. The handshake and each touch list with its reply have a deadline of 10 s. The caller sets the time limit of each other request. |
 | `cmd/gvx-viewer` | Owns the window, the connection, the input queue, and the snapshot. It draws with `ggfx` in a `ggwd` window. The package `ggui/wdfx` connects the two. |
 
-The viewer accepts only a loopback address, unless the user sets `-allow-remote`. It shares the clipboard only with `-clipboard`, because the guest is not trusted. It removes control and format characters from the desktop name before the name becomes a window title. Run `cmd/gvx-viewer/gate/run.sh` after a change; [its README](../cmd/gvx-viewer/gate/README.md) lists the requirements.
+The viewer accepts only a loopback address, unless the user sets `-allow-remote`. It shares the clipboard only with `-clipboard`, because the guest is not trusted. It removes control and format characters from the desktop name before the name becomes a window title. Run `cmd/gvx-viewer/gate/run.sh` after a change of the viewer. Run `cmd/gvx-viewer/gate/android.sh client` after a change of `cmd/gvx-viewer/ctrl`. The [README of the gates](../cmd/gvx-viewer/gate/README.md) lists the requirements.
 
 ---
 

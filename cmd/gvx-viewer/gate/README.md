@@ -1,6 +1,6 @@
 # VNC guest gate
 
-The VNC guest gate runs gvx-viewer against a real Linux screen. The gate starts a Debian guest with an X server, and it compares the result with fixed expected values. Run the gate after you change the viewer or the rfb package.
+The VNC guest gate runs gvx-viewer against a real Linux screen. The gate starts a Debian guest with an X server, and it compares the result with fixed expected values. Run the gate after you change the viewer or the rfb package. The section [Android guest gate](#android-guest-gate) describes the second script of this folder.
 
 ## What the gate proves
 
@@ -58,6 +58,42 @@ The script runs these stages in order. A failed stage stops the run and prints t
 - Send the pointer and key events with sendkeys.
 - Wait up to 10 seconds for the key press and the button press in the event log of the guest.
 - Stop the guest. Remove the work directory after a success.
+
+## Android guest gate
+
+The script `android.sh` starts one sandbox, runs the programs of one stage against it, and stops it. The stage `client` starts a small Linux guest in place of Android. Run this stage after you change the ctrl package.
+
+| Stage | Guest | Program |
+| :--- | :--- | :--- |
+| `client` | Alpine Linux with the command `sleep 3600` | `execprobe` |
+
+The program `execprobe` proves these facts about the ctrl package:
+
+- A command gives 3 MiB of output in frames of 256 KiB, and another command takes 3 MiB of input.
+- The import of a file of 64 MiB is complete. `sha256sum` in the guest gives the sum of the host for each transfer.
+- The client reads the exit code 7 and the standard error of a command.
+- SIGINT ends a command with the exit code 130.
+- When the context of a command ends, its process ends within 3 seconds.
+- A paused sandbox refuses a command, and it runs a command after it continues.
+
+The host needs a Go toolchain and rungvx. The first run also needs a network, because rungvx pulls the image. The stage `client` opens no window and publishes no port.
+
+| Variable | Default | Effect |
+| :--- | :--- | :--- |
+| `GVX_RUNGVX` | None. The script stops without it. | Names the program rungvx. The script does not build it. |
+| `GVX_CACHE_DIR` | Not set | Passes `-cache-dir` to rungvx. |
+
+> [!IMPORTANT]
+> On Windows, write each path with a drive letter, such as `D:/tools/rungvx.exe`. The script gives the paths to rungvx without a change.
+
+1. Open a shell at the root of the repository.
+2. Set the program with `export GVX_RUNGVX=/path/to/rungvx`.
+3. Run `bash cmd/gvx-viewer/gate/android.sh client`.
+4. Read the last line of the output. The line `ANDROID-GATE-OK client` means success.
+5. After a failure, read the reason and the end of the sandbox log in the output.
+6. Remove the work directory after you read the log.
+
+The script always stops the sandbox. When the sandbox still runs after 30 seconds, the script kills its process. The script waits about 300 seconds at most for the start of the guest. The socket of the sandbox is in the work directory, and its path can have at most 100 bytes. Set `TMPDIR` to a shorter folder when the script refuses the path.
 
 ## Known limits of the viewer
 

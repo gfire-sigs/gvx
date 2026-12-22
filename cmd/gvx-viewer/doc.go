@@ -19,14 +19,14 @@
 // start with unix:// or unix:, and the viewer removes that prefix. The viewer
 // reads the token from the file with the path of the socket and the suffix
 // .token, when that file exists. The viewer exits with the code 1 when it
-// cannot connect, or when the socket does not allow input.touch. With the flag,
-// the window asks ggwd for touch events, and a touch makes no mouse event. Each
-// change of the touches sends the full list of contacts to the touch screen of
-// the sandbox, through the request input.touch on the socket. A touch never goes
-// over RFB. The mouse and the keys still go over RFB. A touch that starts on the
-// black border around the frame has no effect. When the window loses the focus
-// or closes, the viewer lifts every touch. Without the flag, the viewer asks for
-// no touch events.
+// cannot connect, or when the socket does not allow input.touch. The viewer sends
+// no other request on the socket. With the flag, the window asks ggwd for touch
+// events, and a touch makes no mouse event. Each change of the touches sends the
+// full list of contacts to the touch screen of the sandbox, through the request
+// input.touch on the socket. A touch never goes over RFB. The mouse and the keys
+// still go over RFB. A touch that starts on the black border around the frame has
+// no effect. When the window loses the focus or closes, the viewer lifts every
+// touch. Without the flag, the viewer asks for no touch events.
 //
 // The viewer sends a list again while the sandbox replies BUSY or LIMIT_EXCEEDED,
 // for at most 10 seconds, and then drops that list. After any other error, the
