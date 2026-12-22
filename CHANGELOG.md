@@ -2,6 +2,11 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [Unreleased]
+
+- Guest monotonic clocks guard against timestamp jumps when Linux resumes from suspend-to-idle.
+- Checkpoints pause network timers across child stacks and drain pending DNS and WireGuard operations before saving state.
+
 ## [v0.42.10012026121400] - 2026-12-20
 
 This release wires the pure-Go `io_uring` guest syscalls behind an opt-in switch (`-io-uring` / `Config.IOUring`), refuses `io_uring` descriptors in `SCM_RIGHTS` with `EINVAL`, adds extra in-guest NAT DNS stub listeners and lowercase `/etc/hosts` aliases, adds extra L3 packet-link NICs alongside NAT `eth0`, adds a `hostfs` `fstatat` fallback for pre-4.11 Linux kernels, and updates the macOS GPU renderer `mesa-source` Homebrew `spirv-tools` pin to `1.4.370.0`. It supersedes tag `v0.42.10002026121400`, whose `gpu-renderer` release build failed before publication due to the upstream Homebrew `spirv-tools` bump. Existing `v0.41.10052026121400` checkpoint archives remain load-compatible when `io_uring` is disabled; sandboxes with `io_uring` enabled write manifest version 4 (`io_uring: true`) and require matching `Config.IOUring.Enabled` on restore.

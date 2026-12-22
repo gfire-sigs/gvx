@@ -195,15 +195,12 @@ For example, an upstream sync after `v0.36.10002026113000` on the `0.36` series 
 
 ### 5.3 Release Procedure
 
-Execute this procedure on `main` after CI passes on the release commit. CI skips every `hvf` test, so step 1 runs them on a physical Apple Silicon Mac. `release.yml` extracts release notes from `CHANGELOG.md`.
+Record only the final, observable changes since the previous release in the leading `## [Unreleased]` section of `CHANGELOG.md`. Create the section when needed. Consolidate related edits into the resulting behavior, compatibility impact, and required user action. Omit implementation history, intermediate fixes, work logs, test runs, and release attempts. Do not rewrite published sections.
 
-1. Run `scripts/test-darwin-hvf.sh` at that commit on a physical Apple Silicon Mac. Stop the release if it fails.
-2. Compute the next version tag using Section 5.2.
-3. Rename `## [Unreleased]` in `CHANGELOG.md` to `## [<tag>] - <YYYY-MM-DD>`.
-4. Commit as `docs(changelog): release <tag>` and push `main`.
-5. Create annotated Git tags `ext/<tag>` and `<tag>` on that commit. Paste the last output line of step 1, which names the parent commit, into the `<tag>` message.
-6. Push `ext/<tag>` first, then push `<tag>` so `release.yml` stamps `<tag>` into `ext/` builds.
-7. Verify that `release.yml` publishes all archives, checksums, SLSA attestations, and the `ghcr.io` runtime image.
+1. Wait for `main` checks to pass. For optional physical HVF coverage, run `scripts/test-darwin-hvf.sh` on the clean candidate commit. Hosted runners cannot exercise HVF.
+2. Run **Actions > release > Run workflow** on `main`. Leave `version` empty for the next patch or supply a complete version from Section 5.2, including the optional prerelease suffix. Use `dry_run` for preflight only.
+3. The workflow dates the changelog in UTC and pushes the release commit and both annotated tags atomically. It starts a second `release.yml` run at the tag. If dispatch fails after the push, dispatch the existing tag, not `main`.
+4. Check the tag run for full core, extension, and documentation gates, nine archives, checksums, provenance, and the runtime image. Retry failed jobs in that run without moving the tags.
 
 ### 5.4 Slim Linker and Dead-Method Elimination Rules
 
