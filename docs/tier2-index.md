@@ -76,6 +76,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/fsimpl/cgroup2fs/pids_xplat.go` | SetRootPidsMax sets the tamper-proof sandbox-wide PID limit on the root cgroup2 pids controller of k. |
 | `pkg/sentry/fsimpl/devpts/vmin_xplat.go` | vtimeUnit is the 0.1-second step of termios c_cc\[VTIME\]. |
 | `pkg/sentry/fsimpl/erofs/blockstats_xplat.go` | The image file of an EROFS file system is a disk of the sandbox when the mount passes InternalFilesystemOptions.BlockStats. |
+| `pkg/sentry/fsimpl/erofs/imagebytes_xplat.go` | ImageBytes returns the mapping of the image. |
 | `pkg/sentry/fsimpl/erofs/immutable_xplat.go` | ImmutableReadOnly reports that an EROFS image mapping is read-only and immutable for the lifetime of the filesystem instance. |
 | `pkg/sentry/fsimpl/erofs/xattr_xplat.go` | listXattr returns the extended attribute names visible to creds. |
 | `pkg/sentry/fsimpl/eventfd/eventfd_xplat.go` | IsHostBacked reports whether efd is backed by a host eventfd descriptor. |
@@ -329,6 +330,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/time/tsc_windows.go` | qpcFrequency returns the QueryPerformanceCounter frequency in Hz. |
 | `pkg/sentry/usage/memory_xplat.go` | NewMemoryLocked returns an accounting that no file backs. |
 | `pkg/sentry/vfs/file_description_xplat.go` | TryDecRefNotLast drops one reference of fd unless it is the last. |
+| `pkg/sentry/vfs/filesystems_xplat.go` | GetFilesystemsFunc is GetFilesystems for the file systems whose implementation satisfies match. |
 | `pkg/sentry/vfs/mount_source_xplat.go` | MountSourceProvider is implemented by file systems that sit on a block device. |
 | `pkg/sighandling/sighandling_darwin.go` | IgnoreChildStop sets the SA_NOCLDSTOP flag, causing child processes to not generate SIGCHLD when they stop. |
 | `pkg/sync/futex_darwin.go` | XNU operation codes from bsd/sys/ulock.h. |
