@@ -2,7 +2,7 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
-## [Unreleased]
+## [v0.43.10002026121400] - 2026-12-22
 
 - Windows sandboxes release resident image pages from the working set periodically. Use `memory.image.release_interval` (default `1m`) to tune the minimum interval.
 - On WHPX, copy-on-write after `fork` copies 16 KiB instead of up to 2 MiB, lowering host memory use in forked guests at the cost of slower random writes over large forked regions.
