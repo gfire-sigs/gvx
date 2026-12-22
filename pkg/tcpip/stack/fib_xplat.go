@@ -163,6 +163,10 @@ type fibState struct {
 	childPause   func() `state:"nosave"`
 	childResume  func() `state:"nosave"`
 	childRestore func() `state:"nosave"`
+	// asyncLoading tracks asynchronous transport endpoint restore goroutines
+	// belonging to this stack so concurrent multi-sandbox restores never race
+	// on a process-global WaitGroup.
+	asyncLoading sync.WaitGroup `state:"nosave"`
 }
 
 var (

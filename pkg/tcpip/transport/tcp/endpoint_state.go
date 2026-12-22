@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"net/netip"
 
-	"z.gfire.dev/gvx/internal/weakmap"
 	"z.gfire.dev/gvx/pkg/atomicbitops"
 	"z.gfire.dev/gvx/pkg/log"
 	"z.gfire.dev/gvx/pkg/sync"
@@ -103,34 +102,6 @@ func (a *acceptQueue) loadEndpoints(_ context.Context, acceptedEndpoints []*Endp
 // saveState is invoked by stateify.
 func (e *Endpoint) saveState() EndpointState {
 	return e.EndpointState()
-}
-
-// restoreLoading holds the TCP restore barriers for one stack. The root
-// stack waits for its endpoints before restoring child stacks. With shared
-// barriers, a root listener could wait on a connected child endpoint that
-// cannot call Done until the root wait returns.
-type restoreLoading struct {
-	connected  sync.WaitGroup
-	listen     sync.WaitGroup
-	connecting sync.WaitGroup
-}
-
-// restoreLoadings maps stacks to their restore barriers. Unlike a one-shot
-// rungvx restore, an embedded host using DisableHostLockdown can restore and
-// destroy stacks repeatedly in one process.
-//
-// The map uses weak keys, and the barriers do not reference their stacks.
-// GC removes entries for unreachable stacks. An explicit Delete could race
-// a late Done that looks up the same barrier.
-var restoreLoadings weakmap.Map[stack.Stack, *restoreLoading]
-
-// loadingGroups returns the restore barriers owned by st, creating them on
-// first use. st must be a restored endpoint's non-nil owning stack.
-func loadingGroups(st *stack.Stack) *restoreLoading {
-	g, _ := restoreLoadings.LoadOrStore(st, func() *restoreLoading {
-		return &restoreLoading{}
-	})
-	return g
 }
 
 // loadState is invoked by stateify.
@@ -326,7 +297,7 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 		e.requeueOnRestore()
 		g.connected.Done()
 	case epState == StateListen:
-		tcpip.AsyncLoading.Add(1)
+		e.stack.AddAsyncLoading(1)
 		go func() {
 			g.connected.Wait()
 			e.LockUser()
@@ -339,11 +310,11 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 			e.UnlockUser()
 			e.requeueOnRestore()
 			g.listen.Done()
-			tcpip.AsyncLoading.Done()
+			e.stack.DoneAsyncLoading()
 		}()
 	case epState == StateConnecting:
 		// Initial SYN hasn't been sent yet so initiate a connect.
-		tcpip.AsyncLoading.Add(1)
+		e.stack.AddAsyncLoading(1)
 		go func() {
 			g.connected.Wait()
 			g.listen.Wait()
@@ -354,10 +325,10 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 				e.Close()
 			}
 			g.connecting.Done()
-			tcpip.AsyncLoading.Done()
+			e.stack.DoneAsyncLoading()
 		}()
 	case epState == StateSynSent || epState == StateSynRecv:
-		tcpip.AsyncLoading.Add(1)
+		e.stack.AddAsyncLoading(1)
 		go func() {
 			g.connected.Wait()
 			g.listen.Wait()
@@ -373,7 +344,7 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 				log.Warningf("FindRoute failed when restoring endpoint w/ ID: %+v err: %v", id, err)
 				e.Close()
 				g.connecting.Done()
-				tcpip.AsyncLoading.Done()
+				e.stack.DoneAsyncLoading()
 				return
 			}
 			e.route = r
@@ -383,18 +354,18 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 			}
 			e.h.retransmitTimer = timer
 			g.connecting.Done()
-			tcpip.AsyncLoading.Done()
+			e.stack.DoneAsyncLoading()
 			e.mu.Unlock()
 			e.requeueOnRestore()
 		}()
 	case epState == StateBound:
-		tcpip.AsyncLoading.Add(1)
+		e.stack.AddAsyncLoading(1)
 		go func() {
 			g.connected.Wait()
 			g.listen.Wait()
 			g.connecting.Wait()
 			bind()
-			tcpip.AsyncLoading.Done()
+			e.stack.DoneAsyncLoading()
 		}()
 	case epState == StateClose:
 		e.mu.Lock()

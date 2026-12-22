@@ -17,6 +17,8 @@ package netstack
 import (
 	"bytes"
 	stdcontext "context"
+	"errors"
+	"net/netip"
 	"os"
 	"os/exec"
 	"sync"
@@ -653,8 +655,8 @@ const deadlockChildEnv = "GVX_RESTORE_DEADLOCK_CHILD"
 // The root must finish restoring its own endpoints before restoring the child.
 //
 // Run the restore in a child process so a deadlock cannot stall later tests.
-// The blocked Restore goroutine and outstanding tcpip.AsyncLoading count stay
-// in the child.
+// Any blocked Restore goroutines and pending restore barriers stay isolated in
+// the child process.
 func TestRestoreDeadlockRootListenerChildConnectedEndpoint(t *testing.T) {
 	if os.Getenv(deadlockChildEnv) != "" {
 		// Avoid recursion if the child test binary selects this test.
@@ -690,6 +692,135 @@ func TestRestoreDeadlockRootListenerChildConnectedEndpoint(t *testing.T) {
 	}
 }
 
+const deadlockTestNICID = tcpip.NICID(2)
+
+func attachVethPairForDeadlockTest(t *testing.T, ctx context.Context, rootStack, childStack *Stack) func() {
+	t.Helper()
+	nicID := deadlockTestNICID
+	vethRootEP, vethChildEP := veth.NewPair(defaultMTU, veth.DefaultBacklogSize)
+	if err := rootStack.Stack.CreateNICWithOptions(nicID, newVethNICEndpoint(vethRootEP), stack.NICOptions{
+		Name:   "veth0",
+		Kind:   "veth",
+		MinMTU: ethernetMinMTU,
+		MaxMTU: ethernetMaxMTU,
+	}); err != nil {
+		vethRootEP.Close()
+		t.Fatalf("root CreateNICWithOptions(veth0): %s", err)
+	}
+	if err := rootStack.AddInterfaceAddr(ctx, int32(nicID), inet.InterfaceAddr{
+		Family:    linux.AF_INET,
+		PrefixLen: 24,
+		Addr:      []byte{192, 168, 60, 1},
+	}); err != nil {
+		vethRootEP.Close()
+		t.Fatalf("root AddInterfaceAddr(192.168.60.1/24): %v", err)
+	}
+	if err := childStack.Stack.CreateNICWithOptions(nicID, newVethNICEndpoint(vethChildEP), stack.NICOptions{
+		Name:   "veth1",
+		Kind:   "veth",
+		MinMTU: ethernetMinMTU,
+		MaxMTU: ethernetMaxMTU,
+	}); err != nil {
+		vethRootEP.Close()
+		t.Fatalf("child CreateNICWithOptions(veth1): %s", err)
+	}
+	if err := childStack.AddInterfaceAddr(ctx, int32(nicID), inet.InterfaceAddr{
+		Family:    linux.AF_INET,
+		PrefixLen: 24,
+		Addr:      []byte{192, 168, 60, 2},
+	}); err != nil {
+		vethRootEP.Close()
+		t.Fatalf("child AddInterfaceAddr(192.168.60.2/24): %v", err)
+	}
+	return vethRootEP.Close
+}
+
+func listenTCPForDeadlockTest(t *testing.T, label string, s *Stack, ip [4]byte, port uint16) (*waiter.Queue, tcpip.Endpoint) {
+	t.Helper()
+	wq := new(waiter.Queue)
+	ep, tcpErr := s.Stack.NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, wq)
+	if tcpErr != nil {
+		t.Fatalf("%s listener NewEndpoint(TCP): %s", label, tcpErr)
+	}
+	if err := ep.Bind(tcpip.FullAddress{NIC: deadlockTestNICID, Addr: netip.AddrFrom4(ip), Port: port}); err != nil {
+		ep.Close()
+		t.Fatalf("%s listener Bind: %s", label, err)
+	}
+	if err := ep.Listen(16); err != nil {
+		ep.Close()
+		t.Fatalf("%s listener Listen: %s", label, err)
+	}
+	return wq, ep
+}
+
+func connectRootToChildListener(
+	t *testing.T,
+	rootStack *Stack,
+	childListenWQ *waiter.Queue,
+	childListenEP tcpip.Endpoint,
+	dst tcpip.FullAddress,
+) (rootClientWQ *waiter.Queue, rootClientEP tcpip.Endpoint, childServerWQ *waiter.Queue, childServerEP tcpip.Endpoint) {
+	t.Helper()
+	rootClientWQ = new(waiter.Queue)
+	var tcpErr tcpip.Error
+	rootClientEP, tcpErr = rootStack.Stack.NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, rootClientWQ)
+	if tcpErr != nil {
+		t.Fatalf("root client NewEndpoint(TCP): %s", tcpErr)
+	}
+
+	clientEntry, clientNotify := waiter.NewChannelEntry(waiter.WritableEvents)
+	rootClientWQ.EventRegister(&clientEntry)
+	acceptEntry, acceptNotify := waiter.NewChannelEntry(waiter.ReadableEvents)
+	childListenWQ.EventRegister(&acceptEntry)
+	defer func() {
+		rootClientWQ.EventUnregister(&clientEntry)
+		childListenWQ.EventUnregister(&acceptEntry)
+	}()
+
+	connErr := rootClientEP.Connect(dst)
+	if _, ok := connErr.(*tcpip.ErrConnectStarted); ok {
+		timer := time.NewTimer(15 * time.Second)
+		select {
+		case <-clientNotify:
+			timer.Stop()
+			connErr = rootClientEP.LastError()
+		case <-timer.C:
+			rootClientEP.Close()
+			t.Fatalf("timed out waiting for root client connect before save")
+		}
+	}
+	if connErr != nil {
+		rootClientEP.Close()
+		t.Fatalf("root client Connect to child listener: %s", connErr)
+	}
+
+	childServerWQ, childServerEP = acceptDeadlockChildConn(t, childListenEP, acceptNotify, rootClientEP.Close)
+	return rootClientWQ, rootClientEP, childServerWQ, childServerEP
+}
+
+func acceptDeadlockChildConn(t *testing.T, listener tcpip.Endpoint, notify <-chan struct{}, cleanup func()) (*waiter.Queue, tcpip.Endpoint) {
+	t.Helper()
+	acceptTimer := time.NewTimer(15 * time.Second)
+	defer acceptTimer.Stop()
+	for {
+		ep, wq, err := listener.Accept(nil)
+		if _, ok := err.(*tcpip.ErrWouldBlock); ok {
+			select {
+			case <-notify:
+				continue
+			case <-acceptTimer.C:
+				cleanup()
+				t.Fatalf("timed out waiting for child Accept before save")
+			}
+		}
+		if err != nil {
+			cleanup()
+			t.Fatalf("child listener Accept: %s", err)
+		}
+		return wq, ep
+	}
+}
+
 // TestRestoreDeadlockChildWorker saves and restores root and child namespaces
 // joined by a veth pair. It restores a root listener and an established
 // connection from a root client to an accepted endpoint in the child.
@@ -699,189 +830,25 @@ func TestRestoreDeadlockChildWorker(t *testing.T) {
 		t.Skip("restore deadlock worker runs only when re-executed by TestRestoreDeadlockRootListenerChildConnectedEndpoint")
 	}
 	ctx := context.Background()
-	userNS := auth.NewRootUserNamespace()
-
-	rootStack := newTestRootNetstack(t)
-	defer rootStack.Destroy()
-	creator := NewStackCreator(rootStack)
-	rootNS := inet.NewRootNamespace(rootStack, creator, userNS)
-	defer rootNS.Destroy(ctx)
-
-	childNS := rootNS.NewNetworkNamespace(userNS)
-	defer childNS.Destroy(ctx)
-	childStack := childNS.Stack().(*Stack)
-
-	const customNICID = 2
-	vethRootEP, vethChildEP := veth.NewPair(defaultMTU, veth.DefaultBacklogSize)
-	defer vethRootEP.Close()
-	if err := rootStack.Stack.CreateNICWithOptions(customNICID, newVethNICEndpoint(vethRootEP), stack.NICOptions{
-		Name:   "veth0",
-		Kind:   "veth",
-		MinMTU: ethernetMinMTU,
-		MaxMTU: ethernetMaxMTU,
-	}); err != nil {
-		t.Fatalf("root CreateNICWithOptions(veth0): %s", err)
-	}
-	if err := rootStack.AddInterfaceAddr(ctx, customNICID, inet.InterfaceAddr{
-		Family:    linux.AF_INET,
-		PrefixLen: 24,
-		Addr:      []byte{192, 168, 60, 1},
-	}); err != nil {
-		t.Fatalf("root AddInterfaceAddr(192.168.60.1/24): %v", err)
-	}
-	if err := childStack.Stack.CreateNICWithOptions(customNICID, newVethNICEndpoint(vethChildEP), stack.NICOptions{
-		Name:   "veth1",
-		Kind:   "veth",
-		MinMTU: ethernetMinMTU,
-		MaxMTU: ethernetMaxMTU,
-	}); err != nil {
-		t.Fatalf("child CreateNICWithOptions(veth1): %s", err)
-	}
-	if err := childStack.AddInterfaceAddr(ctx, customNICID, inet.InterfaceAddr{
-		Family:    linux.AF_INET,
-		PrefixLen: 24,
-		Addr:      []byte{192, 168, 60, 2},
-	}); err != nil {
-		t.Fatalf("child AddInterfaceAddr(192.168.60.2/24): %v", err)
-	}
-
-	// The root listener waits on the connected barrier during restore.
-	const rootListenPort = 18082
-	var rootListenWQ waiter.Queue
-	rootListenEP, tcpErr := rootStack.Stack.NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, &rootListenWQ)
-	if tcpErr != nil {
-		t.Fatalf("root listener NewEndpoint(TCP): %s", tcpErr)
-	}
-	defer rootListenEP.Close()
-	if err := rootListenEP.Bind(tcpip.FullAddress{
-		NIC:  customNICID,
-		Addr: tcpip.AddrFrom4([4]byte{192, 168, 60, 1}),
-		Port: rootListenPort,
-	}); err != nil {
-		t.Fatalf("root listener Bind: %s", err)
-	}
-	if err := rootListenEP.Listen(16); err != nil {
-		t.Fatalf("root listener Listen: %s", err)
-	}
-
-	// Accept through this listener so the connected endpoint belongs to the
-	// child stack at save.
-	const childListenPort = 18081
-	var childListenWQ waiter.Queue
-	childListenEP, tcpErr := childStack.Stack.NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, &childListenWQ)
-	if tcpErr != nil {
-		t.Fatalf("child listener NewEndpoint(TCP): %s", tcpErr)
-	}
-	defer childListenEP.Close()
-	if err := childListenEP.Bind(tcpip.FullAddress{
-		NIC:  customNICID,
-		Addr: tcpip.AddrFrom4([4]byte{192, 168, 60, 2}),
-		Port: childListenPort,
-	}); err != nil {
-		t.Fatalf("child listener Bind: %s", err)
-	}
-	if err := childListenEP.Listen(16); err != nil {
-		t.Fatalf("child listener Listen: %s", err)
-	}
-
-	// Root client that connects to the child listener before save. The
-	// accepted server endpoint lives in the child stack.
-	var rootClientWQ waiter.Queue
-	rootClientEP, tcpErr := rootStack.Stack.NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, &rootClientWQ)
-	if tcpErr != nil {
-		t.Fatalf("root client NewEndpoint(TCP): %s", tcpErr)
-	}
-	defer rootClientEP.Close()
-
-	clientEntry, clientNotify := waiter.NewChannelEntry(waiter.WritableEvents)
-	rootClientWQ.EventRegister(&clientEntry)
-	acceptEntry, acceptNotify := waiter.NewChannelEntry(waiter.ReadableEvents)
-	childListenWQ.EventRegister(&acceptEntry)
-
-	unregisterWaiters := func() {
-		rootClientWQ.EventUnregister(&clientEntry)
-		childListenWQ.EventUnregister(&acceptEntry)
-	}
-
-	connErr := rootClientEP.Connect(tcpip.FullAddress{
-		NIC:  customNICID,
-		Addr: tcpip.AddrFrom4([4]byte{192, 168, 60, 2}),
-		Port: childListenPort,
-	})
-	if _, ok := connErr.(*tcpip.ErrConnectStarted); ok {
-		select {
-		case <-clientNotify:
-			connErr = nil
-		case <-time.After(15 * time.Second):
-			unregisterWaiters()
-			t.Fatalf("timed out waiting for root client connect before save")
-		}
-	}
-	if connErr != nil {
-		unregisterWaiters()
-		t.Fatalf("root client Connect to child listener: %s", connErr)
-	}
-
-	var childServerEP tcpip.Endpoint
-	var childServerWQ *waiter.Queue
-	for {
-		var acceptErr tcpip.Error
-		childServerEP, childServerWQ, acceptErr = childListenEP.Accept(nil)
-		if _, ok := acceptErr.(*tcpip.ErrWouldBlock); ok {
-			select {
-			case <-acceptNotify:
-			case <-time.After(15 * time.Second):
-				unregisterWaiters()
-				t.Fatalf("timed out waiting for child Accept before save")
-			}
-			continue
-		}
-		if acceptErr != nil {
-			unregisterWaiters()
-			t.Fatalf("child listener Accept: %s", acceptErr)
-		}
-		break
-	}
-	// Remove the waiters before saving the queues. The restored endpoints
-	// do not need these test-local channels.
-	unregisterWaiters()
-	defer childServerEP.Close()
-
-	orig := childConnDeadlockBundle{
-		RootNS:        rootNS,
-		ChildNS:       childNS,
-		RootListenWQ:  &rootListenWQ,
-		RootListenEP:  rootListenEP,
-		ChildListenWQ: &childListenWQ,
-		ChildListenEP: childListenEP,
-		RootClientWQ:  &rootClientWQ,
-		RootClientEP:  rootClientEP,
-		ChildServerWQ: childServerWQ,
-		ChildServerEP: childServerEP,
-	}
-
-	rootStack.SetRemoveConf(true)
-	rootStack.Pause()
-	var buf bytes.Buffer
-	if _, saveErr := state.Save(ctx, &buf, &orig); saveErr != nil {
-		rootStack.Resume()
-		t.Fatalf("state.Save: %v", saveErr)
-	}
-	rootStack.Resume()
+	snap := saveDeadlockTestSnapshot(t, ctx)
 
 	var restored childConnDeadlockBundle
-	if _, err := state.Load(ctx, bytes.NewReader(buf.Bytes()), &restored); err != nil {
+	if _, err := state.Load(ctx, bytes.NewReader(snap), &restored); err != nil {
 		t.Fatalf("state.Load: %v", err)
 	}
 
 	// Destroy the restored stacks only after Restore returns. If Restore
 	// hangs, destroying those stacks can block on the same barriers. Let
-	// process exit reclaim the restored stacks on timeout. The original
-	// stacks have separate defers and do not share the restored barriers.
+	// process exit reclaim the restored stacks on timeout.
 	restoreCompleted := false
 	defer func() {
 		if !restoreCompleted {
 			return
+		}
+		for _, ep := range []tcpip.Endpoint{restored.RootListenEP, restored.ChildListenEP, restored.RootClientEP, restored.ChildServerEP} {
+			if ep != nil {
+				ep.Close()
+			}
 		}
 		if restored.ChildNS != nil {
 			restored.ChildNS.Destroy(ctx)
@@ -891,18 +858,8 @@ func TestRestoreDeadlockChildWorker(t *testing.T) {
 		}
 	}()
 
-	if restored.RootNS == nil || restored.RootNS.Stack() == nil {
-		t.Fatal("after load: restored root namespace/stack is nil")
-	}
-	if restored.ChildNS == nil || restored.ChildNS.Stack() == nil {
-		t.Fatal("after load: restored child namespace/stack is nil")
-	}
-	if restored.ChildNS.Stack() == restored.RootNS.Stack() {
-		t.Fatal("after load: child namespace shares the root stack")
-	}
+	verifyRestoredNamespaces(t, &restored)
 
-	// Use the same ResetConfig and Restore sequence as Kernel.LoadFrom and
-	// NATForwarder.AttachRestoredStackWithHook.
 	s := restored.RootNS.Stack()
 	done := make(chan struct{})
 	go func() {
@@ -915,14 +872,179 @@ func TestRestoreDeadlockChildWorker(t *testing.T) {
 	case <-done:
 		restoreCompleted = true
 	case <-time.After(childConnDeadlockRestoreTimeout):
-		t.Fatalf("root stack Restore deadlocked after %s: a root listener waited on the process-global connected restore barrier while connected endpoint(s) in the deferred child network namespace had not been restored (cross-stack WaitGroup cycle).", childConnDeadlockRestoreTimeout)
+		t.Fatalf("root stack Restore deadlocked after %s: a root listener waited on the connected restore barrier while connected endpoint(s) in the deferred child network namespace had not been restored (cross-stack WaitGroup cycle).", childConnDeadlockRestoreTimeout)
 	}
 
-	// The stacks must still be distinct and the child must have a creator.
+	verifyRestoredTCPEndpoints(t, &restored)
+}
+
+func verifyRestoredNamespaces(t *testing.T, restored *childConnDeadlockBundle) {
+	t.Helper()
+	if restored.RootNS == nil || restored.RootNS.Stack() == nil {
+		t.Fatal("after load: restored root namespace/stack is nil")
+	}
+	if restored.ChildNS == nil || restored.ChildNS.Stack() == nil {
+		t.Fatal("after load: restored child namespace/stack is nil")
+	}
+	if restored.ChildNS.Stack() == restored.RootNS.Stack() {
+		t.Fatal("after load: child namespace shares the root stack")
+	}
+}
+
+func verifyRestoredTCPEndpoints(t *testing.T, restored *childConnDeadlockBundle) {
+	t.Helper()
 	if restored.ChildNS.Stack() == restored.RootNS.Stack() {
 		t.Fatal("after restore: child namespace shares the root stack")
 	}
 	if restored.ChildNS.Creator() == nil {
 		t.Fatal("after restore: child namespace creator is nil")
 	}
+	assertTCPState(t, "RootListenEP", restored.RootListenEP, tcp.StateListen)
+	assertTCPState(t, "ChildListenEP", restored.ChildListenEP, tcp.StateListen)
+	assertTCPState(t, "RootClientEP", restored.RootClientEP, tcp.StateEstablished)
+	assertTCPState(t, "ChildServerEP", restored.ChildServerEP, tcp.StateEstablished)
+
+	var reader bytes.Reader
+	reader.Reset([]byte("ping-after-restore"))
+	if _, err := restored.RootClientEP.Write(&reader, tcpip.WriteOptions{}); err != nil {
+		t.Fatalf("post-restore RootClientEP.Write: %s", err)
+	}
+	got := readTCPPayload(t, restored.ChildServerWQ, restored.ChildServerEP, len("ping-after-restore"))
+	if got != "ping-after-restore" {
+		t.Fatalf("post-restore ChildServerEP read %q, want %q", got, "ping-after-restore")
+	}
+}
+
+func assertTCPState(t *testing.T, name string, ep tcpip.Endpoint, want tcp.EndpointState) {
+	t.Helper()
+	if got := tcp.EndpointState(ep.State()); got != want {
+		t.Fatalf("after restore: %s state = %v, want %v", name, got, want)
+	}
+}
+
+func readTCPPayload(t *testing.T, wq *waiter.Queue, ep tcpip.Endpoint, wantLen int) string {
+	t.Helper()
+	we, notify := waiter.NewChannelEntry(waiter.ReadableEvents)
+	wq.EventRegister(&we)
+	defer wq.EventUnregister(&we)
+
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	var buf bytes.Buffer
+	for buf.Len() < wantLen {
+		_, err := ep.Read(&buf, tcpip.ReadOptions{})
+		if _, ok := err.(*tcpip.ErrWouldBlock); ok {
+			select {
+			case <-notify:
+				continue
+			case <-timer.C:
+				t.Fatalf("timed out reading %d bytes (got %q)", wantLen, buf.String())
+			}
+		}
+		if err != nil {
+			t.Fatalf("post-restore Read: %s", err)
+		}
+	}
+	return buf.String()
+}
+
+// TestConcurrentTwoSandboxTCPRestore verifies that two independent root+child
+// TCP netstack snapshots can restore concurrently in the same process without
+// racing on per-stack WaitGroups or async-loading barriers.
+func TestConcurrentTwoSandboxTCPRestore(t *testing.T) {
+	ctx := context.Background()
+	snap := saveDeadlockTestSnapshot(t, ctx)
+
+	const workers = 2
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for range workers {
+		wg.Go(func() {
+			<-start
+			for range 3 {
+				if err := loadRestoreAndVerifySnapshot(ctx, snap); err != nil {
+					errs <- err
+					return
+				}
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+}
+
+func saveDeadlockTestSnapshot(t *testing.T, ctx context.Context) []byte {
+	t.Helper()
+	userNS := auth.NewRootUserNamespace()
+	rootStack := newTestRootNetstack(t)
+	defer rootStack.Destroy()
+	rootNS := inet.NewRootNamespace(rootStack, NewStackCreator(rootStack), userNS)
+	defer rootNS.Destroy(ctx)
+	childNS := rootNS.NewNetworkNamespace(userNS)
+	defer childNS.Destroy(ctx)
+	childStack := childNS.Stack().(*Stack)
+
+	const (
+		rootListenPort  = 18082
+		childListenPort = 18081
+	)
+	closeVeth := attachVethPairForDeadlockTest(t, ctx, rootStack, childStack)
+	defer closeVeth()
+
+	rootListenWQ, rootListenEP := listenTCPForDeadlockTest(t, "root", rootStack, [4]byte{192, 168, 60, 1}, rootListenPort)
+	defer rootListenEP.Close()
+	childListenWQ, childListenEP := listenTCPForDeadlockTest(t, "child", childStack, [4]byte{192, 168, 60, 2}, childListenPort)
+	defer childListenEP.Close()
+
+	rootClientWQ, rootClientEP, childServerWQ, childServerEP := connectRootToChildListener(
+		t, rootStack, childListenWQ, childListenEP,
+		tcpip.FullAddress{NIC: deadlockTestNICID, Addr: netip.AddrFrom4([4]byte{192, 168, 60, 2}), Port: childListenPort},
+	)
+	defer rootClientEP.Close()
+	defer childServerEP.Close()
+
+	orig := childConnDeadlockBundle{
+		RootNS: rootNS, ChildNS: childNS,
+		RootListenWQ: rootListenWQ, RootListenEP: rootListenEP,
+		ChildListenWQ: childListenWQ, ChildListenEP: childListenEP,
+		RootClientWQ: rootClientWQ, RootClientEP: rootClientEP,
+		ChildServerWQ: childServerWQ, ChildServerEP: childServerEP,
+	}
+	rootStack.SetRemoveConf(true)
+	rootStack.Pause()
+	var buf bytes.Buffer
+	if _, err := state.Save(ctx, &buf, &orig); err != nil {
+		rootStack.Resume()
+		t.Fatalf("state.Save: %v", err)
+	}
+	rootStack.Resume()
+	return buf.Bytes()
+}
+
+func loadRestoreAndVerifySnapshot(ctx context.Context, snap []byte) error {
+	var restored childConnDeadlockBundle
+	if _, err := state.Load(ctx, bytes.NewReader(snap), &restored); err != nil {
+		return err
+	}
+	s := restored.RootNS.Stack()
+	s.ResetConfig()
+	s.Restore()
+	defer func() {
+		for _, ep := range []tcpip.Endpoint{restored.RootListenEP, restored.ChildListenEP, restored.RootClientEP, restored.ChildServerEP} {
+			if ep != nil {
+				ep.Close()
+			}
+		}
+		restored.ChildNS.Destroy(ctx)
+		restored.RootNS.Destroy(ctx)
+	}()
+	if tcp.EndpointState(restored.RootListenEP.State()) != tcp.StateListen {
+		return errors.New("root listener not in StateListen after concurrent restore")
+	}
+	return nil
 }
