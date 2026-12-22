@@ -180,7 +180,7 @@ func runCheckpointDeadSQPollCreator() error {
 		return fmt.Errorf("creator open SQPOLL: %w", err)
 	}
 	r.pushSQE(ioUringSQE{Opcode: ioRingOpNOP, UserData: 501})
-	if err := waitCQTailSpin(r, 1, 3*time.Second); err != nil {
+	if err := waitSQPollCQTail(r, 1, 5*time.Second); err != nil {
 		doneW.Close()
 		r.Close()
 		return fmt.Errorf("creator NOP: %w", err)

@@ -133,9 +133,10 @@ func TestE2EIOUringLimitsArePerSandbox(t *testing.T) {
 			defer cancel()
 
 			type runResult struct {
-				code int
-				out  string
-				err  error
+				code   int
+				out    string
+				errOut string
+				err    error
 			}
 			runOne := func(ioCfg gvx.IOUringConfig, arg string) runResult {
 				var out, errOut bytes.Buffer
@@ -155,7 +156,7 @@ func TestE2EIOUringLimitsArePerSandbox(t *testing.T) {
 				}
 				defer func() { _ = sb.Close() }()
 				code, err := sb.Run(ctx)
-				return runResult{code: code, out: out.String(), err: err}
+				return runResult{code: code, out: out.String(), errOut: errOut.String(), err: err}
 			}
 
 			// Run both sandboxes concurrently in the same host process.
@@ -182,10 +183,10 @@ func TestE2EIOUringLimitsArePerSandbox(t *testing.T) {
 			skipWhenFixedAddressRefused(t, "default sandbox", resDefault.err)
 
 			if resCapped.code != 0 || !strings.Contains(resCapped.out, "PASS max-rings-enomem\n") {
-				t.Errorf("capped sandbox = (code=%d)\n%s", resCapped.code, resCapped.out)
+				t.Errorf("capped sandbox = (code=%d)\nstdout=%s\nstderr=%s", resCapped.code, resCapped.out, resCapped.errOut)
 			}
 			if resDefault.code != 0 || !strings.Contains(resDefault.out, "PASS max-rings-ok\n") {
-				t.Errorf("default sandbox = (code=%d)\n%s", resDefault.code, resDefault.out)
+				t.Errorf("default sandbox = (code=%d)\nstdout=%s\nstderr=%s", resDefault.code, resDefault.out, resDefault.errOut)
 			}
 		})
 	}
@@ -230,7 +231,7 @@ func TestE2EIOUringCheckpointOpenRingLeaveRunning(t *testing.T) {
 				runErrCh <- rErr
 			}()
 
-			stdout.waitForSubstring(t, "READY:ring\n", 30*time.Second)
+			stdout.waitForSubstring(t, "READY:ring\n", 30*time.Second, stderr)
 
 			if err := sb.Checkpoint(ctx, gvx.CheckpointOptions{LeaveRunning: true}); err != nil {
 				t.Fatalf("Checkpoint(LeaveRunning=true) with open ring failed: %v", err)
