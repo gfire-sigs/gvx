@@ -2,10 +2,11 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
-## [v0.42.10032026121400] - 2026-12-22
+## [Unreleased]
 
 - Guest monotonic clocks guard against timestamp jumps when Linux resumes from suspend-to-idle.
 - Checkpoints pause network timers across child stacks and drain pending DNS and WireGuard operations before saving state.
+- The macOS GPU renderer builds with LLVM 23.1.8.
 
 ## [v0.42.10012026121400] - 2026-12-20
 
