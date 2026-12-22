@@ -58,6 +58,15 @@ func arithTolerance(_, y uint32) int {
 	return 0
 }
 
+// linesTolerance is the rule of TestLinesStream of the decoder. One line in row 6 changes its color from
+// red to blue, and a byte of its texels may differ by 1. Every other texel must be equal.
+func linesTolerance(x, y uint32) int {
+	if y == 6 && x >= 50 {
+		return 1
+	}
+	return 0
+}
+
 // recording is a Mesa stream of the decoder with the pixel rule of the decoder test that replays it.
 type recording struct {
 	path string // relative to the directory of the module of ggfx
@@ -95,6 +104,7 @@ var recordings = []recording{
 	{"virgl/testdata/limited/constattr.stream", uniformTolerance(0)},  // TestConstattrStream
 	{"virgl/testdata/limited/ushort2.stream", uniformTolerance(0)},    // TestUshort2Stream
 	{"virgl/testdata/limited/instanced.stream", uniformTolerance(0)},  // TestInstancedStream
+	{"virgl/testdata/limited/lines.stream", linesTolerance},           // TestLinesStream
 }
 
 // xFormat reports whether a resource of the virgl format f has an X byte. The decoder reads that byte as

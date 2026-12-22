@@ -31,7 +31,7 @@ require (
 )
 
 replace (
-	github.com/ironpark/ggfx => github.com/rabbitson87/ggfx v0.0.0-20261221115251-36e4083521cd
+	github.com/ironpark/ggfx => github.com/rabbitson87/ggfx v0.0.0-20261222164218-832fa653fd76
 	z.gfire.dev/gvx => ../../..
 	z.gfire.dev/gvx/ext => ../..
 )
