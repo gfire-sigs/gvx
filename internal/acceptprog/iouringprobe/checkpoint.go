@@ -24,6 +24,7 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -117,7 +118,11 @@ func drainDeferredPoll(r *probeRing) error {
 	if r.sqFlags()&ioRingSQTaskrun == 0 {
 		return fmt.Errorf("IORING_SQ_TASKRUN cleared across restore (flags=%#x)", r.sqFlags())
 	}
-	if _, errno := r.enter(0, 1, ioRingEnterGetEvents, nil, 0); errno != 0 {
+	var errno syscall.Errno
+	if err := withSignalsBlocked(func() { _, errno = r.enter(0, 1, ioRingEnterGetEvents, nil, 0) }); err != nil {
+		return err
+	}
+	if errno != 0 {
 		return fmt.Errorf("post-restore GETEVENTS errno = %w", errno)
 	}
 	if r.cqTail() != 1 {
@@ -178,6 +183,13 @@ func runCheckpointDeadSQPollCreator() error {
 	if err != nil {
 		doneW.Close()
 		return fmt.Errorf("creator open SQPOLL: %w", err)
+	}
+	// Let the poller sleep first, so the request always needs a wakeup. On a slow
+	// host, the setup alone takes longer than SQThreadIdle.
+	if err := waitNeedWakeup(r, 3*time.Second); err != nil {
+		doneW.Close()
+		r.Close()
+		return fmt.Errorf("creator idle poller: %w", err)
 	}
 	r.pushSQE(ioUringSQE{Opcode: ioRingOpNOP, UserData: 501})
 	if err := waitCQTailSpin(r, 1, 3*time.Second); err != nil {

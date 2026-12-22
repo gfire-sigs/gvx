@@ -18,6 +18,7 @@ package main
 
 import (
 	"fmt"
+	"runtime"
 	"sync/atomic"
 	"syscall"
 	"unsafe"
@@ -199,6 +200,32 @@ func (r *probeRing) pushSQE(sqe ioUringSQE) {
 
 func (r *probeRing) enter(toSubmit, minComplete, flags uint32, arg unsafe.Pointer, argsz uintptr) (int, syscall.Errno) {
 	return rawEnter(r.fd, toSubmit, minComplete, flags, arg, argsz)
+}
+
+// withSignalsBlocked runs f on a thread that blocks all signals. A preemption
+// signal of the Go runtime can then not end a wait in f with EINTR.
+func withSignalsBlocked(f func()) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	all := ^uint64(0)
+	old, errno := sigprocmask(unix.SIG_BLOCK, &all)
+	if errno != 0 {
+		return fmt.Errorf("block all signals: %w", errno)
+	}
+	f()
+	if _, errno := sigprocmask(unix.SIG_SETMASK, &old); errno != 0 {
+		return fmt.Errorf("restore the signal mask: %w", errno)
+	}
+	return nil
+}
+
+// sigprocmask changes the signal mask of the calling thread, or only reads it
+// if set is nil. It returns the previous mask.
+func sigprocmask(how uintptr, set *uint64) (uint64, syscall.Errno) {
+	var old uint64
+	_, _, errno := syscall.RawSyscall6(syscall.SYS_RT_SIGPROCMASK, how, uintptr(unsafe.Pointer(set)), uintptr(unsafe.Pointer(&old)), 8, 0, 0)
+	return old, errno
 }
 
 func (r *probeRing) register(op uint32, arg unsafe.Pointer, nrArgs uint32) (int, syscall.Errno) {

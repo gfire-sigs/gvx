@@ -129,7 +129,7 @@ func TestE2EIOUringSQPollKillTerminatesBounded(t *testing.T) {
 						runDone <- rErr
 					}()
 
-					stdout.waitForSubstring(t, "READY:sqpoll-"+mode+"\n", 30*time.Second)
+					stdout.waitForSubstring(t, "READY:sqpoll-"+mode+"\n", 30*time.Second, stderr)
 
 					killStart := time.Now()
 					cancel()

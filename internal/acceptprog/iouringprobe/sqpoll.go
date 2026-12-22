@@ -57,11 +57,19 @@ func openRingWithParams(entries uint32, params ioUringParams) (*probeRing, error
 	return mapRing(fd, params)
 }
 
+// waitCQTailSpin waits until cq.tail reaches want without a GETEVENTS call. It
+// wakes a sleeping poller that has pending requests, because the poller can
+// sleep between the ring setup and the first request on a slow host.
 func waitCQTailSpin(r *probeRing, want uint32, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for {
 		if r.cqTail() >= want {
 			return nil
+		}
+		if r.sqFlags()&ioRingSQNeedWakeup != 0 && r.sqTail() != r.sqHead() {
+			if _, errno := r.enter(0, 0, ioRingEnterSQWakeup, nil, 0); errno != 0 && errno != unix.EINTR {
+				return fmt.Errorf("wake the SQPOLL poller: %w", errno)
+			}
 		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("timed out waiting for cq.tail >= %d (got %d, sqHead=%d, sqTail=%d, sqFlags=%#x)",

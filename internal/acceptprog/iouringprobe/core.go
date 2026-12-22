@@ -355,9 +355,15 @@ func testEnterTimeoutETIME() error {
 	arg := ioUringGeteventsArg{
 		Ts: uint64(uintptr(unsafe.Pointer(&ts))),
 	}
-	start := time.Now()
-	_, errno := r.enter(0, 1, ioRingEnterGetEvents|ioRingEnterExtArg, unsafe.Pointer(&arg), unsafe.Sizeof(arg))
-	elapsed := time.Since(start)
+	var errno syscall.Errno
+	var elapsed time.Duration
+	if err := withSignalsBlocked(func() {
+		start := time.Now()
+		_, errno = r.enter(0, 1, ioRingEnterGetEvents|ioRingEnterExtArg, unsafe.Pointer(&arg), unsafe.Sizeof(arg))
+		elapsed = time.Since(start)
+	}); err != nil {
+		return err
+	}
 	if errno != unix.ETIME {
 		return fmt.Errorf("enter timeout errno = %w, want ETIME", errno)
 	}
@@ -367,7 +373,7 @@ func testEnterTimeoutETIME() error {
 	return nil
 }
 
-// sigmaskWaitResult is what enterWithEmptySigmask observed.
+// sigmaskWaitResult is what enterWaitingForSignal observed.
 type sigmaskWaitResult struct {
 	n         int
 	errno     syscall.Errno
@@ -391,7 +397,7 @@ func testEnterSigmaskEINTR() error {
 	stopSend := make(chan struct{})
 	usr1Bit := uint64(1) << (uint64(syscall.SIGUSR1) - 1)
 
-	go func() { resCh <- enterWithEmptySigmask(r, usr1Bit, tidCh) }()
+	go func() { resCh <- enterWaitingForSignal(r, usr1Bit, tidCh) }()
 
 	var tid int
 	select {
@@ -432,45 +438,24 @@ func testEnterSigmaskEINTR() error {
 	return nil
 }
 
-// enterWithEmptySigmask blocks the signals in blockMask on its own OS thread,
-// sends the thread ID to tidCh, and waits in io_uring_enter with an empty
-// temporary signal mask. It reports the result and the mask after the call.
-func enterWithEmptySigmask(r *probeRing, blockMask uint64, tidCh chan<- int) sigmaskWaitResult {
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-
-	var origMask uint64
-	if _, _, e := syscall.RawSyscall6(
-		syscall.SYS_RT_SIGPROCMASK,
-		unix.SIG_BLOCK,
-		uintptr(unsafe.Pointer(&blockMask)),
-		uintptr(unsafe.Pointer(&origMask)),
-		8, 0, 0,
-	); e != 0 {
-		return sigmaskWaitResult{err: fmt.Errorf("block SIGUSR1: %w", e)}
+// enterWaitingForSignal blocks all signals on its own OS thread, sends the
+// thread ID to tidCh, and waits in io_uring_enter with a temporary signal mask
+// that lets only the signals in sigBits through. It reports the result and the
+// mask after the call.
+func enterWaitingForSignal(r *probeRing, sigBits uint64, tidCh chan<- int) sigmaskWaitResult {
+	var res sigmaskWaitResult
+	var maskErrno syscall.Errno
+	err := withSignalsBlocked(func() {
+		tidCh <- unix.Gettid()
+		waitMask := ^sigBits
+		res.n, res.errno = r.enter(0, 1, ioRingEnterGetEvents, unsafe.Pointer(&waitMask), 8)
+		res.afterMask, maskErrno = sigprocmask(unix.SIG_SETMASK, nil)
+	})
+	if err == nil && maskErrno != 0 {
+		err = fmt.Errorf("read restored sigmask: %w", maskErrno)
 	}
-	defer syscall.RawSyscall6(
-		syscall.SYS_RT_SIGPROCMASK,
-		unix.SIG_SETMASK,
-		uintptr(unsafe.Pointer(&origMask)),
-		0, 8, 0, 0,
-	)
-
-	tidCh <- unix.Gettid()
-	var emptyMask uint64
-	n, errno := r.enter(0, 1, ioRingEnterGetEvents, unsafe.Pointer(&emptyMask), 8)
-
-	var afterMask uint64
-	if _, _, e := syscall.RawSyscall6(
-		syscall.SYS_RT_SIGPROCMASK,
-		unix.SIG_SETMASK,
-		0,
-		uintptr(unsafe.Pointer(&afterMask)),
-		8, 0, 0,
-	); e != 0 {
-		return sigmaskWaitResult{err: fmt.Errorf("read restored sigmask: %w", e)}
-	}
-	return sigmaskWaitResult{n: n, errno: errno, afterMask: afterMask}
+	res.err = err
+	return res
 }
 
 // sendSignalUntil sends sig to thread tid of process pid every 2 ms until
