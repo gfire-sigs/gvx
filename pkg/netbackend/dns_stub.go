@@ -174,12 +174,13 @@ func matchesDNSStub(stubs map[netip.AddrPort]struct{}, addr netip.Addr, port uin
 	return ok
 }
 
-// gatedPausableLink drains in-flight deliveries from stubStack to guest lo
-// during QuiesceForSave even when no BandwidthShaper or NATPolicy is active.
+// gatedPausableLink drains in-flight deliveries to a guest stack during
+// QuiesceForSave even when no BandwidthShaper or NATPolicy is active.
 // Re-entrant writes drop rather than deadlocking under writer preference.
 type gatedPausableLink struct {
 	stack.LinkEndpoint
 	paused     *atomic.Bool
+	closed     atomic.Bool
 	gate       sync.RWMutex
 	drainCount uint64
 }
@@ -189,7 +190,7 @@ func (l *gatedPausableLink) WritePackets(pkts stack.PacketBufferList) (int, tcpi
 		return pkts.Len(), nil
 	}
 	defer l.gate.RUnlock() // +checklocksforce: TryRLock succeeds on this path.
-	if l.paused.Load() {
+	if l.closed.Load() || (l.paused != nil && l.paused.Load()) {
 		return pkts.Len(), nil
 	}
 	return l.LinkEndpoint.WritePackets(pkts)
@@ -199,6 +200,11 @@ func (l *gatedPausableLink) drain() {
 	l.gate.Lock()
 	l.drainCount++
 	l.gate.Unlock()
+}
+
+func (l *gatedPausableLink) close() {
+	l.closed.Store(true)
+	l.drain()
 }
 
 type ipv4FragKey struct {
@@ -540,7 +546,7 @@ func configureNATLoopbackNIC(s *stack.Stack, nicID tcpip.NICID, nf *NATForwarder
 		oldLink.stop(true)
 	}
 	if oldGate != nil {
-		oldGate.drain()
+		oldGate.close()
 	}
 	if oldStack != nil {
 		oldStack.Destroy()

@@ -218,6 +218,8 @@ Repository files fall into three isolation tiers so upstream synchronization rem
 | **Tier 2: Sibling Files** | `*_windows*`, `*_darwin*`, and `*_xplat*` files placed inside upstream packages | `0.0%` | Selected by Go build tags beside unmodified `*_linux.go` files; zero diff budget. |
 | **Tier 3: Build-Tag and Seam Patches** | Allowlisted pure-Go upstream files (`tools/upstream/buildtag_allowlist.txt`) | `< 5.0%` | Re-applied by `tools/upstream -mode=retag`; `runsc`/`shim`/`gofer` fences stay separate. |
 
+The `< 5.0%` Tier 3 ceiling measures modified code lines against the upstream Go and assembly line baseline, charging `max(added, deleted)` lines per hunk.
+
 [`tier2-index.md`](tier2-index.md) lists every non-test Tier 2 source file with its leading doc sentence. Run `go run ./tools/upstream -mode=index` after adding, removing, or renaming a Tier 2 file. Re-run it after editing a file's leading doc comment. The `docs` workflow runs `-mode=index -check` and fails when the index is stale.
 
 `go run ./tools/upstream -mode=doccheck` verifies documentation references against the repository. The `docs` workflow runs it on every change and fails on each defect below:
@@ -236,7 +238,7 @@ flowchart LR
     upstream["1. google/gvisor<br/>(upstream/go branch)"]
     merge["2. git merge --no-commit<br/>upstream/go + gostateify"]
     retag["3. tools/upstream -mode=retag<br/>Rewrite //go:build linux || windows || darwin"]
-    audit["4. tools/upstream -mode=audit<br/>Verify touched upstream files &lt; 5.0%"]
+    audit["4. tools/upstream -mode=audit<br/>Verify modified upstream code &lt; 5.0%"]
     verify["5. Update UPSTREAM_COMMIT<br/>Build & test all 5 OS/Arch targets"]
 
     upstream -->|"git fetch"| merge
@@ -621,6 +623,10 @@ Verification spans three test layers from single-package invariants to full OS-a
 
 These workflows verify pure-Go builds, nested extensions, cross-OS unit and E2E suites, reproducible builds, and releases.
 
+Core and extension builds still cross-compile all targets. `platforms.yml` selects native tests for `ci.yml`, `ext.yml`, `android.yml`, `linux16k.yml`, and `pjdfstest.yml` within their path filters. A Go filename with a host suffix selects that host. Linux files also select Android. Changes to shared code, including guest Linux APIs, select all hosts on `main` pushes and ordinary PRs. For shared code, PRs targeting `android/*` select Linux and Android, while PRs targeting `viewer/*` select Linux only. Submit the cumulative changes against `main` before merging a stack. Manual runs retain the workflow's target choices.
+
+The Darwin core job runs storage and runtime tests on one runner after audit and build pass. The fast io_uring suite runs on Linux amd64. The full suite retains Darwin. Darwin benchmarks run weekly and on manual requests.
+
 | Workflow / Job | Runner | Verified Scope |
 | :--- | :--- | :--- |
 | `ci.yml` (`audit`, `build, vet, and lint`) | `ubuntu-24.04` | `gofmt`, 5-target + `android/arm64` builds, `android/arm64` test compilation, `go vet`, `gostateify -check`, `tools/licenses -check`, `gvisorlint`, `tools/upstream -max-ratio=0.05`, consumer module check. |
@@ -633,7 +639,7 @@ These workflows verify pure-Go builds, nested extensions, cross-OS unit and E2E 
 | `pjdfstest.yml`, `e2e-images.yml` | Linux & Windows runners | POSIX `pjdfstest` against `known-failures.txt`; weekly real-registry Docker and K3s gates. |
 | `benchmark.yml`, `release.yml` | Multi-OS runners | Longitudinal `TestE2EMicroBench` (`bench-results` branch); 9-archive SLSA-attested releases and the `ghcr.io` runtime image. |
 
-Hosted macOS runners cannot execute nested VMs (`GVX_ALLOW_NO_HYPERVISOR=1`), so physical Apple Silicon hosts verify `hvf` and macOS `pjdfstest`. Before each release, `scripts/test-darwin-hvf.sh` runs the `hvf` tests on such a host ([`AGENTS.md` Section 5.3](../AGENTS.md#53-release-procedure)).
+Dispatch `release.yml` on `main` to release the next patch or specify a full version. `dry_run` checks the candidate without publishing. The tag run requires full core, extension, and documentation checks regardless of the changed paths. Hosted macOS runners cannot execute nested VMs (`GVX_ALLOW_NO_HYPERVISOR=1`). Physical `hvf` verification with `scripts/test-darwin-hvf.sh` is optional and separate from the release gate ([`AGENTS.md` Section 5.3](../AGENTS.md#53-release-procedure)).
 
 ### 4.3 Containerd Shim Verification
 

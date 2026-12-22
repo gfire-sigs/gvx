@@ -4,6 +4,7 @@ name: docs
 # the checks that tie the documentation to the code on every change, because a moved source
 # file breaks a reference in the documentation as surely as a documentation edit does.
 on:
+  workflow_call:
   push:
     branches: [main]
   pull_request:

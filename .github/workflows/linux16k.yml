@@ -39,7 +39,12 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  platforms:
+    uses: ./.github/workflows/platforms.yml
+
   qemu:
+    needs: platforms
+    if: contains(needs.platforms.outputs.targets, 'linux')
     name: qemu arm64 16 KB kernel
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 75

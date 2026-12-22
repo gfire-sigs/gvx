@@ -400,6 +400,15 @@ func (c *guestNetnsCreator) afterLoad(ctx context.Context) {
 // CreateStack implements inet.NetworkStackCreator.CreateStack.
 func (c *guestNetnsCreator) CreateStack() (inet.Stack, error) {
 	opts := c.stackOptions()
+	var root *netstack.Stack
+	if c.k != nil {
+		if rootNS := c.k.RootNetworkNamespace(); rootNS != nil {
+			root, _ = rootNS.Stack().(*netstack.Stack)
+		}
+	}
+	if root != nil && root.Stack != nil {
+		opts.Clock = root.Stack.Clock()
+	}
 	if c.createStackHook != nil {
 		return c.createStackHook(c.k, opts)
 	}
@@ -414,12 +423,9 @@ func (c *guestNetnsCreator) CreateStack() (inet.Stack, error) {
 	}
 	stack := netstack.NewStack(st, c.k.UniqueID())
 	// Linux copies IPv4 forwarding switches and rp_filter from the root network namespace.
-	var root *netstack.Stack
-	if rootNS := c.k.RootNetworkNamespace(); rootNS != nil {
-		root, _ = rootNS.Stack().(*netstack.Stack)
-	}
 	if root != nil {
 		if err := stack.InheritForwarding(root); err != nil {
+			stack.Destroy()
 			return nil, fmt.Errorf("gvx: copy the forwarding switches to a new network namespace: %w", err)
 		}
 		netfilter.ShareRecentModule(st, root.Stack)

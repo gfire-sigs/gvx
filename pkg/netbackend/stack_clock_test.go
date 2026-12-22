@@ -122,3 +122,44 @@ func TestHostClockSurvivesSaveLoad(t *testing.T) {
 		})
 	}
 }
+
+func TestStackOptionsClockShared(t *testing.T) {
+	shared := tcpip.NewHostClock()
+	s1, err := NewLoopbackStack(StackOptions{Clock: shared})
+	if err != nil {
+		t.Fatalf("NewLoopbackStack(s1): %v", err)
+	}
+	defer s1.Destroy()
+	s2, err := NewLoopbackStack(StackOptions{Clock: shared})
+	if err != nil {
+		t.Fatalf("NewLoopbackStack(s2): %v", err)
+	}
+	defer s2.Destroy()
+
+	if s1.Clock() != shared || s2.Clock() != shared {
+		t.Fatalf("stacks did not adopt StackOptions.Clock: s1=%p s2=%p want=%p", s1.Clock(), s2.Clock(), shared)
+	}
+
+	fired := make(chan struct{}, 1)
+	s1.Pause()
+	defer s1.Resume()
+	tm := s2.Clock().AfterFunc(0, func() { fired <- struct{}{} })
+	defer tm.Stop()
+
+	quiet := time.NewTimer(25 * time.Millisecond)
+	defer quiet.Stop()
+	select {
+	case <-fired:
+		t.Fatal("s2 timer fired while shared clock was paused by s1")
+	case <-quiet.C:
+	}
+
+	s1.Resume()
+	wait := time.NewTimer(3 * time.Second)
+	defer wait.Stop()
+	select {
+	case <-fired:
+	case <-wait.C:
+		t.Fatal("timed out waiting for s2 timer after s1.Resume")
+	}
+}

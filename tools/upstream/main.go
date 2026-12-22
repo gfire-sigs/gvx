@@ -55,7 +55,7 @@ func run(args []string, stdout, stderr io.Writer) error {
 	fs.SetOutput(stderr)
 	var o options
 	fs.StringVar(&o.mode, "mode", "audit", "operation mode: audit, retag, restore, resolve, sync, index, doccheck, or versioncheck")
-	fs.Float64Var(&o.maxRatio, "max-ratio", 0.05, "maximum allowed ratio of budgeted upstream files (0.05 is 5.0%)")
+	fs.Float64Var(&o.maxRatio, "max-ratio", 0.05, "maximum allowed ratio of modified upstream code lines (0.05 is 5.0%)")
 	fs.BoolVar(&o.countFences, "count-fences", false, "charge Linux-only build fences against the budget (strictest reading of SPEC 2.2)")
 	fs.StringVar(&o.rootDir, "root", ".", "repository root directory")
 	fs.StringVar(&o.allowlist, "allowlist", "tools/upstream/buildtag_allowlist.txt", "path to the build-tag allowlist")
@@ -224,7 +224,7 @@ func printReport(w io.Writer, r AuditReport, maxRatio float64) {
 	if len(commit) > 12 {
 		commit = commit[:12]
 	}
-	fmt.Fprintf(w, "upstream commit=%s baseline=%d go/asm files (mask-excluded=%d)\n", commit, r.UpstreamBaseline, r.MaskExcluded)
+	fmt.Fprintf(w, "upstream commit=%s baseline=%d go/asm files, %d lines (mask-excluded=%d)\n", commit, r.UpstreamBaseline, r.UpstreamBaselineLines, r.MaskExcluded)
 	fmt.Fprintf(w, "tier1 (additive):  files=%d pkgs=%d\n", r.Tier1Count, r.Tier1PackageCount)
 	fmt.Fprintf(w, "tier2 (siblings):  files=%d pkgs=%d upstream-shadows=%d shadow-edits=%d\n", r.Tier2Count, r.Tier2PackageCount, r.Tier2Shadows, r.Shadow)
 	fmt.Fprintf(w, "tier2 (xplat):     files=%d loc=%d shared-pkgs=%d\n", r.Tier2XplatCount, r.Tier2XplatLOC, r.Tier2SharedPkgCount)
@@ -233,8 +233,12 @@ func printReport(w io.Writer, r AuditReport, maxRatio float64) {
 	fmt.Fprintf(w, "tier3 linux fences=%d (machine-derived, SPEC 2.3 retag)\n", r.Fence)
 	fmt.Fprintf(w, "non-go (c/h/S/proto): pristine=%d protected=%d added=%d missing=%d (outside the budget)\n",
 		r.NonGoPristine, r.NonGoProtected, r.NonGoAdded, r.NonGoMissing)
-	fmt.Fprintf(w, "budget: touched=%d/%d (%.2f%% of limit %.2f%%); strict with fences=%.2f%%\n",
-		r.Budgeted, r.UpstreamBaseline, r.BudgetedRatio*100, maxRatio*100, r.StrictRatio*100)
+	fmt.Fprintf(w, "budget: modified=%d/%d lines (%.2f%% of limit %.2f%%; +%d/-%d); strict with fences=%d/%d (%.2f%%)\n",
+		r.BudgetedLines, r.UpstreamBaselineLines, r.BudgetedRatio*100, maxRatio*100,
+		r.BudgetedAddedLines, r.BudgetedDeletedLines,
+		r.StrictLines, r.UpstreamBaselineLines, r.StrictRatio*100)
+	fmt.Fprintf(w, "touched files: %d/%d (%.2f%%); strict with fences=%.2f%%\n",
+		r.Budgeted, r.UpstreamBaseline, r.FileBudgetedRatio*100, r.FileStrictRatio*100)
 	for i, f := range r.AddedFiles {
 		if i == 20 {
 			fmt.Fprintf(w, "  ... %d more added files\n", len(r.AddedFiles)-i)

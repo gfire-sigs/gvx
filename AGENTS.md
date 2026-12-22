@@ -15,7 +15,7 @@ Execute these steps before editing repository files.
 2. Inspect the target package and its Go build constraints (`windows`, `darwin`, `linux`, `amd64`, `arm64`).
 3. Activate the applicable engineering skills under `.agents/skills/` from the skill table below.
 4. Implement and verify `darwin/arm64` paths natively first when working on cross-platform features, then add `windows/{amd64,arm64}` bindings and verify them in CI.
-5. Verify that modified upstream files stay below the 5.0% CI audit budget.
+5. Verify that modified upstream code stays below the 5.0% CI audit budget.
 
 | Task Category | Required Skill (`.agents/skills/`) | Scope of Enforcement |
 | :--- | :--- | :--- |
@@ -67,7 +67,7 @@ Every file belongs to one of three isolation tiers; [`docs/architecture.md`](doc
 
 1. **Tier 1 (Additive Packages)**: Packages that `gvx` owns and that `upstream/go` lacks. Place every new package here.
 2. **Tier 2 (Sibling Files)**: Files inside upstream packages carrying a `_windows`, `_darwin`, or `_xplat` filename token. They use zero diff budget; [`docs/tier2-index.md`](docs/tier2-index.md) lists all non-test source files. Run `go run ./tools/upstream -mode=index` after adding, removing, or renaming a sibling file, or editing its leading doc comment.
-3. **Tier 3 (Build-Tag and Seam Patches)**: Patches in allowlisted upstream files. `tools/upstream/buildtag_allowlist.txt` lists every patched Tier 3 file. Register every build-tag change (`linux || windows || darwin`) there. Keep modified upstream files below 5.0%.
+3. **Tier 3 (Build-Tag and Seam Patches)**: Patches in allowlisted upstream files. `tools/upstream/buildtag_allowlist.txt` lists every patched Tier 3 file. Register every build-tag change (`linux || windows || darwin`) there. Keep modified upstream code lines below 5.0%.
 
 Name an additive helper in a shared package `*_xplat.go` or `*_darwin*.go`. The audit then counts it as a Tier 2 sibling.
 
@@ -122,7 +122,7 @@ Keep `e2e/` black-box tests OS-agnostic across Windows, macOS, and Linux, isolat
 
 1. Format source files and run native unit and `e2e/` tests on `darwin/arm64` via `scripts/codesign-exec.sh`.
 2. Cross-compile all packages across `darwin/arm64`, `windows/amd64`, `windows/arm64`, `linux/amd64`, and `linux/arm64`.
-3. Run the upstream diff audit to confirm modified upstream files remain below 5.0%.
+3. Run the upstream diff audit to confirm modified upstream code lines remain below 5.0%.
 4. Run `go run ./tools/upstream -mode=index` after adding, removing, or renaming a Tier 2 file. Re-run it after editing a file's leading doc comment.
 5. Run `go run ./tools/upstream -mode=doccheck` after editing documentation or moving documented files. Resolve any broken links, anchors, paths, filenames, [`environment.md`](docs/environment.md) rows, or unlisted non-test `GVX_*` readers.
 6. Run `./scripts/gostateify.sh -check` to verify generated state files match source annotations.
@@ -195,15 +195,12 @@ For example, an upstream sync after `v0.36.10002026113000` on the `0.36` series 
 
 ### 5.3 Release Procedure
 
-Execute this procedure on `main` after CI passes on the release commit. CI skips every `hvf` test, so step 1 runs them on a physical Apple Silicon Mac. `release.yml` extracts release notes from `CHANGELOG.md`.
+Record only the final, observable changes since the previous release in the leading `## [Unreleased]` section of `CHANGELOG.md`. Create the section when needed. Consolidate related edits into the resulting behavior, compatibility impact, and required user action. Omit implementation history, intermediate fixes, work logs, test runs, and release attempts. Do not rewrite published sections.
 
-1. Run `scripts/test-darwin-hvf.sh` at that commit on a physical Apple Silicon Mac. Stop the release if it fails.
-2. Compute the next version tag using Section 5.2.
-3. Rename `## [Unreleased]` in `CHANGELOG.md` to `## [<tag>] - <YYYY-MM-DD>`.
-4. Commit as `docs(changelog): release <tag>` and push `main`.
-5. Create annotated Git tags `ext/<tag>` and `<tag>` on that commit. Paste the last output line of step 1, which names the parent commit, into the `<tag>` message.
-6. Push `ext/<tag>` first, then push `<tag>` so `release.yml` stamps `<tag>` into `ext/` builds.
-7. Verify that `release.yml` publishes all archives, checksums, SLSA attestations, and the `ghcr.io` runtime image.
+1. Wait for `main` checks to pass. For optional physical HVF coverage, run `scripts/test-darwin-hvf.sh` on the clean candidate commit. Hosted runners cannot exercise HVF.
+2. Run **Actions > release > Run workflow** on `main`. Leave `version` empty for the next patch or supply a complete version from Section 5.2, including the optional prerelease suffix. Use `dry_run` for preflight only.
+3. The workflow dates the changelog in UTC and pushes the release commit and both annotated tags atomically. It starts a second `release.yml` run at the tag. If dispatch fails after the push, dispatch the existing tag, not `main`.
+4. Check the tag run for full core, extension, and documentation gates, nine archives, checksums, provenance, and the runtime image. Retry failed jobs in that run without moving the tags.
 
 ### 5.4 Slim Linker and Dead-Method Elimination Rules
 
