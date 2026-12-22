@@ -60,6 +60,10 @@ type StackOptions struct {
 	// the maximum TCP receive buffer size scales to MemoryBytes/128, clamped
 	// between tcp.MaxBufferSize (4 MiB) and the stack default (32 MiB).
 	MemoryBytes uint64
+
+	// Clock supplies monotonic time and timers for the stack. When nil,
+	// stack.New allocates a new hostClock.
+	Clock tcpip.Clock
 }
 
 // newStack creates an empty guest network stack with the protocols and the
@@ -77,6 +81,7 @@ func newStack(opts StackOptions) (*stack.Stack, error) {
 			icmp.NewProtocol4,
 			icmp.NewProtocol6,
 		},
+		Clock:                    opts.Clock,
 		HandleLocal:              true,
 		AllowPacketEndpointWrite: opts.PacketSocketWrite,
 	}
