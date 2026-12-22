@@ -412,17 +412,10 @@ func assertWireGuardQuiesceSavesCleanly(t *testing.T, wg *WireGuardEndpoint, s *
 func TestWireGuardStackDialQuiesceAllowsStateSave(t *testing.T) {
 	t.Run("UDP", func(t *testing.T) {
 		peer, wg, s := startWireGuardStackDialTestEnv(t)
-		upstreamSeen := make(chan struct{}, 1)
-		peer.stack.SetTransportProtocolHandler(udp.ProtocolNumber, func(id stack.TransportEndpointID, _ *stack.PacketBuffer) bool {
-			if id.Local.Port() == DefaultDNSPort {
-				select {
-				case upstreamSeen <- struct{}{}:
-				default:
-				}
-				return true
-			}
-			return false
-		})
+		// The peer is already receiving packets. Bind a socket instead of
+		// replacing the stack's initialization-only transport handler.
+		upstream := listenUDP(t, peer.stack, peerPrefixV4.Addr(), DefaultDNSPort)
+		defer upstream.Close()
 
 		dnsDst := &tcpip.FullAddress{Addr: netip.MustParseAddr("10.0.2.3"), Port: DefaultDNSPort}
 		conn, err := gonet.DialUDP(s, nil, dnsDst, ipv4.ProtocolNumber)
@@ -434,10 +427,20 @@ func TestWireGuardStackDialQuiesceAllowsStateSave(t *testing.T) {
 			t.Fatalf("Write DNS query: %v", err)
 		}
 		_ = conn.Close()
-		select {
-		case <-upstreamSeen:
-		case <-time.After(5 * time.Second):
-			t.Fatal("timed out waiting for UDP stackDial upstream query to reach peer")
+		if err := upstream.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		var buf [512]byte
+		n, _, err := upstream.ReadFrom(buf[:])
+		if err != nil {
+			t.Fatalf("read upstream UDP query: %v", err)
+		}
+		_, question, _, err := parseDNSQuery(buf[:n])
+		if err != nil {
+			t.Fatalf("parse upstream UDP query: %v", err)
+		}
+		if question.Name.String() != "upstream.test." || question.Type != dnsmessage.TypeA {
+			t.Fatalf("unexpected upstream DNS question: %v", question)
 		}
 
 		assertWireGuardQuiesceSavesCleanly(t, wg, s)
