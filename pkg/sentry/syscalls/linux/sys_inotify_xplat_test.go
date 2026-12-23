@@ -86,14 +86,14 @@ func TestInotifyAddWatchXplatMasksAndCheckReadable(t *testing.T) {
 			{Value: uintptr(publicAddr)},
 			{Value: 0},
 		}); !linuxerr.Equals(linuxerr.EINVAL, err) {
-			return fmt.Errorf("mask=0 err = %v, want EINVAL", err)
+			return fmt.Errorf("mask=0 err = %w, want EINVAL", err)
 		}
 		if _, _, err := inotifyAddWatchXplat(task, 0, arch.SyscallArguments{
 			{Value: inoFD},
 			{Value: uintptr(publicAddr)},
 			{Value: uintptr(^uint32(linux.ALL_INOTIFY_BITS))},
 		}); !linuxerr.Equals(linuxerr.EINVAL, err) {
-			return fmt.Errorf("unknown mask bit err = %v, want EINVAL", err)
+			return fmt.Errorf("unknown mask bit err = %w, want EINVAL", err)
 		}
 
 		// IN_MASK_ADD | IN_MASK_CREATE must return EINVAL.
@@ -102,7 +102,7 @@ func TestInotifyAddWatchXplatMasksAndCheckReadable(t *testing.T) {
 			{Value: uintptr(publicAddr)},
 			{Value: linux.IN_MODIFY | linux.IN_MASK_ADD | linux.IN_MASK_CREATE},
 		}); !linuxerr.Equals(linuxerr.EINVAL, err) {
-			return fmt.Errorf("IN_MASK_ADD|IN_MASK_CREATE err = %v, want EINVAL", err)
+			return fmt.Errorf("IN_MASK_ADD|IN_MASK_CREATE err = %w, want EINVAL", err)
 		}
 
 		// IN_MASK_CREATE succeeds on first watch and returns EEXIST on duplicate.
@@ -112,14 +112,14 @@ func TestInotifyAddWatchXplatMasksAndCheckReadable(t *testing.T) {
 			{Value: linux.IN_MODIFY | linux.IN_MASK_CREATE},
 		})
 		if err != nil || wd <= 0 {
-			return fmt.Errorf("first IN_MASK_CREATE = (%d, %v), want wd>0, nil", wd, err)
+			return fmt.Errorf("first IN_MASK_CREATE = (%d, %w), want wd>0, nil", wd, err)
 		}
 		if _, _, err := inotifyAddWatchXplat(task, 0, arch.SyscallArguments{
 			{Value: inoFD},
 			{Value: uintptr(publicAddr)},
 			{Value: linux.IN_ATTRIB | linux.IN_MASK_CREATE},
 		}); !linuxerr.Equals(linuxerr.EEXIST, err) {
-			return fmt.Errorf("duplicate IN_MASK_CREATE err = %v, want EEXIST", err)
+			return fmt.Errorf("duplicate IN_MASK_CREATE err = %w, want EEXIST", err)
 		}
 
 		// Drop privileges: unprivileged caller must get EACCES on 0600 /secret
@@ -133,14 +133,14 @@ func TestInotifyAddWatchXplatMasksAndCheckReadable(t *testing.T) {
 			{Value: uintptr(secretAddr)},
 			{Value: linux.IN_MODIFY},
 		}); !linuxerr.Equals(linuxerr.EACCES, err) {
-			return fmt.Errorf("unpriv watch /secret err = %v, want EACCES", err)
+			return fmt.Errorf("unpriv watch /secret err = %w, want EACCES", err)
 		}
 		if _, _, err := inotifyAddWatchXplat(task, 0, arch.SyscallArguments{
 			{Value: inoFD},
 			{Value: uintptr(publicAddr)},
 			{Value: linux.IN_ATTRIB},
 		}); err != nil {
-			return fmt.Errorf("unpriv watch /public err = %v, want nil", err)
+			return fmt.Errorf("unpriv watch /public err = %w, want nil", err)
 		}
 		return nil
 	})

@@ -50,7 +50,7 @@ func TestLookupStubFilterReturnsIsolatedBytecode(t *testing.T) {
 	}
 	var wg sync.WaitGroup
 	for _, name := range names {
-		for i := 0; i < 8; i++ {
+		for i := range 8 {
 			layout := layoutA
 			if i%2 == 1 {
 				layout = layoutB
