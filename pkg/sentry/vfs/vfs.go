@@ -395,7 +395,7 @@ func (vfs *VirtualFilesystem) LinkAt(ctx context.Context, creds *auth.Credential
 		if err := vfs.maybeBlockOnMountPromise(ctx, rp); err != nil {
 			return err
 		}
-		if err := rp.checkLandlockGate(LandlockOpLink, landlockMakeAccessFS); err != nil {
+		if err := rp.checkLandlockGate(LandlockOpLink, linux.LANDLOCK_ACCESS_FS_REFER); err != nil {
 			oldVD.DecRef(ctx)
 			return err
 		}
@@ -536,8 +536,11 @@ func (vfs *VirtualFilesystem) MknodAt(ctx context.Context, creds *auth.Credentia
 //
 // If creds have a Landlock domain, OpenAt fails with EACCES, and closes the
 // new file, when the FilesystemImpl opens a file without checking the open
-// against the domain (see ResolvingPath.CheckLandlockOpen and
-// ResolvingPath.CheckLandlockCreateOpen).
+// against the domain (see ResolvingPath.CheckOpenExistingFile and
+// ResolvingPath.CheckLandlockCreateOpen). If the domain handles
+// LANDLOCK_ACCESS_FS_TRUNCATE, the new file description may truncate its file
+// only if the FilesystemImpl found that the domain grants it (see
+// FileDescription.landlockDeniedAccess).
 func (vfs *VirtualFilesystem) OpenAt(ctx context.Context, creds *auth.Credentials, pop *PathOperation, opts *OpenOptions) (*FileDescription, error) {
 	fsmetric.Opens.Increment()
 
@@ -593,13 +596,24 @@ func (vfs *VirtualFilesystem) OpenAt(ctx context.Context, creds *auth.Credential
 		if err := rp.checkLandlockGate(LandlockOpOpen, landlockOpenAccessFS); err != nil {
 			return nil, err
 		}
-		rp.flags &^= rpflagsLandlockChecked
+		rp.flags &^= rpflagsLandlockChecked | rpflagsLandlockFDAccessChecked
 		fd, err := rp.mount.fs.impl.OpenAt(ctx, rp, *opts)
 		if err == nil {
-			if rp.flags&rpflagsLandlockChecked == 0 && LandlockDomainOf(creds) != nil {
-				ctx.Warningf("%T.OpenAt opened a file without checking it against the caller's Landlock domain", rp.mount.fs.impl)
-				fd.DecRef(ctx)
-				return nil, linuxerr.EACCES
+			if dom := LandlockDomainOf(creds); dom != nil {
+				if rp.flags&rpflagsLandlockChecked == 0 {
+					ctx.Warningf("%T.OpenAt opened a file without checking it against the caller's Landlock domain", rp.mount.fs.impl)
+					fd.DecRef(ctx)
+					return nil, linuxerr.EACCES
+				}
+				if dom.HandledAccessFS()&landlockFDAccessFS != 0 && !rp.mount.IsInternal() && rp.flags&rpflagsLandlockFDAccessChecked == 0 {
+					rp.warnLandlock(ctx, fmt.Sprintf("%T.OpenAt opened a file without recording Landlock truncate access", rp.mount.fs.impl))
+				}
+				fd.landlockDeniedAccess = rp.landlockDeniedFDAccessOf(dom)
+				if fd.landlockDeniedAccess&linux.LANDLOCK_ACCESS_FS_TRUNCATE != 0 && opts.Flags&linux.O_TRUNC != 0 && !fd.IsCreated() {
+					ctx.Warningf("%T.OpenAt opened an existing file with O_TRUNC while Landlock denies truncate", rp.mount.fs.impl)
+					fd.DecRef(ctx)
+					return nil, linuxerr.EACCES
+				}
 			}
 			fdCleanup := cleanup.Make(func() {
 				fd.DecRef(ctx)
@@ -716,7 +730,7 @@ func (vfs *VirtualFilesystem) RenameAt(ctx context.Context, creds *auth.Credenti
 		if err := vfs.maybeBlockOnMountPromise(ctx, rp); err != nil {
 			return err
 		}
-		if err := rp.checkLandlockGate(LandlockOpRename, landlockMakeAccessFS|landlockRemoveAccessFS); err != nil {
+		if err := rp.checkLandlockGate(LandlockOpRename, linux.LANDLOCK_ACCESS_FS_REFER); err != nil {
 			oldParentVD.DecRef(ctx)
 			return err
 		}
@@ -786,6 +800,11 @@ func (vfs *VirtualFilesystem) RmdirAt(ctx context.Context, creds *auth.Credentia
 }
 
 // SetStatAt changes metadata for the file at the given path.
+//
+// A SetStatAt that changes the size of the file, such as truncate(2), is
+// refused with EACCES for creds with a Landlock domain that handles
+// LANDLOCK_ACCESS_FS_TRUNCATE, on filesystems that do not check it (see
+// ResolvingPath.CheckLandlockSetStat and LandlockOpTruncate).
 func (vfs *VirtualFilesystem) SetStatAt(ctx context.Context, creds *auth.Credentials, pop *PathOperation, opts *SetStatOptions) error {
 	if pop.scoped() {
 		// This method does not support scoped path resolution.
@@ -798,8 +817,20 @@ func (vfs *VirtualFilesystem) SetStatAt(ctx context.Context, creds *auth.Credent
 		if err := vfs.maybeBlockOnMountPromise(ctx, rp); err != nil {
 			return err
 		}
+		truncates := opts.NeedWritePerm && opts.Stat.Mask&linux.STATX_SIZE != 0
+		if truncates {
+			if err := rp.checkLandlockGate(LandlockOpTruncate, linux.LANDLOCK_ACCESS_FS_TRUNCATE); err != nil {
+				return err
+			}
+		}
+		rp.flags &^= rpflagsLandlockChecked
 		err := rp.mount.fs.impl.SetStatAt(ctx, rp, *opts)
 		if err == nil {
+			if rp.flags&rpflagsLandlockChecked == 0 && truncates && !rp.mount.IsInternal() {
+				if dom := LandlockDomainOf(creds); dom != nil && dom.HandledAccessFS()&linux.LANDLOCK_ACCESS_FS_TRUNCATE != 0 {
+					rp.warnIfLandlockUnchecked(ctx, "SetStatAt")
+				}
+			}
 			return nil
 		}
 		if !rp.handleError(ctx, err) {

@@ -67,6 +67,11 @@ func (p *bridgePort) ParseHeader(pkt *PacketBuffer) bool {
 
 // DeliverNetworkPacket implements stack.NetworkDispatcher.
 func (p *bridgePort) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, pkt *PacketBuffer) {
+	// AddNIC accepts only ports that report Ethernet hardware, but a port can
+	// still deliver a packet without a complete Ethernet header.
+	if len(header.Ethernet(pkt.LinkHeader().Slice())) < header.EthernetMinimumSize {
+		return
+	}
 	if p.netfilterForward(protocol, pkt) {
 		return
 	}
@@ -149,8 +154,13 @@ func (b *BridgeEndpoint) WritePackets(pkts PacketBufferList) (int, tcpip.Error) 
 	return n, nil
 }
 
-// AddNIC adds the specified NIC to the bridge.
+// AddNIC adds the specified NIC to the bridge. Only Ethernet devices can be
+// bridge ports. Linux also fails with EINVAL for other device types.
 func (b *BridgeEndpoint) AddNIC(n *nic) tcpip.Error {
+	if n.NetworkLinkEndpoint.ARPHardwareType() != header.ARPHardwareEther {
+		return &tcpip.ErrInvalidOptionValue{}
+	}
+
 	b.mu.Lock()
 	defer b.mu.Unlock()
 

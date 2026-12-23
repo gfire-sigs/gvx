@@ -299,7 +299,7 @@ func (i *directfsInode) openHandle(flags uint32) (handle, error) {
 // +checklocksread:d.inode.fs.renameMu
 func (i *directfsInode) ensureLisafsControlFD(ctx context.Context, d *dentry) error {
 	i.handleMu.Lock()
-	defer d.inode.handleMu.Unlock()
+	defer i.handleMu.Unlock()
 	if i.controlFDLisa.Ok() {
 		return nil
 	}

@@ -763,7 +763,9 @@ func TestSaveRestoreRearmsDirectoryWatcher(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetDentryAt(watched): %v", err)
 	}
-	inFD.Impl().(*vfs.Inotify).AddWatch(vd.Dentry(), linux.IN_CREATE|linux.IN_DELETE)
+	if _, err := inFD.Impl().(*vfs.Inotify).AddWatch(vd.Dentry(), linux.IN_CREATE|linux.IN_DELETE); err != nil {
+		t.Fatalf("AddWatch(watched): %v", err)
+	}
 	vd.DecRef(ctx)
 	ws.watch.rescanAll()
 

@@ -171,6 +171,51 @@ func (s *Stack) SetChildStackCallbacks(pause, resume, restore func()) {
 	}
 }
 
+// SetChildLinkCallbacks forwards child link-endpoint pause/resume callbacks to
+// the underlying tcpip.Stack.
+func (s *Stack) SetChildLinkCallbacks(pauseLinks, resumeLinks func()) {
+	if s != nil && s.Stack != nil {
+		s.Stack.SetChildLinkCallbacks(pauseLinks, resumeLinks)
+	}
+}
+
+// PauseLinkEndpoints pauses pausable link endpoints on s.
+func (s *Stack) PauseLinkEndpoints() {
+	if s != nil && s.Stack != nil {
+		s.Stack.PauseLinkEndpoints()
+	}
+}
+
+// PauseProtocolsAndClock pauses clocks and transport protocols on s.
+func (s *Stack) PauseProtocolsAndClock() {
+	if s != nil && s.Stack != nil {
+		s.Stack.PauseProtocolsAndClock()
+	}
+}
+
+// ResumeProtocolsAndClock resumes endpoints, hooks, transport protocols, and
+// clocks on s without resuming pausable link endpoints.
+func (s *Stack) ResumeProtocolsAndClock() {
+	if s != nil && s.Stack != nil {
+		s.Stack.ResumeProtocolsAndClock()
+	}
+}
+
+// ResumeLinkEndpoints resumes pausable link endpoints on s.
+func (s *Stack) ResumeLinkEndpoints() {
+	if s != nil && s.Stack != nil {
+		s.Stack.ResumeLinkEndpoints()
+	}
+}
+
+// RestoreWithoutLinks restores NICs, routes, endpoints, and transport
+// protocols on s without starting pausable link endpoints.
+func (s *Stack) RestoreWithoutLinks() {
+	if s != nil && s.Stack != nil {
+		s.Stack.RestoreWithoutLinks()
+	}
+}
+
 func init() {
 	state.RegisterNoHooks((*restoredStackCreator)(nil))
 }

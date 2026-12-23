@@ -29,9 +29,10 @@ import (
 // The go branch of gVisor checks in stubfilter_precompiled.go, which its
 // generator built on amd64. Non-amd64 hosts compile all stub programs at
 // runtime because their rules and variables differ from the amd64 file. On
-// amd64, lookupStubFilter also compiles StubProcess at runtime so
-// setStubGSBase can invoke arch_prctl(ARCH_SET_GS) from initStubProcess
-// without editing upstream stubfilter files.
+// amd64, lookupStubFilter compiles both StubProcess and StubProcessPlusArchPrctl
+// at runtime so setStubGSBase can invoke arch_prctl(ARCH_SET_GS) from
+// initStubProcess on FSGSBASE and non-FSGSBASE hosts without editing upstream
+// stubfilter files.
 var (
 	runtimeStubFiltersOnce sync.Once
 	runtimeStubFilters     map[string]precompiledseccomp.Program
@@ -40,9 +41,6 @@ var (
 
 // lookupStubFilter returns the program for name and whether it exists.
 func lookupStubFilter(name string) (precompiledseccomp.Program, bool) {
-	if runtime.GOARCH == "amd64" && name != stubfilter.StubProcessName {
-		return GetPrecompiled(name)
-	}
 	runtimeStubFiltersOnce.Do(func() {
 		programs, err := stubfilter.RuntimePrecompiledPrograms()
 		if err != nil {
@@ -57,11 +55,14 @@ func lookupStubFilter(name string) (precompiledseccomp.Program, bool) {
 	if runtimeStubFiltersErr != nil {
 		panic(fmt.Sprintf("cannot build the seccomp programs of the stubs: %v", runtimeStubFiltersErr))
 	}
-	p, ok := runtimeStubFilters[name]
-	if ok {
+	if p, ok := runtimeStubFilters[name]; ok {
 		// RenderInstructions writes variable values into Bytecode32 in place,
 		// so return an isolated copy matching GetPrecompiled.
 		p.Bytecode32 = slices.Clone(p.Bytecode32)
+		return p, true
 	}
-	return p, ok
+	if runtime.GOARCH == "amd64" {
+		return GetPrecompiled(name)
+	}
+	return precompiledseccomp.Program{}, false
 }

@@ -14,8 +14,11 @@
 
 package veth
 
-// Restore re-arms the shared packet backlog channel and delivery goroutine on
-// a restored veth pair when the pair is still open.
+// Restore re-arms the shared packet backlog channel on a restored veth pair
+// while leaving v.paused true (set by veth.afterLoad, with closed v.done).
+// Packets written during Stack.Restore (such as TCP restore probes) buffer
+// safely until Phase 2 calls ResumeLinkEndpoints after every namespace finishes
+// restoring, at which point upstream veth.Resume starts the worker goroutine.
 //
 // +checklocksexclude:e.veth.mu
 func (e *Endpoint) Restore() {
@@ -24,17 +27,9 @@ func (e *Endpoint) Restore() {
 	}
 	v := e.veth
 	v.mu.Lock()
+	defer v.mu.Unlock()
 	if v.closed || v.backlogQueue != nil {
-		v.mu.Unlock()
 		return
 	}
-	q := make(chan vethPacket, DefaultBacklogSize)
-	v.backlogQueue = q
-	v.mu.Unlock()
-	go func() {
-		for t := range q {
-			t.e.InjectInbound(t.protocol, t.pkt)
-			t.pkt.DecRef()
-		}
-	}()
+	v.backlogQueue = make(chan vethPacket, DefaultBacklogSize)
 }

@@ -19,7 +19,6 @@ import (
 	"crypto/sha1"
 	"encoding/binary"
 	"fmt"
-	"hash"
 	"io"
 	"time"
 
@@ -69,16 +68,16 @@ func encodeMSS(mss uint16) uint32 {
 	return 0
 }
 
-// listenContext is used by a listening endpoint to store state used while
-// listening for connections. This struct is allocated by the listen goroutine
-// and must not be accessed or have its methods called concurrently as they
-// may mutate the stored objects.
+// listenContext holds the parameters for accepting connections and generating
+// SYN cookies. Its fields are immutable after initialization.
 type listenContext struct {
 	stack    *stack.Stack
 	protocol *protocol
 
-	// rcvWnd is the receive window that is sent by this listening context
-	// in the initial SYN-ACK.
+	// rcvWnd is the receive buffer size used for new endpoints when
+	// listenEP is nil (e.g. tcp.Forwarder). When listenEP is non-nil,
+	// accepted connections and SYN-cookie SYN-ACKs read the listener's
+	// current receive buffer settings directly.
 	rcvWnd seqnum.Size
 
 	// nonce are random bytes that are initialized once when the context
@@ -89,13 +88,6 @@ type listenContext struct {
 	// listenEP is a reference to the listening endpoint associated with
 	// this context. Can be nil if the context is created by the forwarder.
 	listenEP *Endpoint
-
-	hasherMu hasherMutex
-
-	// hasher is the hash function used to generate a SYN cookie.
-	//
-	// +checklocks:hasherMu
-	hasher hash.Hash
 
 	// v6Only is true if listenEP is a dual stack socket and has the
 	// IPV6_V6ONLY option set.
@@ -117,7 +109,6 @@ func newListenContext(stk *stack.Stack, protocol *protocol, listenEP *Endpoint, 
 		stack:    stk,
 		protocol: protocol,
 		rcvWnd:   rcvWnd,
-		hasher:   sha1.New(),
 		v6Only:   v6Only,
 		netProto: netProto,
 		listenEP: listenEP,
@@ -134,39 +125,30 @@ func newListenContext(stk *stack.Stack, protocol *protocol, listenEP *Endpoint, 
 
 // cookieHash hashes the endpoint ID and value with the selected nonce.
 // The value is the client's initial sequence number or the cookie timestamp.
-//
-// +checklocksexclude:l.hasherMu
 func (l *listenContext) cookieHash(id stack.TransportEndpointID, value uint32, nonceIndex int) uint32 {
-
 	// Initialize the block with the ports and value.
 	var payload [8]byte
 	binary.BigEndian.PutUint16(payload[0:], id.Local.Port())
 	binary.BigEndian.PutUint16(payload[2:], id.Remote.Port())
 	binary.BigEndian.PutUint32(payload[4:], value)
 
-	// Feed everything to the hasher.
-	l.hasherMu.Lock()
-	l.hasher.Reset()
+	h := sha1.New()
 
 	// Per hash.Hash.Writer:
 	//
 	// It never returns an error.
-	l.hasher.Write(payload[:])
-	l.hasher.Write(l.nonce[nonceIndex][:])
-	l.hasher.Write(id.Local.Addr().AsSlice())
-	l.hasher.Write(id.Remote.Addr().AsSlice())
+	h.Write(payload[:])
+	h.Write(l.nonce[nonceIndex][:])
+	h.Write(id.Local.Addr().AsSlice())
+	h.Write(id.Remote.Addr().AsSlice())
 
 	// Finalize the calculation of the hash and return the first 4 bytes.
-	h := l.hasher.Sum(nil)
-	l.hasherMu.Unlock()
-
-	return binary.BigEndian.Uint32(h[:])
+	var sum [sha1.Size]byte
+	return binary.BigEndian.Uint32(h.Sum(sum[:0]))
 }
 
 // createCookie creates a SYN cookie for the given id and incoming sequence
 // number.
-//
-// +checklocksexclude:l.hasherMu
 func (l *listenContext) createCookie(id stack.TransportEndpointID, seq seqnum.Value, data uint32) seqnum.Value {
 	ts := timeStamp(l.stack.Clock())
 	v := l.cookieHash(id, uint32(seq), 0) + (ts << tsOffset)
@@ -177,8 +159,6 @@ func (l *listenContext) createCookie(id stack.TransportEndpointID, seq seqnum.Va
 // isCookieValid checks if the supplied cookie is valid for the given id and
 // sequence number. If it is, it also returns the data originally encoded in the
 // cookie when createCookie was called.
-//
-// +checklocksexclude:l.hasherMu
 func (l *listenContext) isCookieValid(id stack.TransportEndpointID, cookie seqnum.Value, seq seqnum.Value) (uint32, bool) {
 	ts := timeStamp(l.stack.Clock())
 	v := uint32(cookie) - l.cookieHash(id, uint32(seq), 0)
@@ -222,7 +202,24 @@ func (l *listenContext) createConnectingEndpoint(s *segment, rcvdSynOpts header.
 	n.boundNICID = s.pkt.NICID
 	n.route = route
 	n.effectiveNetProtos = []tcpip.NetworkProtocolNumber{s.pkt.NetworkProtocolNumber}
-	n.ops.SetReceiveBufferSize(int64(l.rcvWnd), false /* notify */)
+	if l.listenEP != nil {
+		// Inherit the listener's current receive buffer size so post-Listen()
+		// SO_RCVBUF updates are reflected on newly accepted connections, and
+		// disable auto-tuning only when the listener explicitly locked its
+		// buffer via SO_RCVBUF (not merely because stack-wide tuning was off
+		// when the listener was created).
+		rcvBufSize, rcvBufLocked := l.listenEP.childReceiveBufferSettings()
+
+		n.ops.SetReceiveBufferSize(rcvBufSize, false /* notify */)
+		if rcvBufLocked {
+			n.rcvQueueMu.Lock()
+			n.RcvAutoParams.Disabled = true
+			n.RcvAutoParams.UserDisabled = true
+			n.rcvQueueMu.Unlock()
+		}
+	} else {
+		n.ops.SetReceiveBufferSize(int64(l.rcvWnd), false /* notify */)
+	}
 	n.amss = calculateAdvertisedMSS(n.userMSS, n.route)
 	n.setEndpointState(StateConnecting)
 
@@ -474,7 +471,6 @@ func (a *acceptQueue) isFull() bool {
 // and needs to handle it.
 //
 // +checklocks:e.mu
-// +checklocksexclude:ctx.hasherMu
 func (e *Endpoint) handleListenSegment(ctx *listenContext, s *segment) tcpip.Error {
 	// A child may have been registered after this segment was queued on the
 	// listener. Forward it before treating a retransmitted SYN as a new
@@ -615,7 +611,7 @@ func (e *Endpoint) handleListenSegment(ctx *listenContext, s *segment) tcpip.Err
 			flags:     header.TCPFlagSyn | header.TCPFlagAck,
 			seq:       cookie,
 			ack:       s.sequenceNumber + 1,
-			rcvWnd:    ctx.rcvWnd,
+			rcvWnd:    e.synCookieReceiveWindow(route),
 			df:        e.pmtud == tcpip.PMTUDiscoveryWant || e.pmtud == tcpip.PMTUDiscoveryDo || e.pmtud == tcpip.PMTUDiscoveryProbe,
 			expOptVal: e.getExperimentOptionValue(route),
 		}
@@ -749,7 +745,7 @@ func (e *Endpoint) handleListenSegment(ctx *listenContext, s *segment) tcpip.Err
 			ep:                  n,
 			iss:                 iss,
 			ackNum:              irs + 1,
-			rcvWnd:              seqnum.Size(n.initialReceiveWindow()),
+			rcvWnd:              seqnum.Size(n.initialReceiveWindowFor(n.route, n.receiveBufferAvailable(), 0 /* rcvWndScale */)),
 			sndWnd:              s.window,
 			rcvWndScale:         e.rcvWndScaleForHandshake(),
 			sndWndScale:         rcvdSynOptions.WS,

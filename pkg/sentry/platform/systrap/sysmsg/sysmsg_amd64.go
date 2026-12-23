@@ -66,6 +66,11 @@ func (s *ArchState) Init() {
 	}
 }
 
+// UseFSGSBASE returns whether the sysmsg code uses the FSGSBASE instructions.
+func (s *ArchState) UseFSGSBASE() bool {
+	return s.fsgsbase != 0
+}
+
 // FpLen returns the FP state length for AMD64.
 func (s *ArchState) FpLen() int {
 	return int(s.fpLen)

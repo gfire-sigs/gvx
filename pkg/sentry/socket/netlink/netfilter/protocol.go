@@ -859,7 +859,7 @@ func (p *Protocol) deleteChain(nft *nftables.NFTables, attrs map[uint16]nlmsg.By
 const maxExprs = 128
 
 // newRule creates a new rule in the given chain.
-func (p *Protocol) newRule(nft *nftables.NFTables, st *stack.Stack, attrs map[uint16]nlmsg.BytesView, family stack.AddressFamily, msgFlags uint16, ms *nlmsg.MessageSet) *syserr.AnnotatedError {
+func (p *Protocol) newRule(nft *nftables.NFTables, attrs map[uint16]nlmsg.BytesView, family stack.AddressFamily, msgFlags uint16, ms *nlmsg.MessageSet) *syserr.AnnotatedError {
 	tabNameBytes, ok := attrs[linux.NFTA_RULE_TABLE]
 	if !ok {
 		return syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "Nftables: NFTA_CHAIN_TABLE attribute is malformed or not found")
@@ -995,13 +995,6 @@ func (p *Protocol) newRule(nft *nftables.NFTables, st *stack.Stack, attrs map[ui
 		return err
 	}
 
-	// Once we have a at least one rule registered on a base chain, nftables can
-	// be called to potentially filter the packet.
-	if !st.IsNFTablesConfigured() && chain.IsBaseChain() {
-		st.SetNFTablesConfigured(true)
-	}
-
-	// TODO - b/434244017: Support validating the entire table before returning.
 	return nil
 }
 
@@ -1315,7 +1308,6 @@ func (p *Protocol) receiveBatchMessage(ctx context.Context, s *netlink.Socket, m
 	}
 	buf = rest
 
-	hdr := msg.Header()
 	var nfGenMsg linux.NetFilterGenMsg
 	atr, ok := msg.GetData(&nfGenMsg)
 	if !ok {
@@ -1340,7 +1332,7 @@ func (p *Protocol) receiveBatchMessage(ctx context.Context, s *netlink.Socket, m
 	// The resource ID is a 16-bit value that is stored in network byte order.
 	// We ensure that it is in host byte order before passing it for processing.
 	resID := nlmsg.NetToHostU16(nfGenMsg.ResourceID)
-	if err := p.processBatchMessage(ctx, s, buf, ms, hdr, resID); err != nil {
+	if err := p.processBatchMessage(ctx, s, buf, ms, msg, resID); err != nil {
 		log.Debugf("Failed to process batch message: %v", err)
 		s.DumpError(msg, ms, err.GetError())
 	}
@@ -1349,7 +1341,7 @@ func (p *Protocol) receiveBatchMessage(ctx context.Context, s *netlink.Socket, m
 }
 
 // processBatchMessage processes a batch message.
-func (p *Protocol) processBatchMessage(ctx context.Context, s *netlink.Socket, buf []byte, ms *nlmsg.MessageSet, batchHdr linux.NetlinkMessageHeader, subsysID uint16) *syserr.AnnotatedError {
+func (p *Protocol) processBatchMessage(ctx context.Context, s *netlink.Socket, buf []byte, ms *nlmsg.MessageSet, batchMsg *nlmsg.Message, subsysID uint16) *syserr.AnnotatedError {
 	if subsysID >= linux.NFNL_SUBSYS_COUNT {
 		return syserr.NewAnnotatedError(syserr.ErrInvalidArgument, fmt.Sprintf("Nftables: Unknown subsystem id %d", subsysID))
 	}
@@ -1359,16 +1351,39 @@ func (p *Protocol) processBatchMessage(ctx context.Context, s *netlink.Socket, b
 		return syserr.NewAnnotatedError(syserr.ErrNotSupported, fmt.Sprintf("Nftables: Unsupported subsystem id %d", subsysID))
 	}
 
-	if batchHdr.Flags&linux.NLM_F_ACK != 0 {
-		s.DumpAck(batchHdr, ms)
-	}
-
 	st := inet.StackFromContext(ctx).(*netstack.Stack).Stack
 	// Lock the nftables update mutex to prevent concurrent updates.
 	st.LockNFTablesUpdate()
 	defer st.UnlockNFTablesUpdate()
 
 	nft := (st.NFTables()).(*nftables.NFTables)
+	needReplay, err := p.processBatchPass(s, st, nft, buf, ms, batchMsg, subsysID, false /* validateEachMsg */)
+	if err != nil {
+		return err
+	}
+	if needReplay {
+		return p.replayBatchValidation(s, st, nft, buf, ms, batchMsg, subsysID)
+	}
+	return nil
+}
+
+// replayBatchValidation replays a failed batch validating each rule or element.
+func (p *Protocol) replayBatchValidation(s *netlink.Socket, st *stack.Stack, nft *nftables.NFTables, buf []byte, ms *nlmsg.MessageSet, batchMsg *nlmsg.Message, subsysID uint16) *syserr.AnnotatedError {
+	ms.Clear()
+	ms.ContainsError = false
+	_, err := p.processBatchPass(s, st, nft, buf, ms, batchMsg, subsysID, true /* validateEachMsg */)
+	return err
+}
+
+// processBatchPass executes one pass over a netfilter batch message.
+func (p *Protocol) processBatchPass(s *netlink.Socket, st *stack.Stack, nft *nftables.NFTables, buf []byte, ms *nlmsg.MessageSet, batchMsg *nlmsg.Message, subsysID uint16, validateEachMsg bool) (bool, *syserr.AnnotatedError) {
+	batchHdr := batchMsg.Header()
+	ms.Seq = batchHdr.Seq
+	defer func() { ms.Seq = batchHdr.Seq }()
+	if batchHdr.Flags&linux.NLM_F_ACK != 0 {
+		s.DumpAck(batchHdr, ms)
+	}
+
 	// **********************************************************************
 	// TODO: b/436922484 - Measure if copying the Nftables struct has a major impact on startup latency.
 	// If it does, we can consider:
@@ -1387,16 +1402,17 @@ func (p *Protocol) processBatchMessage(ctx context.Context, s *netlink.Socket, b
 	for len(buf) >= bits.AlignUp(linux.NetlinkMessageHeaderSize, linux.NLMSG_ALIGNTO) {
 		msg, rest, ok := nlmsg.ParseMessage(buf)
 		if !ok {
-			return syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "Nftables: Failed to parse the next message in the batch")
+			return false, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "Nftables: Failed to parse the next message in the batch")
 		}
 
 		hdr := msg.Header()
+		ms.Seq = hdr.Seq
 
 		// Messages that are too small clear the error message set and return.
 		// From net/netfilter/nfnetlink.c:nfnetlink_rcv_batch
 		if hdr.Length < linux.NetlinkMessageHeaderSize || uint32(len(buf)) < hdr.Length || netlinkMsgPayloadSize(&hdr) < linux.SizeOfNetfilterGenMsg {
 			ms.Clear()
-			return nil
+			return false, nil
 		}
 
 		// Must update after the check above.
@@ -1411,16 +1427,23 @@ func (p *Protocol) processBatchMessage(ctx context.Context, s *netlink.Socket, b
 
 		if hdr.Type == linux.NFNL_MSG_BATCH_BEGIN {
 			ms.Clear()
-			return nil
+			return false, nil
 		}
 
 		// A batch should be terminated with a batch end message.
 		if hdr.Type == linux.NFNL_MSG_BATCH_END {
+			if validateEachMsg {
+				return false, nil
+			}
 			// Replace the table if no errors were added into the message set.
 			if !ms.ContainsError {
 				if err := nftCopy.CanCommitChains(newChains); err != nil {
-					s.DumpError(msg, ms, err.GetError())
-					return nil
+					ms.Seq = batchHdr.Seq
+					s.DumpError(batchMsg, ms, err.GetError())
+					return false, nil
+				}
+				if err := nftCopy.CanCommitTables(); err != nil {
+					return true, nil
 				}
 				// Batch end messages are only ACK'd if the batch was successful.
 				if hdr.Flags&linux.NLM_F_ACK != 0 {
@@ -1432,7 +1455,7 @@ func (p *Protocol) processBatchMessage(ctx context.Context, s *netlink.Socket, b
 				commitNftables(st, nftCopy)
 			}
 
-			return nil
+			return false, nil
 		}
 
 		if hdr.Type < linux.NLMSG_MIN_TYPE {
@@ -1491,7 +1514,12 @@ func (p *Protocol) processBatchMessage(ctx context.Context, s *netlink.Socket, b
 		case linux.NFT_MSG_DELCHAIN, linux.NFT_MSG_DESTROYCHAIN:
 			subErr = p.deleteChain(nftCopy, attrs, family, hdr.Flags, hdr.NetFilterMsgType(), ms)
 		case linux.NFT_MSG_NEWRULE:
-			subErr = p.newRule(nftCopy, st, attrs, family, hdr.Flags, ms)
+			subErr = p.newRule(nftCopy, attrs, family, hdr.Flags, ms)
+			if subErr == nil && validateEachMsg {
+				if tabAttr, ok := attrs[linux.NFTA_RULE_TABLE]; ok {
+					subErr = nftCopy.CanCommitTable(family, tabAttr.String())
+				}
+			}
 		case linux.NFT_MSG_DELRULE, linux.NFT_MSG_DESTROYRULE:
 			subErr = nftCopy.DeleteRule(attrs, family, hdr.NetFilterMsgType(), ms)
 		case linux.NFT_MSG_NEWSET:
@@ -1500,6 +1528,11 @@ func (p *Protocol) processBatchMessage(ctx context.Context, s *netlink.Socket, b
 			// Pass `atr` instead of `attrs` so that it's easier to apply
 			// Netlink validation policies.
 			subErr = nftCopy.NewSetElements(atr, family, hdr.Flags, ms)
+			if subErr == nil && validateEachMsg {
+				if tabAttr, ok := attrs[linux.NFTA_SET_ELEM_LIST_TABLE]; ok {
+					subErr = nftCopy.CanCommitTable(family, tabAttr.String())
+				}
+			}
 		case linux.NFT_MSG_DELSETELEM, linux.NFT_MSG_DESTROYSETELEM:
 			// Pass `atr` instead of `attrs` so that it's easier to apply
 			// Netlink validation policies.
@@ -1522,13 +1555,17 @@ func (p *Protocol) processBatchMessage(ctx context.Context, s *netlink.Socket, b
 		}
 	}
 
-	return nil
+	return false, nil
 }
 
 // commitNftables commits the nftables instance to the stack.
 func commitNftables(st *stack.Stack, nftCopy *nftables.NFTables) {
 	nftCopy.SetGenID(nftCopy.GetGenID() + 1)
+	nftCopy.InitConnTrackIfNeeded()
 	st.SetNFTables(nftCopy)
+	if !st.IsNFTablesConfigured() && nftCopy.HasActiveBaseChains() {
+		st.SetNFTablesConfigured(true)
+	}
 }
 
 // init registers the NETLINK_NETFILTER provider.
