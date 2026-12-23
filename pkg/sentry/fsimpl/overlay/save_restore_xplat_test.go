@@ -757,8 +757,9 @@ func TestOverlayUnusedCacheEvictionAndConcurrentWatchRemoval(t *testing.T) {
 				}
 				wd, err := ino.AddWatch(vd.Dentry(), linux.IN_ATTRIB|linux.IN_DELETE_SELF)
 				if err != nil {
-					t.Errorf("AddWatch: %v", err)
 					vd.DecRef(ctx)
+					inFD.DecRef(ctx)
+					reportErr(fmt.Errorf("AddWatch(%s): %w", name, err))
 					return
 				}
 				// Drop dentry ref while watched, then remove watch via RmWatch on

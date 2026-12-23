@@ -66,7 +66,7 @@ func (n *Namespace) bindStackCallbacks() {
 	}
 	if linkSetter, ok := n.stack.(childLinkCallbackSetter); ok {
 		setter.SetChildStackCallbacks(n.pauseChildProtocolsAndClocks, n.resumeChildProtocolsAndClocks, n.restoreChildStacksPhased)
-		linkSetter.SetChildLinkCallbacks(n.PauseChildLinkEndpoints, n.ResumeChildLinkEndpoints)
+		linkSetter.SetChildLinkCallbacks(n.pauseChildLinkEndpoints, n.resumeChildLinkEndpoints)
 		return
 	}
 	setter.SetChildStackCallbacks(n.PauseChildStacks, n.ResumeChildStacks, n.RestoreChildStacks)
@@ -129,9 +129,7 @@ func (n *Namespace) markRestored() bool {
 	return true
 }
 
-// PauseChildLinkEndpoints pauses pausable link endpoints on all active child
-// network namespace stacks registered under n.
-func (n *Namespace) PauseChildLinkEndpoints() {
+func (n *Namespace) pauseChildLinkEndpoints() {
 	for _, child := range n.childrenSlice() {
 		if st, ok := child.Stack().(phasedLifecycleStack); ok {
 			st.PauseLinkEndpoints()
@@ -139,9 +137,7 @@ func (n *Namespace) PauseChildLinkEndpoints() {
 	}
 }
 
-// ResumeChildLinkEndpoints resumes pausable link endpoints on all active child
-// network namespace stacks registered under n.
-func (n *Namespace) ResumeChildLinkEndpoints() {
+func (n *Namespace) resumeChildLinkEndpoints() {
 	for _, child := range n.childrenSlice() {
 		if st, ok := child.Stack().(phasedLifecycleStack); ok {
 			st.ResumeLinkEndpoints()
@@ -180,7 +176,7 @@ func (n *Namespace) resumeChildProtocolsAndClocks() {
 // PauseChildStacks pauses all active child network namespace stacks registered
 // under n in two phases (link endpoints first, then clocks and protocols).
 func (n *Namespace) PauseChildStacks() {
-	n.PauseChildLinkEndpoints()
+	n.pauseChildLinkEndpoints()
 	n.pauseChildProtocolsAndClocks()
 }
 
@@ -188,7 +184,7 @@ func (n *Namespace) PauseChildStacks() {
 // registered under n in two phases (protocols and clocks first, then links).
 func (n *Namespace) ResumeChildStacks() {
 	n.resumeChildProtocolsAndClocks()
-	n.ResumeChildLinkEndpoints()
+	n.resumeChildLinkEndpoints()
 }
 
 func (n *Namespace) restoreChildStacksPhased() {
@@ -198,11 +194,11 @@ func (n *Namespace) restoreChildStacksPhased() {
 }
 
 // RestoreChildStacks restores all active child network namespace stacks
-// registered under n.
+// registered under n in two phases (protocols and link backlog first, then
+// starting link workers).
 func (n *Namespace) RestoreChildStacks() {
-	for _, child := range n.childrenSlice() {
-		child.restoreChildFromRoot(n.stack, false /* deferLinks */)
-	}
+	n.restoreChildStacksPhased()
+	n.resumeChildLinkEndpoints()
 }
 
 func creatorFromStack(s Stack) NetworkStackCreator {
@@ -314,30 +310,18 @@ func (n *Namespace) restoreRootStack(stack Stack) {
 		switch {
 		case n.stack == nil:
 			n.stack = stack
-			n.subscribeInterfaceEvents()
-			n.bindStackCallbacks()
-			if n.stack != nil {
-				n.stack.Restore()
-			}
 		case stack != nil && n.stack != stack:
 			if replacer, ok := n.stack.(stackConfigReplacer); ok {
 				n.stack.ResetConfig()
 				replacer.ReplaceConfig(stack)
-				n.subscribeInterfaceEvents()
-				n.bindStackCallbacks()
-				n.stack.Restore()
 			} else {
 				n.stack = stack
-				n.subscribeInterfaceEvents()
-				n.bindStackCallbacks()
-				n.stack.Restore()
 			}
-		default:
-			n.subscribeInterfaceEvents()
-			n.bindStackCallbacks()
-			if n.stack != nil {
-				n.stack.Restore()
-			}
+		}
+		n.subscribeInterfaceEvents()
+		n.bindStackCallbacks()
+		if n.stack != nil {
+			n.stack.Restore()
 		}
 		if c := creatorFromStack(n.stack); c != nil && n.creator == nil {
 			n.creator = c

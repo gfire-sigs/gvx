@@ -143,6 +143,9 @@ func (d *Device) readToWriter(dst io.Writer, size int64) (int64, error) {
 	if endpoint == nil || endpoint.isClosed() {
 		return 0, linuxerr.EBADFD
 	}
+	if size < 0 {
+		return 0, linuxerr.EINVAL
+	}
 	if size == 0 {
 		return 0, nil
 	}

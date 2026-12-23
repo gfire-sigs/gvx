@@ -186,12 +186,6 @@ func attachOrCreateNIC(ctx context.Context, s *stack.Stack, name, prefix string,
 					yieldForNICRemoval()
 					continue
 				}
-				// As in Linux, a TUN device cannot be attached as a TAP
-				// device and vice versa.
-				if endpoint.isTap != flags.TAP {
-					endpoint.DecRef(ctx)
-					return nil, linuxerr.EINVAL
-				}
 				return endpoint, nil
 			}
 		}

@@ -1082,7 +1082,7 @@ func (fs *filesystem) step(ctx context.Context, rp *vfs.ResolvingPath, cur *dent
 	if name == "." {
 		rp.Advance()
 		cur.IncRef()
-		return cur, Entry{Mode: cur.mode.Load(), UID: cur.uid.Load(), GID: cur.gid.Load(), Ino: cur.ino.Load()}, false, nil
+		return cur, Entry{}, false, nil
 	}
 	if name == ".." {
 		if isRoot, err := rp.CheckRoot(ctx, &cur.vfsd); err != nil {
@@ -1090,7 +1090,7 @@ func (fs *filesystem) step(ctx context.Context, rp *vfs.ResolvingPath, cur *dent
 		} else if isRoot {
 			rp.Advance()
 			cur.IncRef()
-			return cur, Entry{Mode: cur.mode.Load(), UID: cur.uid.Load(), GID: cur.gid.Load(), Ino: cur.ino.Load()}, false, nil
+			return cur, Entry{}, false, nil
 		}
 		fs.ancestryMu.RLock()
 		parent := cur.parent
@@ -1099,14 +1099,14 @@ func (fs *filesystem) step(ctx context.Context, rp *vfs.ResolvingPath, cur *dent
 		if !gotParent {
 			rp.Advance()
 			cur.IncRef()
-			return cur, Entry{Mode: cur.mode.Load(), UID: cur.uid.Load(), GID: cur.gid.Load(), Ino: cur.ino.Load()}, false, nil
+			return cur, Entry{}, false, nil
 		}
 		if err := rp.CheckMount(ctx, &parent.vfsd); err != nil {
 			parent.DecRef(ctx)
 			return nil, Entry{}, false, err
 		}
 		rp.Advance()
-		return parent, Entry{Mode: parent.mode.Load(), UID: parent.uid.Load(), GID: parent.gid.Load(), Ino: parent.ino.Load()}, false, nil
+		return parent, Entry{}, false, nil
 	}
 	child, e, err := fs.lookupChild(ctx, cur, name)
 	if err != nil {

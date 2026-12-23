@@ -91,7 +91,7 @@ func (t *Timekeeper) maybeRefreshAfterClockReset(updateInterval time.Duration) {
 		t.update(true)
 		return
 	}
-	if t.timer != nil {
+	if state == updaterActive && t.timer != nil {
 		t.timer.Reset(updateInterval)
 	}
 	t.update(false)
