@@ -2,6 +2,10 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [Unreleased]
+
+- Fixed a Sentry panic when guests query `iptables` or `ip6tables` after checkpoint restore, in child network namespaces, or when running with `NetRaw` disabled.
+
 ## [v0.43.10002026121400] - 2026-12-22
 
 - Windows sandboxes release resident image pages from the working set periodically. Use `memory.image.release_interval` (default `1m`) to tune the minimum interval.
