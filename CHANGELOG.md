@@ -2,7 +2,7 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
-## [Unreleased]
+## [v0.43.10022026122300] - 2026-12-23
 
 - Synced upstream gVisor from `release-20261214.0` to `release-20261223.0` (`2f1afbf170ab`, 246 commits). Checkpoints saved by earlier `v0.43.x` releases are not load-compatible because upstream state schemas changed across netstack, filesystems, and VFIO.
 - Enforced read permission checks and `IN_MASK_CREATE` / `IN_MASK_ADD` validation in `inotify_add_watch(2)` across `hostfs`, `ext4lite`, `rpcfs`, and upstream filesystems, and wired Landlock `LANDLOCK_ACCESS_FS_TRUNCATE` checks on `truncate(2)` and `ftruncate(2)`.
