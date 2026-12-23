@@ -358,7 +358,10 @@ func TestOverlayPrepareSavePreservesZeroRefWatchedDentry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetDentryAt(dir/watched.txt) for watch: %v", err)
 	}
-	wd := inotifyImpl.AddWatch(vd2.Dentry(), linux.IN_MODIFY|linux.IN_DELETE_SELF)
+	wd, err := inotifyImpl.AddWatch(vd2.Dentry(), linux.IN_MODIFY|linux.IN_DELETE_SELF)
+	if err != nil {
+		t.Fatalf("AddWatch(dir/watched.txt): %v", err)
+	}
 	vd2.DecRef(ctx)
 
 	ovlFS.unused.mu.Lock()
@@ -752,7 +755,13 @@ func TestOverlayUnusedCacheEvictionAndConcurrentWatchRemoval(t *testing.T) {
 					reportErr(fmt.Errorf("GetDentryAt(%s): %w", name, err))
 					return
 				}
-				wd := ino.AddWatch(vd.Dentry(), linux.IN_ATTRIB|linux.IN_DELETE_SELF)
+				wd, err := ino.AddWatch(vd.Dentry(), linux.IN_ATTRIB|linux.IN_DELETE_SELF)
+				if err != nil {
+					vd.DecRef(ctx)
+					inFD.DecRef(ctx)
+					reportErr(fmt.Errorf("AddWatch(%s): %w", name, err))
+					return
+				}
 				// Drop dentry ref while watched, then remove watch via RmWatch on
 				// even iterations or Inotify.Release on odd iterations.
 				vd.DecRef(ctx)

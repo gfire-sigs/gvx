@@ -160,6 +160,17 @@ func (i *Inode) Mode() linux.FileMode {
 	return nsfsMode
 }
 
+// CheckPermissions implements kernfs.Inode.CheckPermissions.
+//
+// Namespace inodes are immutable, so write access fails with EPERM before the
+// mode and the capabilities of the caller are considered.
+func (i *Inode) CheckPermissions(ctx context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error {
+	if ats.MayWrite() {
+		return linuxerr.EPERM
+	}
+	return i.InodeAttrs.CheckPermissions(ctx, creds, ats)
+}
+
 // SetStat implements kernfs.Inode.SetStat.
 //
 // Linux sets S_IMMUTABLE to nsfs inodes that prevents any attribute changes on

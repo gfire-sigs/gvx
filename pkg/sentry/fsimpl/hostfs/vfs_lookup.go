@@ -376,6 +376,11 @@ func (fs *filesystem) GetDentryAt(ctx context.Context, rp *vfs.ResolvingPath, op
 				return err
 			}
 		}
+		if opts.CheckReadable {
+			if err := d.inode.checkPermissions(rp.Credentials(), vfs.MayRead); err != nil {
+				return err
+			}
+		}
 		d.IncRef()
 		vfsd = &d.vfsd
 		return nil

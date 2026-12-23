@@ -32,6 +32,7 @@ import (
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/log"
 	"z.gfire.dev/gvx/pkg/rdma"
+	"z.gfire.dev/gvx/pkg/sentry/devices/tpuproxy/vfio"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/kernfs"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
@@ -167,6 +168,11 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 			if err != nil {
 				return nil, nil, err
 			}
+			dr := vfio.TPUDeviceRemappingFromContext(ctx)
+			if dr == nil {
+				dr = vfio.CurrentTPUDeviceRemapping(vfsObj)
+			}
+			applyTPUDeviceRemappingToPCIInfos(pciInfos, dr)
 
 			sysDevicesSub, err := fs.mirrorSysDevicesDir(ctx, creds, sysDevicesPath, pciInfos)
 			if err != nil {
@@ -192,7 +198,7 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 				pciDevices[name] = sub
 			}
 
-			iommuGroups, err := fs.mirrorIOMMUGroups(ctx, creds, iommuGroupsPath, pciInfos)
+			iommuGroups, err := fs.mirrorIOMMUGroups(ctx, creds, iommuGroupsPath, pciInfos, dr)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -230,16 +236,7 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 			}
 		}
 	}
-	if len(pciDevices) > 0 || len(pciDrivers) > 0 {
-		pciSub := map[string]kernfs.Inode{}
-		if len(pciDevices) > 0 {
-			pciSub["devices"] = fs.newDir(ctx, creds, defaultSysDirMode, pciDevices)
-		}
-		if len(pciDrivers) > 0 {
-			pciSub["drivers"] = fs.newDir(ctx, creds, defaultSysDirMode, pciDrivers)
-		}
-		busSub["pci"] = fs.newDir(ctx, creds, defaultSysDirMode, pciSub)
-	}
+	busSub["pci"] = fs.newBusPCIDir(ctx, creds, pciDevices, pciDrivers)
 	devicesSub["system"] = fs.newDir(ctx, creds, defaultSysDirMode, systemSub)
 
 	fs.addDMIDirs(ctx, creds, classSub, devicesSub)
@@ -384,8 +381,30 @@ func kernelDir(ctx context.Context, fs *filesystem, creds *auth.Credentials) map
 	return children
 }
 
-// Recursively build out IOMMU directories from the host.
-func (fs *filesystem) mirrorIOMMUGroups(ctx context.Context, creds *auth.Credentials, dir string, pciInfos map[string]*pciDeviceInfo) (map[string]kernfs.Inode, error) {
+func applyTPUDeviceRemappingToPCIInfos(pciInfos map[string]*pciDeviceInfo, dr *vfio.TPUDeviceRemapping) {
+	if dr == nil {
+		return
+	}
+	for _, info := range pciInfos {
+		if info.iommuGroup == noIOMMUGroup {
+			continue
+		}
+		if guestGroup, ok := dr.OldGroupByNewGroup[uint32(info.iommuGroup)]; ok {
+			info.iommuGroup = int(guestGroup)
+		} else if _, shadowed := dr.NewGroupByOldGroup[uint32(info.iommuGroup)]; shadowed {
+			// Omit the iommu_group link when the host group is shadowed by
+			// a remapped guest group so this device does not advertise
+			// another device's remapped group directory.
+			info.iommuGroup = noIOMMUGroup
+		}
+	}
+}
+
+// Recursively build out IOMMU directories from the host. If dr is non-nil,
+// remapped host IOMMU groups are exposed under their saved guest group numbers,
+// and unmapped host groups that collide with a remapped guest group are
+// skipped.
+func (fs *filesystem) mirrorIOMMUGroups(ctx context.Context, creds *auth.Credentials, dir string, pciInfos map[string]*pciDeviceInfo, dr *vfio.TPUDeviceRemapping) (map[string]kernfs.Inode, error) {
 	subs := map[string]kernfs.Inode{}
 	dents, err := hostDirEntries(dir)
 	if err != nil {
@@ -404,11 +423,20 @@ func (fs *filesystem) mirrorIOMMUGroups(ctx context.Context, creds *auth.Credent
 		}
 		switch mode {
 		case unix.S_IFDIR:
-			contents, err := fs.mirrorIOMMUGroups(ctx, creds, absPath, pciInfos)
+			name := dent
+			if hostGroup, err := strconv.ParseUint(dent, 10, 32); err == nil && dr != nil {
+				if guestGroup, ok := dr.OldGroupByNewGroup[uint32(hostGroup)]; ok {
+					name = strconv.FormatUint(uint64(guestGroup), 10)
+				} else if _, shadowed := dr.NewGroupByOldGroup[uint32(hostGroup)]; shadowed {
+					continue
+				}
+			}
+			// Only the top-level group directories are renamed.
+			contents, err := fs.mirrorIOMMUGroups(ctx, creds, absPath, pciInfos, nil)
 			if err != nil {
 				return nil, err
 			}
-			subs[dent] = fs.newDir(ctx, creds, defaultSysMode, contents)
+			subs[name] = fs.newDir(ctx, creds, defaultSysMode, contents)
 		case unix.S_IFREG:
 			subs[dent] = fs.newHostFile(ctx, creds, defaultSysMode, absPath)
 		case unix.S_IFLNK:
@@ -452,6 +480,15 @@ type dir struct {
 	kernfs.OrderedChildren
 
 	locks vfs.FileLocks
+}
+
+// newBusPCIDir builds /sys/bus/pci with both devices and drivers directories.
+// Linux exposes /sys/bus/pci/{devices,drivers} on any machine with a PCI bus.
+func (fs *filesystem) newBusPCIDir(ctx context.Context, creds *auth.Credentials, devices, drivers map[string]kernfs.Inode) kernfs.Inode {
+	return fs.newDir(ctx, creds, defaultSysDirMode, map[string]kernfs.Inode{
+		"devices": fs.newDir(ctx, creds, defaultSysDirMode, devices),
+		"drivers": fs.newDir(ctx, creds, defaultSysDirMode, drivers),
+	})
 }
 
 func (fs *filesystem) newDir(ctx context.Context, creds *auth.Credentials, mode linux.FileMode, contents map[string]kernfs.Inode) kernfs.Inode {

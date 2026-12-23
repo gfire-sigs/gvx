@@ -202,6 +202,8 @@ func (t *syscallThread) destroy() {
 	t.subproc.sysmsgStackPool.Put(t.thread.sysmsgStackID)
 }
 
+var seccompNotifySyncWakeUpLogOnce sync.Once
+
 func (t *syscallThread) installSeccompNotify() error {
 	fd, err := t.thread.syscallIgnoreInterrupt(&t.thread.initRegs, seccomp.SYS_SECCOMP,
 		arch.SyscallArgument{Value: uintptr(linux.SECCOMP_SET_MODE_FILTER)},
@@ -217,7 +219,9 @@ func (t *syscallThread) installSeccompNotify() error {
 	t.seccompNotify.Store(owned)
 	errno := hostsyscall.RawSyscallErrno(unix.SYS_IOCTL, uintptr(owned), linux.SECCOMP_IOCTL_NOTIF_SET_FLAGS, linux.SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP)
 	if errno != 0 {
-		t.thread.Debugf("PERF: failed to set SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP: %v", errno)
+		seccompNotifySyncWakeUpLogOnce.Do(func() {
+			log.Infof("PERF: failed to set SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP: %v", errno)
+		})
 	}
 	return nil
 }

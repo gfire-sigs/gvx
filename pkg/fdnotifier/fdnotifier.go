@@ -223,9 +223,7 @@ func (n *notifier) notify(events []unix.EpollEvent) bool {
 	return notified
 }
 
-// Public FD helpers acquire the shared notifier's mu themselves, but their
-// exclusions cannot be exported reliably through this private package global.
-// Pause/Resume have the same private-global limitation for their lock effects.
+// Public FD helpers acquire the shared notifier's mu themselves.
 //
 // Notifications call waiter callbacks with pauseMu and mu held. Callbacks must
 // not reenter the FD helpers or Pause/Resume on the same notifier.
@@ -256,11 +254,15 @@ func HasFD(fd int32) bool {
 }
 
 // Pause suspends notifications until Resume is called.
+//
+// +checklocksacquire:shared.pauseMu
 func Pause() {
 	shared.pauseMu.Lock()
 }
 
 // Resume ends the effect of a previous call to Pause.
+//
+// +checklocksrelease:shared.pauseMu
 func Resume() {
 	shared.pauseMu.Unlock()
 }

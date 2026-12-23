@@ -255,9 +255,9 @@ func (c *bwrapConfig) hasMountAtOrBelow(path string) bool {
 	return false
 }
 
-// userNamespace returns the namespace and the user options implied by
+// userNamespace returns the user and ID mapping options implied by
 // --unshare-user, --uid and --gid.
-func (c *bwrapConfig) userNamespace(sudoUID, sudoGID uint32) []sandbox.Option {
+func (c *bwrapConfig) userNamespace(sudoUID, sudoGID uint32) ([]sandbox.Option, error) {
 	hostUID := os.Getuid()
 	targetUID := hostUID
 	if c.UID != -1 {
@@ -276,22 +276,25 @@ func (c *bwrapConfig) userNamespace(sudoUID, sudoGID uint32) []sandbox.Option {
 		{ContainerID: uint32(targetGID), HostID: sudoGID, Size: 1},
 	}
 
-	// When runsc is executed by root (hostUID == 0), gVisor's Gofer initialization requires Container 0:0
-	// to be mapped to Host 0:0 so the Gofer process can successfully call setuid(0)/setgid(0).
-	// TODO(gvisor.dev/issue/13747): Have the sandbox bindings add the 0:0 mapping for root sandboxes with a user namespace.
-	if hostUID == 0 {
-		if targetUID != 0 {
-			uidMappings = append(uidMappings, specs.LinuxIDMapping{ContainerID: 0, HostID: 0, Size: 1})
-		}
-		if targetGID != 0 {
-			gidMappings = append(gidMappings, specs.LinuxIDMapping{ContainerID: 0, HostID: 0, Size: 1})
-		}
-	}
-
-	return []sandbox.Option{
+	opts := []sandbox.Option{
 		sandbox.WithUser(uint32(targetUID), uint32(targetGID)),
 		sandbox.WithIDMappings(uidMappings, gidMappings),
 	}
+
+	// A sandbox created by root must map container UID 0 and GID 0. Map them
+	// to host root.
+	if hostUID == 0 {
+		// Without SUDO_UID and SUDO_GID, the command's own IDs map to host ID 0,
+		// which container ID 0 then cannot use.
+		if targetUID != 0 && sudoUID == 0 {
+			return nil, fmt.Errorf("bwrap: --uid %d as root requires SUDO_UID to name a non-root user", targetUID)
+		}
+		if targetGID != 0 && sudoGID == 0 {
+			return nil, fmt.Errorf("bwrap: --gid %d as root requires SUDO_GID to name a non-root group", targetGID)
+		}
+		opts = append(opts, sandbox.WithHostRootIDMapping())
+	}
+	return opts, nil
 }
 
 // prepareSandbox validates the sandbox options before creating host directories.
@@ -358,7 +361,11 @@ func (c *bwrapConfig) prepareSandbox() ([]sandbox.Option, error) {
 			return nil, err
 		}
 		namespaces = append(namespaces, specs.LinuxNamespace{Type: specs.UserNamespace})
-		opts = append(opts, c.userNamespace(sudoUID, sudoGID)...)
+		userOpts, err := c.userNamespace(sudoUID, sudoGID)
+		if err != nil {
+			return nil, err
+		}
+		opts = append(opts, userOpts...)
 		dirUID, dirGID = int(sudoUID), int(sudoGID)
 	}
 	opts = append(opts, sandbox.WithNamespaces(namespaces...))

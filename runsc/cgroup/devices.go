@@ -127,6 +127,7 @@ func (c *cgroupV2) AllowDevices(rules []DeviceRule) error {
 	if state.Filter != 0 && len(missing) == 0 {
 		return nil
 	}
+	prev := state
 	state.Rules = append(state.Rules, missing...)
 	insns, err := deviceFilter(state.Rules)
 	if err != nil {
@@ -137,19 +138,19 @@ func (c *cgroupV2) AllowDevices(rules []DeviceRule) error {
 		return fmt.Errorf("loading device filter: %w", err)
 	}
 	defer unix.Close(prog)
-	id, err := bpfProgID(prog)
-	if err != nil {
+	if state.Filter, err = bpfProgID(prog); err != nil {
 		return fmt.Errorf("identifying device filter: %w", err)
 	}
-	if err := replaceDeviceFilter(target, prog, state.Filter); err != nil {
+	// Fail before attaching the filter if the record cannot be written.
+	// Rewriting the current record checks this without naming a filter that
+	// is not attached yet.
+	if err := writeDeviceState(target, prev); err != nil {
 		return err
 	}
-	state.Filter = id
-	data, err := json.Marshal(state)
-	if err != nil {
+	if err := replaceDeviceFilter(target, prog, prev.Filter); err != nil {
 		return err
 	}
-	return unix.Fsetxattr(target, devicesXattr, data, 0)
+	return writeDeviceState(target, state)
 }
 
 // readDeviceState returns the state recorded on the cgroup directory fd, or
@@ -171,6 +172,18 @@ func readDeviceState(fd int) (deviceState, error) {
 		return state, fmt.Errorf("parsing %s: %w", devicesXattr, err)
 	}
 	return state, nil
+}
+
+// writeDeviceState records state on the cgroup directory fd.
+func writeDeviceState(fd int, state deviceState) error {
+	data, err := json.Marshal(state)
+	if err != nil {
+		return err
+	}
+	if err := unix.Fsetxattr(fd, devicesXattr, data, 0); err != nil {
+		return fmt.Errorf("recording %s: %w", devicesXattr, err)
+	}
+	return nil
 }
 
 // missingDeviceRules returns the rules that are not in allowed.

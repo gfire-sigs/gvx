@@ -816,13 +816,10 @@ func (d *dentry) open(ctx context.Context, rp *vfs.ResolvingPath, opts *vfs.Open
 		// ELOOP, also per may_open().
 		return nil, linuxerr.EACCES
 	}
-	if err := vfs.CheckOpenFileType(linux.FileMode(d.inode.fileType()), opts); err != nil {
-		return nil, err
-	}
 	if d.inode.fileType() == linux.S_IFREG && ats.MayWrite() {
 		return nil, linuxerr.EROFS
 	}
-	if err := rp.CheckLandlockOpen(ctx, &d.vfsd, d.inode.IsDir(), opts); err != nil {
+	if err := rp.CheckOpenExistingFile(ctx, &d.vfsd, linux.FileMode(d.inode.fileType()), false /* copiesUpForWrite */, opts); err != nil {
 		return nil, err
 	}
 

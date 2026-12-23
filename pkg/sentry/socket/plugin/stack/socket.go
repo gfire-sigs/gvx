@@ -361,8 +361,7 @@ func interfaceIoctl(ctx context.Context, io usermem.IO, cmd uint32, ifr *linux.I
 			if addr.Family != linux.AF_INET {
 				continue
 			}
-			copyAddrOut(ifr, &addr)
-			break
+			return copyIPv4AddrOut(ifr, addr.Addr)
 		}
 
 	case syscall.SIOCGIFMETRIC:
@@ -449,7 +448,9 @@ func ifconfIoctlFromStack(ctx context.Context, io usermem.IO, ifc *linux.IFConf)
 			// Populate ifr.ifr_addr.
 			ifr := linux.IFReq{}
 			ifr.SetName(iface.Name)
-			copyAddrOut(&ifr, &ifaceAddr)
+			if err := copyIPv4AddrOut(&ifr, ifaceAddr.Addr); err != nil {
+				return err.ToError()
+			}
 
 			// Copy the ifr to userspace.
 			dst := uintptr(ifc.Ptr) + uintptr(ifc.Len)

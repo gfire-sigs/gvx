@@ -178,6 +178,12 @@ func recvSinglePacketMsgXplat(t *kernel.Task, s unixPacketReceiver, msgPtr hosta
 	if _, err := msg.CopyIn(t, msgPtr); err != nil {
 		return 0, err
 	}
+	// Linux ignores msg_controllen if msg_control is NULL (and reports
+	// msg_controllen as 0 on return).
+	origControlLen := msg.ControlLen
+	if msg.Control == 0 {
+		msg.ControlLen = 0
+	}
 	if msg.IovLen > linux.UIO_MAXIOV {
 		return 0, linuxerr.EMSGSIZE
 	}
@@ -194,6 +200,11 @@ func recvSinglePacketMsgXplat(t *kernel.Task, s unixPacketReceiver, msgPtr hosta
 		cms.Release(t)
 		if e != nil {
 			return 0, linuxerr.ConvertIntr(e.ToError(), linuxerr.ERESTARTSYS)
+		}
+		if origControlLen != 0 && msg.ControlLen == 0 {
+			if _, err := primitive.CopyUint64Out(t, msgPtr+controlLenOffset, 0); err != nil {
+				return 0, err
+			}
 		}
 		if int(msg.Flags) != mflags {
 			if _, err := primitive.CopyInt32Out(t, msgPtr+flagsOffset, int32(mflags)); err != nil {

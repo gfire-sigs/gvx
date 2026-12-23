@@ -17,14 +17,13 @@
 package stack
 
 import (
-	"net"
+	"net/netip"
 	"syscall"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/abi/linux/errno"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/safemem"
-	"z.gfire.dev/gvx/pkg/sentry/inet"
 	"z.gfire.dev/gvx/pkg/sentry/socket"
 	"z.gfire.dev/gvx/pkg/sentry/socket/plugin/cgo"
 	"z.gfire.dev/gvx/pkg/syserr"
@@ -52,14 +51,20 @@ func translateReturn(ret int64) (uint64, error) {
 	}
 }
 
-func copyAddrOut(ifr *linux.IFReq, ifaceAddr *inet.InterfaceAddr) {
-	hostarch.ByteOrder.PutUint16(ifr.Data[0:2], uint16(ifaceAddr.Family))
-	hostarch.ByteOrder.PutUint16(ifr.Data[2:4], 0) // port
-	if ifaceAddr.Family == linux.AF_INET {
-		copy(ifr.Data[4:8], net.IP(ifaceAddr.Addr).To4()[:4])
-	} else {
-		copy(ifr.Data[8:24], ifaceAddr.Addr[:16])
+func copyIPv4AddrOut(ifr *linux.IFReq, raw []byte) *syserr.Error {
+	addr, ok := netip.AddrFromSlice(raw)
+	if !ok {
+		return syserr.ErrInvalidArgument
 	}
+	addr = addr.Unmap()
+	if !addr.Is4() {
+		return syserr.ErrInvalidArgument
+	}
+	hostarch.ByteOrder.PutUint16(ifr.Data[0:2], linux.AF_INET)
+	hostarch.ByteOrder.PutUint16(ifr.Data[2:4], 0) // port
+	ipv4 := addr.As4()
+	copy(ifr.Data[4:8], ipv4[:])
+	return nil
 }
 
 func iovecsFromBlockSeq(bs safemem.BlockSeq, rw *pluginStackRW) []syscall.Iovec {

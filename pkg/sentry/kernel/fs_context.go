@@ -29,7 +29,7 @@ import (
 type FSContext struct {
 	FSContextRefs
 
-	mu fsContextMutex `state:"nosave"`
+	mu fsContextRWMutex `state:"nosave"`
 
 	// root is the filesystem root.
 	//
@@ -107,8 +107,8 @@ func (f *FSContext) DecRef(ctx context.Context) {
 //
 // +checklocksexclude:f.mu
 func (f *FSContext) Fork() *FSContext {
-	f.mu.Lock()
-	defer f.mu.Unlock()
+	f.mu.RLock()
+	defer f.mu.RUnlock()
 
 	if !f.cwd.Ok() {
 		panic("FSContext.Fork() called after destroy")
@@ -132,8 +132,8 @@ func (f *FSContext) Fork() *FSContext {
 //
 // +checklocksexclude:f.mu
 func (f *FSContext) WorkingDirectory() vfs.VirtualDentry {
-	f.mu.Lock()
-	defer f.mu.Unlock()
+	f.mu.RLock()
+	defer f.mu.RUnlock()
 
 	if f.cwd.Ok() {
 		f.cwd.IncRef()
@@ -169,8 +169,8 @@ func (f *FSContext) SetWorkingDirectory(ctx context.Context, d vfs.VirtualDentry
 //
 // +checklocksexclude:f.mu
 func (f *FSContext) RootDirectory() vfs.VirtualDentry {
-	f.mu.Lock()
-	defer f.mu.Unlock()
+	f.mu.RLock()
+	defer f.mu.RUnlock()
 
 	if f.root.Ok() {
 		f.root.IncRef()
@@ -206,8 +206,8 @@ func (f *FSContext) SetRootDirectory(ctx context.Context, vd vfs.VirtualDentry) 
 //
 // +checklocksexclude:f.mu
 func (f *FSContext) Umask() uint {
-	f.mu.Lock()
-	defer f.mu.Unlock()
+	f.mu.RLock()
+	defer f.mu.RUnlock()
 	return f.umask
 }
 

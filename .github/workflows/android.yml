@@ -37,8 +37,17 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  platforms:
+    uses: ./.github/workflows/platforms.yml
+
   emulator:
+    needs: platforms
+    if: contains(needs.platforms.outputs.targets, 'android')
     name: emulator android-36 x86_64
     runs-on: ubuntu-24.04
     timeout-minutes: 75

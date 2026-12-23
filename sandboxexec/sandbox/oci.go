@@ -19,6 +19,7 @@ package sandbox
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -69,6 +70,11 @@ type bundleConfig struct {
 	// is non-nil.
 	UIDMappings []specs.LinuxIDMapping
 	GIDMappings []specs.LinuxIDMapping
+
+	// HostRootIDMapping maps container ID 0 to host ID 0 when the sandbox is
+	// created as root with a new user namespace and container ID 0 is not
+	// mapped otherwise.
+	HostRootIDMapping bool
 
 	// SkipDefaultNamespaces omits the automatic namespaces and the ID
 	// mappings that come with them.
@@ -143,14 +149,8 @@ func (m Mount) ociMount() (specs.Mount, error) {
 	}, nil
 }
 
-// newSpec builds the OCI runtime specification described by cfg.
-func newSpec(cfg bundleConfig) (*specs.Spec, error) {
-	// Without an explicit root, the container gets an empty root filesystem.
-	rootPath := cfg.RootPath
-	if rootPath == "" {
-		rootPath = defaultRootfsDir
-	}
-
+// namespaces returns the namespace set of the spec described by cfg.
+func (cfg *bundleConfig) namespaces() []specs.LinuxNamespace {
 	var namespaces []specs.LinuxNamespace
 	if !cfg.SkipDefaultNamespaces {
 		namespaces = []specs.LinuxNamespace{
@@ -166,7 +166,116 @@ func newSpec(cfg bundleConfig) (*specs.Spec, error) {
 			namespaces = append(namespaces, specs.LinuxNamespace{Type: specs.NetworkNamespace})
 		}
 	}
-	namespaces = append(namespaces, cfg.Namespaces...)
+	return append(namespaces, cfg.Namespaces...)
+}
+
+// hasNewUserNamespace reports whether the sandbox gets a new user namespace.
+// Like runsc, it looks only at the first user namespace in the set.
+func hasNewUserNamespace(namespaces []specs.LinuxNamespace) bool {
+	for _, ns := range namespaces {
+		if ns.Type == specs.UserNamespace {
+			return ns.Path == ""
+		}
+	}
+	return false
+}
+
+// idMappings returns the UID and GID mappings of the spec described by cfg,
+// given its namespace set.
+//
+// A sandbox created as root with a new user namespace must map container
+// UID 0 and GID 0. If the mappings leave either unmapped, idMappings maps it
+// to host ID 0 when cfg.HostRootIDMapping is set, and fails otherwise.
+func (cfg *bundleConfig) idMappings(namespaces []specs.LinuxNamespace) (uidMappings, gidMappings []specs.LinuxIDMapping, err error) {
+	newUserNS := hasNewUserNamespace(namespaces)
+	if !newUserNS {
+		if cfg.UIDMappings != nil || cfg.GIDMappings != nil {
+			return nil, nil, fmt.Errorf("UID and GID mappings require a new user namespace")
+		}
+		if cfg.HostRootIDMapping {
+			return nil, nil, fmt.Errorf("host root ID mapping requires a new user namespace")
+		}
+	}
+
+	switch {
+	case cfg.UIDMappings != nil || cfg.GIDMappings != nil:
+		uidMappings = slices.Clone(cfg.UIDMappings)
+		gidMappings = slices.Clone(cfg.GIDMappings)
+	case os.Geteuid() != 0 && !cfg.SkipDefaultNamespaces:
+		uidMappings = []specs.LinuxIDMapping{
+			{ContainerID: 0, HostID: uint32(os.Geteuid()), Size: 1},
+		}
+		gidMappings = []specs.LinuxIDMapping{
+			{ContainerID: 0, HostID: uint32(os.Getegid()), Size: 1},
+		}
+	}
+	if err := checkIDMappings("UID", uidMappings); err != nil {
+		return nil, nil, err
+	}
+	if err := checkIDMappings("GID", gidMappings); err != nil {
+		return nil, nil, err
+	}
+
+	if os.Geteuid() == 0 && newUserNS {
+		if uidMappings, err = cfg.mapRootID("UID", uidMappings); err != nil {
+			return nil, nil, err
+		}
+		if gidMappings, err = cfg.mapRootID("GID", gidMappings); err != nil {
+			return nil, nil, err
+		}
+	}
+	return uidMappings, gidMappings, nil
+}
+
+// checkIDMappings fails if a mapping has size 0 or extends past the largest
+// valid ID.
+func checkIDMappings(kind string, mappings []specs.LinuxIDMapping) error {
+	for _, m := range mappings {
+		if m.Size == 0 {
+			return fmt.Errorf("invalid %s mapping %+v: size must be positive", kind, m)
+		}
+		if uint64(m.ContainerID)+uint64(m.Size) > math.MaxUint32 ||
+			uint64(m.HostID)+uint64(m.Size) > math.MaxUint32 {
+			return fmt.Errorf("invalid %s mapping %+v: range extends past %s %d", kind, m, kind, uint32(math.MaxUint32-1))
+		}
+	}
+	return nil
+}
+
+// mapRootID returns mappings with container ID 0 mapped, as a sandbox created
+// as root with a new user namespace requires.
+func (cfg *bundleConfig) mapRootID(kind string, mappings []specs.LinuxIDMapping) ([]specs.LinuxIDMapping, error) {
+	hostZeroMapped := false
+	for _, m := range mappings {
+		if m.ContainerID == 0 {
+			return mappings, nil
+		}
+		if m.HostID == 0 {
+			hostZeroMapped = true
+		}
+	}
+	if !cfg.HostRootIDMapping {
+		return nil, fmt.Errorf("a sandbox created as root with a new user namespace must map container %s 0; map it with WithIDMappings, or map it to host %s 0 with WithHostRootIDMapping", kind, kind)
+	}
+	if hostZeroMapped {
+		return nil, fmt.Errorf("cannot map container %s 0 to host %s 0: host %s 0 is already mapped to another container %s", kind, kind, kind, kind)
+	}
+	return append(mappings, specs.LinuxIDMapping{ContainerID: 0, HostID: 0, Size: 1}), nil
+}
+
+// newSpec builds the OCI runtime specification described by cfg.
+func newSpec(cfg bundleConfig) (*specs.Spec, error) {
+	// Without an explicit root, the container gets an empty root filesystem.
+	rootPath := cfg.RootPath
+	if rootPath == "" {
+		rootPath = defaultRootfsDir
+	}
+
+	namespaces := cfg.namespaces()
+	uidMappings, gidMappings, err := cfg.idMappings(namespaces)
+	if err != nil {
+		return nil, err
+	}
 
 	user := specs.User{UID: 0, GID: 0}
 	if cfg.User != nil {
@@ -188,7 +297,9 @@ func newSpec(cfg bundleConfig) (*specs.Spec, error) {
 		},
 		// enable basic namespaces for gVisor.
 		Linux: &specs.Linux{
-			Namespaces: namespaces,
+			Namespaces:  namespaces,
+			UIDMappings: uidMappings,
+			GIDMappings: gidMappings,
 		},
 		Hostname: cfg.Hostname,
 	}
@@ -197,19 +308,6 @@ func newSpec(cfg bundleConfig) (*specs.Spec, error) {
 		spec.Process.Env = cfg.Env
 	} else {
 		spec.Process.Env = slices.Concat(baseEnv, cfg.Env)
-	}
-
-	switch {
-	case cfg.UIDMappings != nil || cfg.GIDMappings != nil:
-		spec.Linux.UIDMappings = cfg.UIDMappings
-		spec.Linux.GIDMappings = cfg.GIDMappings
-	case os.Geteuid() != 0 && !cfg.SkipDefaultNamespaces:
-		spec.Linux.UIDMappings = []specs.LinuxIDMapping{
-			{ContainerID: 0, HostID: uint32(os.Geteuid()), Size: 1},
-		}
-		spec.Linux.GIDMappings = []specs.LinuxIDMapping{
-			{ContainerID: 0, HostID: uint32(os.Getegid()), Size: 1},
-		}
 	}
 
 	if !cfg.SkipLinuxSystemMounts {
@@ -260,26 +358,36 @@ func newBundle(cfg bundleConfig) (string, error) {
 	}
 
 	bundleDir := filepath.Join(cfg.RuntimeDir, cfg.ID)
-	createDir := bundleDir
-	if cfg.RootPath == "" {
-		createDir = filepath.Join(bundleDir, defaultRootfsDir)
-	}
-	if err := os.MkdirAll(createDir, 0755); err != nil {
+	if err := os.MkdirAll(bundleDir, 0755); err != nil {
 		return "", fmt.Errorf("failed to create bundle directories: %w", err)
 	}
 
-	// Write the spec to config.json
+	// Write the spec to config.json. It can hold secrets, such as environment
+	// variables, so only the owner may read it. O_EXCL creates a new file, so
+	// no descriptor opened earlier can read it. O_EXCL also does not follow a
+	// symlink at config.json. Create config.json first, so that New changes
+	// nothing in a bundle directory that already holds one.
 	configPath := filepath.Join(bundleDir, "config.json")
-	configFile, err := os.Create(configPath)
+	configFile, err := os.OpenFile(configPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return "", fmt.Errorf("failed to create config.json: %w", err)
 	}
-	defer configFile.Close()
-
 	encoder := json.NewEncoder(configFile)
 	encoder.SetIndent("", "  ")
-	if err := encoder.Encode(spec); err != nil {
-		return "", fmt.Errorf("failed to encode config.json: %w", err)
+	err = encoder.Encode(spec)
+	if closeErr := configFile.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		// Remove the file, so that a retry with the same ID can create it.
+		os.Remove(configPath)
+		return "", fmt.Errorf("failed to write config.json: %w", err)
+	}
+	if cfg.RootPath == "" {
+		if err := os.MkdirAll(filepath.Join(bundleDir, defaultRootfsDir), 0755); err != nil {
+			os.Remove(configPath)
+			return "", fmt.Errorf("failed to create bundle directories: %w", err)
+		}
 	}
 
 	return bundleDir, nil

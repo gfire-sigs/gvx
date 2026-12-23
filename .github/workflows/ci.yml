@@ -1,9 +1,13 @@
 name: ci
 
-# The jobs cost little: they run on push to main and on pull requests, cancel
-# superseded runs, skip documentation-only changes, and reuse the Go caches.
+# Cross-build all hosts, then allocate native runners for the selected platforms.
 # Tests that pull real images run in e2e-images.yml, once a week or on demand.
 on:
+  workflow_call:
+    inputs:
+      only:
+        type: string
+        default: all
   push:
     branches: [main]
     paths-ignore: ["**.md", "docs/**", "ext/**", "website/**", ".github/workflows/benchmark.yml", ".github/workflows/diagnose.yml", ".github/workflows/docs.yml", ".github/workflows/e2e-images.yml", ".github/workflows/ext.yml", ".github/workflows/pages.yml", ".github/workflows/pjdfstest.yml"]
@@ -18,7 +22,7 @@ on:
         options: [all, build, repro, dind, snapshot, linux, android, darwin, windows]
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -58,6 +62,9 @@ env:
     ./e2e/...
 
 jobs:
+  platforms:
+    uses: ./.github/workflows/platforms.yml
+
   audit:
     name: audit and static checks
     if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'build'
@@ -126,7 +133,7 @@ jobs:
           EVENT: ${{ github.event_name }}
           BEFORE: ${{ github.event.before }}
         run: |
-          if [ "$EVENT" = workflow_dispatch ]; then
+          if [ "$EVENT" = workflow_dispatch ] || [ "$GITHUB_REF_TYPE" = tag ]; then
             echo run=true >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -244,7 +251,8 @@ jobs:
 
   linux:
     name: test linux/${{ matrix.arch }} (${{ matrix.shard }})
-    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'linux'
+    needs: platforms
+    if: contains(needs.platforms.outputs.targets, 'linux') && (github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'linux')
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     strategy:
@@ -375,7 +383,8 @@ jobs:
   # binaries.
   android-arm64:
     name: test android/arm64 on linux/arm64
-    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'android'
+    needs: platforms
+    if: contains(needs.platforms.outputs.targets, 'android') && (github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'android')
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     steps:
@@ -499,14 +508,16 @@ jobs:
           fi
 
   darwin-arm64:
-    name: test darwin/arm64 (${{ matrix.shard }})
-    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'darwin'
+    name: test darwin/arm64
+    needs: [platforms, audit, build]
+    if: >-
+      !cancelled() && needs.platforms.result == 'success' &&
+      contains(needs.platforms.outputs.targets, 'darwin') &&
+      ((github.event_name == 'workflow_dispatch' && inputs.only == 'darwin') ||
+       ((github.event_name != 'workflow_dispatch' || inputs.only == 'all') &&
+        needs.audit.result == 'success' && needs.build.result == 'success'))
     runs-on: macos-26
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [storage, runtime]
+    timeout-minutes: 60
     env:
       # A hosted runner is a virtual machine, so it cannot create a nested VM.
       # Tests that need Hypervisor.framework skip.
@@ -519,21 +530,17 @@ jobs:
         uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - name: Test storage packages
-        if: matrix.shard == 'storage'
-        run: go test -race -count=1 -exec "$PWD/scripts/codesign-exec.sh" $OWNED_STORAGE
-      - name: Test core and runtime packages
-        if: matrix.shard == 'runtime'
-        run: go test -race -count=1 -exec "$PWD/scripts/codesign-exec.sh" $OWNED_CORE $OWNED_RUNTIME ./pkg/sentry/platform/systrap/...
+      - name: Test owned packages
+        run: go test -race -count=1 -timeout 20m -exec "$PWD/scripts/codesign-exec.sh" $OWNED_STORAGE $OWNED_CORE $OWNED_RUNTIME ./pkg/sentry/platform/systrap/...
       # macOS has no systrap engine and macos-26 offers no Hypervisor.framework,
       # so this step runs the host-level e2e gates that need no guest VM.
       - name: Test host-level end-to-end gates
-        if: matrix.shard == 'runtime'
         run: go test -count=1 -exec "$PWD/scripts/codesign-exec.sh" -run '^TestE2E(OtherOSHypervisorFailsExplicitly|SystrapPrerequisiteError|RungvxConfigurationErrors)$' ./e2e/
 
   windows-amd64:
     name: test windows/amd64 (${{ matrix.shard }})
-    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'windows'
+    needs: platforms
+    if: contains(needs.platforms.outputs.targets, 'windows') && (github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'windows')
     runs-on: windows-latest
     timeout-minutes: 30
     strategy:
@@ -602,7 +609,8 @@ jobs:
 
   windows-arm64:
     name: test windows/arm64 (${{ matrix.shard }})
-    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'windows'
+    needs: platforms
+    if: contains(needs.platforms.outputs.targets, 'windows') && (github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'windows')
     runs-on: windows-11-arm
     timeout-minutes: 30
     strategy:
@@ -653,7 +661,8 @@ jobs:
 
   repro:
     name: reproducible build in gvx
-    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'repro'
+    needs: platforms
+    if: contains(needs.platforms.outputs.targets, 'linux') && (github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'repro')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -678,7 +687,8 @@ jobs:
 
   dind-build:
     name: docker build in gvx dind
-    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'dind'
+    needs: platforms
+    if: contains(needs.platforms.outputs.targets, 'linux') && (github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'dind')
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -702,7 +712,8 @@ jobs:
 
   snapshot-image:
     name: snapshot image build and restore in docker
-    if: github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'snapshot'
+    needs: platforms
+    if: contains(needs.platforms.outputs.targets, 'linux') && (github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'snapshot')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

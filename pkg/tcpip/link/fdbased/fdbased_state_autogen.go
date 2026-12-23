@@ -52,7 +52,8 @@ func (e *endpoint) StateFields() []string {
 		"hdrSize",
 		"caps",
 		"inboundDispatchers",
-		"dispatcher",
+		"processorsPerChannel",
+		"groEnabled",
 		"packetDispatchMode",
 		"gsoMaxSize",
 		"gsoKind",
@@ -72,14 +73,15 @@ func (e *endpoint) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.SaveInt(1, &e.hdrSize)
 	stateSinkObject.Save(2, &e.caps)
 	stateSinkObject.Save(3, &e.inboundDispatchers)
-	stateSinkObject.Save(4, &e.dispatcher)
-	stateSinkObject.SaveInt(5, (*int)(&e.packetDispatchMode))
-	stateSinkObject.SaveUint32(6, &e.gsoMaxSize)
-	stateSinkObject.Save(7, &e.gsoKind)
-	stateSinkObject.SaveUintptr(8, &e.maxSyscallHeaderBytes)
-	stateSinkObject.SaveInt(9, &e.writevMaxIovs)
-	stateSinkObject.Save(10, &e.addr)
-	stateSinkObject.SaveUint32(11, &e.mtu)
+	stateSinkObject.SaveInt(4, &e.processorsPerChannel)
+	stateSinkObject.SaveBool(5, &e.groEnabled)
+	stateSinkObject.SaveInt(6, (*int)(&e.packetDispatchMode))
+	stateSinkObject.SaveUint32(7, &e.gsoMaxSize)
+	stateSinkObject.Save(8, &e.gsoKind)
+	stateSinkObject.SaveUintptr(9, &e.maxSyscallHeaderBytes)
+	stateSinkObject.SaveInt(10, &e.writevMaxIovs)
+	stateSinkObject.Save(11, &e.addr)
+	stateSinkObject.SaveUint32(12, &e.mtu)
 }
 
 func (e *endpoint) afterLoad(context.Context) {}
@@ -90,14 +92,15 @@ func (e *endpoint) StateLoad(ctx context.Context, stateSourceObject state.Source
 	stateSourceObject.LoadInt(1, &e.hdrSize)
 	stateSourceObject.Load(2, &e.caps)
 	stateSourceObject.Load(3, &e.inboundDispatchers)
-	stateSourceObject.Load(4, &e.dispatcher)
-	stateSourceObject.LoadInt(5, (*int)(&e.packetDispatchMode))
-	stateSourceObject.LoadUint32(6, &e.gsoMaxSize)
-	stateSourceObject.Load(7, &e.gsoKind)
-	stateSourceObject.LoadUintptr(8, &e.maxSyscallHeaderBytes)
-	stateSourceObject.LoadInt(9, &e.writevMaxIovs)
-	stateSourceObject.Load(10, &e.addr)
-	stateSourceObject.LoadUint32(11, &e.mtu)
+	stateSourceObject.LoadInt(4, &e.processorsPerChannel)
+	stateSourceObject.LoadBool(5, &e.groEnabled)
+	stateSourceObject.LoadInt(6, (*int)(&e.packetDispatchMode))
+	stateSourceObject.LoadUint32(7, &e.gsoMaxSize)
+	stateSourceObject.Load(8, &e.gsoKind)
+	stateSourceObject.LoadUintptr(9, &e.maxSyscallHeaderBytes)
+	stateSourceObject.LoadInt(10, &e.writevMaxIovs)
+	stateSourceObject.Load(11, &e.addr)
+	stateSourceObject.LoadUint32(12, &e.mtu)
 }
 
 func (o *Options) StateTypeName() string {
@@ -211,7 +214,6 @@ func (d *packetMMapDispatcher) StateFields() []string {
 		"fd",
 		"e",
 		"ringOffset",
-		"mgr",
 	}
 }
 
@@ -224,7 +226,6 @@ func (d *packetMMapDispatcher) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.SaveInt(1, &d.fd)
 	stateSinkObject.Save(2, &d.e)
 	stateSinkObject.SaveInt(3, &d.ringOffset)
-	stateSinkObject.Save(4, &d.mgr)
 }
 
 func (d *packetMMapDispatcher) afterLoad(context.Context) {}
@@ -235,7 +236,6 @@ func (d *packetMMapDispatcher) StateLoad(ctx context.Context, stateSourceObject 
 	stateSourceObject.LoadInt(1, &d.fd)
 	stateSourceObject.Load(2, &d.e)
 	stateSourceObject.LoadInt(3, &d.ringOffset)
-	stateSourceObject.Load(4, &d.mgr)
 }
 
 func (b *iovecBuffer) StateTypeName() string {
@@ -285,7 +285,6 @@ func (d *readVDispatcher) StateFields() []string {
 		"fd",
 		"e",
 		"buf",
-		"mgr",
 	}
 }
 
@@ -298,7 +297,6 @@ func (d *readVDispatcher) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.SaveInt(1, &d.fd)
 	stateSinkObject.Save(2, &d.e)
 	stateSinkObject.Save(3, &d.buf)
-	stateSinkObject.Save(4, &d.mgr)
 }
 
 func (d *readVDispatcher) afterLoad(context.Context) {}
@@ -309,7 +307,6 @@ func (d *readVDispatcher) StateLoad(ctx context.Context, stateSourceObject state
 	stateSourceObject.LoadInt(1, &d.fd)
 	stateSourceObject.Load(2, &d.e)
 	stateSourceObject.Load(3, &d.buf)
-	stateSourceObject.Load(4, &d.mgr)
 }
 
 func (r *recvMMsgDispatcher) StateTypeName() string {
@@ -323,7 +320,6 @@ func (r *recvMMsgDispatcher) StateFields() []string {
 		"e",
 		"bufs",
 		"pkts",
-		"mgr",
 		"emptyIsEOF",
 	}
 }
@@ -338,8 +334,7 @@ func (r *recvMMsgDispatcher) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(2, &r.e)
 	stateSinkObject.Save(3, &r.bufs)
 	stateSinkObject.Save(4, &r.pkts)
-	stateSinkObject.Save(5, &r.mgr)
-	stateSinkObject.SaveBool(6, &r.emptyIsEOF)
+	stateSinkObject.SaveBool(5, &r.emptyIsEOF)
 }
 
 // +checklocksignore
@@ -349,92 +344,13 @@ func (r *recvMMsgDispatcher) StateLoad(ctx context.Context, stateSourceObject st
 	stateSourceObject.Load(2, &r.e)
 	stateSourceObject.Load(3, &r.bufs)
 	stateSourceObject.Load(4, &r.pkts)
-	stateSourceObject.Load(5, &r.mgr)
-	stateSourceObject.LoadBool(6, &r.emptyIsEOF)
+	stateSourceObject.LoadBool(5, &r.emptyIsEOF)
 	stateSourceObject.AfterLoadTo(r)
 }
 
 // +checklocksignore
 func (r *recvMMsgDispatcher) StateAfterLoad(ctx context.Context) {
 	r.afterLoad(ctx)
-}
-
-func (p *processor) StateTypeName() string {
-	return "pkg/tcpip/link/fdbased.processor"
-}
-
-func (p *processor) StateFields() []string {
-	return []string{
-		"pkts",
-		"e",
-		"gro",
-		"sleeper",
-		"packetWaker",
-		"closeWaker",
-	}
-}
-
-func (p *processor) beforeSave() {}
-
-// +checklocksignore
-func (p *processor) StateSave(stateSinkObject state.Sink) {
-	p.beforeSave()
-	stateSinkObject.Save(0, &p.pkts)
-	stateSinkObject.Save(1, &p.e)
-	stateSinkObject.Save(2, &p.gro)
-	stateSinkObject.Save(3, &p.sleeper)
-	stateSinkObject.Save(4, &p.packetWaker)
-	stateSinkObject.Save(5, &p.closeWaker)
-}
-
-func (p *processor) afterLoad(context.Context) {}
-
-// +checklocksignore
-func (p *processor) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &p.pkts)
-	stateSourceObject.Load(1, &p.e)
-	stateSourceObject.Load(2, &p.gro)
-	stateSourceObject.Load(3, &p.sleeper)
-	stateSourceObject.Load(4, &p.packetWaker)
-	stateSourceObject.Load(5, &p.closeWaker)
-}
-
-func (m *processorManager) StateTypeName() string {
-	return "pkg/tcpip/link/fdbased.processorManager"
-}
-
-func (m *processorManager) StateFields() []string {
-	return []string{
-		"processors",
-		"seed",
-		"e",
-		"ready",
-	}
-}
-
-func (m *processorManager) beforeSave() {}
-
-// +checklocksignore
-func (m *processorManager) StateSave(stateSinkObject state.Sink) {
-	m.beforeSave()
-	stateSinkObject.Save(0, &m.processors)
-	stateSinkObject.SaveUint32(1, &m.seed)
-	stateSinkObject.Save(2, &m.e)
-	stateSinkObject.Save(3, &m.ready)
-}
-
-// +checklocksignore
-func (m *processorManager) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &m.processors)
-	stateSourceObject.LoadUint32(1, &m.seed)
-	stateSourceObject.Load(2, &m.e)
-	stateSourceObject.Load(3, &m.ready)
-	stateSourceObject.AfterLoadTo(m)
-}
-
-// +checklocksignore
-func (m *processorManager) StateAfterLoad(ctx context.Context) {
-	m.afterLoad(ctx)
 }
 
 func init() {
@@ -446,6 +362,4 @@ func init() {
 	state.RegisterNoHooks((*iovecBuffer)(nil))
 	state.RegisterNoHooks((*readVDispatcher)(nil))
 	state.RegisterStruct((*recvMMsgDispatcher)(nil))
-	state.RegisterNoHooks((*processor)(nil))
-	state.RegisterStruct((*processorManager)(nil))
 }

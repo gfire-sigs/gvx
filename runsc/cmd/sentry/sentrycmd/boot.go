@@ -115,8 +115,7 @@ type Boot struct {
 	goferFilestoreFDs sandboxsetup.IntFlags
 
 	// goferMountConfs contains information about how the gofer mounts have been
-	// configured. The first entry is for rootfs and the following entries are
-	// for bind mounts in Spec.Mounts (in the same order).
+	// configured, in the order that [specutils.MountConfs] takes them.
 	goferMountConfs specutils.GoferMountConfFlags
 
 	// stdioFDs are the fds for stdin, stdout, and stderr. They must be
@@ -356,7 +355,7 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 	timer := starttime.Timer("runsc boot")
 	// LINT.IfChange
 	timer.ReachedAt("Go code running", starttime.GoStartTime())
-	// LINT.ThenChange(../../../container/boot_bench_test.go)
+	// LINT.ThenChange(../../../../tools/bootprofile/bootoutput/bootoutput.go)
 	timer.Reached("boot subcommand dispatched")
 
 	if err := hostarch.CheckHostPageSize(); err != nil {
@@ -760,14 +759,14 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 	}
 	// LINT.IfChange
 	timer.Reached("creating loader")
-	// LINT.ThenChange(../../../container/boot_bench_test.go)
+	// LINT.ThenChange(../../../../tools/bootprofile/bootoutput/bootoutput.go)
 	l, err := boot.New(bootArgs)
 	if err != nil {
 		util.Fatalf("creating loader: %v", err)
 	}
 	// LINT.IfChange
 	timer.Reached("loader created")
-	// LINT.ThenChange(../../../container/boot_bench_test.go)
+	// LINT.ThenChange(../../../../tools/bootprofile/bootoutput/bootoutput.go)
 
 	// Fatalf exits the process and doesn't run defers.
 	// 'l' must be destroyed explicitly after this point!
@@ -827,7 +826,7 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 	l.WaitForStartSignal()
 	// LINT.IfChange
 	timer.Reached("start signal received")
-	// LINT.ThenChange(../../../container/boot_bench_test.go)
+	// LINT.ThenChange(../../../../tools/bootprofile/bootoutput/bootoutput.go)
 
 	if b.bootTimesFD != -1 {
 		// Write the startup timeline before Run tells `runsc start` that the

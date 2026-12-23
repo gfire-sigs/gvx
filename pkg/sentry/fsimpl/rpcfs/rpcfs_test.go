@@ -1087,7 +1087,10 @@ func TestRPCFSWatchNotificationsAndLifecycle(t *testing.T) {
 	if err := oneVD.Dentry().Impl().(interface{ AdmitInotifyWatch() error }).AdmitInotifyWatch(); err != nil {
 		t.Fatalf("AdmitInotifyWatch(/one.txt): %v", err)
 	}
-	oneWD := ino.AddWatch(oneVD.Dentry(), linux.IN_MODIFY|linux.IN_DELETE_SELF)
+	oneWD, err := ino.AddWatch(oneVD.Dentry(), linux.IN_MODIFY|linux.IN_DELETE_SELF)
+	if err != nil {
+		t.Fatalf("AddWatch(/one.txt): %v", err)
+	}
 
 	dirVD, err := vfsObj.GetDentryAt(ctx, creds, pop("/"), &vfs.GetDentryOptions{})
 	if err != nil {
@@ -1097,7 +1100,10 @@ func TestRPCFSWatchNotificationsAndLifecycle(t *testing.T) {
 	if err := dirVD.Dentry().Impl().(interface{ AdmitInotifyWatch() error }).AdmitInotifyWatch(); err != nil {
 		t.Fatalf("AdmitInotifyWatch(/): %v", err)
 	}
-	dirWD := ino.AddWatch(dirVD.Dentry(), linux.IN_CREATE|linux.IN_DELETE)
+	dirWD, err := ino.AddWatch(dirVD.Dentry(), linux.IN_CREATE|linux.IN_DELETE)
+	if err != nil {
+		t.Fatalf("AddWatch(/): %v", err)
+	}
 
 	// Third distinct watched path must hit maxWatches=2 and return ENOSPC.
 	twoVD, err := vfsObj.GetDentryAt(ctx, creds, pop("/two.txt"), &vfs.GetDentryOptions{})
@@ -1143,7 +1149,10 @@ func TestRPCFSWatchNotificationsAndLifecycle(t *testing.T) {
 	if err := oneVD.Dentry().Impl().(interface{ AdmitInotifyWatch() error }).AdmitInotifyWatch(); err != nil {
 		t.Fatalf("re-AdmitInotifyWatch(/one.txt): %v", err)
 	}
-	reWD := ino.AddWatch(oneVD.Dentry(), linux.IN_MODIFY)
+	reWD, err := ino.AddWatch(oneVD.Dentry(), linux.IN_MODIFY)
+	if err != nil {
+		t.Fatalf("re-AddWatch(/one.txt): %v", err)
+	}
 	client.emit(NotifyEvent{Path: "one.txt", Mask: linux.IN_MODIFY})
 	gotWD, gotMask, _, _ = readOneInotifyEvent(t, ctx, inFD)
 	if gotWD != reWD || gotMask != linux.IN_MODIFY {
@@ -1264,5 +1273,188 @@ func TestLandlockSlotAndWalkAncestors(t *testing.T) {
 	}
 	if err := dom.CheckAccessFS(ctx, stayFileVD, linux.LANDLOCK_ACCESS_FS_READ_FILE, nil); err != nil {
 		t.Errorf("CheckAccessFS(file under renamed allowed dir, READ_FILE) = %v, want nil", err)
+	}
+}
+
+type modeOverrideClient struct {
+	Client
+	mu    sync.RWMutex
+	modes map[string]uint32
+}
+
+func (c *modeOverrideClient) setMode(rel string, mode uint32) {
+	c.mu.Lock()
+	if c.modes == nil {
+		c.modes = make(map[string]uint32)
+	}
+	c.modes[rel] = mode
+	c.mu.Unlock()
+}
+
+func (c *modeOverrideClient) Stat(ctx goContext.Context, rel string) (Entry, error) {
+	e, err := c.Client.Stat(ctx, rel)
+	if err != nil {
+		return e, err
+	}
+	key := rel
+	if key == "" {
+		key = "."
+	}
+	c.mu.RLock()
+	m, ok := c.modes[key]
+	c.mu.RUnlock()
+	if ok {
+		e.Mode = (e.Mode & linux.S_IFMT) | m
+		e.UID = 0
+		e.GID = 0
+	}
+	return e, nil
+}
+
+type testRPCFSRootType struct {
+	client Client
+}
+
+func (testRPCFSRootType) Name() string              { return "test-rpcfs-root" }
+func (testRPCFSRootType) Release(gvcontext.Context) {}
+
+func (t testRPCFSRootType) GetFilesystem(ctx gvcontext.Context, vfsObj *vfs.VirtualFilesystem, _ *auth.Credentials, _ string, _ vfs.GetFilesystemOptions) (*vfs.Filesystem, *vfs.Dentry, error) {
+	return NewFilesystem(ctx, vfsObj, t.client, "test-root", false)
+}
+
+func openTempLocalClient(t *testing.T) *localRootClient {
+	t.Helper()
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &localRootClient{root: root}
+	t.Cleanup(func() { _ = client.Close() })
+	return client
+}
+
+type checkReadableEnv struct {
+	t      *testing.T
+	vfsObj *vfs.VirtualFilesystem
+	ctx    gvcontext.Context
+	creds  *auth.Credentials
+	rootVD vfs.VirtualDentry
+	client *modeOverrideClient
+}
+
+func setupMountedRPCFSForCheckReadable(t *testing.T) *checkReadableEnv {
+	t.Helper()
+	outerClient := openTempLocalClient(t)
+	client := &modeOverrideClient{Client: openTempLocalClient(t)}
+	client.setMode(".", 0o755)
+
+	ctx := gvcontext.Background()
+	creds := auth.NewRootCredentials(auth.NewRootUserNamespace())
+	vfsObj := &vfs.VirtualFilesystem{}
+	if err := vfsObj.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { vfsObj.Release(ctx) })
+	vfsObj.MustRegisterFilesystemType("test-rpcfs-root", testRPCFSRootType{client: outerClient}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
+
+	mntns, err := vfsObj.NewMountNamespace(ctx, creds, "", "test-rpcfs-root", &vfs.MountOptions{}, nil)
+	if err != nil {
+		t.Fatalf("NewMountNamespace: %v", err)
+	}
+	t.Cleanup(func() { mntns.DecRef(ctx) })
+	ctx = vfs.WithMountNamespace(ctx, mntns)
+	rootVD := mntns.Root(ctx)
+	t.Cleanup(func() { rootVD.DecRef(ctx) })
+
+	pop := func(p string, follow bool) *vfs.PathOperation {
+		return &vfs.PathOperation{Root: rootVD, Start: rootVD, Path: fspath.Parse(p), FollowFinalSymlink: follow}
+	}
+	if err := vfsObj.MkdirAt(ctx, creds, pop("/mnt", false), &vfs.MkdirOptions{Mode: 0o755}); err != nil {
+		t.Fatalf("MkdirAt(/mnt): %v", err)
+	}
+	rpcFS, rpcRootD, err := NewFilesystem(ctx, vfsObj, client, "host-dir", false)
+	if err != nil {
+		t.Fatalf("NewFilesystem: %v", err)
+	}
+	rpcMnt := vfsObj.NewDisconnectedMount(rpcFS, rpcRootD, &vfs.MountOptions{})
+	rpcFS.DecRef(ctx)
+	rpcRootD.DecRef(ctx)
+	if err := vfsObj.ConnectMountAt(ctx, creds, rpcMnt, pop("/mnt", true)); err != nil {
+		t.Fatalf("ConnectMountAt(/mnt): %v", err)
+	}
+	if err := vfsObj.MkdirAt(ctx, creds, pop("/mnt/sub", false), &vfs.MkdirOptions{Mode: 0o755}); err != nil {
+		t.Fatalf("MkdirAt(/mnt/sub): %v", err)
+	}
+	return &checkReadableEnv{
+		t:      t,
+		vfsObj: vfsObj,
+		ctx:    ctx,
+		creds:  creds,
+		rootVD: rootVD,
+		client: client,
+	}
+}
+
+func (e *checkReadableEnv) createModeFile(path string, mode linux.FileMode) {
+	e.t.Helper()
+	pop := &vfs.PathOperation{Root: e.rootVD, Start: e.rootVD, Path: fspath.Parse(path), FollowFinalSymlink: true}
+	fd, err := e.vfsObj.OpenAt(e.ctx, e.creds, pop, &vfs.OpenOptions{
+		Flags: linux.O_RDWR | linux.O_CREAT | linux.O_TRUNC,
+		Mode:  mode,
+	})
+	if err != nil {
+		e.t.Fatalf("OpenAt(%s): %v", path, err)
+	}
+	fd.DecRef(e.ctx)
+	if err := e.vfsObj.SetStatAt(e.ctx, e.creds, pop, &vfs.SetStatOptions{
+		Stat: linux.Statx{Mask: linux.STATX_MODE, Mode: uint16(mode)},
+	}); err != nil {
+		e.t.Fatalf("SetStatAt(%s): %v", path, err)
+	}
+	e.client.setMode(strings.TrimPrefix(path, "/mnt/"), uint32(mode))
+}
+
+func (e *checkReadableEnv) assertGetDentryReadable(creds *auth.Credentials, path string, checkReadable, wantEACCES bool) {
+	e.t.Helper()
+	pop := &vfs.PathOperation{Root: e.rootVD, Start: e.rootVD, Path: fspath.Parse(path), FollowFinalSymlink: true}
+	vd, err := e.vfsObj.GetDentryAt(e.ctx, creds, pop, &vfs.GetDentryOptions{CheckReadable: checkReadable})
+	if err == nil {
+		vd.DecRef(e.ctx)
+	}
+	if wantEACCES {
+		if !linuxerr.Equals(linuxerr.EACCES, err) {
+			e.t.Fatalf("GetDentryAt(%q, CheckReadable=%t) = %v, want EACCES", path, checkReadable, err)
+		}
+		return
+	}
+	if err != nil {
+		e.t.Fatalf("GetDentryAt(%q, CheckReadable=%t) = %v, want nil", path, checkReadable, err)
+	}
+}
+
+func TestRPCFSGetDentryAtCheckReadable(t *testing.T) {
+	env := setupMountedRPCFSForCheckReadable(t)
+	env.createModeFile("/mnt/secret", 0o600)
+	env.createModeFile("/mnt/public", 0o644)
+
+	unpriv := auth.NewUserCredentials(1000, 1000, nil, nil, env.creds.UserNamespace)
+	env.assertGetDentryReadable(unpriv, "/mnt/secret", true, true)
+	env.assertGetDentryReadable(unpriv, "/mnt/secret", false, false)
+	env.assertGetDentryReadable(unpriv, "/mnt/public", true, false)
+
+	// Remote mount-root mode changes (0700 and execute-only 0711) must be
+	// observed via fresh remote Stat(".") across "/mnt", "/mnt/.", and
+	// "/mnt/sub/..".
+	mountPaths := []string{"/mnt", "/mnt/.", "/mnt/sub/.."}
+	for _, rootMode := range []uint32{0o700, 0o711} {
+		env.client.setMode(".", rootMode)
+		for _, p := range mountPaths {
+			env.assertGetDentryReadable(unpriv, p, true, true)
+		}
+	}
+
+	env.client.setMode(".", 0o755)
+	for _, p := range mountPaths {
+		env.assertGetDentryReadable(unpriv, p, true, false)
 	}
 }

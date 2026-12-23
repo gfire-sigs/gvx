@@ -183,7 +183,7 @@ func runCheckpointDeadSQPollCreator() error {
 		return fmt.Errorf("creator open SQPOLL: %w", err)
 	}
 	r.pushSQE(ioUringSQE{Opcode: ioRingOpNOP, UserData: 501})
-	if err := waitCQTailSpin(r, 1, 3*time.Second); err != nil {
+	if err := waitSQPollCQTail(r, 1, 5*time.Second); err != nil {
 		doneW.Close()
 		r.Close()
 		return fmt.Errorf("creator NOP: %w", err)
@@ -381,7 +381,7 @@ func setupSQPollFresh() (*sqPollFreshState, error) {
 
 	// Exercise SQPOLL once before checkpoint.
 	rSQ.pushSQE(ioUringSQE{Opcode: ioRingOpNOP, UserData: 401})
-	if err := waitCQTailSpin(rSQ, 1, 3*time.Second); err != nil {
+	if err := waitSQPollCQTail(rSQ, 1, 3*time.Second); err != nil {
 		return st, fmt.Errorf("pre-checkpoint SQPOLL NOP: %w", err)
 	}
 	if cqe := rSQ.readCQE(0); cqe.UserData != 401 || cqe.Res != 0 {
@@ -442,7 +442,7 @@ func (st *sqPollFreshState) verifySQPollAfterRestore() error {
 	if rSQ.sqFlags()&ioRingSQNeedWakeup != 0 {
 		_, _ = rSQ.enter(0, 0, ioRingEnterSQWakeup, nil, 0)
 	}
-	if err := waitCQTailSpin(rSQ, 3, 5*time.Second); err != nil {
+	if err := waitSQPollCQTail(rSQ, 3, 5*time.Second); err != nil {
 		return fmt.Errorf("post-restore SQPOLL completions: %w", err)
 	}
 	gotSQ := make(map[uint64]ioUringCQE)

@@ -47,13 +47,15 @@ func TestRunAuditPrintsPerTierNumbers(t *testing.T) {
 		t.Fatalf("run audit: %v\nstderr: %s", err, stderr)
 	}
 	for _, want := range []string{
-		"baseline=48",
+		"baseline=48 go/asm files, 53 lines",
 		"tier1 (additive):",
 		"tier2 (siblings):",
 		"tier2 (xplat):     files=2 loc=4 shared-pkgs=2",
 		"tier3 (upstream):",
 		"linux fences=1",
-		"budget: touched=0/48",
+		"budget: modified=0/53 lines",
+		"+0/-0); strict with fences=2/53",
+		"touched files: 0/48",
 		"audit passed",
 	} {
 		if !strings.Contains(stdout, want) {

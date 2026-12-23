@@ -48,9 +48,9 @@ type StackOptions struct {
 	// still applies its destination rules to every packet that leaves eth0.
 	RawSockets bool
 
-	// IPTables creates the initial iptables tables when RawSockets is set,
-	// such as netfilter.DefaultLinuxTables of the Sentry. When nil, the stack
-	// uses its built-in empty tables.
+	// IPTables creates the initial iptables tables, such as
+	// netfilter.DefaultLinuxTables of the Sentry. When nil, the stack uses its
+	// built-in empty tables.
 	IPTables func(clock tcpip.Clock, rand *rand.Rand) *stack.IPTables
 
 	// PacketSocketWrite lets the guest send packets on AF_PACKET sockets.
@@ -60,6 +60,10 @@ type StackOptions struct {
 	// the maximum TCP receive buffer size scales to MemoryBytes/128, clamped
 	// between tcp.MaxBufferSize (4 MiB) and the stack default (32 MiB).
 	MemoryBytes uint64
+
+	// Clock supplies monotonic time and timers for the stack. When nil,
+	// stack.New allocates a new hostClock.
+	Clock tcpip.Clock
 }
 
 // newStack creates an empty guest network stack with the protocols and the
@@ -77,12 +81,13 @@ func newStack(opts StackOptions) (*stack.Stack, error) {
 			icmp.NewProtocol4,
 			icmp.NewProtocol6,
 		},
+		Clock:                    opts.Clock,
 		HandleLocal:              true,
 		AllowPacketEndpointWrite: opts.PacketSocketWrite,
+		DefaultIPTables:          opts.IPTables,
 	}
 	if opts.RawSockets {
 		sopts.RawFactory = raw.EndpointFactory{}
-		sopts.DefaultIPTables = opts.IPTables
 	}
 	s := stack.New(sopts)
 	if opts.RawSockets && nftables.IsNFTablesEnabled() {

@@ -129,7 +129,8 @@ seam pkg/sentry/fsimpl/proc/task_net.go
 # combineLinkFlags checks flags against linuxFlags(nicInfo) so LinkKind.Flags (such as IFF_NOARP) round-trip.
 # stack.go and netstack_state.go also set SkipDanglingEndpoints so each guest stack owns
 # its closing TCP endpoints instead of sharing the process-wide tcpip.danglingEndpoints map,
-# and bind the proxy ARP, drop_gratuitous_arp, and reverse-path policies (including after load).
+# bind the proxy ARP, drop_gratuitous_arp, and reverse-path policies (including after load),
+# and install wrapped default Linux iptables on restored stacks when tables are nil.
 seam pkg/sentry/socket/netstack/stack.go
 seam pkg/sentry/socket/netstack/netstack_state.go
 seam pkg/sentry/socket/netstack/netstack_state_autogen.go
@@ -166,6 +167,11 @@ seam pkg/sentry/kernel/task.go
 # arch.Context64.SetFaultAccess (pkg/sentry/arch/signal_fault_xplat.go).
 seam pkg/sentry/kernel/task_run.go
 seam pkg/sentry/kernel/task_sched.go
+# Timekeeper tracks lastRefreshResets and resetCounter across update and
+# endRestore and invokes prepareClockUpdate, clockVDSOEnabled, and
+# maybeRefreshAfterClockReset (pkg/sentry/kernel/timekeeper_s2idle_xplat.go).
+# This clears stale pre-sleep VDSO parameters on the first Sentry entry.
+seam pkg/sentry/kernel/timekeeper.go
 # Content seam: route_localnet of one IPv4 endpoint (pkg/tcpip/network/ipv4/martian_xplat.go).
 # conf/<link>/route_localnet must not change the martian filter of other links.
 # Inline local IPv4 delivery also records LocalUDPPortUnreachable for published UDP reprobing.
@@ -175,6 +181,10 @@ seam pkg/tcpip/network/ipv4/ipv4.go
 # file after it completes, so that the Windows systrap engine drops the patched copies of the
 # written pages (pkg/sentry/mm/hostwrite_windows.go and hostwrite_xplat.go).
 seam pkg/sentry/mm/io.go
+
+# Content seam: loopback_xmit preserves pkt.Mark in-namespace so fwmark policy
+# routing and RTN_LOCAL delivery observe the outgoing packet mark on loopback RX.
+seam pkg/tcpip/link/loopback/loopback.go
 
 # Content seams: New TCP endpoints start with the keepalive defaults of the stack, which
 # net.ipv4.tcp_keepalive_time, tcp_keepalive_intvl, and tcp_keepalive_probes set
@@ -187,6 +197,15 @@ seam pkg/tcpip/transport/tcp/endpoint.go
 # estimate of outstanding packets says. The seam is one condition in postXmit. Loss recovery can
 # leave the estimate at zero, and no timer then runs for the lost tail of a stream.
 seam pkg/tcpip/transport/tcp/snd.go
+# Content seam: TCP restore barriers belong to each stack. A root listener must not wait on a
+# connected child endpoint: the child stack cannot restore until the listener finishes.
+# Add runs in afterLoad, once e.stack is known and before Restore can wait. Each Done balances
+# an Add on the same stack, including when restore closes an endpoint.
+# Weak keys let GC reclaim old stacks across repeated restores with DisableHostLockdown,
+# without an explicit Delete that could race a late Done.
+# TestRestoreDeadlockRootListenerChildConnectedEndpoint covers this in
+# pkg/sentry/socket/netstack/namespace_restore_xplat_test.go.
+seam pkg/tcpip/transport/tcp/endpoint_state.go
 
 # Content seams: kernel interfaces of a Kubernetes node agent (GVXIP-005, P1).
 # bind(2) checks ip_unprivileged_port_start (pkg/sentry/socket/netstack/bindport_xplat.go).
@@ -246,7 +265,9 @@ seam pkg/tcpip/stack/conntrack.go
 # A reply that the stack sends for a packet from another NIC uses the weak host model of Linux
 # (pkg/tcpip/stack/route_xplat.go). The seam is one call in FindRoute. The delivery of a forwarded
 # packet to a local address of another NIC lives in pkg/tcpip/network/ipv4/local_delivery_xplat.go
-# (the seam in pkg/tcpip/network/ipv4/ipv4.go).
+# (the seam in pkg/tcpip/network/ipv4/ipv4.go). Pause, Resume, Close, ResetConfig, and ReplaceConfig
+# call clock lifecycle hooks in pkg/tcpip/stack/preserve_restore_xplat.go. These hooks quiesce
+# hostClock timers during save and release paused protocols and clocks on close.
 # save_restore.go preserves policy routes and reseeds the connection-tracking generator after load.
 seam pkg/tcpip/stack/stack.go
 seam pkg/tcpip/stack/save_restore.go

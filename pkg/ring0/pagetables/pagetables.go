@@ -193,6 +193,11 @@ func (*unmapVisitor) requiresAlloc() bool { return false }
 //go:nosplit
 func (*unmapVisitor) requiresSplit() bool { return true }
 
+// fillNew is used for unmap. It is never called: unmap does not allocate.
+//
+//go:nosplit
+func (*unmapVisitor) fillNew(start, end uintptr, entries *PTEs, size uintptr) bool { return false }
+
 // visit unmaps the given entry.
 //
 //go:nosplit
@@ -248,6 +253,11 @@ func (*emptyVisitor) requiresAlloc() bool { return false }
 //go:nosplit
 func (*emptyVisitor) requiresSplit() bool { return false }
 
+// fillNew is used for empty. It is never called: empty does not allocate.
+//
+//go:nosplit
+func (*emptyVisitor) fillNew(start, end uintptr, entries *PTEs, size uintptr) bool { return false }
+
 // visit unmaps the given entry.
 //
 //go:nosplit
@@ -302,6 +312,11 @@ func (*lookupVisitor) requiresAlloc() bool { return false }
 
 //go:nosplit
 func (*lookupVisitor) requiresSplit() bool { return false }
+
+// fillNew is used for lookup. It is never called: lookup does not allocate.
+//
+//go:nosplit
+func (*lookupVisitor) fillNew(start, end uintptr, entries *PTEs, size uintptr) bool { return false }
 
 // Lookup returns the physical address for the given virtual address.
 //

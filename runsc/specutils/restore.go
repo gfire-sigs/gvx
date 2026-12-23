@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"slices"
 	"sort"
 	"strings"
@@ -100,45 +101,81 @@ func validateMounts(field, cName string, o, n []specs.Mount) error {
 	return nil
 }
 
-func validateDevices(field, cName string, o, n []specs.LinuxDevice) error {
+func validateDevices(field, cName string, oldDevices, newDevices []specs.LinuxDevice) error {
 	var err error
-	o, n, err = removeNvproxyFrontendDevices(field, cName, o, n)
+	oldDevices, newDevices, err = removeNvproxyFrontendDevices(field, cName, oldDevices, newDevices)
 	if err != nil {
 		return err
 	}
-	if len(o) != len(n) {
-		return validateErrorWithMsg(field, cName, o, n, "length mismatch")
+	if len(oldDevices) != len(newDevices) {
+		return validateErrorWithMsg(field, cName, oldDevices, newDevices, "length mismatch")
 	}
-	if len(o) == 0 {
+	// TPU VFIO group numbers (/dev/vfio/<N>) can shift across hosts and are
+	// remapped by tpuproxy on restore, so only their unique count has to match.
+	oldRemaining, oldTPUCount, err := removeTPUVFIODevices(cName, "before checkpoint", oldDevices)
+	if err != nil {
+		return err
+	}
+	newRemaining, newTPUCount, err := removeTPUVFIODevices(cName, "at restore", newDevices)
+	if err != nil {
+		return err
+	}
+	if oldTPUCount != newTPUCount {
+		return validateErrorWithMsg(field, cName, oldDevices, newDevices, "TPU VFIO device count mismatch")
+	}
+	oldDevices, newDevices = oldRemaining, newRemaining
+	if len(oldDevices) == 0 {
 		return nil
 	}
 
 	// Create with only Path and Type fields as other fields can vary during restore.
 	devs := make(map[specs.LinuxDevice]struct{})
-	for _, d := range o {
+	for _, devSpec := range oldDevices {
 		dev := specs.LinuxDevice{
-			Path: d.Path,
-			Type: d.Type,
+			Path: devSpec.Path,
+			Type: devSpec.Type,
 		}
 		if _, ok := devs[dev]; ok {
-			return fmt.Errorf("duplicate device found in the spec %v before checkpoint for container %v", o, cName)
+			return fmt.Errorf("duplicate device found in the spec %v before checkpoint for container %v", oldDevices, cName)
 		}
 		devs[dev] = struct{}{}
 	}
-	for _, d := range n {
+	for _, devSpec := range newDevices {
 		dev := specs.LinuxDevice{
-			Path: d.Path,
-			Type: d.Type,
+			Path: devSpec.Path,
+			Type: devSpec.Type,
 		}
 		if _, ok := devs[dev]; !ok {
-			return validateError(field, cName, o, n)
+			return validateError(field, cName, oldDevices, newDevices)
 		}
 		delete(devs, dev)
 	}
 	if len(devs) != 0 {
-		return validateError(field, cName, o, n)
+		return validateError(field, cName, oldDevices, newDevices)
 	}
 	return nil
+}
+
+var tpuVFIODeviceRegex = regexp.MustCompile(`^/dev/vfio/\d+$`)
+
+func isTPUVFIODevice(dev specs.LinuxDevice) bool {
+	return (dev.Type == "c" || dev.Type == "u") && tpuVFIODeviceRegex.MatchString(dev.Path)
+}
+
+func removeTPUVFIODevices(cName, phase string, devices []specs.LinuxDevice) ([]specs.LinuxDevice, int, error) {
+	seen := make(map[string]struct{})
+	kept := make([]specs.LinuxDevice, 0, len(devices))
+	for _, dev := range devices {
+		if !isTPUVFIODevice(dev) {
+			kept = append(kept, dev)
+			continue
+		}
+		if _, dup := seen[dev.Path]; dup {
+			return nil, 0, fmt.Errorf("duplicate TPU VFIO device %q found in the spec %v %s for container %v", dev.Path, devices, phase, cName)
+		}
+		seen[dev.Path] = struct{}{}
+	}
+	return kept, len(seen), nil
 }
 
 // These annotations are allowed to be changed during restore.

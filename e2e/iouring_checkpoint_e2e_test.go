@@ -108,7 +108,7 @@ func runIOUringCheckpointRestoreScenario(t *testing.T, b gateBackend, bin string
 		_ = sb.Close()
 	}()
 
-	stdout1.waitForSubstring(t, readyMarker+"\n", 30*time.Second)
+	stdout1.waitForSubstring(t, readyMarker+"\n", 30*time.Second, stderr1)
 
 	if sc.alsoCheckLeaveRunning {
 		if err := sb.Checkpoint(ctx, gvx.CheckpointOptions{LeaveRunning: true}); err != nil {

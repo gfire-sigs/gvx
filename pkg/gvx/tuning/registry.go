@@ -96,6 +96,10 @@ var (
 	MemoryCgroupScanRatio = defineInt("memory.cgroup.scan_ratio", 4, 1, 1000, "ratio",
 		"The checks of memory.max use at most one over this number of a CPU.")
 
+	// MemoryImageReleaseInterval is the interval of the release of image pages.
+	MemoryImageReleaseInterval = defineDuration("memory.image.release_interval", time.Minute, time.Second, 24*time.Hour,
+		"Shortest time between two releases of the image pages that a Windows sandbox holds in its working set.")
+
 	// KernelLogBufLen is the size of the ring of the kernel log.
 	KernelLogBufLen = defineSize("kernel.log_buf_len", 128*kib, 4*kib, 2*gib,
 		"Size of the guest kernel log ring that /dev/kmsg and dmesg read, rounded up to a power of two.")

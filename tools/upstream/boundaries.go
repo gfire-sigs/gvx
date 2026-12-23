@@ -751,7 +751,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/tcpip/transport/tcp",
 		tier:      Tier2Sibling,
-		allowed:   []string{"pkg/state", "pkg/tcpip/*", "pkg/waiter"},
+		allowed:   []string{"internal/weakmap", "pkg/state", "pkg/sync", "pkg/tcpip/*", "pkg/waiter"},
 		forbidden: lowLevelTier2Bans,
 	},
 	{
@@ -970,7 +970,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/sentry/socket/netstack",
 		tier:      Tier2Sibling,
-		allowed:   []string{"pkg/abi/linux", "pkg/abi/linux/errno", "pkg/atomicbitops", "pkg/context", "pkg/errors", "pkg/errors/linuxerr", "pkg/hostarch", "pkg/log", "pkg/marshal/primitive", "pkg/refs", "pkg/sentry/fsimpl/nsfs", "pkg/sentry/inet", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/socket/netlink/nlmsg", "pkg/sentry/socket/unix/transport", "pkg/state", "pkg/sync", "pkg/syserr", "pkg/tcpip/*"},
+		allowed:   []string{"pkg/abi/linux", "pkg/abi/linux/errno", "pkg/atomicbitops", "pkg/context", "pkg/errors", "pkg/errors/linuxerr", "pkg/hostarch", "pkg/log", "pkg/marshal/primitive", "pkg/refs", "pkg/sentry/fsimpl/nsfs", "pkg/sentry/inet", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/socket/netfilter", "pkg/sentry/socket/netlink/nlmsg", "pkg/sentry/socket/unix/transport", "pkg/state", "pkg/sync", "pkg/syserr", "pkg/tcpip/*"},
 		forbidden: append([]string{xSysWindows, "pkg/sentry/platform/*"}, tier2UpperBans...),
 	},
 	{
@@ -1162,9 +1162,9 @@ var boundaryTestExceptions = []importException{
 	{[]string{"e2e"}, "golang.org/x/sys/unix/*", "Unix e2e tests configure non-blocking host descriptors and signals"},
 	{[]string{"e2e"}, "golang.zx2c4.com/wireguard/*", "WireGuard e2e tests pair sandboxes with an in-memory peer"},
 	{[]string{"pkg/sentry/platform/whpx", "pkg/sentry/platform/hvf", "pkg/sentry/platform/hvcommon"}, "golang.org/x/arch/*", "unit tests disassemble generated guest stubs"},
-	{[]string{"pkg/sentry/fsimpl/hostfs", "pkg/sentry/fsimpl/ext4lite", "pkg/sentry/fsimpl/chunkcache", "pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/fsimpl/overlay", "pkg/sentry/socket/netlink/genetlink/wireguard", "pkg/sentry/vfs", "pkg/sentry/syscalls/linux"}, "pkg/sentry/pgalloc", "unit tests back mapped file chunks or kernel memory with pgalloc.MemoryFile"},
-	{[]string{"pkg/sentry/fsimpl/hostfs", "pkg/sentry/fsimpl/ext4lite", "pkg/sentry/fsimpl/chunkcache", "pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/fsimpl/overlay", "pkg/sentry/socket/netlink/genetlink/wireguard", "pkg/sentry/vfs", "pkg/sentry/iouring", "pkg/sentry/syscalls/linux"}, "pkg/memutil", "unit tests allocate backing memory for pgalloc.MemoryFile"},
-	{[]string{"pkg/sentry/fsimpl/hostfs", "pkg/sentry/fsimpl/ext4lite", "pkg/sentry/fsimpl/chunkcache", "pkg/sentry/fsimpl/devpts"}, "pkg/sentry/usage", "pgalloc.AllocOpts requires usage.MemoryKind"},
+	{[]string{"pkg/sentry/fsimpl/hostfs", "pkg/sentry/fsimpl/ext4lite", "pkg/sentry/fsimpl/chunkcache", "pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/fsimpl/overlay", "pkg/sentry/kernel", "pkg/sentry/socket/netlink/genetlink/wireguard", "pkg/sentry/vfs", "pkg/sentry/syscalls/linux"}, "pkg/sentry/pgalloc", "unit tests back mapped file chunks or kernel memory with pgalloc.MemoryFile"},
+	{[]string{"pkg/sentry/fsimpl/hostfs", "pkg/sentry/fsimpl/ext4lite", "pkg/sentry/fsimpl/chunkcache", "pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/fsimpl/overlay", "pkg/sentry/kernel", "pkg/sentry/socket/netlink/genetlink/wireguard", "pkg/sentry/vfs", "pkg/sentry/iouring", "pkg/sentry/syscalls/linux"}, "pkg/memutil", "unit tests allocate backing memory for pgalloc.MemoryFile"},
+	{[]string{"pkg/sentry/fsimpl/hostfs", "pkg/sentry/fsimpl/ext4lite", "pkg/sentry/fsimpl/chunkcache", "pkg/sentry/fsimpl/devpts", "pkg/sentry/kernel"}, "pkg/sentry/usage", "pgalloc.AllocOpts requires usage.MemoryKind"},
 	{[]string{"pkg/sentry/devices/memdev", "pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/fsimpl/proc", "pkg/sentry/fsimpl/hostfs", "pkg/sentry/fsimpl/ext4lite", "pkg/sentry/fsimpl/rpcfs", "pkg/sentry/fsimpl/sys", "pkg/sentry/vfs"}, "pkg/sentry/uniqueid", "vfs.Init in unit tests requires uniqueid.Provider on context"},
 	{[]string{"pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/vfs"}, "pkg/sentry/kernel/auth", "VFS unit tests pass auth.Credentials to OpenAt and MkdirAt"},
 	{[]string{"pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/vfs"}, "pkg/usermem", "VFS unit tests read and write files via usermem"},
@@ -1174,7 +1174,7 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/vfs"}, "pkg/context", "VFS unit tests build Sentry contexts for MountAt and UmountAt"},
 	{[]string{"pkg/sentry/vfs", "pkg/sentry/fsimpl/overlay"}, "pkg/errors/linuxerr", "VFS unit tests assert linuxerr errno values"},
 	{[]string{"pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/syscalls/linux"}, "pkg/sentry/loader", "VFS unit tests prepare VDSO for Kernel.CreateProcess"},
-	{[]string{"pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/syscalls/linux"}, "pkg/sentry/time", "VFS unit tests initialize kernel Timekeeper clocks"},
+	{[]string{"pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/kernel", "pkg/sentry/syscalls/linux"}, "pkg/sentry/time", "unit tests initialize kernel Timekeeper clocks"},
 	{[]string{"pkg/sentry/fsimpl/hostfs"}, "pkg/errors", "unit tests compare errors.Error values returned by VFS"},
 	{[]string{"pkg/sentry/platform/hvf", "pkg/sentry/platform/systrap", "pkg/sentry/arch", "pkg/sentry/loader", "pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/syscalls/linux"}, "pkg/cpuid", "unit tests initialize CPUID feature sets before constructing contexts"},
 	{[]string{"pkg/sentry/platform/systrap", "pkg/sentry/platform/hvf", "pkg/sentry/platform/whpx"}, "pkg/sentry/pgalloc", "unit tests allocate pgalloc.MemoryFile for guest pages"},

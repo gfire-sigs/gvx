@@ -57,16 +57,22 @@ func openRingWithParams(entries uint32, params ioUringParams) (*probeRing, error
 	return mapRing(fd, params)
 }
 
-func waitCQTailSpin(r *probeRing, want uint32, timeout time.Duration) error {
+// waitSQPollCQTail waits for an SQPOLL ring to reach cq.tail >= want. It
+// issues IORING_ENTER_SQ_WAKEUP whenever IORING_SQ_NEED_WAKEUP is set so an
+// already idle poller wakes up on slow hosts.
+func waitSQPollCQTail(r *probeRing, want uint32, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for {
 		if r.cqTail() >= want {
 			return nil
 		}
-		// The poller may go idle before it sees the SQEs, for example on a
-		// slow emulated host. Wake it as liburing does.
-		if r.sqHead() != r.sqTail() && r.sqFlags()&ioRingSQNeedWakeup != 0 {
-			_, _ = r.enter(0, 0, ioRingEnterSQWakeup, nil, 0)
+		if r.sqFlags()&ioRingSQNeedWakeup != 0 {
+			if _, errno := r.enter(1, 0, ioRingEnterSQWakeup, nil, 0); errno != 0 && errno != unix.EINTR {
+				return fmt.Errorf("SQPOLL wakeup: %w", errno)
+			}
+		}
+		if r.cqTail() >= want {
+			return nil
 		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("timed out waiting for cq.tail >= %d (got %d, sqHead=%d, sqTail=%d, sqFlags=%#x)",
@@ -141,7 +147,7 @@ func runSQPollHold(mode string) error {
 
 	switch mode {
 	case "idle":
-		if err := waitNeedWakeup(r, 3*time.Second); err != nil {
+		if err := waitNeedWakeup(r, 5*time.Second); err != nil {
 			return err
 		}
 		fmt.Println("READY:sqpoll-idle")

@@ -26,19 +26,25 @@ import (
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	gvcontext "z.gfire.dev/gvx/pkg/context"
+	"z.gfire.dev/gvx/pkg/cpuid"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/fspath"
 	"z.gfire.dev/gvx/pkg/memutil"
 	"z.gfire.dev/gvx/pkg/netbackend"
+	"z.gfire.dev/gvx/pkg/sentry/fsimpl/cgroup2fs"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/tmpfs"
 	"z.gfire.dev/gvx/pkg/sentry/inet"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/ktime"
 	"z.gfire.dev/gvx/pkg/sentry/limits"
+	"z.gfire.dev/gvx/pkg/sentry/loader"
 	"z.gfire.dev/gvx/pkg/sentry/pgalloc"
+	"z.gfire.dev/gvx/pkg/sentry/socket/netstack"
+	sentrytime "z.gfire.dev/gvx/pkg/sentry/time"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/state"
+	"z.gfire.dev/gvx/pkg/tcpip"
 	"z.gfire.dev/gvx/pkg/usermem"
 	"z.gfire.dev/gvx/pkg/waiter"
 )
@@ -436,5 +442,81 @@ func TestStateBridgeDrainBufferedStdinWithoutRestoreReader(t *testing.T) {
 	n, err := restored.fds[0].Read(ctx, usermem.BytesIOSequence(eofBuf), vfs.ReadOptions{})
 	if n != 0 || !errors.Is(err, io.EOF) {
 		t.Fatalf("subsequent Read after draining pump = (%d, %v), want (0, io.EOF)", n, err)
+	}
+}
+
+func TestGuestNetnsCreatorSharesRootClock(t *testing.T) {
+	cpuid.Initialize()
+	_, _, mf := newBridgeTestContext(t)
+	rootRaw, err := netbackend.NewLoopbackStack(netbackend.StackOptions{})
+	if err != nil {
+		t.Fatalf("NewLoopbackStack(root): %v", err)
+	}
+	rootOwned := false
+	defer func() {
+		if !rootOwned {
+			rootRaw.Destroy()
+		}
+	}()
+
+	k := &kernel.Kernel{Platform: &unixTestPlatform{}}
+	k.SetMemoryFile(mf)
+	vdso, err := loader.PrepareVDSO(mf)
+	if err != nil {
+		t.Fatalf("PrepareVDSO: %v", err)
+	}
+	tk := kernel.NewTimekeeper()
+	vdsoParams := kernel.NewVDSOParamPage(mf, vdso.ParamsFileRange())
+	tk.SetClocks(sentrytime.NewCalibratedClocks(false), vdsoParams)
+	t.Cleanup(tk.Destroy)
+
+	userNS := auth.NewRootUserNamespace()
+	rootStack := netstack.NewStack(rootRaw, 0)
+	rootNS := inet.NewRootNamespace(rootStack, nil, userNS)
+	if err := k.Init(kernel.InitKernelArgs{
+		FeatureSet:           cpuid.HostFeatureSet(),
+		Timekeeper:           tk,
+		RootUserNamespace:    userNS,
+		RootNetworkNamespace: rootNS,
+		ApplicationCores:     1,
+		Vdso:                 vdso,
+		VdsoParams:           vdsoParams,
+		RootUTSNamespace:     kernel.NewUTSNamespace("host", "domain", userNS),
+		RootIPCNamespace:     kernel.NewIPCNamespace(userNS),
+		RootPIDNamespace:     kernel.NewRootPIDNamespace(userNS),
+		MaxFDLimit:           kernel.MaxFdLimit,
+		Cgroup2FSInit:        cgroup2fs.NewFilesystem,
+	}); err != nil {
+		t.Fatalf("Kernel.Init: %v", err)
+	}
+	rootOwned = true
+	defer k.RootNetworkNamespace().DecRef(k.SupervisorContext())
+
+	creator := newGuestNetnsCreator(k, netbackend.StackOptions{})
+	childIface, err := creator.CreateStack()
+	if err != nil {
+		t.Fatalf("CreateStack: %v", err)
+	}
+	defer childIface.Destroy()
+
+	child, ok := childIface.(*netstack.Stack)
+	if !ok {
+		t.Fatalf("CreateStack returned %T, want *netstack.Stack", childIface)
+	}
+	if child.Stack.Clock() != rootRaw.Clock() {
+		t.Fatalf("child stack clock = %p, want root clock %p", child.Stack.Clock(), rootRaw.Clock())
+	}
+
+	var hookClock tcpip.Clock
+	hookCtx := WithRestoreNetnsHook(context.Background(), func(_ *kernel.Kernel, opts netbackend.StackOptions) (inet.Stack, error) {
+		hookClock = opts.Clock
+		return nil, nil
+	})
+	creator.afterLoad(hookCtx)
+	if _, err := creator.CreateStack(); err != nil {
+		t.Fatalf("CreateStack(hook): %v", err)
+	}
+	if hookClock != rootRaw.Clock() {
+		t.Fatalf("createStackHook opts.Clock = %p, want root clock %p", hookClock, rootRaw.Clock())
 	}
 }

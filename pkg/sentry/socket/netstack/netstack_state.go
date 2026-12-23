@@ -40,5 +40,6 @@ func (s *Stack) bindStackPolicies() {
 		s.Stack.SetDropGratuitousARPPolicy(s.dropGratuitousARP)
 		s.Stack.SetRPFilterPolicy(s.rpFilterPolicy)
 		s.restoreBridgeNetfilter()
+		s.ensureLinuxIPTables()
 	}
 }

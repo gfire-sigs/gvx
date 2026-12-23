@@ -449,7 +449,7 @@ func (s *Socket) Groups() uint64 {
 }
 
 // HandleInterfaceChangeEvent implements inet.NetlinkSocket.HandleInterfaceChangeEvent.
-func (s *Socket) HandleInterfaceChangeEvent(ctx context.Context, idx int32, i inet.Interface) {
+func (s *Socket) HandleInterfaceChangeEvent(ctx context.Context, idx int32, i inet.Interface, change uint32) {
 	routeProtocol, ok := s.protocol.(RouteProtocol)
 	if !ok {
 		panic(fmt.Sprintf("Non-ROUTE netlink socket (protocol %d) cannot handle interface events", s.Protocol()))
@@ -457,7 +457,7 @@ func (s *Socket) HandleInterfaceChangeEvent(ctx context.Context, idx int32, i in
 
 	// Multicast messages from the kernel leave hdr->nlmsg_pid at 0.
 	ms := nlmsg.NewMessageSet(0 /*portID*/, 0 /*seq*/)
-	routeProtocol.AddNewLinkMessage(ms, idx, i)
+	routeProtocol.AddNewLinkMessage(ms, idx, i, change)
 	s.SendResponse(ctx, ms)
 }
 

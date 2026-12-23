@@ -33,9 +33,9 @@ const backlog = 16
 // errClosing is returned by wait if the Socket is in the process of closing.
 var errClosing = errors.New("Socket is closing")
 
-// errMessageTruncated indicates that data was lost because the provided buffer
+// ErrMessageTruncated indicates that data was lost because the provided buffer
 // was too small.
-var errMessageTruncated = errors.New("message truncated")
+var ErrMessageTruncated = errors.New("message truncated")
 
 // socketType returns the appropriate type.
 func socketType(packet bool) int {
