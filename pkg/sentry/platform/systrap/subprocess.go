@@ -264,6 +264,8 @@ func handlePtraceSyscallRequestError(req any, format string, values ...any) {
 	log.BugTracebackf("handlePtraceSyscallRequest failed: "+format, values...)
 }
 
+var syscallUserDispatchLogOnce sync.Once
+
 // handlePtraceSyscallRequest executes system calls that can't be run via
 // syscallThread without using ptrace. Look at the description of syscallThread
 // to get more details about its limitations.
@@ -335,7 +337,9 @@ func (s *subprocess) handlePtraceSyscallRequest(req any) {
 			arch.SyscallArgument{Value: 0})
 		if err != nil {
 			if errors.Is(err, unix.EINVAL) {
-				t.Debugf("PERF: PR_SET_SYSCALL_USER_DISPATCH isn't supported. User syscalls will be trapped by seccomp.")
+				syscallUserDispatchLogOnce.Do(func() {
+					log.Infof("PERF: PR_SET_SYSCALL_USER_DISPATCH isn't supported. User syscalls will be trapped by seccomp.")
+				})
 			} else {
 				handlePtraceSyscallRequestError(req, "prctl: %v", err)
 				return

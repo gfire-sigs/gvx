@@ -125,9 +125,7 @@ func WriteMounts(mountsFD int, mounts []specutils.ResolvedMount) error {
 //
 // This function does steps 1-4.
 //
-// mountConfs must be indexed such that mountConfs[0] is the root filesystem
-// configuration and subsequent entries correspond to spec mounts with
-// mount configs.
+// mountConfs is in the order that [specutils.MountConfs] takes it.
 func SetupRootFS(spec *specs.Spec, conf *config.Config, mountConfs []specutils.GoferMountConf, devIoFD int, mountOpener MountOpener, syncChroot func(gpuHook bool) error, containerID string, bundleDir string) error {
 	rootfsConf := mountConfs[0]
 	hasCreateContainerHooks := spec.Hooks != nil && len(spec.Hooks.CreateContainer) > 0
@@ -426,19 +424,17 @@ func safeSetupAndMoveMount(srcFileFD int, src, dst, procPath string) error {
 // location inside root. It resolves relative paths and symlinks, and creates
 // directories as needed.
 //
-// mountConfs is indexed such that mountConfs[0] is the root filesystem
-// configuration, and mount iteration starts at index 1.
+// mountConfs is in the order that [specutils.MountConfs] takes it.
 // mountOpener is called when the gofer process cannot directly access a mount
 // source. It may be nil if all mounts are directly accessible.
 func SetupMounts(conf *config.Config, mounts []specs.Mount, root, procPath string, mountConfs []specutils.GoferMountConf, mountOpener MountOpener) (retErr error) {
-	mountIdx := 1 // First index is for rootfs.
-	for _, m := range mounts {
-		if !specutils.HasMountConfig(m) {
-			continue
-		}
-		mountConf := mountConfs[mountIdx]
-		mountIdx++
-		if !mountConf.ShouldUseLisafs() {
+	confs, err := specutils.MountConfs(mounts, mountConfs)
+	if err != nil {
+		return err
+	}
+	for i, m := range mounts {
+		mountConf := confs[i]
+		if mountConf == nil || !mountConf.ShouldUseLisafs() {
 			continue
 		}
 
@@ -655,16 +651,13 @@ func SetupDev(spec *specs.Spec, conf *config.Config, root, procPath string) erro
 // with another mount point and return the wrong location. In short, make sure
 // SetupMounts() has been called before.
 func ResolveMounts(conf *config.Config, mounts []specs.Mount, root string, mountConfs []specutils.GoferMountConf) ([]specutils.ResolvedMount, error) {
-	mountIdx := 1 // First index is for rootfs.
+	confs, err := specutils.MountConfs(mounts, mountConfs)
+	if err != nil {
+		return nil, err
+	}
 	resolved := make([]specutils.ResolvedMount, 0, len(mounts))
-	for _, m := range mounts {
-		if !specutils.HasMountConfig(m) {
-			resolved = append(resolved, specutils.ResolvedMount{Spec: m})
-			continue
-		}
-		mountConf := mountConfs[mountIdx]
-		mountIdx++
-		if !mountConf.ShouldUseLisafs() {
+	for i, m := range mounts {
+		if mc := confs[i]; mc == nil || !mc.ShouldUseLisafs() {
 			resolved = append(resolved, specutils.ResolvedMount{Spec: m})
 			continue
 		}

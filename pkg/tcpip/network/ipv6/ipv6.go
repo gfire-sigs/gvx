@@ -800,6 +800,27 @@ func packetMustBeFragmented(pkt *stack.PacketBuffer, networkMTU uint32) bool {
 	return pkt.GSOOptions.Type == stack.GSONone && uint32(payload) > networkMTU
 }
 
+// segmentForwardedGROPacket segments a forwarded TCP packet that receive
+// offload coalesced, if its segments fit networkMTU. Receive offload, not the
+// sender, made the packet this large, so it is segmented rather than dropped.
+//
+// Only packets whose TCP header directly follows the fixed IPv6 header are
+// segmented.
+//
+// It returns ok false if pkt is not a forwarded, coalesced TCP packet, or if
+// ip.SegmentCoalescedTCP does.
+func segmentForwardedGROPacket(pkt *stack.PacketBuffer, networkMTU uint32, reserveHeaderBytes int, write func(*stack.PacketBuffer) tcpip.Error) (sent, remain int, ok bool, err tcpip.Error) {
+	if !pkt.NetworkPacketInfo.IsForwardedPacket || pkt.GROSegmentSize == 0 {
+		return 0, 0, false, nil
+	}
+	if header.IPv6(pkt.NetworkHeader().Slice()).NextHeader() != uint8(header.TCPProtocolNumber) {
+		return 0, 0, false, nil
+	}
+	return ip.SegmentCoalescedTCP(pkt, networkMTU, reserveHeaderBytes, func(_ int, netHdr []byte, transportLen int) {
+		header.IPv6(netHdr).SetPayloadLength(uint16(transportLen))
+	}, write)
+}
+
 // handleFragments fragments pkt and calls the handler function on each
 // fragment. It returns the number of fragments handled and the number of
 // fragments left to be processed. The IP header must already be present in the
@@ -1024,6 +1045,13 @@ func (e *endpoint) writePacket(r *stack.Route, pkt *stack.PacketBuffer, protocol
 	}
 
 	if packetMustBeFragmented(pkt, networkMTU) {
+		if sent, remain, ok, err := segmentForwardedGROPacket(pkt, networkMTU, int(r.MaxHeaderLength()), func(seg *stack.PacketBuffer) tcpip.Error {
+			return e.nic.WritePacket(r, seg)
+		}); ok {
+			stats.PacketsSent.IncrementBy(uint64(sent))
+			stats.OutgoingPacketErrors.IncrementBy(uint64(remain))
+			return err
+		}
 		if pkt.NetworkPacketInfo.IsForwardedPacket {
 			// As per RFC 2460, section 4.5:
 			//   Unlike IPv4, fragmentation in IPv6 is performed only by source nodes,
@@ -2530,6 +2558,13 @@ func (e *endpoint) IsInGroup(addr netip.Addr) bool {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return e.mu.mld.isInGroup(addr)
+}
+
+// JoinedGroups implements stack.GroupAddressableEndpoint.
+func (e *endpoint) JoinedGroups() map[netip.Addr]uint64 {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.mu.mld.joinedGroups()
 }
 
 // Stats implements stack.NetworkEndpoint.

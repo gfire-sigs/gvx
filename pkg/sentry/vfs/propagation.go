@@ -36,6 +36,8 @@ const (
 	// copyMntNSFile allows cloneMountTree to copy mounts of mount namespace
 	// files that the caller's mount namespace can contain.
 	copyMntNSFile
+	// copyUnbindable allows cloneMountTree to copy unbindable mounts.
+	copyUnbindable
 
 	propagationFlags = linux.MS_SHARED | linux.MS_PRIVATE | linux.MS_SLAVE | linux.MS_UNBINDABLE
 )
@@ -108,25 +110,48 @@ func (vfs *VirtualFilesystem) abortUncommitedMount(ctx context.Context, mnt *Mou
 // SetMountPropagationAt changes the propagation type of the mount pointed to by
 // pop.
 func (vfs *VirtualFilesystem) SetMountPropagationAt(ctx context.Context, creds *auth.Credentials, pop *PathOperation, propFlag uint32) error {
-	recursive := propFlag&linux.MS_REC != 0
-	propFlag &= propagationFlags
-	// Check if flags is a power of 2. If not then more than one flag is set.
-	if !bits.IsPowerOfTwo(propFlag) {
-		return linuxerr.EINVAL
-	}
-	vd, err := vfs.getMountpoint(ctx, creds, pop)
+	vd, err := vfs.GetDentryAt(ctx, creds, pop, &GetDentryOptions{})
 	if err != nil {
 		return err
 	}
 	defer vd.DecRef(ctx)
-	vfs.SetMountPropagation(vd.mount, propFlag, recursive)
-	return nil
+	// Use the dentry that path resolution returns, as Linux's do_mount()
+	// does. Only umount(2) crosses a mount stacked on the final dentry. A
+	// path such as "/", "." or a magic link can end on the root of a covered
+	// mount. Like Linux's path_mounted(), require the root of the mount.
+	if vd.dentry != vd.mount.root {
+		return linuxerr.EINVAL
+	}
+	recursive := propFlag&linux.MS_REC != 0
+	propFlag &^= linux.MS_REC | linux.MS_SILENT
+	// Exactly one propagation type, and no other flag, must be set.
+	if propFlag&^propagationFlags != 0 || !bits.IsPowerOfTwo(propFlag) {
+		return linuxerr.EINVAL
+	}
+	vfs.lockMounts()
+	defer vfs.unlockMounts(ctx)
+	mnt := vd.mount
+	if mnt.umounted || mnt.ns == nil {
+		return linuxerr.EINVAL
+	}
+	// The mount may be in another mount namespace, reached through a file
+	// descriptor or /proc/[pid]/root.
+	if !creds.HasCapabilityIn(linux.CAP_SYS_ADMIN, mnt.ns.Owner) {
+		return linuxerr.EPERM
+	}
+	return vfs.setMountPropagationLocked(mnt, propFlag, recursive)
 }
 
-// SetMountPropagation changes the propagation type of the mount.
+// SetMountPropagation changes the propagation type of the mount. It does no
+// permission or mount namespace checks.
 func (vfs *VirtualFilesystem) SetMountPropagation(mnt *Mount, propFlag uint32, recursive bool) error {
 	vfs.lockMounts()
 	defer vfs.unlockMounts(context.Background())
+	return vfs.setMountPropagationLocked(mnt, propFlag, recursive)
+}
+
+// +checklocks:vfs.mountMu
+func (vfs *VirtualFilesystem) setMountPropagationLocked(mnt *Mount, propFlag uint32, recursive bool) error {
 	if propFlag == linux.MS_SHARED {
 		if err := vfs.allocMountGroupIDs(mnt, recursive); err != nil {
 			return err
@@ -150,6 +175,7 @@ func (vfs *VirtualFilesystem) SetMountPropagation(mnt *Mount, propFlag uint32, r
 func (vfs *VirtualFilesystem) setPropagation(mnt *Mount, propFlags uint32) {
 	if propFlags == linux.MS_SHARED {
 		mnt.isShared = true
+		mnt.isUnbindable = false
 		return
 	}
 	// pflag is MS_PRIVATE, MS_SLAVE, or MS_UNBINDABLE. The algorithm is the same
@@ -202,6 +228,9 @@ func (vfs *VirtualFilesystem) setPropagation(mnt *Mount, propFlags uint32) {
 		mnt.leader = leader
 	} else {
 		mnt.leader = nil
+	}
+	if propFlags != linux.MS_SLAVE {
+		mnt.isUnbindable = propFlags == linux.MS_UNBINDABLE
 	}
 
 	// Add mnts followers to leader's follower list. This also links all their

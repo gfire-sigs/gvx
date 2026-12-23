@@ -17,6 +17,7 @@
 package systrap
 
 import (
+	"runtime"
 	"sync"
 	"testing"
 
@@ -43,24 +44,30 @@ func TestLookupStubFilterReturnsIsolatedBytecode(t *testing.T) {
 		ROMapEnd:       0x0000_7fff_2000_7000,
 	}
 
+	names := []string{stubfilter.StubProcessName}
+	if runtime.GOARCH == "amd64" {
+		names = append(names, "systrap_stub_process_arch_prctl")
+	}
 	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
-		layout := layoutA
-		if i%2 == 1 {
-			layout = layoutB
+	for _, name := range names {
+		for i := 0; i < 8; i++ {
+			layout := layoutA
+			if i%2 == 1 {
+				layout = layoutB
+			}
+			wg.Add(1)
+			go func(progName string, l stubfilter.StubLayout) {
+				defer wg.Done()
+				prog, ok := lookupStubFilter(progName)
+				if !ok {
+					t.Errorf("lookupStubFilter(%q) returned !ok", progName)
+					return
+				}
+				if _, err := prog.RenderInstructions(stubfilter.StubProcessVars(l)); err != nil {
+					t.Errorf("RenderInstructions(%q): %v", progName, err)
+				}
+			}(name, layout)
 		}
-		wg.Add(1)
-		go func(l stubfilter.StubLayout) {
-			defer wg.Done()
-			prog, ok := lookupStubFilter(stubfilter.StubProcessName)
-			if !ok {
-				t.Errorf("lookupStubFilter(%q) returned !ok", stubfilter.StubProcessName)
-				return
-			}
-			if _, err := prog.RenderInstructions(stubfilter.StubProcessVars(l)); err != nil {
-				t.Errorf("RenderInstructions: %v", err)
-			}
-		}(layout)
 	}
 	wg.Wait()
 }

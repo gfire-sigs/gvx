@@ -25,6 +25,7 @@ import (
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/hostsyscall"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
+	"z.gfire.dev/gvx/pkg/sentry/platform/systrap/stubfilter"
 	"z.gfire.dev/gvx/pkg/sentry/platform/systrap/sysmsg"
 )
 
@@ -179,6 +180,15 @@ func maybePatchSignalInfo(regs *arch.Registers, signalInfo *linux.SignalInfo) bo
 //go:norace
 func enableCpuidFault() {
 	hostsyscall.RawSyscall(unix.SYS_ARCH_PRCTL, linux.ARCH_SET_CPUID, 0, 0)
+}
+
+// stubProcessFilterName returns the name of the seccomp program to use for
+// `state`.
+func stubProcessFilterName(state *sysmsg.ArchState) string {
+	if state.UseFSGSBASE() {
+		return stubfilter.StubProcessName
+	}
+	return stubfilter.StubProcessArchPrctlName
 }
 
 func (s *subprocess) restoreArchSpecificState(ctx *sysmsg.ThreadContext, ac *arch.Context64) {

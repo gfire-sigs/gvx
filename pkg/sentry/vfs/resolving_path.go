@@ -49,6 +49,10 @@ type ResolvingPath struct {
 	symlinks  uint8 // number of symlinks traversed
 	curPart   uint8 // index into parts
 
+	// landlockDeniedFDAccess is valid if flags contains
+	// rpflagsLandlockFDAccessChecked (see setLandlockDeniedFDAccess).
+	landlockDeniedFDAccess uint16
+
 	creds *auth.Credentials
 
 	// Data associated with resolve*Errors, stored in ResolvingPath so that
@@ -89,15 +93,16 @@ type ResolvingPath struct {
 }
 
 const (
-	rpflagsHaveMountRef       = 1 << iota // do we hold a reference on mount?
-	rpflagsHaveStartRef                   // do we hold a reference on start?
-	rpflagsFollowFinalSymlink             // FollowFinalSymlink or a trailing '/'
-	rpflagsBeneath                        // same as RESOLVE_BENEATH
-	rpflagsInRoot                         // same as RESOLVE_IN_ROOT
-	rpflagsNoMagicLinks                   // same as RESOLVE_NO_MAGICLINKS
-	rpflagsNoSymlinks                     // same as RESOLVE_NO_SYMLINKS
-	rpflagsNoXDev                         // same as RESOLVE_NO_XDEV
-	rpflagsLandlockChecked                // see ResolvingPath.CheckLandlock
+	rpflagsHaveMountRef            = 1 << iota // do we hold a reference on mount?
+	rpflagsHaveStartRef                        // do we hold a reference on start?
+	rpflagsFollowFinalSymlink                  // FollowFinalSymlink or a trailing '/'
+	rpflagsBeneath                             // same as RESOLVE_BENEATH
+	rpflagsInRoot                              // same as RESOLVE_IN_ROOT
+	rpflagsNoMagicLinks                        // same as RESOLVE_NO_MAGICLINKS
+	rpflagsNoSymlinks                          // same as RESOLVE_NO_SYMLINKS
+	rpflagsNoXDev                              // same as RESOLVE_NO_XDEV
+	rpflagsLandlockChecked                     // see ResolvingPath.CheckLandlock
+	rpflagsLandlockFDAccessChecked             // see ResolvingPath.setLandlockDeniedFDAccess
 )
 
 func init() {

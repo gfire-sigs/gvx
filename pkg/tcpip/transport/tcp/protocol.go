@@ -23,7 +23,9 @@ import (
 	"strings"
 	"time"
 
+	"z.gfire.dev/gvx/pkg/atomicbitops"
 	"z.gfire.dev/gvx/pkg/gomaxprocs"
+	"z.gfire.dev/gvx/pkg/sync"
 	"z.gfire.dev/gvx/pkg/tcpip"
 	"z.gfire.dev/gvx/pkg/tcpip/header"
 	"z.gfire.dev/gvx/pkg/tcpip/header/parse"
@@ -133,6 +135,19 @@ type protocol struct {
 	synRetries uint8
 
 	dispatcher dispatcher
+
+	// restoreProbes are the restored endpoints that probe their peers once
+	// the processors start.
+	// +checklocks:mu
+	restoreProbes []*Endpoint `state:"nosave"`
+
+	// restoreProbesWG waits for the goroutine that sends restoreProbes.
+	restoreProbesWG sync.WaitGroup `state:"nosave"`
+
+	// restoreProbesStop is set to stop the goroutine that sends
+	// restoreProbes. The retransmission timer covers the probes that it
+	// does not send.
+	restoreProbesStop atomicbitops.Bool `state:"nosave"`
 
 	// probe, if not nil, will be invoked any time an endpoint receives a
 	// TCP segment.
@@ -561,16 +576,21 @@ func (p *protocol) SendBufferSize() tcpip.TCPSendBufferSizeRangeOption {
 
 // Close implements stack.TransportProtocol.Close.
 func (p *protocol) Close() {
+	p.restoreProbesStop.Store(true)
 	p.dispatcher.close()
 }
 
 // Wait implements stack.TransportProtocol.Wait.
 func (p *protocol) Wait() {
+	p.restoreProbesWG.Wait()
 	p.dispatcher.wait()
 }
 
 // Pause implements stack.TransportProtocol.Pause.
 func (p *protocol) Pause() {
+	p.restoreProbesStop.Store(true)
+	p.restoreProbesWG.Wait()
+	p.restoreProbesStop.Store(false)
 	p.dispatcher.pause()
 }
 
@@ -582,6 +602,25 @@ func (p *protocol) Resume() {
 // Restore implements stack.TransportProtocol.Restore.
 func (p *protocol) Restore() {
 	p.dispatcher.start()
+	p.mu.Lock()
+	eps := p.restoreProbes
+	p.restoreProbes = nil
+	p.mu.Unlock()
+	if len(eps) == 0 {
+		return
+	}
+	// Restore returns before the probes are sent, so that they do not add
+	// to the restore time.
+	p.restoreProbesWG.Add(1)
+	go func() {
+		defer p.restoreProbesWG.Done()
+		for _, e := range eps {
+			if p.restoreProbesStop.Load() {
+				return
+			}
+			e.sendRestoreProbe()
+		}
+	}()
 }
 
 // Parse implements stack.TransportProtocol.Parse.

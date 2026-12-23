@@ -73,6 +73,148 @@ type Container struct {
 
 	// cgroup is the cgroups mode that is being used by the container.
 	cgroup CgroupMode
+
+	// logPath is the shim log file of the container, or empty if there is
+	// none. See shimLog.
+	logPath string
+
+	// releaseLogOnce releases logPath once, when the container is deleted.
+	releaseLogOnce sync.Once
+}
+
+// shimLog is the output of the shim's logger once a container with a shim log
+// file (log_path) is created. With shim grouping, one shim serves every
+// container of a pod, so shimLog writes to the logger's original output and to
+// the log file of every container the shim serves, from the creation of the
+// container to its deletion. See shimLogWriter.release for the last one.
+var shimLog shimLogWriter
+
+// installShimLog makes shimLog the output of the shim's logger.
+var installShimLog = sync.OnceFunc(func() {
+	std := logrus.StandardLogger()
+	shimLog.base = std.Out
+	std.SetOutput(&shimLog)
+})
+
+// shimLogFile is a log file opened by shimLogWriter.
+type shimLogFile struct {
+	f *os.File
+	// refs is the number of containers that use the file. Containers share a
+	// file when log_path does not contain the container ID.
+	refs int
+	// retained is set when no container uses the file anymore but it is kept
+	// open because it is the last log file. See release.
+	retained bool
+}
+
+// shimLogWriter writes to base and to a set of log files.
+type shimLogWriter struct {
+	// base is the output of the shim's logger before shimLog replaced it. It
+	// is set once, by installShimLog, before shimLog is used.
+	base io.Writer
+
+	mu sync.Mutex
+
+	// files maps the path of each open log file to the file.
+	//
+	// +checklocks:mu
+	files map[string]*shimLogFile
+}
+
+// add opens the log file at path, unless it is open already, and writes the
+// log to it until release is called for path as many times as add.
+//
+// +checklocksexclude:w.mu
+func (w *shimLogWriter) add(path string) error {
+	path = filepath.Clean(path)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if lf, ok := w.files[path]; ok {
+		lf.refs++
+		lf.retained = false
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0777); err != nil {
+		return fmt.Errorf("failed to create log dir: %w", err)
+	}
+	// Append rather than truncate: containers whose log_path does not contain
+	// the container ID share a file, which may be opened again after an
+	// earlier container that used it was deleted.
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0666)
+	if err != nil {
+		return fmt.Errorf("failed to create log file: %w", err)
+	}
+	// A file kept open only because it was the last one is not needed
+	// anymore now that there is another.
+	for p, lf := range w.files {
+		if lf.retained {
+			w.closeLocked(p, lf)
+		}
+	}
+	if w.files == nil {
+		w.files = make(map[string]*shimLogFile)
+	}
+	w.files[path] = &shimLogFile{f: f, refs: 1}
+	return nil
+}
+
+// release undoes one add for path, and stops writing to and closes the log
+// file once no container uses it anymore.
+//
+// The last open log file is kept open until another one is added, or until
+// the shim exits. A shim keeps logging after its last container is deleted,
+// as it shuts down, and those messages belong in that container's file. This
+// also means that without grouping, where a shim serves a single container,
+// its log file stays open for the life of the shim.
+//
+// +checklocksexclude:w.mu
+func (w *shimLogWriter) release(path string) {
+	path = filepath.Clean(path)
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	lf, ok := w.files[path]
+	if !ok || lf.refs == 0 {
+		return
+	}
+	if lf.refs--; lf.refs > 0 {
+		return
+	}
+	if len(w.files) == 1 {
+		lf.retained = true
+		return
+	}
+	w.closeLocked(path, lf)
+}
+
+// closeLocked stops writing to the log file at path and closes it.
+//
+// +checklocks:w.mu
+func (w *shimLogWriter) closeLocked(path string, lf *shimLogFile) {
+	delete(w.files, path)
+	if err := lf.f.Close(); err != nil {
+		fmt.Fprintf(w.base, "failed to close shim log file %q: %v\n", path, err)
+	}
+}
+
+// Write implements io.Writer. It writes p to every output, even when some of
+// them fail, unlike io.MultiWriter. It returns the error of base, if any, or
+// else the first error of a log file.
+//
+// +checklocksexclude:w.mu
+func (w *shimLogWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	var fileErr error
+	for path, lf := range w.files {
+		if _, err := lf.f.Write(p); err != nil && fileErr == nil {
+			fileErr = fmt.Errorf("write shim log file %q: %w", path, err)
+		}
+	}
+	n, err := w.base.Write(p)
+	if err != nil {
+		return n, err
+	}
+	return n, fileErr
 }
 
 // ContainerConfig contains configuration for creating a container.
@@ -118,17 +260,14 @@ func NewContainer(ctx context.Context, platform stdio.Platform, conf *ContainerC
 		}
 		logrus.SetLevel(lvl)
 	}
+	var logPath string
 	if len(opts.LogPath) != 0 {
-		logPath := runsccmd.FormatShimLogPath(opts.LogPath, conf.ID)
-		if err := os.MkdirAll(filepath.Dir(logPath), 0777); err != nil {
-			return nil, fmt.Errorf("failed to create log dir: %w", err)
+		logPath = runsccmd.FormatShimLogPath(opts.LogPath, conf.ID)
+		// Install shimLog before using it, so that its base is set.
+		installShimLog()
+		if err := shimLog.add(logPath); err != nil {
+			return nil, err
 		}
-		logFile, err := os.Create(logPath)
-		if err != nil {
-			return nil, fmt.Errorf("failed to create log file: %w", err)
-		}
-		std := logrus.StandardLogger()
-		std.SetOutput(io.MultiWriter(std.Out, logFile))
 
 		log.L.Debugf("Create runsc container")
 		log.L.Debugf("***************************")
@@ -146,6 +285,13 @@ func NewContainer(ctx context.Context, platform stdio.Platform, conf *ContainerC
 			setDebugSigHandler()
 		}
 	}
+	// Stop logging to the container's log file if it is not created.
+	logCleanup := cleanup.Make(func() {
+		if logPath != "" {
+			shimLog.release(logPath)
+		}
+	})
+	defer logCleanup.Clean()
 
 	// Save state before any action is taken to ensure Cleanup() will have all
 	// the information it needs to undo the operations.
@@ -219,12 +365,14 @@ func NewContainer(ctx context.Context, platform stdio.Platform, conf *ContainerC
 
 	// Success
 	cu.Release()
+	logCleanup.Release()
 	c := Container{
 		ID:        conf.ID,
 		Bundle:    conf.Bundle,
 		task:      process,
 		cgroup:    cgroupMode,
 		processes: make(map[string]extension.Process),
+		logPath:   logPath,
 	}
 	return &c, nil
 }
@@ -307,8 +455,20 @@ func (c *Container) Delete(ctx context.Context, r *task.DeleteRequest) (extensio
 	// When ExecID is empty, it removes the init task in the container.
 	if r.ExecID != "" {
 		c.ProcessRemove(r.ExecID)
+	} else {
+		c.releaseLog()
 	}
 	return p, nil
+}
+
+// releaseLog stops writing the shim's log to the container's log file. With
+// shim grouping, the shim outlives the containers of the pod that are deleted
+// before the last one.
+func (c *Container) releaseLog() {
+	if c.logPath == "" {
+		return
+	}
+	c.releaseLogOnce.Do(func() { shimLog.release(c.logPath) })
 }
 
 // Exec starts an additional process in the container.

@@ -29,6 +29,15 @@ import (
 	"z.gfire.dev/gvx/pkg/waiter"
 )
 
+func readBytes(d *Device, limit int64) ([]byte, error) {
+	var buf bytes.Buffer
+	n, err := d.Read(&buf, limit)
+	if err != nil {
+		return nil, err
+	}
+	return buf.Bytes()[:n], nil
+}
+
 func TestSingleQueueAttachBusyAndPersistentReclaim(t *testing.T) {
 	ctx := context.Background()
 	s := newTestStack(t)
@@ -161,14 +170,14 @@ func TestMultiQueueAttachDetachReattachAndSurvival(t *testing.T) {
 	if got := d1.Readiness(waiter.EventIn); got != waiter.EventErr {
 		t.Fatalf("detached Readiness = %#x, want EventErr (%#x)", got, waiter.EventErr)
 	}
-	if _, err := d1.ReadWithLimit(64); !linuxerr.Equals(linuxerr.EBADFD, err) {
-		t.Fatalf("detached ReadWithLimit = %v, want EBADFD", err)
+	if _, err := readBytes(&d1, 64); !linuxerr.Equals(linuxerr.EBADFD, err) {
+		t.Fatalf("detached Read = %v, want EBADFD", err)
 	}
 	if _, err := d1.Write(buffer.MakeWithData(pkt1)); !linuxerr.Equals(linuxerr.EBADFD, err) {
 		t.Fatalf("detached Write = %v, want EBADFD", err)
 	}
-	if _, err := d1.MTU(); !linuxerr.Equals(linuxerr.EBADFD, err) {
-		t.Fatalf("detached MTU = %v, want EBADFD", err)
+	if _, err := d1.MaxWriteSize(); !linuxerr.Equals(linuxerr.EBADFD, err) {
+		t.Fatalf("detached MaxWriteSize = %v, want EBADFD", err)
 	}
 	if err := d1.SetPersistent(true); !linuxerr.Equals(linuxerr.EBADFD, err) {
 		t.Fatalf("detached SetPersistent = %v, want EBADFD", err)
@@ -182,12 +191,10 @@ func TestMultiQueueAttachDetachReattachAndSurvival(t *testing.T) {
 
 	// d2 must still receive both packets untouched.
 	for i, want := range [][]byte{pkt1, pkt2} {
-		v, err := d2.ReadWithLimit(64)
+		got, err := readBytes(&d2, 64)
 		if err != nil {
-			t.Fatalf("d2.ReadWithLimit[%d]: %v", i, err)
+			t.Fatalf("d2.Read[%d]: %v", i, err)
 		}
-		got := v.Flatten()
-		v.Release()
 		if !bytes.Equal(got, want) {
 			t.Fatalf("d2 packet[%d] = %x, want %x", i, got, want)
 		}
@@ -218,16 +225,15 @@ func TestMultiQueueAttachDetachReattachAndSurvival(t *testing.T) {
 	if name, flags, err := d1.GetIff(); err != nil || name != "tunmq0" || !flags.MultiQueue {
 		t.Fatalf("re-attached GetIff = (%q, %+v, %v)", name, flags, err)
 	}
-	if _, err := d1.ReadWithLimit(64); !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
-		t.Fatalf("ReadWithLimit after 0-queue drop = %v, want ErrWouldBlock", err)
+	if _, err := readBytes(&d1, 64); !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
+		t.Fatalf("Read after 0-queue drop = %v, want ErrWouldBlock", err)
 	}
 	enqueueOut(pkt1)
-	v, err := d1.ReadWithLimit(64)
+	got, err := readBytes(&d1, 64)
 	if err != nil {
-		t.Fatalf("re-attached d1.ReadWithLimit: %v", err)
+		t.Fatalf("re-attached d1.Read: %v", err)
 	}
-	defer v.Release()
-	if got := v.Flatten(); !bytes.Equal(got, pkt1) {
+	if !bytes.Equal(got, pkt1) {
 		t.Fatalf("re-attached d1 packet = %x, want %x", got, pkt1)
 	}
 	if n, err := d1.Write(buffer.MakeWithData(pkt1)); err != nil || n != int64(len(pkt1)) {
@@ -285,14 +291,14 @@ func TestRemoveNICWakesAndDetachesOpenQueues(t *testing.T) {
 	if got := attached.Readiness(waiter.ReadableEvents | waiter.WritableEvents); got != waiter.EventErr {
 		t.Fatalf("attached.Readiness after RemoveNIC = %#x, want EventErr", got)
 	}
-	if _, err := attached.ReadWithLimit(64); !linuxerr.Equals(linuxerr.EBADFD, err) {
-		t.Fatalf("attached.ReadWithLimit after RemoveNIC = %v, want EBADFD", err)
+	if _, err := readBytes(&attached, 64); !linuxerr.Equals(linuxerr.EBADFD, err) {
+		t.Fatalf("attached.Read after RemoveNIC = %v, want EBADFD", err)
 	}
 	if _, err := attached.Write(buffer.MakeWithData([]byte{0x45, 0x00, 0x00, 0x14})); !linuxerr.Equals(linuxerr.EBADFD, err) {
 		t.Fatalf("attached.Write after RemoveNIC = %v, want EBADFD", err)
 	}
-	if _, err := attached.MTU(); !linuxerr.Equals(linuxerr.EBADFD, err) {
-		t.Fatalf("attached.MTU after RemoveNIC = %v, want EBADFD", err)
+	if _, err := attached.MaxWriteSize(); !linuxerr.Equals(linuxerr.EBADFD, err) {
+		t.Fatalf("attached.MaxWriteSize after RemoveNIC = %v, want EBADFD", err)
 	}
 	if _, _, err := attached.GetIff(); !linuxerr.Equals(linuxerr.EBADFD, err) {
 		t.Fatalf("attached.GetIff after RemoveNIC = %v, want EBADFD", err)
@@ -412,12 +418,11 @@ func TestMultiQueueSaveRestoreWithDetachedQueue(t *testing.T) {
 	if _, err := ep.WritePackets(pkts); err != nil {
 		t.Fatalf("restored WritePackets: %v", err)
 	}
-	v, err := restored[1].ReadWithLimit(128)
+	got, err := readBytes(restored[1], 128)
 	if err != nil {
-		t.Fatalf("restored[1].ReadWithLimit: %v", err)
+		t.Fatalf("restored[1].Read: %v", err)
 	}
-	defer v.Release()
-	if got := v.Flatten(); !bytes.Equal(got, pktBytes) {
+	if !bytes.Equal(got, pktBytes) {
 		t.Fatalf("restored[1] packet mismatch: got %x, want %x", got, pktBytes)
 	}
 }
@@ -463,9 +468,7 @@ func TestMultiQueueConcurrentOperationsRace(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for range 100 {
-			if v, err := d1.ReadWithLimit(128); err == nil && v.Size() > 0 {
-				v.Release()
-			}
+			_, _ = readBytes(&d1, 128)
 			_, _ = d2.Write(buffer.MakeWithData(pktBytes))
 		}
 	}()

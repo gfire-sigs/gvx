@@ -16,7 +16,7 @@ package tun
 
 import (
 	"encoding/binary"
-	"math"
+	"io"
 	"net/netip"
 	"slices"
 
@@ -56,6 +56,9 @@ const (
 	// IPv6 Hop-by-Hop option types (RFC 8200, RFC 2675).
 	ipv6OptPad1         = 0x00
 	ipv6OptJumboPayload = 0xc2
+
+	// tunPktStrip matches TUN_PKT_STRIP in include/uapi/linux/if_tun.h.
+	tunPktStrip = 0x0001
 
 	// virtio_net_hdr flags and GSO types from uapi/linux/virtio_net.h.
 	virtioNetHdrFNeedsCsum = 0x01
@@ -125,36 +128,34 @@ func (d *Device) SetVnetHdrSize(sz int32) error {
 	return nil
 }
 
-// +checklocksexclude:d.mu
-func (d *Device) readUnlimited() (buffer.Buffer, error) {
-	return d.ReadWithLimit(math.MaxInt64)
-}
-
-// ReadWithLimit reads one outgoing packet after verifying maxBytes holds the
-// configured framing headers. A zero maxBytes returns (buffer.Buffer{}, nil)
-// when attached, matching Linux tun_do_read(). The caller owns the returned
-// buffer.
+// readToWriter copies one outgoing packet to dst of the given size, enforcing
+// configured packet-info and virtio_net_hdr framing headers, setting
+// TUN_PKT_STRIP on truncated reads with packet info, and returning EFAULT on
+// partial header copies.
 //
 // +checklocksexclude:d.mu
-func (d *Device) ReadWithLimit(maxBytes int64) (buffer.Buffer, error) {
+func (d *Device) readToWriter(dst io.Writer, size int64) (int64, error) {
 	d.mu.RLock()
 	endpoint := d.endpoint
 	noPacketInfo := d.flags.NoPacketInfo
 	vnetHdr := d.flags.VnetHdr
 	d.mu.RUnlock()
 	if endpoint == nil || endpoint.isClosed() {
-		return buffer.Buffer{}, linuxerr.EBADFD
+		return 0, linuxerr.EBADFD
 	}
-	vnetHdrSize := int(endpoint.effectiveVnetHdrSize())
-	if maxBytes == 0 {
-		return buffer.Buffer{}, nil
+	if size == 0 {
+		return 0, nil
 	}
 	pkt := endpoint.Read()
 	if pkt == nil {
 		if endpoint.isClosed() {
-			return buffer.Buffer{}, linuxerr.EBADFD
+			return 0, linuxerr.EBADFD
 		}
-		return buffer.Buffer{}, linuxerr.ErrWouldBlock
+		return 0, linuxerr.ErrWouldBlock
+	}
+	vnetHdrSize := 0
+	if vnetHdr {
+		vnetHdrSize = int(endpoint.effectiveVnetHdrSize())
 	}
 	var minRead int64
 	if !noPacketInfo {
@@ -163,51 +164,37 @@ func (d *Device) ReadWithLimit(maxBytes int64) (buffer.Buffer, error) {
 	if vnetHdr {
 		minRead += int64(vnetHdrSize)
 	}
-	if maxBytes < minRead {
+	if size < minRead {
 		pkt.DecRef()
-		return buffer.Buffer{}, linuxerr.EINVAL
+		return 0, linuxerr.EINVAL
 	}
 	var data buffer.Buffer
 	if vnetHdr {
-		data = encodePktVnet(pkt, noPacketInfo, vnetHdrSize)
+		data = encodePktVnet(pkt, noPacketInfo, vnetHdrSize, size)
 	} else {
-		data = encodePkt(pkt, noPacketInfo)
+		data = encodePkt(pkt, noPacketInfo, size)
 	}
 	pkt.DecRef()
-	return data, nil
+	defer data.Release()
+
+	n, err := data.ReadToWriter(dst, size)
+	// The framing header (packet info and/or virtio_net_hdr) must be copied in
+	// full. A short copy after the header can still report bytes transferred.
+	if minRead > 0 && n < minRead {
+		return 0, linuxerr.EFAULT
+	}
+	return n, err
 }
 
-// MaxWriteSize returns the largest write(2) length accepted for mtu, including
-// packet info, virtio_net_hdr, TAP Ethernet framing, and GSO allowance.
-//
-// +checklocksexclude:d.mu
-func (d *Device) MaxWriteSize(mtu uint32) int64 {
-	d.mu.RLock()
-	endpoint := d.endpoint
-	flags := d.flags
-	d.mu.RUnlock()
-
-	vnetHdrSize := int32(header.VirtioNetHeaderSize)
-	if endpoint != nil {
-		vnetHdrSize = endpoint.effectiveVnetHdrSize()
+// vnetMaxWriteSize adjusts the base MaxWriteSize (mtu + optional PI + optional
+// Ethernet header) for IFF_VNET_HDR, adding the virtio_net_hdr length and GSO
+// super-packet headroom up to maxGSOIPv6Len.
+func vnetMaxWriteSize(endpoint *tunEndpoint, mtu uint32, baseSize int64) int64 {
+	size := baseSize + int64(endpoint.effectiveVnetHdrSize())
+	if int64(mtu) < maxGSOIPv6Len {
+		size += maxGSOIPv6Len - int64(mtu)
 	}
-
-	var extra int64
-	if !flags.NoPacketInfo {
-		extra += PacketInfoHeaderSize
-	}
-	if flags.TAP {
-		extra += header.EthernetMinimumSize
-	}
-	if flags.VnetHdr {
-		extra += int64(vnetHdrSize)
-		// GSO super-packets may exceed MTU up to maxGSOIPv6Len; writeVnet
-		// enforces mtu on non-GSO frames once virtio_net_hdr is parsed.
-		if int64(mtu) < maxGSOIPv6Len {
-			return maxGSOIPv6Len + extra
-		}
-	}
-	return int64(mtu) + extra
+	return size
 }
 
 // validatePartialChecksum validates VIRTIO_NET_HDR_F_NEEDS_CSUM bounds against
@@ -580,8 +567,10 @@ func writeVnet(endpoint *tunEndpoint, flags Flags, data buffer.Buffer) (int64, e
 }
 
 // encodePktVnet prepends optional PacketInfoHeader and a zeroed virtio_net_hdr
-// of vnetHdrSize bytes to an outbound packet.
-func encodePktVnet(pkt *stack.PacketBuffer, noPacketInfo bool, vnetHdrSize int) buffer.Buffer {
+// of vnetHdrSize bytes to an outbound packet, setting TUN_PKT_STRIP when size
+// truncates the packet with packet info enabled.
+func encodePktVnet(pkt *stack.PacketBuffer, noPacketInfo bool, vnetHdrSize int, size int64) buffer.Buffer {
+	data := pkt.ToBuffer()
 	piSize := 0
 	if !noPacketInfo {
 		piSize = PacketInfoHeaderSize
@@ -591,24 +580,27 @@ func encodePktVnet(pkt *stack.PacketBuffer, noPacketInfo bool, vnetHdrSize int) 
 	buf := view.AsSlice()
 	clear(buf)
 	if !noPacketInfo {
-		PacketInfoHeader(buf[:PacketInfoHeaderSize]).Encode(&PacketInfoFields{
-			Protocol: pkt.NetworkProtocolNumber,
-		})
+		fields := PacketInfoFields{Protocol: pkt.NetworkProtocolNumber}
+		if size < int64(prefix)+data.Size() {
+			fields.Flags = tunPktStrip
+		}
+		PacketInfoHeader(buf[:PacketInfoHeaderSize]).Encode(&fields)
 	}
-	data := pkt.ToBuffer()
 	data.Prepend(view)
 	return data
 }
 
-// encodePkt encodes packet for fd side.
-func encodePkt(pkt *stack.PacketBuffer, noPacketInfo bool) buffer.Buffer {
+// encodePkt encodes packet for fd side, setting TUN_PKT_STRIP when size
+// truncates the packet with packet info enabled.
+func encodePkt(pkt *stack.PacketBuffer, noPacketInfo bool, size int64) buffer.Buffer {
 	data := pkt.ToBuffer()
 	if !noPacketInfo {
+		fields := PacketInfoFields{Protocol: pkt.NetworkProtocolNumber}
+		if size < PacketInfoHeaderSize+data.Size() {
+			fields.Flags = tunPktStrip
+		}
 		view := buffer.NewViewSize(PacketInfoHeaderSize)
-		hdr := PacketInfoHeader(view.AsSlice())
-		hdr.Encode(&PacketInfoFields{
-			Protocol: pkt.NetworkProtocolNumber,
-		})
+		PacketInfoHeader(view.AsSlice()).Encode(&fields)
 		data.Prepend(view)
 	}
 	return data

@@ -16,6 +16,7 @@ package tun
 
 import (
 	"fmt"
+	"io"
 
 	"z.gfire.dev/gvx/pkg/atomicbitops"
 	"z.gfire.dev/gvx/pkg/buffer"
@@ -185,6 +186,12 @@ func attachOrCreateNIC(ctx context.Context, s *stack.Stack, name, prefix string,
 					yieldForNICRemoval()
 					continue
 				}
+				// As in Linux, a TUN device cannot be attached as a TAP
+				// device and vice versa.
+				if endpoint.isTap != flags.TAP {
+					endpoint.DecRef(ctx)
+					return nil, linuxerr.EINVAL
+				}
 				return endpoint, nil
 			}
 		}
@@ -225,7 +232,7 @@ func attachOrCreateNIC(ctx context.Context, s *stack.Stack, name, prefix string,
 				yieldForNICRemoval()
 				continue
 			}
-			return nil, linuxerr.EEXIST
+			return nil, linuxerr.EBUSY
 		default:
 			endpoint.clearDevicesAndDecRef(ctx)
 			return nil, linuxerr.EINVAL
@@ -233,12 +240,15 @@ func attachOrCreateNIC(ctx context.Context, s *stack.Stack, name, prefix string,
 	}
 }
 
-// MTU returns the tun endpoint MTU (maximum transmission unit).
+// MaxWriteSize returns the maximum write length in bytes for d: the endpoint
+// MTU plus any packet information and Ethernet headers that the device flags
+// require.
 //
 // +checklocksexclude:d.mu
-func (d *Device) MTU() (uint32, error) {
+func (d *Device) MaxWriteSize() (int64, error) {
 	d.mu.RLock()
 	endpoint := d.endpoint
+	flags := d.flags
 	d.mu.RUnlock()
 	if endpoint == nil || endpoint.isClosed() {
 		return 0, linuxerr.EBADFD
@@ -249,7 +259,18 @@ func (d *Device) MTU() (uint32, error) {
 		}
 		return 0, linuxerr.EIO
 	}
-	return endpoint.MTU(), nil
+	mtu := endpoint.MTU()
+	size := int64(mtu)
+	if !flags.NoPacketInfo {
+		size += PacketInfoHeaderSize
+	}
+	if flags.TAP {
+		size += header.EthernetMinimumSize
+	}
+	if flags.VnetHdr {
+		size = vnetMaxWriteSize(endpoint, mtu, size)
+	}
+	return size, nil
 }
 
 // Write takes ownership of data and injects one inbound packet into the network
@@ -334,12 +355,11 @@ func (d *Device) Write(data buffer.Buffer) (int64, error) {
 	return dataLen, nil
 }
 
-// Read reads one outgoing packet from the network interface. The caller owns
-// the returned buffer.
+// Read copies one outgoing packet to a destination of the given size.
 //
 // +checklocksexclude:d.mu
-func (d *Device) Read() (buffer.Buffer, error) {
-	return d.readUnlimited()
+func (d *Device) Read(dst io.Writer, size int64) (int64, error) {
+	return d.readToWriter(dst, size)
 }
 
 // Name returns the name of the attached network interface. Empty string if

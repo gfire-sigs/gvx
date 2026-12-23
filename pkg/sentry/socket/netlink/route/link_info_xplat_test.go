@@ -25,6 +25,7 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/socket/netlink/nlmsg"
 	"z.gfire.dev/gvx/pkg/sentry/socket/netstack"
 	"z.gfire.dev/gvx/pkg/syserr"
+	"z.gfire.dev/gvx/pkg/tcpip/link/ethernet"
 	"z.gfire.dev/gvx/pkg/tcpip/link/veth"
 	"z.gfire.dev/gvx/pkg/tcpip/network/ipv4"
 	"z.gfire.dev/gvx/pkg/tcpip/stack"
@@ -35,7 +36,7 @@ import (
 func linkAttrs(t *testing.T, i inet.Interface) map[uint16]nlmsg.BytesView {
 	t.Helper()
 	m := nlmsg.NewMessage(linux.NetlinkMessageHeader{})
-	writeLinkInfo(m, 3, i)
+	writeLinkInfo(m, 3, i, 0 /* change */)
 	var ifi linux.InterfaceInfoMessage
 	view, ok := m.GetData(&ifi)
 	if !ok {
@@ -110,7 +111,7 @@ func TestOperStateOfAKindWithoutCarrierIsUnknownWhileUp(t *testing.T) {
 	}
 	operWithStack := func(kind string, flags uint32) uint8 {
 		m := nlmsg.NewMessage(linux.NetlinkMessageHeader{})
-		writeLinkInfoWithStack(m, 3, inet.Interface{Name: "x0", Kind: kind, Flags: flags}, nil)
+		writeLinkInfoWithStack(m, 3, inet.Interface{Name: "x0", Kind: kind, Flags: flags}, 0 /* change */, nil)
 		var ifi linux.InterfaceInfoMessage
 		view, ok := m.GetData(&ifi)
 		if !ok {
@@ -166,7 +167,7 @@ func TestBridgePortNetlinkWireSerialization(t *testing.T) {
 	a, b := veth.NewPair(1500, veth.DefaultBacklogSize)
 	defer b.Close()
 	portID := inner.NextNICID()
-	if err := inner.CreateNICWithOptions(portID, a, stack.NICOptions{Name: "veth0", Kind: "veth"}); err != nil {
+	if err := inner.CreateNICWithOptions(portID, ethernet.New(a), stack.NICOptions{Name: "veth0", Kind: "veth"}); err != nil {
 		t.Fatalf("CreateNIC(veth0): %s", err)
 	}
 	if err := inner.SetNICCoordinator(portID, brID); err != nil {
@@ -251,7 +252,7 @@ func TestBridgePortNetlinkWireSerialization(t *testing.T) {
 
 	// 2. AF_UNSPEC message wire layout: IFLA_INFO_SLAVE_DATA MUST omit NLA_F_NESTED.
 	unspec := nlmsg.NewMessage(linux.NetlinkMessageHeader{Type: linux.RTM_NEWLINK})
-	writeLinkInfoWithStack(unspec, int32(portID), iface, ns)
+	writeLinkInfoWithStack(unspec, int32(portID), iface, 0 /* change */, ns)
 	parsedUnspec, _, ok := nlmsg.ParseMessage(unspec.Finalize())
 	if !ok {
 		t.Fatal("ParseMessage(AF_UNSPEC) failed")
@@ -316,7 +317,7 @@ func TestBridgePortNetlinkWireSerialization(t *testing.T) {
 	a2, b2 := veth.NewPair(1500, veth.DefaultBacklogSize)
 	defer b2.Close()
 	port2ID := inner.NextNICID()
-	if err := inner.CreateNICWithOptions(port2ID, a2, stack.NICOptions{Name: "veth1", Kind: "veth"}); err != nil {
+	if err := inner.CreateNICWithOptions(port2ID, ethernet.New(a2), stack.NICOptions{Name: "veth1", Kind: "veth"}); err != nil {
 		t.Fatalf("CreateNIC(veth1): %s", err)
 	}
 	if err := inner.SetNICCoordinator(port2ID, br2ID); err != nil {

@@ -2068,6 +2068,62 @@ func (n *ifinet6) StateLoad(ctx context.Context, stateSourceObject state.Source)
 	stateSourceObject.Load(1, &n.stack)
 }
 
+func (n *netIGMPData) StateTypeName() string {
+	return "pkg/sentry/fsimpl/proc.netIGMPData"
+}
+
+func (n *netIGMPData) StateFields() []string {
+	return []string{
+		"DynamicBytesFile",
+		"stack",
+	}
+}
+
+func (n *netIGMPData) beforeSave() {}
+
+// +checklocksignore
+func (n *netIGMPData) StateSave(stateSinkObject state.Sink) {
+	n.beforeSave()
+	stateSinkObject.Save(0, &n.DynamicBytesFile)
+	stateSinkObject.Save(1, &n.stack)
+}
+
+func (n *netIGMPData) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (n *netIGMPData) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &n.DynamicBytesFile)
+	stateSourceObject.Load(1, &n.stack)
+}
+
+func (n *netIGMP6Data) StateTypeName() string {
+	return "pkg/sentry/fsimpl/proc.netIGMP6Data"
+}
+
+func (n *netIGMP6Data) StateFields() []string {
+	return []string{
+		"DynamicBytesFile",
+		"stack",
+	}
+}
+
+func (n *netIGMP6Data) beforeSave() {}
+
+// +checklocksignore
+func (n *netIGMP6Data) StateSave(stateSinkObject state.Sink) {
+	n.beforeSave()
+	stateSinkObject.Save(0, &n.DynamicBytesFile)
+	stateSinkObject.Save(1, &n.stack)
+}
+
+func (n *netIGMP6Data) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (n *netIGMP6Data) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &n.DynamicBytesFile)
+	stateSourceObject.Load(1, &n.stack)
+}
+
 func (n *netDevData) StateTypeName() string {
 	return "pkg/sentry/fsimpl/proc.netDevData"
 }
@@ -3389,6 +3445,8 @@ func init() {
 	state.RegisterNoHooks((*coredumpFilterData)(nil))
 	state.RegisterStruct((*taskInodeRefs)(nil))
 	state.RegisterNoHooks((*ifinet6)(nil))
+	state.RegisterNoHooks((*netIGMPData)(nil))
+	state.RegisterNoHooks((*netIGMP6Data)(nil))
 	state.RegisterNoHooks((*netDevData)(nil))
 	state.RegisterNoHooks((*netUnixData)(nil))
 	state.RegisterNoHooks((*netTCPData)(nil))

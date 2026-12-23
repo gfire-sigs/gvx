@@ -105,7 +105,11 @@ func (w *watchEnv) add(p string, mask uint32) int32 {
 		w.t.Fatalf("GetDentryAt %q: %v", p, err)
 	}
 	defer vd.DecRef(w.ctx)
-	return w.ino.AddWatch(vd.Dentry(), mask)
+	wd, err := w.ino.AddWatch(vd.Dentry(), mask)
+	if err != nil {
+		w.t.Fatalf("AddWatch(%q): %v", p, err)
+	}
+	return wd
 }
 
 func (w *watchEnv) rm(wd int32) {
@@ -873,7 +877,9 @@ func TestHostWatcherDetachesAtZeroWatches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	second.Impl().(*vfs.Inotify).AddWatch(vd.Dentry(), linux.IN_MODIFY)
+	if _, err := second.Impl().(*vfs.Inotify).AddWatch(vd.Dentry(), linux.IN_MODIFY); err != nil {
+		t.Fatalf("AddWatch: %v", err)
+	}
 	vd.DecRef(w.ctx)
 	if got := hw.watchedCount(); got != 2 {
 		t.Fatalf("watched objects with a second guest watch = %d, want 2", got)

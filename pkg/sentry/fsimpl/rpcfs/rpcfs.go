@@ -1136,11 +1136,11 @@ func (fs *filesystem) step(ctx context.Context, rp *vfs.ResolvingPath, cur *dent
 		if followed {
 			child.DecRef(ctx)
 			cur.IncRef()
-			return cur, Entry{}, true, nil
+			return cur, Entry{}, false, nil
 		}
 	}
 	rp.Advance()
-	return child, e, false, nil
+	return child, e, true, nil
 }
 
 func (fs *filesystem) resolve(ctx context.Context, rp *vfs.ResolvingPath) (*dentry, Entry, error) {
@@ -1149,15 +1149,17 @@ func (fs *filesystem) resolve(ctx context.Context, rp *vfs.ResolvingPath) (*dent
 	var lastEntry Entry
 	haveEntry := false
 	for !rp.Done() {
-		next, e, followed, err := fs.step(ctx, rp, cur)
+		next, e, freshEntry, err := fs.step(ctx, rp, cur)
 		cur.DecRef(ctx)
 		if err != nil {
 			return nil, Entry{}, err
 		}
 		cur = next
-		if !followed {
+		if freshEntry {
 			lastEntry = e
 			haveEntry = true
+		} else {
+			haveEntry = false
 		}
 	}
 	if rp.MustBeDir() && !cur.isDir() {
@@ -1215,7 +1217,9 @@ func (fs *filesystem) AccessAt(ctx context.Context, rp *vfs.ResolvingPath, creds
 func (fs *filesystem) GetDentryAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.GetDentryOptions) (*vfs.Dentry, error) {
 	// Resolve the mount root (or already-reached start dentry) without an RPC
 	// round-trip so UmountAt can detach a mount even after the client disconnects.
-	if rp.Done() {
+	// Skip this fast path when CheckReadable is requested so synthetic root
+	// permissions never bypass a fresh remote Stat check.
+	if rp.Done() && !opts.CheckReadable {
 		d := rp.Start().Impl().(*dentry)
 		if opts.CheckSearchable {
 			if !d.isDir() {
@@ -1238,6 +1242,12 @@ func (fs *filesystem) GetDentryAt(ctx context.Context, rp *vfs.ResolvingPath, op
 			return nil, linuxerr.ENOTDIR
 		}
 		if err := vfs.GenericCheckPermissions(rp.Credentials(), vfs.MayExec, linux.FileMode(e.Mode), nil, auth.KUID(e.UID), auth.KGID(e.GID)); err != nil {
+			d.DecRef(ctx)
+			return nil, err
+		}
+	}
+	if opts.CheckReadable {
+		if err := vfs.GenericCheckPermissions(rp.Credentials(), vfs.MayRead, linux.FileMode(e.Mode), nil, auth.KUID(e.UID), auth.KGID(e.GID)); err != nil {
 			d.DecRef(ctx)
 			return nil, err
 		}
