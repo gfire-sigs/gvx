@@ -27,7 +27,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1277,22 +1276,37 @@ func TestLandlockSlotAndWalkAncestors(t *testing.T) {
 	}
 }
 
-type rootModeOverrideClient struct {
+type modeOverrideClient struct {
 	Client
-	rootMode atomic.Uint32
+	mu    sync.RWMutex
+	modes map[string]uint32
 }
 
-func (c *rootModeOverrideClient) Stat(ctx goContext.Context, rel string) (Entry, error) {
+func (c *modeOverrideClient) setMode(rel string, mode uint32) {
+	c.mu.Lock()
+	if c.modes == nil {
+		c.modes = make(map[string]uint32)
+	}
+	c.modes[rel] = mode
+	c.mu.Unlock()
+}
+
+func (c *modeOverrideClient) Stat(ctx goContext.Context, rel string) (Entry, error) {
 	e, err := c.Client.Stat(ctx, rel)
 	if err != nil {
 		return e, err
 	}
-	if rel == "." || rel == "" {
-		if m := c.rootMode.Load(); m != 0 {
-			e.Mode = linux.S_IFDIR | m
-			e.UID = 0
-			e.GID = 0
-		}
+	key := rel
+	if key == "" {
+		key = "."
+	}
+	c.mu.RLock()
+	m, ok := c.modes[key]
+	c.mu.RUnlock()
+	if ok {
+		e.Mode = (e.Mode & linux.S_IFMT) | m
+		e.UID = 0
+		e.GID = 0
 	}
 	return e, nil
 }
@@ -1325,14 +1339,14 @@ type checkReadableEnv struct {
 	ctx    gvcontext.Context
 	creds  *auth.Credentials
 	rootVD vfs.VirtualDentry
-	client *rootModeOverrideClient
+	client *modeOverrideClient
 }
 
 func setupMountedRPCFSForCheckReadable(t *testing.T) *checkReadableEnv {
 	t.Helper()
 	outerClient := openTempLocalClient(t)
-	client := &rootModeOverrideClient{Client: openTempLocalClient(t)}
-	client.rootMode.Store(0o755)
+	client := &modeOverrideClient{Client: openTempLocalClient(t)}
+	client.setMode(".", 0o755)
 
 	ctx := gvcontext.Background()
 	creds := auth.NewRootCredentials(auth.NewRootUserNamespace())
@@ -1397,6 +1411,7 @@ func (e *checkReadableEnv) createModeFile(path string, mode linux.FileMode) {
 	}); err != nil {
 		e.t.Fatalf("SetStatAt(%s): %v", path, err)
 	}
+	e.client.setMode(strings.TrimPrefix(path, "/mnt/"), uint32(mode))
 }
 
 func (e *checkReadableEnv) assertGetDentryReadable(creds *auth.Credentials, path string, checkReadable, wantEACCES bool) {
@@ -1432,13 +1447,13 @@ func TestRPCFSGetDentryAtCheckReadable(t *testing.T) {
 	// "/mnt/sub/..".
 	mountPaths := []string{"/mnt", "/mnt/.", "/mnt/sub/.."}
 	for _, rootMode := range []uint32{0o700, 0o711} {
-		env.client.rootMode.Store(rootMode)
+		env.client.setMode(".", rootMode)
 		for _, p := range mountPaths {
 			env.assertGetDentryReadable(unpriv, p, true, true)
 		}
 	}
 
-	env.client.rootMode.Store(0o755)
+	env.client.setMode(".", 0o755)
 	for _, p := range mountPaths {
 		env.assertGetDentryReadable(unpriv, p, true, false)
 	}
