@@ -1319,7 +1319,16 @@ func openTempLocalClient(t *testing.T) *localRootClient {
 	return client
 }
 
-func setupMountedRPCFSForCheckReadable(t *testing.T) (*vfs.VirtualFilesystem, vfs.VirtualDentry, gvcontext.Context, *auth.Credentials, *rootModeOverrideClient) {
+type checkReadableEnv struct {
+	t      *testing.T
+	vfsObj *vfs.VirtualFilesystem
+	ctx    gvcontext.Context
+	creds  *auth.Credentials
+	rootVD vfs.VirtualDentry
+	client *rootModeOverrideClient
+}
+
+func setupMountedRPCFSForCheckReadable(t *testing.T) *checkReadableEnv {
 	t.Helper()
 	outerClient := openTempLocalClient(t)
 	client := &rootModeOverrideClient{Client: openTempLocalClient(t)}
@@ -1362,68 +1371,75 @@ func setupMountedRPCFSForCheckReadable(t *testing.T) (*vfs.VirtualFilesystem, vf
 	if err := vfsObj.MkdirAt(ctx, creds, pop("/mnt/sub", false), &vfs.MkdirOptions{Mode: 0o755}); err != nil {
 		t.Fatalf("MkdirAt(/mnt/sub): %v", err)
 	}
-	return vfsObj, rootVD, ctx, creds, client
+	return &checkReadableEnv{
+		t:      t,
+		vfsObj: vfsObj,
+		ctx:    ctx,
+		creds:  creds,
+		rootVD: rootVD,
+		client: client,
+	}
 }
 
-func createModeFile(t *testing.T, vfsObj *vfs.VirtualFilesystem, ctx gvcontext.Context, creds *auth.Credentials, rootVD vfs.VirtualDentry, path string, mode linux.FileMode) {
-	t.Helper()
-	pop := &vfs.PathOperation{Root: rootVD, Start: rootVD, Path: fspath.Parse(path), FollowFinalSymlink: true}
-	fd, err := vfsObj.OpenAt(ctx, creds, pop, &vfs.OpenOptions{
+func (e *checkReadableEnv) createModeFile(path string, mode linux.FileMode) {
+	e.t.Helper()
+	pop := &vfs.PathOperation{Root: e.rootVD, Start: e.rootVD, Path: fspath.Parse(path), FollowFinalSymlink: true}
+	fd, err := e.vfsObj.OpenAt(e.ctx, e.creds, pop, &vfs.OpenOptions{
 		Flags: linux.O_RDWR | linux.O_CREAT | linux.O_TRUNC,
 		Mode:  mode,
 	})
 	if err != nil {
-		t.Fatalf("OpenAt(%s): %v", path, err)
+		e.t.Fatalf("OpenAt(%s): %v", path, err)
 	}
-	fd.DecRef(ctx)
-	if err := vfsObj.SetStatAt(ctx, creds, pop, &vfs.SetStatOptions{
+	fd.DecRef(e.ctx)
+	if err := e.vfsObj.SetStatAt(e.ctx, e.creds, pop, &vfs.SetStatOptions{
 		Stat: linux.Statx{Mask: linux.STATX_MODE, Mode: uint16(mode)},
 	}); err != nil {
-		t.Fatalf("SetStatAt(%s): %v", path, err)
+		e.t.Fatalf("SetStatAt(%s): %v", path, err)
 	}
 }
 
-func assertGetDentryReadable(t *testing.T, vfsObj *vfs.VirtualFilesystem, ctx gvcontext.Context, creds *auth.Credentials, rootVD vfs.VirtualDentry, path string, checkReadable bool, wantEACCES bool) {
-	t.Helper()
-	pop := &vfs.PathOperation{Root: rootVD, Start: rootVD, Path: fspath.Parse(path), FollowFinalSymlink: true}
-	vd, err := vfsObj.GetDentryAt(ctx, creds, pop, &vfs.GetDentryOptions{CheckReadable: checkReadable})
+func (e *checkReadableEnv) assertGetDentryReadable(creds *auth.Credentials, path string, checkReadable, wantEACCES bool) {
+	e.t.Helper()
+	pop := &vfs.PathOperation{Root: e.rootVD, Start: e.rootVD, Path: fspath.Parse(path), FollowFinalSymlink: true}
+	vd, err := e.vfsObj.GetDentryAt(e.ctx, creds, pop, &vfs.GetDentryOptions{CheckReadable: checkReadable})
 	if err == nil {
-		vd.DecRef(ctx)
+		vd.DecRef(e.ctx)
 	}
 	if wantEACCES {
 		if !linuxerr.Equals(linuxerr.EACCES, err) {
-			t.Fatalf("GetDentryAt(%q, CheckReadable=%t) = %v, want EACCES", path, checkReadable, err)
+			e.t.Fatalf("GetDentryAt(%q, CheckReadable=%t) = %v, want EACCES", path, checkReadable, err)
 		}
 		return
 	}
 	if err != nil {
-		t.Fatalf("GetDentryAt(%q, CheckReadable=%t) = %v, want nil", path, checkReadable, err)
+		e.t.Fatalf("GetDentryAt(%q, CheckReadable=%t) = %v, want nil", path, checkReadable, err)
 	}
 }
 
 func TestRPCFSGetDentryAtCheckReadable(t *testing.T) {
-	vfsObj, rootVD, ctx, creds, client := setupMountedRPCFSForCheckReadable(t)
-	createModeFile(t, vfsObj, ctx, creds, rootVD, "/mnt/secret", 0o600)
-	createModeFile(t, vfsObj, ctx, creds, rootVD, "/mnt/public", 0o644)
+	env := setupMountedRPCFSForCheckReadable(t)
+	env.createModeFile("/mnt/secret", 0o600)
+	env.createModeFile("/mnt/public", 0o644)
 
-	unpriv := auth.NewUserCredentials(1000, 1000, nil, nil, creds.UserNamespace)
-	assertGetDentryReadable(t, vfsObj, ctx, unpriv, rootVD, "/mnt/secret", true, true)
-	assertGetDentryReadable(t, vfsObj, ctx, unpriv, rootVD, "/mnt/secret", false, false)
-	assertGetDentryReadable(t, vfsObj, ctx, unpriv, rootVD, "/mnt/public", true, false)
+	unpriv := auth.NewUserCredentials(1000, 1000, nil, nil, env.creds.UserNamespace)
+	env.assertGetDentryReadable(unpriv, "/mnt/secret", true, true)
+	env.assertGetDentryReadable(unpriv, "/mnt/secret", false, false)
+	env.assertGetDentryReadable(unpriv, "/mnt/public", true, false)
 
 	// Remote mount-root mode changes (0700 and execute-only 0711) must be
 	// observed via fresh remote Stat(".") across "/mnt", "/mnt/.", and
 	// "/mnt/sub/..".
 	mountPaths := []string{"/mnt", "/mnt/.", "/mnt/sub/.."}
 	for _, rootMode := range []uint32{0o700, 0o711} {
-		client.rootMode.Store(rootMode)
+		env.client.rootMode.Store(rootMode)
 		for _, p := range mountPaths {
-			assertGetDentryReadable(t, vfsObj, ctx, unpriv, rootVD, p, true, true)
+			env.assertGetDentryReadable(unpriv, p, true, true)
 		}
 	}
 
-	client.rootMode.Store(0o755)
+	env.client.rootMode.Store(0o755)
 	for _, p := range mountPaths {
-		assertGetDentryReadable(t, vfsObj, ctx, unpriv, rootVD, p, true, false)
+		env.assertGetDentryReadable(unpriv, p, true, false)
 	}
 }
