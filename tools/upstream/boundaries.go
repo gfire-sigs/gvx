@@ -970,7 +970,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/sentry/socket/netstack",
 		tier:      Tier2Sibling,
-		allowed:   []string{"pkg/abi/linux", "pkg/abi/linux/errno", "pkg/atomicbitops", "pkg/context", "pkg/errors", "pkg/errors/linuxerr", "pkg/hostarch", "pkg/log", "pkg/marshal/primitive", "pkg/refs", "pkg/sentry/fsimpl/nsfs", "pkg/sentry/inet", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/socket/netlink/nlmsg", "pkg/sentry/socket/unix/transport", "pkg/state", "pkg/sync", "pkg/syserr", "pkg/tcpip/*"},
+		allowed:   []string{"pkg/abi/linux", "pkg/abi/linux/errno", "pkg/atomicbitops", "pkg/context", "pkg/errors", "pkg/errors/linuxerr", "pkg/hostarch", "pkg/log", "pkg/marshal/primitive", "pkg/refs", "pkg/sentry/fsimpl/nsfs", "pkg/sentry/inet", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/socket/netfilter", "pkg/sentry/socket/netlink/nlmsg", "pkg/sentry/socket/unix/transport", "pkg/state", "pkg/sync", "pkg/syserr", "pkg/tcpip/*"},
 		forbidden: append([]string{xSysWindows, "pkg/sentry/platform/*"}, tier2UpperBans...),
 	},
 	{

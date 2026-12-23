@@ -129,7 +129,8 @@ seam pkg/sentry/fsimpl/proc/task_net.go
 # combineLinkFlags checks flags against linuxFlags(nicInfo) so LinkKind.Flags (such as IFF_NOARP) round-trip.
 # stack.go and netstack_state.go also set SkipDanglingEndpoints so each guest stack owns
 # its closing TCP endpoints instead of sharing the process-wide tcpip.danglingEndpoints map,
-# and bind the proxy ARP, drop_gratuitous_arp, and reverse-path policies (including after load).
+# bind the proxy ARP, drop_gratuitous_arp, and reverse-path policies (including after load),
+# and install wrapped default Linux iptables on restored stacks when tables are nil.
 seam pkg/sentry/socket/netstack/stack.go
 seam pkg/sentry/socket/netstack/netstack_state.go
 seam pkg/sentry/socket/netstack/netstack_state_autogen.go

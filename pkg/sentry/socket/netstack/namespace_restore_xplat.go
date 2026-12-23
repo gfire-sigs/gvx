@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 
 	"z.gfire.dev/gvx/pkg/sentry/inet"
+	"z.gfire.dev/gvx/pkg/sentry/socket/netfilter"
 	"z.gfire.dev/gvx/pkg/state"
 	"z.gfire.dev/gvx/pkg/tcpip"
 	"z.gfire.dev/gvx/pkg/tcpip/header"
@@ -73,6 +74,7 @@ func (c *restoredStackCreator) CreateStack() (inet.Stack, error) {
 		Clock:                    clock,
 		HandleLocal:              true,
 		AllowPacketEndpointWrite: true,
+		DefaultIPTables:          netfilter.DefaultLinuxTables,
 	})
 	loEP := packetsocket.New(ethernet.New(loopback.New()))
 	if err := st.CreateNICWithOptions(1, loEP, stack.NICOptions{
@@ -152,6 +154,12 @@ func (s *Stack) RestoreChildStack(rootStack inet.Stack) {
 	s.bindStackPolicies()
 	if root, ok := rootStack.(*Stack); ok && root != nil {
 		s.InitConntrackLimit(root)
+	}
+}
+
+func (s *Stack) ensureLinuxIPTables() {
+	if s.Stack != nil && s.Stack.IPTables() == nil {
+		s.Stack.SetIPTables(netfilter.DefaultLinuxTables(s.Stack.Clock(), s.Stack.InsecureRNG()))
 	}
 }
 
