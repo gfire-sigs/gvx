@@ -32,6 +32,56 @@ import (
 // publication shows up even when the race goes the right way once.
 const linkTimeoutExpiryRounds = 10
 
+// linkTimeoutExpiry is the LINK_TIMEOUT of the expiry tests.
+const linkTimeoutExpiry = 5 * time.Millisecond
+
+// runLinkTimeoutExpiryRounds calls submit and then check until
+// linkTimeoutExpiryRounds rounds had their READ parked before the
+// LINK_TIMEOUT could expire. The engine arms the timer before it parks the
+// READ. On a slow host the timer can expire in between; it then claims no
+// master, and the CQE order is not defined. check gets parked=false for such a
+// round and must not require an order.
+func runLinkTimeoutExpiryRounds(task *kernel.Task, submit func() error, check func(round int, parked bool) error) error {
+	const maxRounds = 20 * linkTimeoutExpiryRounds
+	clock := task.Kernel().MonotonicClock()
+	parkedRounds := 0
+	for round := range maxRounds {
+		start := clock.Now()
+		if err := submit(); err != nil {
+			return err
+		}
+		parked := clock.Now().Sub(start) < linkTimeoutExpiry
+		if err := check(round, parked); err != nil {
+			return err
+		}
+		if parked {
+			parkedRounds++
+		}
+		if parkedRounds == linkTimeoutExpiryRounds {
+			return nil
+		}
+	}
+	return fmt.Errorf("READ parked before the LINK_TIMEOUT expiry in %d of %d rounds, want %d", parkedRounds, maxRounds, linkTimeoutExpiryRounds)
+}
+
+// checkExpiryResults requires the READ (user data 1) to complete with
+// -ECANCELED and its LINK_TIMEOUT (user data 2) with -ETIME, in any order.
+func checkExpiryResults(round int, cqes []linux.IOUringCqe) error {
+	want := map[uint64]int32{
+		1: -int32(linuxerr.ECANCELED.Errno()),
+		2: -int32(linuxerr.ETIME.Errno()),
+	}
+	for _, c := range cqes {
+		if res, ok := want[c.UserData]; ok && c.Res == res {
+			delete(want, c.UserData)
+		}
+	}
+	if len(want) != 0 {
+		return fmt.Errorf("round %d: CQEs = %+v, missing results %v", round, cqes, want)
+	}
+	return nil
+}
+
 // TestIOUringLinkTimeoutExpiryPostsMasterBeforeTimeoutCQE lets a real
 // LINK_TIMEOUT timer expire on a READ parked on an empty pipe. The master
 // CQE (-ECANCELED) must precede the LINK_TIMEOUT CQE (-ETIME), also when
@@ -142,28 +192,29 @@ func (r *ltOrderRig) checkMasterThenTimeout(round int, wantMaster, wantTimeout i
 }
 
 func linkTimeoutExpiryOrder(task *kernel.Task, scratch hostarch.Addr, overflow bool) error {
-	r, err := newLTOrderRig(task, scratch, 2*time.Millisecond, overflow)
+	r, err := newLTOrderRig(task, scratch, linkTimeoutExpiry, overflow)
 	if err != nil {
 		return err
 	}
 	wantMaster := -int32(linuxerr.ECANCELED.Errno())
 	wantTimeout := -int32(linuxerr.ETIME.Errno())
 
-	for round := range linkTimeoutExpiryRounds {
-		if err := r.submitChain(); err != nil {
-			return err
-		}
+	return runLinkTimeoutExpiryRounds(task, r.submitChain, func(round int, parked bool) error {
 		if overflow {
 			// Let the timer expire while the CQ stays full, then free it.
 			if err := r.awaitOverflowAndDrainFill(round, func() { time.Sleep(20 * time.Millisecond) }); err != nil {
 				return err
 			}
 		}
-		if err := r.checkMasterThenTimeout(round, wantMaster, wantTimeout); err != nil {
-			return err
+		if parked {
+			return r.checkMasterThenTimeout(round, wantMaster, wantTimeout)
 		}
-	}
-	return nil
+		cqes, err := r.ring.waitN(2)
+		if err != nil {
+			return fmt.Errorf("round %d: %w", round, err)
+		}
+		return checkExpiryResults(round, cqes)
+	})
 }
 
 // TestIOUringLinkTimeoutDisarmPostsMasterBeforeTimeoutCQE completes a READ
@@ -300,7 +351,7 @@ func linkTimeoutExpiryFollowUpOrder(task *kernel.Task, scratch hostarch.Addr, co
 	if err != nil {
 		return err
 	}
-	ts := linux.DurationToTimespec(2 * time.Millisecond)
+	ts := linux.DurationToTimespec(linkTimeoutExpiry)
 	tsAddr := scratch + 2100
 	if _, err := ts.CopyOut(task, tsAddr); err != nil {
 		return err
@@ -314,21 +365,22 @@ func linkTimeoutExpiryFollowUpOrder(task *kernel.Task, scratch hostarch.Addr, co
 	wantMaster := -int32(linuxerr.ECANCELED.Errno())
 	wantTimeout := -int32(linuxerr.ETIME.Errno())
 
-	for round := range linkTimeoutExpiryRounds {
-		sqes, want := linkTimeoutFollowUpChain(count, rPipe, tsAddr, longTSAddr, bufAddr)
-		if err := ring.submitBatch(sqes); err != nil {
-			return err
-		}
+	sqes, want := linkTimeoutFollowUpChain(count, rPipe, tsAddr, longTSAddr, bufAddr)
+	submit := func() error { return ring.submitBatch(sqes) }
+	return runLinkTimeoutExpiryRounds(task, submit, func(round int, parked bool) error {
 		cqes, err := ring.waitN(3)
 		if err != nil {
 			return fmt.Errorf("round %d: %w", round, err)
+		}
+		if !parked {
+			return checkExpiryResults(round, cqes)
 		}
 		got := []uint64{cqes[0].UserData, cqes[1].UserData, cqes[2].UserData}
 		if got[0] != want[0] || got[1] != want[1] || got[2] != want[2] || cqes[0].Res != wantMaster || cqes[1].Res != wantTimeout {
 			return fmt.Errorf("round %d: CQEs = %+v, want user data %v with master %d then LINK_TIMEOUT %d", round, cqes, want, wantMaster, wantTimeout)
 		}
-	}
-	return nil
+		return nil
+	})
 }
 
 // TestIOUringImmediateLinkTimeoutUpdatePostsTimeoutBeforeMasterFollowUps
