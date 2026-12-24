@@ -16,12 +16,19 @@ This file records the observable changes of each `gvx` release. The release work
   - The touch input needs a control socket that lists `input.touch`. A sandbox with `-android-devices` serves that request.
   - The `replace` line of `cmd/gvx-viewer/go.mod` names a fork of `ggwd` with the touch events for Windows.
   - Measured: In each of three runs of 2026-12-21, the viewer sent two contacts from its window to the Android image. Android reported two pointers, and no touch reached the input device of the VNC server.
-- **Control client with commands (`cmd/gvx-viewer/ctrl`, `cmd/gvx-viewer/gate`)**: The control client of the viewer module runs commands (`exec.start`), imports one file (`fs.import`), and pauses and continues the sandbox. The viewer still sends touch lists only.
+- **Control client with commands (`cmd/gvx-viewer/ctrl`, `cmd/gvx-viewer/gate`)**: The control client of the viewer module runs commands (`exec.start`), imports one file (`fs.import`), and pauses and continues the sandbox. The viewer runs commands only with `-android`.
   - The client reads frames up to the `max_frame_bytes` of the server and obeys the credit of each stream. The limit was 64 KiB before, so a larger frame ended the connection.
   - When the context of a command ends, the client sends `SIGKILL` to its process and waits at most 2 s for the end. The signal does not reach the children of the process.
   - A frame on a stream that the client never opened ends the connection. The client skipped such a frame before.
   - `bash cmd/gvx-viewer/gate/android.sh client` runs the client against a small Linux guest. `GVX_RUNGVX` names `rungvx`.
   - Measured: On 2026-12-23, this gate passed on `windows/amd64` with 3 MiB of output, 3 MiB of input, and an import of 64 MiB. Each SHA-256 value of the guest was equal to the value of the host.
+- **Rotation of an Android guest (`cmd/gvx-viewer`, `cmd/gvx-viewer/android`)**: `-android` turns the picture of the viewer with the screen of an Android guest. Each click and each touch goes to the place that the user sees. The flag needs `-control` and a socket that lists `exec` and `input.touch`.
+  - A change between portrait and landscape exchanges the width and the height of the window, unless the window has the new shape already. A window that is maximized, full screen, or minimized takes the new shape when it is normal again. On Linux, the viewer does not see a full screen that the window manager starts, and on Wayland it does not see a minimized window. A change in such a state can change the size at once, or it can have no effect on the window.
+  - The viewer reads each new rotation from a `logcat` in the guest. The `logcat` ends with the viewer, also when the viewer crashes.
+  - The viewer can start before Android. It tries the screen connection each second for at most 180 s, and it sends its first touch list after the boot is complete. The title of the window shows the state.
+  - With `-snapshot`, the PNG file has the direction that the user sees. The viewer exits with the code 3 when the guest gives no rotation in 60 s. After a `-snapshot-after` of more than 50 s, this limit is 10 s after the delay.
+  - Without `-android`, the viewer works as before.
+  - `bash cmd/gvx-viewer/gate/android.sh rotation` and the stage `early` test the viewer against Android on a Windows host. The script now also needs `GVX_GPU_RENDERER`, and `GVX_GATE_PORT` sets its host port.
 
 ## [v0.43.10042026122500] - 2026-12-25
 

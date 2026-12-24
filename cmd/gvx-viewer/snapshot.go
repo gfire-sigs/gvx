@@ -21,19 +21,29 @@ import (
 	"image/png"
 	"os"
 	"time"
+
+	"z.gfire.dev/gvx/cmd/gvx-viewer/screen"
 )
 
 // noUpdateLimit is the time after the start of the session when a snapshot run
 // without any update ends.
 const noUpdateLimit = 60 * time.Second
 
+// rotationLimit returns the time after the start of the session when a snapshot run without
+// the rotation of the guest ends. The viewer asks for the rotation when the delay after
+// ended, so a long delay gives a later limit.
+func rotationLimit(after time.Duration) time.Duration {
+	return max(noUpdateLimit, after+answerLimit)
+}
+
 // snapAction is what a snapshot run does at one moment.
 type snapAction int
 
 const (
-	snapWait    snapAction = iota // keep waiting
-	snapTake                      // take the snapshot in the next frame
-	snapTimeout                   // close the window: no pixels came in time
+	snapWait       snapAction = iota // keep waiting
+	snapTake                         // take the snapshot in the next frame
+	snapTimeout                      // close the window: no pixels came in time
+	snapNoRotation                   // close the window: no rotation of the guest came in time
 )
 
 // snapshotState returns what a snapshot run does after elapsed time from the start
@@ -56,11 +66,12 @@ func snapshotState(elapsed, after time.Duration, painted bool) snapAction {
 
 // runEnd is the state of a run when its window closed.
 type runEnd struct {
-	snapshot bool  // -snapshot is set
-	saved    bool  // the snapshot file was written
-	snapErr  error // the snapshot file or its PNG failed
-	timedOut bool  // no pixels came in time
-	sessErr  error // the error of the session, or nil
+	snapshot   bool          // -snapshot is set
+	saved      bool          // the snapshot file was written
+	snapErr    error         // the snapshot file or its PNG failed
+	timedOut   bool          // no pixels came in time
+	noRotation time.Duration // the time that ended without a rotation of the guest, or 0
+	sessErr    error         // the error of the session, or nil
 }
 
 // exitStatus returns the exit code of a run and the text of its stderr line, which
@@ -73,6 +84,8 @@ func exitStatus(e runEnd) (int, string) {
 		return 1, "snapshot: " + e.snapErr.Error()
 	case e.timedOut:
 		return 3, fmt.Sprintf("no pixels in %ds", int(noUpdateLimit/time.Second))
+	case e.noRotation > 0:
+		return 3, fmt.Sprintf("no rotation in %ds", int(e.noRotation/time.Second))
 	case e.sessErr != nil:
 		return 1, "disconnected: " + e.sessErr.Error()
 	case e.snapshot:
@@ -130,12 +143,23 @@ func (a *app) snapshotOn() bool {
 
 // snapNow returns what the snapshot needs now, given whether the frame holds painted
 // pixels. It returns snapWait when the run takes no snapshot, when the window is
-// closing, when the snapshot was taken, and when the session has ended.
+// closing, when the snapshot was taken, and when the session has ended. With -android,
+// the snapshot also needs the rotation of the guest, at most until rotationLimit.
 func (a *app) snapNow(painted bool) snapAction {
 	if !a.snapshotOn() || a.closing || a.snapped || a.s.ended() != nil {
 		return snapWait
 	}
-	return snapshotState(time.Since(a.started), a.cfg.snapshotAfter, painted)
+	elapsed := time.Since(a.started)
+	if a.cfg.android && !a.guest.found {
+		if elapsed >= rotationLimit(a.cfg.snapshotAfter) {
+			return snapNoRotation
+		}
+		if !painted && elapsed >= noUpdateLimit {
+			return snapTimeout
+		}
+		return snapWait
+	}
+	return snapshotState(elapsed, a.cfg.snapshotAfter, painted)
 }
 
 // claimSnapshot reports whether the caller takes the snapshot now. It reads the
@@ -161,10 +185,10 @@ func (a *app) askSnapshot() {
 }
 
 // snapshotWake applies the snapshot rules at a wake. The window closes when the
-// session has ended, or when no pixels came in time. The rules read the frame as the
-// session holds it now, not the last upload: a wake can come after a resize cleared
-// the frame, and no later frame may come. The background frame is asked for when the
-// snapshot is due.
+// session has ended, or when no pixels or no rotation came in time. The rules read
+// the frame as the session holds it now, not the last upload: a wake can come after a
+// resize cleared the frame, and no later frame may come. The background frame is asked
+// for when the snapshot is due.
 func (a *app) snapshotWake() {
 	if a.s.ended() != nil {
 		a.closeWindow()
@@ -174,17 +198,29 @@ func (a *app) snapshotWake() {
 	case snapTimeout:
 		a.timedOut = true
 		a.closeWindow()
+	case snapNoRotation:
+		a.noRotation = rotationLimit(a.cfg.snapshotAfter)
+		a.closeWindow()
 	case snapTake:
 		a.askSnapshot()
 	}
 }
 
 // saveSnapshot reads the image back, writes it as a PNG file, and closes the window.
-// It runs in a frame, after the newest parts reached the image.
+// It runs in a frame, after the newest parts reached the image. With -android, it
+// first draws the image in the direction that the user sees, at its full size.
 func (a *app) saveSnapshot() {
-	pix := make([]byte, 4*a.iw*a.ih)
-	a.img.ReadPixels(pix)
-	data, err := encodePNG(pix, a.iw, a.ih)
+	img, w, h := a.img, a.iw, a.ih
+	if a.cfg.android {
+		v := a.snapshotView()
+		w, h = v.WindowW, v.WindowH
+		img = newImage(w, h)
+		defer img.Deallocate()
+		a.draw(img, v)
+	}
+	pix := make([]byte, 4*w*h)
+	img.ReadPixels(pix)
+	data, err := encodePNG(pix, w, h)
 	if err == nil {
 		err = writeAtomic(a.cfg.snapshot, data)
 	}
@@ -207,13 +243,21 @@ func (a *app) closeWindow() {
 	a.win.Close()
 }
 
-// startTimers starts the timer of the snapshot delay and the timer of the no-update
-// limit. Each timer calls the wake function of the app.
+// snapshotView returns the geometry of the picture of the snapshot. The picture fills an
+// image of its own size.
+func (a *app) snapshotView() screen.View {
+	w, h := screen.Size(a.iw, a.ih, a.guest.rotation)
+	return screen.View{FrameW: a.iw, FrameH: a.ih, WindowW: w, WindowH: h, Rotation: a.guest.rotation}
+}
+
+// startTimers starts the timers of the snapshot delay, of the no-update limit, and of the
+// limit for the rotation. Each timer calls the wake function of the app.
 func (a *app) startTimers() {
 	a.timers = append(
 		a.timers,
 		time.AfterFunc(a.cfg.snapshotAfter, a.wake),
 		time.AfterFunc(noUpdateLimit, a.wake),
+		time.AfterFunc(rotationLimit(a.cfg.snapshotAfter), a.wake),
 	)
 }
 
@@ -228,10 +272,11 @@ func (a *app) stopTimers() {
 // end returns how the run ended. It is the input of exitStatus.
 func (a *app) end() runEnd {
 	return runEnd{
-		snapshot: a.snapshotOn(),
-		saved:    a.saved,
-		snapErr:  a.snapErr,
-		timedOut: a.timedOut,
-		sessErr:  a.err,
+		snapshot:   a.snapshotOn(),
+		saved:      a.saved,
+		snapErr:    a.snapErr,
+		timedOut:   a.timedOut,
+		noRotation: a.noRotation,
+		sessErr:    a.err,
 	}
 }

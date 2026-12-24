@@ -31,8 +31,12 @@ import (
 // fakeWindow records the calls of a window.
 type fakeWindow struct {
 	titles []string
-	frames int // calls of RequestFrame
-	closes int // calls of Close
+	frames int     // calls of RequestFrame
+	closes int     // calls of Close
+	w, h   float64 // the size
+	max    bool    // the window is maximized
+	full   bool    // the window is full screen
+	min    bool    // the window is minimized
 }
 
 // SetTitle records the title.
@@ -44,6 +48,18 @@ func (w *fakeWindow) RequestFrame() { w.frames++ }
 // Close counts the call.
 func (w *fakeWindow) Close() { w.closes++ }
 
+// SetSize stores the size.
+func (w *fakeWindow) SetSize(width, height float64) { w.w, w.h = width, height }
+
+// IsMaximized returns the fake state.
+func (w *fakeWindow) IsMaximized() bool { return w.max }
+
+// IsFullscreen returns the fake state.
+func (w *fakeWindow) IsFullscreen() bool { return w.full }
+
+// IsMinimized returns the fake state.
+func (w *fakeWindow) IsMinimized() bool { return w.min }
+
 // fakeHost records the calls of the ggwd functions of an app. onWake runs on each
 // call of Wake, which the timers of a snapshot run make from other goroutines.
 type fakeHost struct {
@@ -54,6 +70,7 @@ type fakeHost struct {
 	clipErr  error  // the error of ClipboardText
 	reads    int    // calls of ClipboardText
 	writes   []string
+	win      *fakeWindow // the window that NewWindow returned
 }
 
 var (
@@ -83,6 +100,12 @@ func (h *fakeHost) SetClipboardText(text string) error {
 
 // RequestBackgroundFrame counts the request.
 func (h *fakeHost) RequestBackgroundFrame() { h.bgFrames++ }
+
+// NewWindow returns a fake window with the title and the size of o.
+func (h *fakeHost) NewWindow(o *ggwd.WindowOptions) (window, error) {
+	h.win = &fakeWindow{titles: []string{o.Title}, w: o.Width, h: o.Height}
+	return h.win, nil
+}
 
 func TestFrameFits(t *testing.T) {
 	tests := []struct {

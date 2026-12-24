@@ -44,6 +44,7 @@ func TestFlags(t *testing.T) {
 		{"title", []string{"-connect", testLocal, "-title", "Desk"}, config{addr: testLocal, title: "Desk", snapshotAfter: 5 * time.Second}},
 		{"equals form", []string{"-connect=" + testLocal}, config{addr: testLocal, snapshotAfter: 5 * time.Second}},
 		{"control", []string{"-connect", testLocal, "-control", `C:\run\sandbox.sock`}, config{addr: testLocal, control: `C:\run\sandbox.sock`, snapshotAfter: 5 * time.Second}},
+		{"android", []string{"-connect", testLocal, "-control", "s.sock", "-android"}, config{addr: testLocal, control: "s.sock", android: true, snapshotAfter: 5 * time.Second}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -67,6 +68,7 @@ func TestFlags(t *testing.T) {
 		{"extra argument", []string{"-connect", testLocal, "extra"}},
 		{"remote address without the flag", []string{"-connect", "192.168.0.2:5901"}},
 		{"empty -control", []string{"-connect", testLocal, "-control", ""}},
+		{"-android without -control", []string{"-connect", testLocal, "-android"}},
 	}
 	for _, tt := range refused {
 		t.Run(tt.name, func(t *testing.T) {
@@ -178,37 +180,6 @@ func TestCheckAddress(t *testing.T) {
 		if err := checkAddress(addr, true); err == nil {
 			t.Errorf("checkAddress(%q, true) accepted an invalid address", addr)
 		}
-	}
-}
-
-// korean returns n runes of Korean text. The bytes of the rune U+AC00 are written
-// out, so that the source stays ASCII.
-func korean(n int) string {
-	return strings.Repeat("\xea\xb0\x80", n)
-}
-
-func TestCleanTitle(t *testing.T) {
-	tests := []struct {
-		name string
-		in   string
-		want string
-	}{
-		{"NUL", "a\x00b", "ab"},
-		{"newline", "a\nb", "ab"},
-		{"escape", "a\x1bb", "ab"},
-		{"next line U+0085", "a\xc2\x85b", "ab"},
-		{"left-to-right mark U+200E", "a\xe2\x80\x8eb", "ab"},
-		{"invalid UTF-8", "a\xffb", "ab"},
-		{"empty", "", ""},
-		{"100 runes stay", korean(100), korean(100)},
-		{"101 runes are cut to 100", korean(101), korean(100)},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := cleanTitle(tt.in); got != tt.want {
-				t.Errorf("cleanTitle(%q) = %q, want %q", tt.in, got, tt.want)
-			}
-		})
 	}
 }
 

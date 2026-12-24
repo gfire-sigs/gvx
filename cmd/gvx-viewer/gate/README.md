@@ -61,11 +61,13 @@ The script runs these stages in order. A failed stage stops the run and prints t
 
 ## Android guest gate
 
-The script `android.sh` starts one sandbox, runs the programs of one stage against it, and stops it. The stage `client` starts a small Linux guest in place of Android. Run this stage after you change the ctrl package.
+The script `android.sh` starts one sandbox, runs the programs of one stage against it, and stops it. The stage `client` starts a small Linux guest in place of Android. Run this stage after you change the ctrl package. Run the other two stages after you change the rotation, the geometry, or the start with `-android`.
 
-| Stage | Guest | Program |
+| Stage | Guest | Programs |
 | :--- | :--- | :--- |
 | `client` | Alpine Linux with the command `sleep 3600` | `execprobe` |
+| `rotation` | Android with its screen server | gvx-viewer, `pointer`, `comparepng`, and the test `TestGuestInputEnd` |
+| `early` | Android with its screen server | gvx-viewer and `pointer` |
 
 The program `execprobe` proves these facts about the ctrl package:
 
@@ -76,22 +78,46 @@ The program `execprobe` proves these facts about the ctrl package:
 - When the context of a command ends, its process ends within 3 seconds.
 - A paused sandbox refuses a command, and it runs a command after it continues.
 
-The host needs a Go toolchain and rungvx. The first run also needs a network, because rungvx pulls the image. The stage `client` opens no window and publishes no port.
+The stage `rotation` proves these facts about the viewer with `-android`:
+
+- For the rotations 1, 2, and 3, the PNG file of `-snapshot` is equal to a screenshot of Android.
+- A viewer that starts after a rotation has a window in the landscape shape. The log of Android then has 200 other lines after the rotation.
+- A window that is open takes the portrait shape when Android turns back.
+- No `logcat` of the viewer runs in Android 3 seconds after its window closes or after a kill of its process.
+- No `logcat` stays when the input of the command ends directly after its start. The test repeats this ten times.
+- A press of the mouse and a touch reach the logical point that the user sees, for each of the three rotations.
+
+The script turns the animations of Android off. With animations, the icons of the home screen can move for about two seconds after a new screen connection.
+
+The script compares each PNG file with a screenshot that it takes after the snapshot. When they differ, and Android changed its screen during the snapshot, the script takes both again, at most five times.
+
+The program `pointer` sends each press through the geometry of the viewer. It then finds the two lines of the pointer display in a screenshot. The point can differ by 2 pixels. The program `comparepng` accepts two pictures of the same size when at most 1% of the pixels differ by more than 8.
+
+The stage `early` starts the viewer while Android starts. It proves these facts:
+
+- Android gives `/dev/input/event0` to its own input device and `/dev/input/event1` to the touch screen of the viewer.
+- A press of the mouse and a touch then reach the correct point.
+
+The host needs a Go toolchain, rungvx, and the GPU worker of the same build. The first run also needs a network, because rungvx pulls the image. The stage `client` opens no window and publishes no port. The stages `rotation` and `early` need a Windows host with a desktop session, because the script closes a window as the user does. They publish the screen server of Android on a loopback port. rungvx must have the option `-android-devices`.
 
 | Variable | Default | Effect |
 | :--- | :--- | :--- |
 | `GVX_RUNGVX` | None. The script stops without it. | Names the program rungvx. The script does not build it. |
+| `GVX_GPU_RENDERER` | None. The script stops without it. | Names the GPU worker of rungvx. |
 | `GVX_CACHE_DIR` | Not set | Passes `-cache-dir` to rungvx. |
+| `GVX_GATE_PORT` | `5901` | Sets the host port that forwards to port 5900 of Android. |
 
 > [!IMPORTANT]
-> On Windows, write each path with a drive letter, such as `D:/tools/rungvx.exe`. The script gives the paths to rungvx without a change.
+> On Windows, write each path with a drive letter, such as `D:/tools/rungvx.exe`.
+> The stages `rotation` and `early` open viewer windows. Do not use the mouse or the keyboard on these windows.
 
 1. Open a shell at the root of the repository.
 2. Set the program with `export GVX_RUNGVX=/path/to/rungvx`.
-3. Run `bash cmd/gvx-viewer/gate/android.sh client`.
-4. Read the last line of the output. The line `ANDROID-GATE-OK client` means success.
-5. After a failure, read the reason and the end of the sandbox log in the output.
-6. Remove the work directory after you read the log.
+3. Set the GPU worker with `export GVX_GPU_RENDERER=/path/to/gvx-gpu-renderer`.
+4. Run `bash cmd/gvx-viewer/gate/android.sh STAGE`.
+5. Read the last line of the output. The line `ANDROID-GATE-OK STAGE` means success.
+6. After a failure, read the reason and the end of the sandbox log in the output.
+7. Remove the work directory after you read the log.
 
 The script always stops the sandbox. When the sandbox still runs after 30 seconds, the script kills its process. The script waits about 300 seconds at most for the start of the guest. The socket of the sandbox is in the work directory, and its path can have at most 100 bytes. Set `TMPDIR` to a shorter folder when the script refuses the path.
 

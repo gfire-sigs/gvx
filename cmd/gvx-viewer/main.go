@@ -15,15 +15,19 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/ironpark/ggui/wdfx"
 	"github.com/ironpark/ggwd"
+	"z.gfire.dev/gvx/cmd/gvx-viewer/android"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/ctrl"
 )
 
@@ -34,6 +38,42 @@ func main() {
 // run starts the viewer with the command line arguments args and returns the exit
 // code. Each error goes to stderr in one line that starts with "gvx-viewer: ".
 func run(args []string, stderr io.Writer) int {
+	return newViewer().run(args, stderr)
+}
+
+// viewer holds the calls of run that reach the network and the windows. A test
+// replaces them.
+type viewer struct {
+	connect connectFunc // connects to the RFB server
+	control func(path string, capabilities ...string) (control, error)
+	loop    func(h ggwd.Handler, o *ggwd.RunOptions) error
+	host    host
+}
+
+// newViewer returns the viewer of the program.
+func newViewer() viewer {
+	return viewer{
+		connect: net.DialTimeout,
+		control: func(path string, capabilities ...string) (control, error) {
+			c, err := ctrl.Dial(path, capabilities...)
+			if err != nil {
+				return nil, err
+			}
+			return c, nil
+		},
+		loop: func(h ggwd.Handler, o *ggwd.RunOptions) error { return wdfx.Run(h, o, nil) },
+		host: ggwdHost{},
+	}
+}
+
+// control is a connection to the control socket. *ctrl.Client satisfies it.
+type control interface {
+	toucher
+	Exec(ctx context.Context, req ctrl.ExecRequest) (ctrl.ExecResult, error)
+}
+
+// run is the function run with the calls of v.
+func (v viewer) run(args []string, stderr io.Writer) int {
 	stderr, touchLog := outputs(stderr)
 	cfg, err := parseFlags(args, stderr)
 	if errors.Is(err, flag.ErrHelp) {
@@ -43,27 +83,13 @@ func run(args []string, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "gvx-viewer: %v\n", err)
 		return 2
 	}
-	s, err := dial(cfg.addr)
-	if err != nil {
+	a := &app{cfg: cfg, host: v.host, touchLog: touchLog}
+	defer a.finish()
+	if err := v.open(a, stderr); err != nil {
 		fmt.Fprintf(stderr, "gvx-viewer: %v\n", err)
 		return 1
 	}
-	defer s.close()
-
-	var touch *touchSender
-	if cfg.control != "" {
-		c, err := ctrl.Dial(cfg.control, ctrl.CapTouch)
-		if err != nil {
-			fmt.Fprintf(stderr, "gvx-viewer: %v\n", err)
-			return 1
-		}
-		touch = newTouchSender(c, touchLog)
-		// The deferred close sends the last touch list after the window closes.
-		defer touch.close()
-	}
-
-	a := &app{cfg: cfg, s: s, host: ggwdHost{}, touch: touch}
-	if err := wdfx.Run(a, runOptions(cfg), nil); err != nil {
+	if err := v.loop(a, runOptions(cfg)); err != nil {
 		fmt.Fprintf(stderr, "gvx-viewer: %v\n", err)
 		return 1
 	}
@@ -72,6 +98,92 @@ func run(args []string, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "gvx-viewer: %s\n", line)
 	}
 	return code
+}
+
+// open opens the connections of a. Without -android, the screen comes first, and the
+// touch sender starts at once.
+//
+// With -android, the touch connection comes first, and it only opens. A touch list
+// that comes before Android made its own input device leaves Android without a touch
+// screen. So the app starts the sender later. The state of the guest comes before
+// the screen, because a paused sandbox gives no answer to a new screen connection.
+func (v viewer) open(a *app, stderr io.Writer) error {
+	if a.cfg.android {
+		if err := v.dialTouch(a); err != nil {
+			return err
+		}
+		g := guest{dial: func() (control, error) { return v.control(a.cfg.control, ctrl.CapExec) }}
+		s, state, err := v.waitScreen(a.cfg.addr, g, stderr)
+		if err != nil {
+			return err
+		}
+		a.s = s
+		a.follow = newFollower(g, state, a.snapshotOn())
+		a.follow.wait = a.cfg.snapshotAfter // the snapshot has the rotation at its own time
+		return nil
+	}
+	s, err := dial(v.connect, a.cfg.addr, dialTimeout)
+	if err != nil {
+		return err
+	}
+	a.s = s
+	if a.cfg.control == "" {
+		return nil
+	}
+	if err := v.dialTouch(a); err != nil {
+		return err
+	}
+	a.startTouch()
+	return nil
+}
+
+// dialTouch opens the touch connection of a and sends nothing on it.
+func (v viewer) dialTouch(a *app) error {
+	c, err := v.control(a.cfg.control, ctrl.CapTouch)
+	if err != nil {
+		return err
+	}
+	a.touchConn = c
+	return nil
+}
+
+// screenLimit is the longest time that the viewer waits for the screen of a guest
+// that starts.
+const screenLimit = 180 * time.Second
+
+// errPaused ends the viewer when the sandbox is paused before the window opens.
+var errPaused = errors.New("The sandbox is paused. Continue it with `rungvx unpause`")
+
+// waitScreen connects to the RFB server at addr and returns the last state of the
+// guest. The server is a program of Android. So while Android starts, waitScreen
+// tries again each guestRetry for at most screenLimit, and it asks for the state
+// before each try. It writes one line to stderr after the first failed try. In any
+// other state, a failed try is the last one.
+func (v viewer) waitScreen(addr string, g guest, stderr io.Writer) (*session, android.State, error) {
+	end := time.Now().Add(screenLimit)
+	ctx, cancel := context.WithDeadline(context.Background(), end)
+	defer cancel()
+	for first := true; ; first = false {
+		state, err := g.state(ctx)
+		if err != nil {
+			return nil, state, err
+		}
+		if state == android.Paused {
+			return nil, state, errPaused
+		}
+		// The question can use the last part of the time. A limit of 0 is no limit.
+		s, err := dial(v.connect, addr, max(min(dialTimeout, time.Until(end)), time.Millisecond))
+		if err == nil || state != android.Starting {
+			return s, state, err
+		}
+		if first {
+			fmt.Fprintf(stderr, "gvx-viewer: Android starts, and the viewer waits for its screen: %v\n", err)
+		}
+		time.Sleep(min(guestRetry, time.Until(end)))
+		if time.Until(end) <= 0 {
+			return nil, state, fmt.Errorf("no screen of Android in %ds: %w", int(screenLimit/time.Second), err)
+		}
+	}
 }
 
 // outputs puts stderr in a lockedWriter. It returns that writer for the lines of

@@ -26,6 +26,8 @@ import (
 	"github.com/ironpark/ggfx"
 	"github.com/ironpark/ggui/wdfx"
 	"github.com/ironpark/ggwd"
+	"z.gfire.dev/gvx/cmd/gvx-viewer/android"
+	"z.gfire.dev/gvx/cmd/gvx-viewer/ctrl"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/screen"
 )
 
@@ -34,6 +36,10 @@ type window interface {
 	SetTitle(title string)
 	RequestFrame()
 	Close()
+	SetSize(width, height float64)
+	IsMaximized() bool
+	IsFullscreen() bool
+	IsMinimized() bool
 }
 
 // host is the part of ggwd that the app calls. ggwdHost is the production value.
@@ -42,7 +48,13 @@ type host interface {
 	ClipboardText() (string, error)
 	SetClipboardText(text string) error
 	RequestBackgroundFrame()
+	NewWindow(o *ggwd.WindowOptions) (window, error)
 }
+
+// windowQuiet is the time without a change of the window after which its size and its
+// state belong together. ggwd reports a new state and the new size at different moments.
+// In trials on Windows, the size came up to 52 ms after the state.
+const windowQuiet = 300 * time.Millisecond
 
 var (
 	_ window = (*ggwd.Window)(nil)
@@ -67,38 +79,68 @@ func (ggwdHost) SetClipboardText(text string) error { return ggwd.SetClipboardTe
 // RequestBackgroundFrame calls ggwd.RequestBackgroundFrame.
 func (ggwdHost) RequestBackgroundFrame() { ggwd.RequestBackgroundFrame() }
 
+// NewWindow calls ggwd.NewWindow.
+func (ggwdHost) NewWindow(o *ggwd.WindowOptions) (window, error) {
+	w, err := ggwd.NewWindow(o)
+	if err != nil {
+		return nil, err
+	}
+	return w, nil
+}
+
 // app is the ggwd handler of the viewer. ggwd calls it on its event goroutine,
 // which never reads or writes the network and never waits for the server.
 type app struct {
-	cfg     config
-	s       *session
-	win     window
-	host    host
-	img     *ggfx.Image
-	iw, ih  int     // size of img; zero before the first frame
-	pw, ph  int     // size of the screen in pixels
-	scale   float64 // pixels for each DIP
-	painted bool    // img holds painted pixels, as of the last upload
-	in      input
-	woken   atomic.Bool
-	dead    bool  // the title shows the end of the session
-	err     error // the error of the session when the window closed
-	clipMu  sync.Mutex
-	clip    string // last clipboard text that was sent or received
+	cfg    config
+	s      *session
+	win    window
+	host   host
+	img    *ggfx.Image
+	iw, ih int // size of img; zero before the first frame
+	// The geometry of the last frame of the window, so the picture that the user sees.
+	pw, ph   int     // size of the screen in pixels
+	scale    float64 // pixels for each DIP
+	rotation int     // rotation of the picture, 0 to 3
+	painted  bool    // img holds painted pixels, as of the last upload
+	in       input
+	mouse    *ggwd.MouseMoveEvent // the last position of the mouse on the window, or nil
+	woken    atomic.Bool
+	dead     bool  // the title shows the end of the session
+	err      error // the error of the session when the window closed
+	clipMu   sync.Mutex
+	clip     string // last clipboard text that was sent or received
 
-	// The touch input, see touch.go. touch is nil without -control.
-	touch   *touchSender
-	touches touchState
+	// The touch input, see touch.go. touch is nil until the sender starts.
+	touchConn toucher // the connection of the sender; nil without -control
+	touchLog  func(line string)
+	touch     *touchSender
+	touches   touchState
+
+	// The Android guest, see follow.go. follow is nil without -android.
+	follow *follower
+	guest  guestState // the last state from follow
+	turned bool       // the window got the shape for a guest that is turned to one side
+	// The size that the last turn asked for, until the window is quiet, and zero after that.
+	// The shape is unsure when a new state comes while the window has another size.
+	askW, askH float64
+	unsure     bool
+	// The last reported state and size of the window, the time of that report, and the
+	// timer that wakes the app windowQuiet later.
+	state       ggwd.WindowState
+	winW, winH  float64
+	windowEvent time.Time
+	windowTimer *time.Timer
 
 	// The snapshot run, see snapshot.go. started is the start of the session.
-	started  time.Time
-	timers   []*time.Timer
-	asked    bool  // a background frame for the snapshot is on its way
-	snapped  bool  // the snapshot is claimed; it is taken one time
-	closing  bool  // the window is closing
-	saved    bool  // the snapshot file was written
-	snapErr  error // the snapshot file or its PNG failed
-	timedOut bool  // no pixels came in time
+	started    time.Time
+	timers     []*time.Timer
+	asked      bool          // a background frame for the snapshot is on its way
+	snapped    bool          // the snapshot is claimed; it is taken one time
+	closing    bool          // the window is closing
+	saved      bool          // the snapshot file was written
+	snapErr    error         // the snapshot file or its PNG failed
+	timedOut   bool          // no pixels came in time
+	noRotation time.Duration // the time that ended without a rotation of the guest, or 0
 }
 
 // HandleEvent calls the method of the app for the kind of the event ev.
@@ -113,7 +155,15 @@ func (a *app) HandleEvent(ev ggwd.Event) error {
 	case ggwd.BackgroundFrameEvent:
 		a.onBackground()
 	case ggwd.ResizeEvent:
-		a.onResize()
+		a.winW, a.winH = ev.Width, ev.Height
+		a.win.RequestFrame() // the window draws at the new size
+		a.windowChanged()
+	case ggwd.WindowStateEvent:
+		a.state = ev.State
+		if a.askW != 0 && (a.winW != a.askW || a.winH != a.askH) {
+			a.unsure = true
+		}
+		a.windowChanged()
 	case ggwd.KeyEvent:
 		a.onKey(ev)
 	case ggwd.TextEvent:
@@ -139,7 +189,7 @@ func (a *app) HandleEvent(ev ggwd.Event) error {
 func (a *app) onStart() error {
 	fw, fh := a.s.conn.Size()
 	w, h := windowSize(fw, fh)
-	win, err := ggwd.NewWindow(&ggwd.WindowOptions{
+	win, err := a.host.NewWindow(&ggwd.WindowOptions{
 		Title:     windowTitle(a.cfg, a.s.conn.Name),
 		Width:     w,
 		Height:    h,
@@ -158,6 +208,9 @@ func (a *app) onStart() error {
 		a.startTimers()
 	}
 	a.s.start(a.wake, cut)
+	if a.follow != nil {
+		a.follow.start(a.wake)
+	}
 	win.RequestFrame()
 	return nil
 }
@@ -166,7 +219,7 @@ func (a *app) onStart() error {
 // frame is shown at scale 1 at most, within 1280 x 800, and the window is at
 // least 160 x 120 DIP.
 func windowSize(fw, fh int) (w, h float64) {
-	scale, _, _ := screen.Fit(fw, fh, 1280, 800)
+	scale, _, _ := screen.Fit(fw, fh, 1280, 800, 0)
 	scale = min(scale, 1)
 	return max(float64(fw)*scale, 160), max(float64(fh)*scale, 120)
 }
@@ -175,9 +228,9 @@ func windowSize(fw, fh int) (w, h float64) {
 // name of the desktop when the flag is empty.
 func windowTitle(cfg config, desktop string) string {
 	if cfg.title != "" {
-		return cleanTitle(cfg.title)
+		return android.CleanText(cfg.title)
 	}
-	return cleanTitle("gvx-viewer: " + desktop)
+	return android.CleanText("gvx-viewer: " + desktop)
 }
 
 // frameFits returns an error when a frame of fw x fh pixels is above the limit on
@@ -213,14 +266,19 @@ func (a *app) clearWake() {
 	a.woken.Store(false)
 }
 
-// onWake clears the pending wake. It sets the title to the end of the session, once,
-// unless the window is closing. A snapshot run applies its rules. A window that is
-// closing gets no frame request.
+// onWake shows the end of the session in the title, one time, and applies the state of the
+// guest. A snapshot run applies its rules. While the window is closing, only these rules
+// apply, and the wake stays pending, so no later wake calls the host.
 func (a *app) onWake() {
-	a.clearWake()
+	if !a.closing {
+		a.clearWake()
+	}
 	if err := a.s.ended(); err != nil && !a.dead && !a.closing {
 		a.dead = true
-		a.win.SetTitle(cleanTitle("gvx-viewer: disconnected: " + err.Error()))
+		a.win.SetTitle(android.CleanText("gvx-viewer: disconnected: " + err.Error()))
+	}
+	if a.follow != nil && !a.closing {
+		a.applyGuest(a.follow.now())
 	}
 	if a.snapshotOn() {
 		a.snapshotWake()
@@ -228,6 +286,69 @@ func (a *app) onWake() {
 	if !a.closing {
 		a.win.RequestFrame()
 	}
+}
+
+// applyGuest stores what the follower knows about the guest and shows it. The newest
+// message comes after the name of the window, unless the title shows the end of the
+// session.
+func (a *app) applyGuest(g guestState) {
+	old := a.guest
+	a.guest = g
+	if g.message != old.message && !a.dead {
+		title := windowTitle(a.cfg, a.s.conn.Name)
+		if g.message != "" {
+			title += ": " + android.CleanText(g.message)
+		}
+		a.win.SetTitle(title)
+	}
+	if (g.state == android.Ready || g.state == android.NotAndroid) && !a.snapshotOn() && !a.dead {
+		a.startTouch()
+	}
+	a.turnWindow()
+}
+
+// turnWindow exchanges the two sides of the window after a change between portrait and
+// landscape, unless the window has the shape of the picture already. A window that is
+// maximized, full screen, or minimized keeps its size, and it turns when it is normal
+// again. A window that changed a moment ago also waits, see windowQuiet. The window can
+// give its new state before the event for that state, so both must be normal. The system
+// can also change the state during the turn and keep its own size. The shape is then unsure,
+// and turnWindow compares it again.
+func (a *app) turnWindow() {
+	if time.Since(a.windowEvent) < windowQuiet {
+		return
+	}
+	a.askW, a.askH = 0, 0
+	turned := a.guest.rotation%2 == 1
+	if (turned == a.turned && !a.unsure) || a.state != ggwd.WindowStateNormal ||
+		a.win.IsMaximized() || a.win.IsFullscreen() || a.win.IsMinimized() {
+		return
+	}
+	a.turned, a.unsure = turned, false
+	fw, fh := a.s.conn.Size()
+	pw, ph := screen.Size(fw, fh, a.guest.rotation)
+	if w, h := a.winW, a.winH; (w > h && pw < ph) || (w < h && pw > ph) {
+		// ggwd ignores a size that is equal to its own value. That value can be wrong
+		// after a full screen, and the first call corrects it.
+		a.win.SetSize(w, h)
+		a.win.SetSize(h, w)
+		a.askW, a.askH = h, w
+		a.windowChanged()
+	}
+}
+
+// windowChanged notes a change of the window. It wakes the app when the window is quiet
+// again, because a turn can wait for that.
+func (a *app) windowChanged() {
+	if a.follow == nil {
+		return
+	}
+	a.windowEvent = time.Now()
+	if a.windowTimer == nil {
+		a.windowTimer = time.AfterFunc(windowQuiet, a.wake)
+		return
+	}
+	a.windowTimer.Reset(windowQuiet)
 }
 
 // onFrame uploads the changed parts of the frame, draws the image in the window, and
@@ -240,10 +361,24 @@ func (a *app) onFrame(ev ggwd.FrameEvent) error {
 		return errNoSurface
 	}
 	b := view.Screen.Bounds()
-	a.pw, a.ph = b.Dx(), b.Dy()
-	a.scale = ev.Scale
-	a.present(func() { a.draw(view.Screen) }, a.saveSnapshot)
+	a.show(b.Dx(), b.Dy(), ev.Scale, func(v screen.View) { a.draw(view.Screen, v) }, a.saveSnapshot)
 	return nil
+}
+
+// show uploads the changed parts of the frame and calls draw with the geometry of the
+// picture. The screen has pw x ph pixels, and scale pixels for each DIP. show takes the
+// snapshot when it is due.
+func (a *app) show(pw, ph int, scale float64, draw func(v screen.View), save snapshotter) {
+	a.layout(pw, ph, scale)
+	a.present(func() { draw(a.view()) }, save)
+}
+
+// layout stores the geometry of the frame that the window draws now: a screen of
+// pw x ph pixels with scale pixels for each DIP. The picture takes the newest
+// rotation here, so an input always belongs to the picture that the user sees.
+func (a *app) layout(pw, ph int, scale float64) {
+	a.pw, a.ph, a.scale = pw, ph, scale
+	a.rotation = a.guest.rotation
 }
 
 // onBackground uploads the changed parts of the frame and takes the snapshot when it
@@ -287,7 +422,7 @@ func (a *app) upload() error {
 		if a.img != nil {
 			a.img.Deallocate()
 		}
-		a.img = ggfx.NewImageWithOptions(image.Rect(0, 0, fw, fh), &ggfx.NewImageOptions{Unmanaged: true})
+		a.img = newImage(fw, fh)
 		a.iw, a.ih = fw, fh
 	}
 	for _, p := range parts {
@@ -297,23 +432,25 @@ func (a *app) upload() error {
 	return nil
 }
 
-// draw fills dst with black and draws the image of the frame in it, scaled to fit
-// the screen. It draws nothing when there is no image yet.
-func (a *app) draw(dst *ggfx.Image) {
+// newImage returns an image of w x h pixels that shares no texture.
+func newImage(w, h int) *ggfx.Image {
+	return ggfx.NewImageWithOptions(image.Rect(0, 0, w, h), &ggfx.NewImageOptions{Unmanaged: true})
+}
+
+// draw fills dst with black and draws the image of the frame in it with the geometry
+// v. It draws nothing when there is no image yet.
+func (a *app) draw(dst *ggfx.Image, v screen.View) {
 	dst.Fill(color.Black)
 	if a.img == nil {
 		return
 	}
-	scale, dx, dy := screen.Fit(a.iw, a.ih, a.pw, a.ph)
 	var geo ggfx.GeoM
-	geo.Scale(scale, scale)
-	geo.Translate(dx, dy)
+	for i, row := range v.Matrix() {
+		for j, e := range row {
+			geo.SetElement(i, j, e)
+		}
+	}
 	dst.DrawImage(a.img, &ggfx.DrawImageOptions{GeoM: geo, Filter: ggfx.FilterLinear})
-}
-
-// onResize asks for a frame, so that the window draws at its new size.
-func (a *app) onResize() {
-	a.win.RequestFrame()
 }
 
 // onKey sends a key press or release to the server.
@@ -338,6 +475,7 @@ func (a *app) onMove(ev ggwd.MouseMoveEvent) {
 	if !ok {
 		return
 	}
+	a.mouse = &ev
 	a.s.send(a.in.move(fx, fy))
 }
 
@@ -347,7 +485,20 @@ func (a *app) onButton(ev ggwd.MouseButtonEvent) {
 	if !ok {
 		return
 	}
+	a.mouse = &ggwd.MouseMoveEvent{X: ev.X, Y: ev.Y}
 	a.s.send(a.in.button(ev.Button, ev.Pressed, fx, fy, ev.Modifiers))
+}
+
+// aim gives the pointer the place of the mouse on the picture that the user sees now. The
+// picture can turn or change its size while the mouse rests, and an event of the wheel or of
+// the focus has no position.
+func (a *app) aim() {
+	if a.mouse == nil {
+		return
+	}
+	if fx, fy, ok := a.framePos(a.mouse.X, a.mouse.Y); ok {
+		a.in.x, a.in.y = fx, fy
+	}
 }
 
 // onScroll sends the wheel lines of a scroll event to the server.
@@ -355,6 +506,7 @@ func (a *app) onScroll(ev ggwd.ScrollEvent) {
 	if !a.mouseReady() {
 		return
 	}
+	a.aim()
 	dx, dy := scrollLines(ev)
 	a.s.send(a.in.scroll(dx, dy, ev.Modifiers))
 }
@@ -411,6 +563,7 @@ func (a *app) onFocus(ev ggwd.FocusEvent) {
 		return
 	}
 	if !ev.Focused {
+		a.aim()
 		a.s.send(a.in.blur())
 		return
 	}
@@ -446,12 +599,17 @@ func (a *app) receiveClipboard(text string) {
 	_ = a.host.SetClipboardText(text)
 }
 
-// onClosed records that the window closed. It lifts the touches, stops the snapshot
-// timers, keeps the error of the session, and then it closes the session. The
-// sender sends the last touch list after ggwd.Run returns.
+// onClosed records that the window closed. The loop of ggwd ends after this event, so no
+// later wake calls it. onClosed lifts the touches, stops the follower and the snapshot
+// timers, keeps the error of the session, and then it closes the session. The sender
+// sends the last touch list after ggwd.Run returns.
 func (a *app) onClosed() {
 	a.liftTouches()
+	if a.follow != nil {
+		a.follow.stop()
+	}
 	a.closing = true
+	a.woken.Store(true)
 	a.stopTimers()
 	a.err = a.s.ended()
 	a.s.close()
@@ -463,38 +621,60 @@ func (a *app) mouseReady() bool {
 	return a.iw > 0 && !a.dead
 }
 
+// view returns the geometry of the picture that the window shows.
+func (a *app) view() screen.View {
+	return screen.View{FrameW: a.iw, FrameH: a.ih, WindowW: a.pw, WindowH: a.ph, Scale: a.scale, Rotation: a.rotation}
+}
+
 // framePos converts a position in DIP of the window to a pixel of the frame. It
 // reports false when the app sends no mouse events.
 func (a *app) framePos(x, y float64) (int, int, bool) {
 	if !a.mouseReady() {
 		return 0, 0, false
 	}
-	fx, fy := screen.ToFrame(x*a.scale, y*a.scale, a.iw, a.ih, a.pw, a.ph)
+	fx, fy := a.view().Frame(x, y)
 	return fx, fy, true
 }
 
-// inFrame reports whether the position in DIP of the window lies on the frame,
+// inFrame reports whether the position in DIP of the window lies on the picture,
 // not on the black border around it. It reports false when framePos does.
 func (a *app) inFrame(x, y float64) bool {
-	if !a.mouseReady() {
-		return false
-	}
-	scale, dx, dy := screen.Fit(a.iw, a.ih, a.pw, a.ph)
-	if scale == 0 {
-		return false
-	}
-	fx, fy := (x*a.scale-dx)/scale, (y*a.scale-dy)/scale
-	return fx >= 0 && fx < float64(a.iw) && fy >= 0 && fy < float64(a.ih)
+	return a.mouseReady() && a.view().Inside(x, y)
 }
 
 // touchPos converts a position in DIP of the window to a position of the touch
-// screen, from 0 to ctrl.MaxCoordinate on each axis. It finds the frame pixel with
-// framePos, the rule of the mouse, so a position on the black border maps to the
-// nearest edge. It reports false when framePos does.
+// screen, from 0 to ctrl.MaxCoordinate on each axis. A position on the black
+// border maps to the nearest edge, as for the mouse. It reports false when
+// framePos does.
 func (a *app) touchPos(x, y float64) (int32, int32, bool) {
-	fx, fy, ok := a.framePos(x, y)
-	if !ok {
+	if !a.mouseReady() {
 		return 0, 0, false
 	}
-	return touchCoord(fx, a.iw), touchCoord(fy, a.ih), true
+	tx, ty := a.view().Touch(x, y, ctrl.MaxCoordinate)
+	return tx, ty, true
+}
+
+// startTouch starts the touch sender. It does nothing without -control, and after
+// the first call.
+func (a *app) startTouch() {
+	if a.touchConn != nil && a.touch == nil {
+		a.touch = newTouchSender(a.touchConn, a.touchLog)
+	}
+}
+
+// finish ends the follower and the connections of the app after its window closed. The
+// touch sender sends its last list. Without a sender, the touch connection only closes.
+func (a *app) finish() {
+	a.woken.Store(true) // the loop of ggwd can also end without a ClosedEvent
+	if a.follow != nil {
+		a.follow.close()
+	}
+	if a.touch != nil {
+		a.touch.close()
+	} else if a.touchConn != nil {
+		a.touchConn.Close()
+	}
+	if a.s != nil {
+		a.s.close()
+	}
 }

@@ -190,6 +190,7 @@ func TestExitStatus(t *testing.T) {
 		{"snapshot saved and the session failed after it", runEnd{snapshot: true, saved: true, sessErr: errSession}, 0, ""},
 		{"snapshot failed", runEnd{snapshot: true, snapErr: errWrite}, 1, "snapshot: " + errWrite.Error()},
 		{"no pixels in time", runEnd{snapshot: true, timedOut: true}, 3, "no pixels in 60s"},
+		{"no rotation in time", runEnd{snapshot: true, noRotation: 70 * time.Second}, 3, "no rotation in 70s"},
 		{"session failed before the snapshot", runEnd{snapshot: true, sessErr: errSession}, 1, "disconnected: " + errSession.Error()},
 		{"session failed without a snapshot", runEnd{sessErr: errSession}, 1, "disconnected: " + errSession.Error()},
 		{"window closed before the snapshot", runEnd{snapshot: true}, 1, "snapshot not written: the window closed first"},

@@ -81,13 +81,18 @@ type session struct {
 	painted bool // an update with drawn pixels ended since the frame was last resized
 }
 
-// dial connects to the RFB server at addr and runs the handshake.
-func dial(addr string) (*session, error) {
-	nc, err := net.DialTimeout("tcp", dialAddr(addr), dialTimeout)
+// connectFunc connects to an address within a time limit. net.DialTimeout is the
+// production value.
+type connectFunc func(network, addr string, limit time.Duration) (net.Conn, error)
+
+// dial connects to the RFB server at addr with connect and runs the handshake.
+// Each of the two steps must finish within limit.
+func dial(connect connectFunc, addr string, limit time.Duration) (*session, error) {
+	nc, err := connect("tcp", dialAddr(addr), limit)
 	if err != nil {
 		return nil, fmt.Errorf("connect: %w", err)
 	}
-	s, err := handshake(nc)
+	s, err := handshake(nc, limit)
 	if err != nil {
 		nc.Close()
 		return nil, err
@@ -105,11 +110,10 @@ func dialAddr(addr string) string {
 	return net.JoinHostPort("127.0.0.1", port)
 }
 
-// handshake runs the RFB handshake on nc. The handshake must finish within
-// dialTimeout. The deadline is removed after a success. The caller closes nc
-// after an error.
-func handshake(nc net.Conn) (*session, error) {
-	if err := nc.SetDeadline(time.Now().Add(dialTimeout)); err != nil {
+// handshake runs the RFB handshake on nc. The handshake must finish within limit.
+// The deadline is removed after a success. The caller closes nc after an error.
+func handshake(nc net.Conn, limit time.Duration) (*session, error) {
+	if err := nc.SetDeadline(time.Now().Add(limit)); err != nil {
 		return nil, err
 	}
 	conn, err := rfb.Handshake(nc)

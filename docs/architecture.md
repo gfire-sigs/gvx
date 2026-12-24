@@ -609,16 +609,33 @@ During restore, `gvx.Restore` validates `IOUring.Enabled` equality across manife
 
 ### 3.16 Guest Screen Viewer (`cmd/gvx-viewer`)
 
-`gvx-viewer` is an optional host program that shows the screen of a guest VNC server. It reads the screen from a published port, and it needs no access to the Sentry. With `-control PATH`, it also connects to the control socket of the sandbox, and it sends the touches of the window through the request `input.touch`. The module has its own `go.mod`, and it imports no root package.
+`gvx-viewer` is an optional host program that shows the screen of a guest VNC server. It reads the screen from a published port, and it needs no access to the Sentry. With `-control PATH`, it also connects to the control socket of the sandbox, and it sends the touches of the window through the request `input.touch`. With `-android`, it also turns the picture with the screen of an Android guest. The module has its own `go.mod`, and it imports no root package.
 
 | Package | Responsibility |
 | :--- | :--- |
 | `cmd/gvx-viewer/rfb` | Implements the client side of RFB with the standard library only. It validates every size and rectangle that the server sends. |
-| `cmd/gvx-viewer/screen` | Holds the frame, the damaged regions, the geometry, and the key map. It opens no window. |
+| `cmd/gvx-viewer/screen` | Holds the frame, the damaged regions, the geometry, and the key map. Its type `View` maps a window position to a frame pixel and to the touch screen for each rotation. It opens no window. |
+| `cmd/gvx-viewer/android` | Holds the commands that the viewer runs in an Android guest, and the parsers of their output. It has no window code and no network code. |
 | `cmd/gvx-viewer/ctrl` | Holds its own copy of the `gvx-ctrl/2` frames. It sends touch lists, runs commands, imports files, and pauses the sandbox. It reads the token file, sends `HELLO`, and fails when the server does not list each capability that the caller named. It obeys the frame limit of the server and the credit of each stream, and its own frames have a payload limit of 64 KiB. The handshake and each touch list with its reply have a deadline of 10 s. The caller sets the time limit of each other request. |
 | `cmd/gvx-viewer` | Owns the window, the connection, the input queue, and the snapshot. It draws with `ggfx` in a `ggwd` window. The package `ggui/wdfx` connects the two. |
 
-The viewer accepts only a loopback address, unless the user sets `-allow-remote`. It shares the clipboard only with `-clipboard`, because the guest is not trusted. It removes control and format characters from the desktop name before the name becomes a window title. Run `cmd/gvx-viewer/gate/run.sh` after a change of the viewer. Run `cmd/gvx-viewer/gate/android.sh client` after a change of `cmd/gvx-viewer/ctrl`. The [README of the gates](../cmd/gvx-viewer/gate/README.md) lists the requirements.
+The viewer accepts only a loopback address, unless the user sets `-allow-remote`. It shares the clipboard only with `-clipboard`, because the guest is not trusted. It removes control and format characters from each text of the guest before the text becomes a part of the window title.
+
+Android keeps the size of its frame when the screen turns, and it draws the picture turned. With `-android`, the viewer keeps this frame and turns only its picture back. One matrix draws the picture, and its inverse maps each click and each touch. A touch starts only on the picture.
+
+A change between portrait and landscape exchanges the width and the height of the window, unless the window has the new shape already. A window that is maximized, full screen, or minimized takes the new shape when it is normal again. `ggwd` reports a new state and the new size at different moments. So the viewer turns the window only after 300 ms without such a report. The known limits in `cmd/gvx-viewer/doc.go` name the window states that `ggwd` does not report on Linux.
+
+The viewer reads the rotation through `exec.start` on the control socket, on one connection for each command. It first reads the property `sys.boot_completed` each second, until Android is ready. Then a `logcat` in the guest gives each new rotation. After each start of `logcat`, `dumpsys window displays` gives the present rotation. The viewer asks again each second until an answer or an event gives the rotation. When `logcat` gives an event before the answer comes, the event stays.
+
+The viewer obeys these rules for an Android guest:
+
+- The viewer keeps the standard input of the `logcat` command open. The end of this input ends `logcat`, so a viewer that crashes leaves no `logcat` in Android.
+- The viewer sends no signal to this command, because `SIGKILL` reaches only the shell and not `logcat`.
+- The viewer sends its first touch list only after Android completed its boot. After an earlier list, the first input device of Android gets the second place, and Android does not list the touch screen.
+- The screen server is a program of Android. While Android starts, the viewer tries the screen connection each second, for at most 180 s.
+- With `-snapshot`, the viewer starts no `logcat`. It waits for the delay of `-snapshot-after` and then asks for the rotation until an answer gives it. It saves the picture in the direction that the user sees.
+
+Run `cmd/gvx-viewer/gate/run.sh` after a change of the viewer. Run `cmd/gvx-viewer/gate/android.sh client` after a change of `cmd/gvx-viewer/ctrl`. Run the stages `rotation` and `early` of the same script after a change of the rotation, of the geometry, or of the start with `-android`. The [README of the gates](../cmd/gvx-viewer/gate/README.md) lists the requirements.
 
 ---
 

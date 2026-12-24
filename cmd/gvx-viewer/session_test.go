@@ -163,7 +163,7 @@ func connect(t *testing.T, w, h int) (*session, net.Conn, *countConn) {
 	client, server := net.Pipe()
 	cc := &countConn{Conn: client}
 	go fakeHandshake(t, server, w, h)
-	s, err := handshake(cc)
+	s, err := handshake(cc, dialTimeout)
 	if err != nil {
 		t.Fatalf("handshake: %v", err)
 	}
@@ -608,7 +608,7 @@ func TestHandshakeDeadline(t *testing.T) {
 			client, server := net.Pipe()
 			defer server.Close()
 			start := time.Now()
-			if _, err := handshake(client); err == nil {
+			if _, err := handshake(client, dialTimeout); err == nil {
 				t.Fatal("handshake with a silent server succeeded")
 			}
 			if d := time.Since(start); d != dialTimeout {
@@ -625,7 +625,7 @@ func TestHandshakeDeadline(t *testing.T) {
 				time.Sleep(time.Minute)
 				writeAll(t, server, []byte{2}) // Bell, one minute after the handshake
 			}()
-			s, err := handshake(client)
+			s, err := handshake(client, dialTimeout)
 			if err != nil {
 				t.Fatalf("handshake: %v", err)
 			}

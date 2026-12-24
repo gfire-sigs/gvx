@@ -19,19 +19,47 @@
 // start with unix:// or unix:, and the viewer removes that prefix. The viewer
 // reads the token from the file with the path of the socket and the suffix
 // .token, when that file exists. The viewer exits with the code 1 when it
-// cannot connect, or when the socket does not allow input.touch. The viewer sends
-// no other request on the socket. With the flag, the window asks ggwd for touch
-// events, and a touch makes no mouse event. Each change of the touches sends the
-// full list of contacts to the touch screen of the sandbox, through the request
-// input.touch on the socket. A touch never goes over RFB. The mouse and the keys
-// still go over RFB. A touch that starts on the black border around the frame has
-// no effect. When the window loses the focus or closes, the viewer lifts every
-// touch. Without the flag, the viewer asks for no touch events.
+// cannot connect, or when the socket does not allow input.touch. Without -android,
+// the viewer sends no other request on the socket. With the flag -control, the
+// window asks ggwd for touch events, and a touch makes no mouse event. Each change
+// of the touches sends the full list of contacts to the touch screen of the
+// sandbox, through the request input.touch on the socket. A touch never goes over
+// RFB. The mouse and the keys still go over RFB. A touch that starts on the black
+// border around the frame has no effect. When the window loses the focus or closes,
+// the viewer lifts every touch. Without -control, the viewer asks for no touch
+// events.
 //
 // The viewer sends a list again while the sandbox replies BUSY or LIMIT_EXCEEDED,
 // for at most 10 seconds, and then drops that list. After any other error, the
 // touch input stops: the viewer logs one line, and touches then have no effect
 // for the rest of the session. The mouse and the keys still work.
+//
+// The flag -android turns the picture with the screen of an Android guest, so the
+// user sees each app in its correct direction. Each click and each touch goes to
+// the place that the user sees. The flag needs -control and a socket that allows
+// exec and input.touch. The viewer runs getprop, dumpsys, and logcat in the guest.
+//
+// A change between portrait and landscape exchanges the width and the height of the
+// window, unless the window has the new shape already. A window that is maximized,
+// full screen, or minimized keeps its size. It takes the shape of the picture when it
+// is normal again.
+//
+// With -android, the viewer can start before Android. It tries the screen
+// connection each second, for at most 180 seconds. The title shows "Android starts"
+// until the boot is complete, and the viewer drops each touch until then. For a
+// guest that is not Android, the title tells it, and the picture does not turn. The
+// viewer exits with the code 1 when the sandbox is paused at the start.
+//
+// When logcat ends or does not start eleven times in a row, the last rotation stays,
+// and the title gives the reason. A run of logcat of 60 seconds starts the count
+// again.
+//
+// The flag -snapshot FILE writes a PNG file and exits. With -android, the file has
+// the direction that the user sees. The viewer asks for it when the delay of
+// -snapshot-after ends. The viewer exits with the code 3 when the guest gives no rotation
+// within 60 seconds after the screen connection. When the delay is longer than 50 seconds,
+// this limit is 10 seconds after the delay. The code is also 3 when no pixels come within
+// 60 seconds.
 //
 // Known limits:
 //
@@ -43,6 +71,10 @@
 //   - On X11, AltGr sends a short Alt press.
 //   - At most 1024 runes of one text event are sent. The rest of the event is dropped.
 //   - Touch events come only on Windows.
+//   - On Linux, the viewer does not see that the window manager made the window full
+//     screen. A change between portrait and landscape can then change the size at once,
+//     or it can have no effect on the window. On Wayland, the viewer also does not see
+//     that the window is minimized, and it changes the size at once.
 //   - While the sandbox is slow, the moves of one set of contacts merge into the
 //     newest list. When 32 lists wait, each new list takes the place of the
 //     newest waiting list, so a short tap can then be lost.

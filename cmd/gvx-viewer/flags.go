@@ -23,14 +23,8 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 )
-
-// maxTitleRunes is the largest number of runes in a window title.
-const maxTitleRunes = 100
 
 // defaultSnapshotAfter is the delay of the snapshot after the start of the session.
 const defaultSnapshotAfter = 5 * time.Second
@@ -44,6 +38,7 @@ type config struct {
 	snapshot      string        // PNG file of the snapshot; empty turns the snapshot off
 	snapshotAfter time.Duration // delay of the snapshot after the start of the session
 	control       string        // control socket of the sandbox; empty turns the touch input off
+	android       bool          // the guest is Android: follow its rotation; needs control
 }
 
 // parseFlags parses the command line arguments args and returns the settings. The
@@ -60,6 +55,7 @@ func parseFlags(args []string, stderr io.Writer) (config, error) {
 	fs.StringVar(&c.snapshot, "snapshot", "", "write a PNG of the screen to FILE, then exit")
 	fs.DurationVar(&c.snapshotAfter, "snapshot-after", defaultSnapshotAfter, "delay of the snapshot after the start")
 	fs.StringVar(&c.control, "control", "", "send the touches to the control socket PATH of the sandbox; the token is in PATH.token")
+	fs.BoolVar(&c.android, "android", false, "the guest is Android: turn the picture with the screen of the guest; needs -control")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Fprintln(stderr, "usage: gvx-viewer -connect HOST:PORT [flags]")
@@ -93,6 +89,9 @@ func (c *config) validate(set map[string]bool) error {
 	}
 	if set["control"] && c.control == "" {
 		return errors.New("the flag -control needs the path of a socket")
+	}
+	if c.android && c.control == "" {
+		return errors.New("the flag -android needs -control")
 	}
 	if c.addr == "" {
 		return errors.New("the flag -connect is required")
@@ -132,25 +131,4 @@ func checkAddress(hostport string, allowRemote bool) error {
 // the IPv6 loopback address, or localhost in lower case.
 func isLocal(host string) bool {
 	return host == "127.0.0.1" || host == "::1" || host == "localhost"
-}
-
-// cleanTitle removes the control runes, the format runes, and the invalid UTF-8
-// bytes from s. It keeps at most maxTitleRunes runes. The text comes from the
-// guest, so the window must not show it unchanged.
-func cleanTitle(s string) string {
-	var b strings.Builder
-	n := 0
-	for len(s) > 0 && n < maxTitleRunes {
-		r, size := utf8.DecodeRuneInString(s)
-		s = s[size:]
-		if r == utf8.RuneError && size == 1 {
-			continue
-		}
-		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
-			continue
-		}
-		b.WriteRune(r)
-		n++
-	}
-	return b.String()
 }
