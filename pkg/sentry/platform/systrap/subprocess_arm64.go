@@ -24,6 +24,7 @@ import (
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
+	"z.gfire.dev/gvx/pkg/sentry/platform/systrap/stubfilter"
 	"z.gfire.dev/gvx/pkg/sentry/platform/systrap/sysmsg"
 )
 
@@ -158,6 +159,11 @@ func maybePatchSignalInfo(regs *arch.Registers, signalInfo *linux.SignalInfo) (p
 //
 //go:nosplit
 func enableCpuidFault() {
+}
+
+// stubProcessFilterName returns the name of the seccomp program for the stub process.
+func stubProcessFilterName(*sysmsg.ArchState) string {
+	return stubfilter.StubProcessName
 }
 
 func (s *subprocess) restoreArchSpecificState(ctx *sysmsg.ThreadContext, ac *arch.Context64) {

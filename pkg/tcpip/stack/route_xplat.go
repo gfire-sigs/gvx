@@ -50,10 +50,25 @@ func (s *Stack) weakHostRouteRLocked(flow RouteFlow, pinned *nic, localAddr, rem
 	}
 
 	var chosen *tcpip.Route
-	lookup := newRouteLookup(flow, 0, localAddr, remoteAddr, netProto)
+	var localMatch bool
+	outputID := tcpip.NICID(0)
+	if flow.BoundToDevice {
+		outputID = pinned.ID()
+	}
+	lookup := newRouteLookup(flow, outputID, localAddr, remoteAddr, netProto)
 	s.routeMu.RLock()
 	for route := range s.fibRoutes(&lookup) {
 		if nic, ok := s.nics[route.NIC]; !ok || !nic.Enabled() { // +checklocksforce: the loop body runs with s.mu held
+			continue
+		}
+		if flow.BoundToDevice && route.NIC != pinned.ID() {
+			continue
+		}
+		if route.RouteType() == tcpip.RouteTypeLocal {
+			if chosen == nil {
+				localMatch = true
+				break
+			}
 			continue
 		}
 		if route.NIC == pinned.ID() {
@@ -69,6 +84,9 @@ func (s *Stack) weakHostRouteRLocked(flow RouteFlow, pinned *nic, localAddr, rem
 		r = *chosen
 	}
 	s.routeMu.RUnlock()
+	if localMatch {
+		return s.localTypeRouteRLocked(localAddr, flow.Source, remoteAddr, netProto)
+	}
 	if chosen == nil {
 		return nil
 	}
@@ -81,8 +99,15 @@ func (s *Stack) weakHostRouteRLocked(flow RouteFlow, pinned *nic, localAddr, rem
 	// without forwarding, as Linux does for a reply and for SO_BINDTODEVICE. A
 	// route through another NIC would break SO_BINDTODEVICE, so it needs
 	// forwarding on the pinned NIC, as before the weak host model.
+	//
+	// A packet that arrived on the loopback NIC came from this host, and Linux
+	// routes the reply of an unbound socket to it with no output interface
+	// (inet_request_bound_dev_if). Istio ambient depends on it: ztunnel
+	// connects to a pod from the address of a client on another host, and the
+	// reply of the pod goes out by the routing table until its mark selects
+	// the local route back to ztunnel.
 	sameNIC := outgoing == pinned
-	if !sameNIC && !isNICForwarding(pinned, netProto) {
+	if !sameNIC && (flow.BoundToDevice || (!pinned.IsLoopback() && !isNICForwarding(pinned, netProto))) {
 		return nil
 	}
 	route := s.findRouteWithLocalAddrFromAnyInterfaceRLocked(outgoing, localAddr, remoteAddr, r.SourceHint, r.Gateway, netProto, multicastLoop, r.MTU)

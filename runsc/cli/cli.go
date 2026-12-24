@@ -294,6 +294,9 @@ func Run(sidecar *gvisorbinaries.Binary, commands map[util.SubCommand]string, he
 		}
 	}
 	log.Infof(delimString)
+	if sidecar == nil && os.Getenv("GOMAXPROCS") == "" && runtime.GOMAXPROCS(0) > 2 {
+		log.Warningf("PERF: `GOMAXPROCS` is not set, so the Go runtime of this `runsc` process sizes itself for %d CPUs. Always invoke `runsc` with the `GOMAXPROCS=2` environment variable.", runtime.GOMAXPROCS(0))
+	}
 	gvisorbinaries.ReleaseEnforcementPolicy = conf.SidecarReleaseEnforcementPolicy
 	gvisorbinaries.VerifyMatchingRelease(sidecar)
 

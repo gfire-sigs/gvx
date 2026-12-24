@@ -35,14 +35,16 @@ const (
 
 // TPUDeviceRemapID identifies a TPU device for remapping.
 type TPUDeviceRemapID struct {
-	BDF      string `json:"bdf"`
-	GroupNum uint32 `json:"group_num"`
+	ContainerName string `json:"container_name"`
+	BDF           string `json:"bdf"`
+	GroupNum      uint32 `json:"group_num"`
 }
 
 // TPUDeviceRemapping specifies the remapping for TPU devices.
 type TPUDeviceRemapping struct {
 	NewBDFByOldBDF     map[string]string
 	NewGroupByOldGroup map[uint32]uint32
+	OldGroupByNewGroup map[uint32]uint32
 	NewGroupByNewBDF   map[string]uint32
 }
 
@@ -55,6 +57,22 @@ func TPUDeviceRemappingFromContext(ctx goContext.Context) *TPUDeviceRemapping {
 	return nil
 }
 
+func (dev *tpuDevice) afterLoad(ctx goContext.Context) {
+	dr := TPUDeviceRemappingFromContext(ctx)
+	if dr == nil {
+		return
+	}
+	if newGroup, ok := dr.NewGroupByOldGroup[dev.num]; ok {
+		dev.hostNum = newGroup
+	} else {
+		// This device was not part of any restored container's TPU allocation
+		// (for example, it belonged to a container that exited before
+		// checkpoint). Mark it unmapped so it cannot collide with a live
+		// remapped device claiming its former host group number.
+		dev.hostNum = unmappedHostNum
+	}
+}
+
 func (fd *tpuFD) beforeSave() {
 	fd.Release(context.Background())
 	fd.hostFD = -1
@@ -62,14 +80,14 @@ func (fd *tpuFD) beforeSave() {
 
 func (fd *tpuFD) afterLoad(ctx goContext.Context) {
 	oldGroup := fd.device.num
-	newGroup := oldGroup
 
 	dr := TPUDeviceRemappingFromContext(ctx)
 	if dr == nil {
 		panic("TPUDeviceRemapping is required for TPU restore")
 	}
-	if g, ok := dr.NewGroupByOldGroup[oldGroup]; ok {
-		newGroup = g
+	newGroup, ok := dr.NewGroupByOldGroup[oldGroup]
+	if !ok {
+		panic(fmt.Sprintf("TPU VFIO guest group %d is missing from restore remapping %v", oldGroup, dr.NewGroupByOldGroup))
 	}
 
 	devPath := filepath.Join("vfio", fmt.Sprintf("%d", newGroup))
@@ -78,8 +96,6 @@ func (fd *tpuFD) afterLoad(ctx goContext.Context) {
 		panic(fmt.Sprintf("fdnotifier.AddFD(%d) failed for vfio group %d: %v", fd.hostFD, newGroup, err))
 	}
 	fd.memmapFile.SetFD(int(fd.hostFD))
-
-	fd.device.num = newGroup
 
 	fd.device.tpuproxy.trackFD(fd)
 }

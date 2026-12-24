@@ -160,7 +160,6 @@ func (f *nsRPFilter) StateTypeName() string {
 
 func (f *nsRPFilter) StateFields() []string {
 	return []string{
-		"DynamicBytesFile",
 		"stack",
 		"isDefault",
 	}
@@ -171,18 +170,16 @@ func (f *nsRPFilter) beforeSave() {}
 // +checklocksignore
 func (f *nsRPFilter) StateSave(stateSinkObject state.Sink) {
 	f.beforeSave()
-	stateSinkObject.Save(0, &f.DynamicBytesFile)
-	stateSinkObject.Save(1, &f.stack)
-	stateSinkObject.SaveBool(2, &f.isDefault)
+	stateSinkObject.Save(0, &f.stack)
+	stateSinkObject.SaveBool(1, &f.isDefault)
 }
 
 func (f *nsRPFilter) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (f *nsRPFilter) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &f.DynamicBytesFile)
-	stateSourceObject.Load(1, &f.stack)
-	stateSourceObject.LoadBool(2, &f.isDefault)
+	stateSourceObject.Load(0, &f.stack)
+	stateSourceObject.LoadBool(1, &f.isDefault)
 }
 
 func (f *linkRPFilter) StateTypeName() string {
@@ -275,7 +272,6 @@ func (f *conntrackCountFile) StateTypeName() string {
 
 func (f *conntrackCountFile) StateFields() []string {
 	return []string{
-		"DynamicBytesFile",
 		"stack",
 		"buckets",
 	}
@@ -286,18 +282,16 @@ func (f *conntrackCountFile) beforeSave() {}
 // +checklocksignore
 func (f *conntrackCountFile) StateSave(stateSinkObject state.Sink) {
 	f.beforeSave()
-	stateSinkObject.Save(0, &f.DynamicBytesFile)
-	stateSinkObject.Save(1, &f.stack)
-	stateSinkObject.SaveBool(2, &f.buckets)
+	stateSinkObject.Save(0, &f.stack)
+	stateSinkObject.SaveBool(1, &f.buckets)
 }
 
 func (f *conntrackCountFile) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (f *conntrackCountFile) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &f.DynamicBytesFile)
-	stateSourceObject.Load(1, &f.stack)
-	stateSourceObject.LoadBool(2, &f.buckets)
+	stateSourceObject.Load(0, &f.stack)
+	stateSourceObject.LoadBool(1, &f.buckets)
 }
 
 func (k *kmsgSysctlKind) StateTypeName() string {
@@ -373,6 +367,62 @@ func (s *valueStore) StateAfterLoad(ctx context.Context) {
 	s.afterLoad(ctx)
 }
 
+func (f *xplatNetnsSysctlFile) StateTypeName() string {
+	return "pkg/sentry/fsimpl/proc.xplatNetnsSysctlFile"
+}
+
+func (f *xplatNetnsSysctlFile) StateFields() []string {
+	return []string{
+		"netnsSysctlFile",
+		"inner",
+	}
+}
+
+func (f *xplatNetnsSysctlFile) beforeSave() {}
+
+// +checklocksignore
+func (f *xplatNetnsSysctlFile) StateSave(stateSinkObject state.Sink) {
+	f.beforeSave()
+	stateSinkObject.Save(0, &f.netnsSysctlFile)
+	stateSinkObject.Save(1, &f.inner)
+}
+
+func (f *xplatNetnsSysctlFile) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (f *xplatNetnsSysctlFile) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &f.netnsSysctlFile)
+	stateSourceObject.Load(1, &f.inner)
+}
+
+func (d *xplatNetnsSysctlData) StateTypeName() string {
+	return "pkg/sentry/fsimpl/proc.xplatNetnsSysctlData"
+}
+
+func (d *xplatNetnsSysctlData) StateFields() []string {
+	return []string{
+		"netns",
+		"file",
+	}
+}
+
+func (d *xplatNetnsSysctlData) beforeSave() {}
+
+// +checklocksignore
+func (d *xplatNetnsSysctlData) StateSave(stateSinkObject state.Sink) {
+	d.beforeSave()
+	stateSinkObject.Save(0, &d.netns)
+	stateSinkObject.Save(1, &d.file)
+}
+
+func (d *xplatNetnsSysctlData) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (d *xplatNetnsSysctlData) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &d.netns)
+	stateSourceObject.Load(1, &d.file)
+}
+
 func (f *sysctlFile) StateTypeName() string {
 	return "pkg/sentry/fsimpl/proc.sysctlFile"
 }
@@ -410,7 +460,6 @@ func (f *nsForwarding) StateTypeName() string {
 
 func (f *nsForwarding) StateFields() []string {
 	return []string{
-		"DynamicBytesFile",
 		"stack",
 		"protocol",
 		"isDefault",
@@ -422,20 +471,18 @@ func (f *nsForwarding) beforeSave() {}
 // +checklocksignore
 func (f *nsForwarding) StateSave(stateSinkObject state.Sink) {
 	f.beforeSave()
-	stateSinkObject.Save(0, &f.DynamicBytesFile)
-	stateSinkObject.Save(1, &f.stack)
-	stateSinkObject.Save(2, &f.protocol)
-	stateSinkObject.SaveBool(3, &f.isDefault)
+	stateSinkObject.Save(0, &f.stack)
+	stateSinkObject.Save(1, &f.protocol)
+	stateSinkObject.SaveBool(2, &f.isDefault)
 }
 
 func (f *nsForwarding) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (f *nsForwarding) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &f.DynamicBytesFile)
-	stateSourceObject.Load(1, &f.stack)
-	stateSourceObject.Load(2, &f.protocol)
-	stateSourceObject.LoadBool(3, &f.isDefault)
+	stateSourceObject.Load(0, &f.stack)
+	stateSourceObject.Load(1, &f.protocol)
+	stateSourceObject.LoadBool(2, &f.isDefault)
 }
 
 func (d *netConfDir) StateTypeName() string {
@@ -565,7 +612,6 @@ func (f *nsBridgeNetfilter) StateTypeName() string {
 
 func (f *nsBridgeNetfilter) StateFields() []string {
 	return []string{
-		"DynamicBytesFile",
 		"stack",
 		"protocol",
 	}
@@ -576,18 +622,16 @@ func (f *nsBridgeNetfilter) beforeSave() {}
 // +checklocksignore
 func (f *nsBridgeNetfilter) StateSave(stateSinkObject state.Sink) {
 	f.beforeSave()
-	stateSinkObject.Save(0, &f.DynamicBytesFile)
-	stateSinkObject.Save(1, &f.stack)
-	stateSinkObject.Save(2, &f.protocol)
+	stateSinkObject.Save(0, &f.stack)
+	stateSinkObject.Save(1, &f.protocol)
 }
 
 func (f *nsBridgeNetfilter) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (f *nsBridgeNetfilter) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &f.DynamicBytesFile)
-	stateSourceObject.Load(1, &f.stack)
-	stateSourceObject.Load(2, &f.protocol)
+	stateSourceObject.Load(0, &f.stack)
+	stateSourceObject.Load(1, &f.protocol)
 }
 
 func init() {
@@ -605,6 +649,8 @@ func init() {
 	state.RegisterNoHooks((*kmsgSysctl)(nil))
 	state.Register((*sysctlID)(nil))
 	state.RegisterStruct((*valueStore)(nil))
+	state.RegisterNoHooks((*xplatNetnsSysctlFile)(nil))
+	state.RegisterNoHooks((*xplatNetnsSysctlData)(nil))
 	state.RegisterNoHooks((*sysctlFile)(nil))
 	state.RegisterNoHooks((*nsForwarding)(nil))
 	state.RegisterNoHooks((*netConfDir)(nil))

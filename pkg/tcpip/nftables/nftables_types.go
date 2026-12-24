@@ -261,6 +261,7 @@ type NFTables struct {
 	genid              uint32                              // Generation ID for nftables.
 	connTrack          *stack.ConnTrack                    // Conntrack object for tracking connections.
 	connTrackReaper    tcpip.Timer                         // Reaper timer for reaping timed out connections.
+	connTrackNeeded    bool                                // Whether conntrack needs initialization on commit.
 	natEnabled         bool                                // Whether the nat module is enabled.
 	stack              *stack.Stack                        // Parent stack object.
 }
@@ -328,6 +329,9 @@ type Table struct {
 	// userData is the user-specified metadata for the table. This is not used
 	// by the kernel, but rather userspace applications like nft binary.
 	userData []byte
+
+	// dirty reports whether the table needs validation before commit.
+	dirty bool
 }
 
 // TableInfo represents data between an AFfilter and a Table.
@@ -1155,7 +1159,7 @@ func validateDataRegister(regStartIdx int, dataSizeBytes int) *syserr.AnnotatedE
 	}
 	// Although this check is not needed as the next check will catch this,
 	// added it just for readable error messages.
-	if regStartIdx >= registersByteSize {
+	if regStartIdx < 0 || regStartIdx >= registersByteSize {
 		return syserr.NewAnnotatedError(syserr.ErrRange, "register start index is invalid")
 	}
 	// Kernel code: net/netfilter/nf_tables_api.c:nft_validate_register_store
@@ -1448,6 +1452,7 @@ func deepCopyTable(table *Table, afFilter *addressFamilyFilter) *Table {
 		setHandles:   make(map[uint64]*nftSet),
 		owner:        table.owner,
 		userData:     slices.Clone(table.userData),
+		dirty:        table.dirty,
 	}
 	tableCopy.handleCounter.Store(table.handleCounter.Load())
 
@@ -1483,6 +1488,7 @@ func (nf *NFTables) DeepCopy() *NFTables {
 		genid:              nf.genid,
 		connTrack:          nf.connTrack,
 		connTrackReaper:    nf.connTrackReaper,
+		connTrackNeeded:    nf.connTrackNeeded,
 		natEnabled:         nf.natEnabled,
 		stack:              nf.stack,
 	}

@@ -15,7 +15,7 @@ Execute these steps before editing repository files.
 2. Inspect the target package and its Go build constraints (`windows`, `darwin`, `linux`, `amd64`, `arm64`).
 3. Activate the applicable engineering skills under `.agents/skills/` from the skill table below.
 4. Implement and verify `darwin/arm64` paths natively first when working on cross-platform features, then add `windows/{amd64,arm64}` bindings and verify them in CI.
-5. Verify that modified upstream files stay below the 5.0% CI audit budget.
+5. Verify that modified upstream code stays below the 5.0% CI audit budget.
 
 | Task Category | Required Skill (`.agents/skills/`) | Scope of Enforcement |
 | :--- | :--- | :--- |
@@ -67,7 +67,7 @@ Every file belongs to one of three isolation tiers; [`docs/architecture.md`](doc
 
 1. **Tier 1 (Additive Packages)**: Packages that `gvx` owns and that `upstream/go` lacks. Place every new package here.
 2. **Tier 2 (Sibling Files)**: Files inside upstream packages carrying a `_windows`, `_darwin`, or `_xplat` filename token. They use zero diff budget; [`docs/tier2-index.md`](docs/tier2-index.md) lists all non-test source files. Run `go run ./tools/upstream -mode=index` after adding, removing, or renaming a sibling file, or editing its leading doc comment.
-3. **Tier 3 (Build-Tag and Seam Patches)**: Patches in allowlisted upstream files. `tools/upstream/buildtag_allowlist.txt` lists every patched Tier 3 file. Register every build-tag change (`linux || windows || darwin`) there. Keep modified upstream files below 5.0%.
+3. **Tier 3 (Build-Tag and Seam Patches)**: Patches in allowlisted upstream files. `tools/upstream/buildtag_allowlist.txt` lists every patched Tier 3 file. Register every build-tag change (`linux || windows || darwin`) there. Keep modified upstream code lines below 5.0%.
 
 Name an additive helper in a shared package `*_xplat.go` or `*_darwin*.go`. The audit then counts it as a Tier 2 sibling.
 
@@ -122,7 +122,7 @@ Keep `e2e/` black-box tests OS-agnostic across Windows, macOS, and Linux, isolat
 
 1. Format source files and run native unit and `e2e/` tests on `darwin/arm64` via `scripts/codesign-exec.sh`.
 2. Cross-compile all packages across `darwin/arm64`, `windows/amd64`, `windows/arm64`, `linux/amd64`, and `linux/arm64`.
-3. Run the upstream diff audit to confirm modified upstream files remain below 5.0%.
+3. Run the upstream diff audit to confirm modified upstream code lines remain below 5.0%.
 4. Run `go run ./tools/upstream -mode=index` after adding, removing, or renaming a Tier 2 file. Re-run it after editing a file's leading doc comment.
 5. Run `go run ./tools/upstream -mode=doccheck` after editing documentation or moving documented files. Resolve any broken links, anchors, paths, filenames, [`environment.md`](docs/environment.md) rows, or unlisted non-test `GVX_*` readers.
 6. Run `./scripts/gostateify.sh -check` to verify generated state files match source annotations.

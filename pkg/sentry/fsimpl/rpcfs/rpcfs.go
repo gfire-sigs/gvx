@@ -44,6 +44,10 @@ const Name = "rpcfs"
 const (
 	rpcfsMagic       = 0x72706366 // "rpcf"
 	defaultChunkSize = 64 << 10
+
+	// Bound dispatches that may outlive their callers, including the writer
+	// refs and request data they keep until the peer replies or disconnects.
+	maxPendingMutations = 64
 )
 
 // Options configures an rpcfs filesystem instance.
@@ -93,6 +97,8 @@ type WatchClient interface {
 
 // Client executes filesystem RPCs against an unlocked host peer. Returned
 // errors must already be linuxerr values (such as ENOENT, EEXIST, EACCES, EIO).
+// For a mutation sent with a noncancelable context, the call must wait for a
+// reply or disconnect even if the guest no longer wants the result.
 type Client interface {
 	Stat(ctx goContext.Context, relPath string) (Entry, error)
 	Readdir(ctx goContext.Context, relPath string) ([]Entry, error)
@@ -124,7 +130,7 @@ func doRPC[T any](ctx context.Context, fs *filesystem, fn func(goContext.Context
 	if tracked && isAbandoned(tracker) {
 		return zero, linuxerr.ERESTARTSYS
 	}
-	c, release, err := fs.acquireClient(ctx)
+	c, release, err := fs.acquireClient(ctx, false)
 	if err != nil {
 		return zero, err
 	}
@@ -132,14 +138,14 @@ func doRPC[T any](ctx context.Context, fs *filesystem, fn func(goContext.Context
 		release()
 		return zero, linuxerr.ERESTARTSYS
 	}
-	return runRPC(ctx, c, release, fn)
+	rpcCtx, cancel := goContext.WithCancel(goContext.Background())
+	defer cancel()
+	return runRPC(ctx, rpcCtx, c, release, fn)
 }
 
 // runRPC sends fn on c and waits for its reply with waitRPC. It calls release
 // when fn returns.
-func runRPC[T any](ctx context.Context, c Client, release func(), fn func(goContext.Context, Client) (T, error)) (T, error) {
-	rpcCtx, cancel := goContext.WithCancel(goContext.Background())
-	defer cancel()
+func runRPC[T any](ctx context.Context, rpcCtx goContext.Context, c Client, release func(), fn func(goContext.Context, Client) (T, error)) (T, error) {
 	done := make(chan struct{})
 	var (
 		val     T
@@ -216,38 +222,43 @@ func waitRPC(ctx context.Context, ch <-chan struct{}) error {
 	return linuxerr.EINTR
 }
 
-// doMutatingRPC runs an RPC that changes remote state. For a
-// SideEffectTracker, it refuses before the first mark on soft interruption and
-// refuses any new RPC after Abandoned closes. Before sending, it calls
-// MarkSideEffect and waits for the reply until completion or abandonment.
-// Other contexts use doRPC.
-func doMutatingRPC[T any](ctx context.Context, fs *filesystem, fn func(goContext.Context, Client) (T, error)) (T, error) {
-	tracker, ok := ctx.(SideEffectTracker)
-	if !ok {
-		return doRPC(ctx, fs, fn)
-	}
+// doMutatingRPC requires the caller to hold a mount writer count. It takes
+// another one for the dispatch, so an interrupted or abandoned caller can
+// return without letting a read-only remount race the pending mutation. If all
+// dispatch slots are occupied it returns EAGAIN without sending a request.
+func doMutatingRPC[T any](ctx context.Context, fs *filesystem, mnt *vfs.Mount, fn func(goContext.Context, Client) (T, error)) (T, error) {
+	tracker, tracked := ctx.(SideEffectTracker)
 	var zero T
-	if isAbandoned(tracker) {
+	if tracked && isAbandoned(tracker) {
 		return zero, linuxerr.ERESTARTSYS
 	}
-	c, release, err := fs.acquireClient(ctx)
+	c, release, err := fs.acquireClient(ctx, true)
 	if err != nil {
 		return zero, err
 	}
-	if isAbandoned(tracker) {
+	if tracked && (isAbandoned(tracker) || (!tracker.HasSideEffect() && ctx.Interrupted())) {
 		release()
 		return zero, linuxerr.ERESTARTSYS
 	}
-	if !tracker.HasSideEffect() && ctx.Interrupted() {
+	if err := mnt.CheckBeginWrite(); err != nil {
 		release()
-		return zero, linuxerr.ERESTARTSYS
+		return zero, err
 	}
-	tracker.MarkSideEffect()
-	return runRPC(ctx, c, release, fn)
+	if tracked {
+		tracker.MarkSideEffect()
+	}
+	mnt.IncRef()
+	// Do not cancel the client call when waitRPC returns early: canceling can
+	// discard a pending reply even though the peer can still mutate the file.
+	return runRPC(ctx, goContext.Background(), c, func() {
+		mnt.EndWrite()
+		mnt.DecRef(context.Background())
+		release()
+	}, fn)
 }
 
-func doMutatingRPCErr(ctx context.Context, fs *filesystem, fn func(goContext.Context, Client) error) error {
-	_, err := doMutatingRPC(ctx, fs, func(c goContext.Context, cli Client) (struct{}, error) {
+func doMutatingRPCErr(ctx context.Context, fs *filesystem, mnt *vfs.Mount, fn func(goContext.Context, Client) error) error {
+	_, err := doMutatingRPC(ctx, fs, mnt, func(c goContext.Context, cli Client) (struct{}, error) {
 		return struct{}{}, fn(c, cli)
 	})
 	return err
@@ -353,20 +364,20 @@ type filesystem struct {
 	// Never acquired by guest RPCs or VFS callbacks.
 	clientLifecycleMu sync.Mutex `state:"nosave"`
 	// clientMu is a leaf lock protecting client, watcher, clientReadOnly,
-	// label, maxChunk, quiesced, quiesceCh, inFlight, inFlightZero, and
-	// watchCtx/watchCancel/watchNotify/watchDone.
-	clientMu       sync.Mutex           `state:"nosave"`
-	client         Client               `state:"nosave"`
-	watcher        WatchClient          `state:"nosave"`
-	clientReadOnly bool                 `state:"nosave"`
-	quiesced       bool                 `state:"nosave"`
-	quiesceCh      chan struct{}        `state:"nosave"`
-	inFlight       int                  `state:"nosave"`
-	inFlightZero   chan struct{}        `state:"nosave"`
-	watchCtx       goContext.Context    `state:"nosave"`
-	watchCancel    goContext.CancelFunc `state:"nosave"`
-	watchNotify    chan struct{}        `state:"nosave"`
-	watchDone      chan struct{}        `state:"nosave"`
+	// label, maxChunk, quiesceCh, inFlight, inFlightZero, pendingMutations,
+	// and watchCtx/watchCancel/watchNotify/watchDone.
+	clientMu         sync.Mutex           `state:"nosave"`
+	client           Client               `state:"nosave"`
+	watcher          WatchClient          `state:"nosave"`
+	clientReadOnly   bool                 `state:"nosave"`
+	quiesceCh        chan struct{}        `state:"nosave"`
+	inFlight         int                  `state:"nosave"`
+	inFlightZero     chan struct{}        `state:"nosave"`
+	pendingMutations int                  `state:"nosave"`
+	watchCtx         goContext.Context    `state:"nosave"`
+	watchCancel      goContext.CancelFunc `state:"nosave"`
+	watchNotify      chan struct{}        `state:"nosave"`
+	watchDone        chan struct{}        `state:"nosave"`
 
 	// mu protects the dentry child maps. Lock order: fs.mu before fs.ancestryMu.
 	mu sync.Mutex `state:"nosave"`
@@ -388,14 +399,24 @@ type filesystem struct {
 	watchClosed bool                `state:"nosave"`
 }
 
-func (fs *filesystem) acquireClient(ctx context.Context) (Client, func(), error) {
+func (fs *filesystem) acquireClient(ctx context.Context, mutating bool) (Client, func(), error) {
 	for {
 		fs.clientMu.Lock()
-		if !fs.quiesced {
+		if fs.quiesceCh == nil {
 			c := fs.client
 			if c == nil {
 				fs.clientMu.Unlock()
 				return nil, nil, linuxerr.EIO
+			}
+			if mutating {
+				if fs.pendingMutations >= maxPendingMutations {
+					fs.clientMu.Unlock()
+					return nil, nil, linuxerr.EAGAIN
+				}
+				fs.pendingMutations++
+				fs.inFlight++
+				fs.clientMu.Unlock()
+				return c, fs.releaseMutation, nil
 			}
 			fs.inFlight++
 			fs.clientMu.Unlock()
@@ -416,7 +437,7 @@ func (fs *filesystem) acquireClient(ctx context.Context) (Client, func(), error)
 
 func (fs *filesystem) acquireWatcher(expectedCtx goContext.Context) (WatchClient, goContext.Context, func(), bool) {
 	fs.clientMu.Lock()
-	if fs.quiesced || fs.watcher == nil || (expectedCtx != nil && fs.watchCtx != expectedCtx) {
+	if fs.quiesceCh != nil || fs.watcher == nil || (expectedCtx != nil && fs.watchCtx != expectedCtx) {
 		fs.clientMu.Unlock()
 		return nil, nil, nil, false
 	}
@@ -427,14 +448,25 @@ func (fs *filesystem) acquireWatcher(expectedCtx goContext.Context) (WatchClient
 	return wc, wctx, fs.releaseInFlight, true
 }
 
+func (fs *filesystem) releaseMutation() {
+	fs.clientMu.Lock()
+	fs.pendingMutations--
+	fs.releaseInFlightLocked()
+	fs.clientMu.Unlock()
+}
+
 func (fs *filesystem) releaseInFlight() {
 	fs.clientMu.Lock()
+	fs.releaseInFlightLocked()
+	fs.clientMu.Unlock()
+}
+
+func (fs *filesystem) releaseInFlightLocked() {
 	fs.inFlight--
 	if fs.inFlight == 0 && fs.inFlightZero != nil {
 		close(fs.inFlightZero)
 		fs.inFlightZero = nil
 	}
-	fs.clientMu.Unlock()
 }
 
 func (fs *filesystem) maxChunkSize() int64 {
@@ -621,7 +653,7 @@ func cleanNotifyPath(raw string) string {
 
 func (fs *filesystem) deliverNotify(ev NotifyEvent) {
 	fs.clientMu.Lock()
-	if fs.quiesced || fs.watcher == nil {
+	if fs.quiesceCh != nil || fs.watcher == nil {
 		fs.clientMu.Unlock()
 		return
 	}
@@ -656,14 +688,25 @@ func (fs *filesystem) deliverNotify(ev NotifyEvent) {
 	}
 }
 
-func (fs *filesystem) isReadOnly(mnt *vfs.Mount) bool {
-	if fs.readOnly || (mnt != nil && mnt.ReadOnly()) {
+func (fs *filesystem) isReadOnlyLocal() bool {
+	if fs.readOnly {
 		return true
 	}
 	fs.clientMu.Lock()
 	ro := fs.clientReadOnly
 	fs.clientMu.Unlock()
 	return ro
+}
+
+func (fs *filesystem) isReadOnly(mnt *vfs.Mount) bool {
+	return fs.isReadOnlyLocal() || (mnt != nil && mnt.ReadOnly())
+}
+
+func (fs *filesystem) beginMountWrite(mnt *vfs.Mount) error {
+	if fs.isReadOnlyLocal() {
+		return linuxerr.EROFS
+	}
+	return mnt.CheckBeginWrite()
 }
 
 // MountSource implements vfs.MountSourceProvider.
@@ -1082,7 +1125,7 @@ func (fs *filesystem) step(ctx context.Context, rp *vfs.ResolvingPath, cur *dent
 	if name == "." {
 		rp.Advance()
 		cur.IncRef()
-		return cur, Entry{Mode: cur.mode.Load(), UID: cur.uid.Load(), GID: cur.gid.Load(), Ino: cur.ino.Load()}, false, nil
+		return cur, Entry{}, false, nil
 	}
 	if name == ".." {
 		if isRoot, err := rp.CheckRoot(ctx, &cur.vfsd); err != nil {
@@ -1090,7 +1133,7 @@ func (fs *filesystem) step(ctx context.Context, rp *vfs.ResolvingPath, cur *dent
 		} else if isRoot {
 			rp.Advance()
 			cur.IncRef()
-			return cur, Entry{Mode: cur.mode.Load(), UID: cur.uid.Load(), GID: cur.gid.Load(), Ino: cur.ino.Load()}, false, nil
+			return cur, Entry{}, false, nil
 		}
 		fs.ancestryMu.RLock()
 		parent := cur.parent
@@ -1099,14 +1142,14 @@ func (fs *filesystem) step(ctx context.Context, rp *vfs.ResolvingPath, cur *dent
 		if !gotParent {
 			rp.Advance()
 			cur.IncRef()
-			return cur, Entry{Mode: cur.mode.Load(), UID: cur.uid.Load(), GID: cur.gid.Load(), Ino: cur.ino.Load()}, false, nil
+			return cur, Entry{}, false, nil
 		}
 		if err := rp.CheckMount(ctx, &parent.vfsd); err != nil {
 			parent.DecRef(ctx)
 			return nil, Entry{}, false, err
 		}
 		rp.Advance()
-		return parent, Entry{Mode: parent.mode.Load(), UID: parent.uid.Load(), GID: parent.gid.Load(), Ino: parent.ino.Load()}, false, nil
+		return parent, Entry{}, false, nil
 	}
 	child, e, err := fs.lookupChild(ctx, cur, name)
 	if err != nil {
@@ -1136,11 +1179,11 @@ func (fs *filesystem) step(ctx context.Context, rp *vfs.ResolvingPath, cur *dent
 		if followed {
 			child.DecRef(ctx)
 			cur.IncRef()
-			return cur, Entry{}, true, nil
+			return cur, Entry{}, false, nil
 		}
 	}
 	rp.Advance()
-	return child, e, false, nil
+	return child, e, true, nil
 }
 
 func (fs *filesystem) resolve(ctx context.Context, rp *vfs.ResolvingPath) (*dentry, Entry, error) {
@@ -1149,15 +1192,17 @@ func (fs *filesystem) resolve(ctx context.Context, rp *vfs.ResolvingPath) (*dent
 	var lastEntry Entry
 	haveEntry := false
 	for !rp.Done() {
-		next, e, followed, err := fs.step(ctx, rp, cur)
+		next, e, freshEntry, err := fs.step(ctx, rp, cur)
 		cur.DecRef(ctx)
 		if err != nil {
 			return nil, Entry{}, err
 		}
 		cur = next
-		if !followed {
+		if freshEntry {
 			lastEntry = e
 			haveEntry = true
+		} else {
+			haveEntry = false
 		}
 	}
 	if rp.MustBeDir() && !cur.isDir() {
@@ -1215,7 +1260,9 @@ func (fs *filesystem) AccessAt(ctx context.Context, rp *vfs.ResolvingPath, creds
 func (fs *filesystem) GetDentryAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.GetDentryOptions) (*vfs.Dentry, error) {
 	// Resolve the mount root (or already-reached start dentry) without an RPC
 	// round-trip so UmountAt can detach a mount even after the client disconnects.
-	if rp.Done() {
+	// Skip this fast path when CheckReadable is requested so synthetic root
+	// permissions never bypass a fresh remote Stat check.
+	if rp.Done() && !opts.CheckReadable {
 		d := rp.Start().Impl().(*dentry)
 		if opts.CheckSearchable {
 			if !d.isDir() {
@@ -1242,6 +1289,12 @@ func (fs *filesystem) GetDentryAt(ctx context.Context, rp *vfs.ResolvingPath, op
 			return nil, err
 		}
 	}
+	if opts.CheckReadable {
+		if err := vfs.GenericCheckPermissions(rp.Credentials(), vfs.MayRead, linux.FileMode(e.Mode), nil, auth.KUID(e.UID), auth.KGID(e.GID)); err != nil {
+			d.DecRef(ctx)
+			return nil, err
+		}
+	}
 	return &d.vfsd, nil
 }
 
@@ -1258,9 +1311,11 @@ func (fs *filesystem) LinkAt(context.Context, *vfs.ResolvingPath, vfs.VirtualDen
 }
 
 func (fs *filesystem) MkdirAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.MkdirOptions) error {
-	if fs.isReadOnly(rp.Mount()) {
-		return linuxerr.EROFS
+	mnt := rp.Mount()
+	if err := fs.beginMountWrite(mnt); err != nil {
+		return err
 	}
+	defer mnt.EndWrite()
 	parent, err := fs.resolveParent(ctx, rp)
 	if err != nil {
 		return err
@@ -1274,7 +1329,7 @@ func (fs *filesystem) MkdirAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
 		return linuxerr.EEXIST
 	}
 	rel := joinRel(parent.path(), name)
-	if err := doMutatingRPCErr(ctx, fs, func(c goContext.Context, cli Client) error {
+	if err := doMutatingRPCErr(ctx, fs, mnt, func(c goContext.Context, cli Client) error {
 		return cli.Mkdir(c, rel, uint32(opts.Mode.Permissions()))
 	}); err != nil {
 		return err
@@ -1295,6 +1350,7 @@ func (fs *filesystem) OpenAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 	mayCreate := opts.Flags&linux.O_CREAT != 0
 	writable := vfs.MayWriteFileWithOpenFlags(opts.Flags)
 	truncate := opts.Flags&linux.O_TRUNC != 0
+	mnt := rp.Mount()
 
 	var (
 		d           *dentry
@@ -1302,6 +1358,11 @@ func (fs *filesystem) OpenAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 		err         error
 		createdHere bool
 	)
+	defer func() {
+		if createdHere {
+			mnt.EndWrite()
+		}
+	}()
 	if mayCreate && !rp.Done() {
 		cur := rp.Start().Impl().(*dentry)
 		cur.IncRef()
@@ -1389,11 +1450,12 @@ func (fs *filesystem) OpenAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 				d, e = child, ce
 				break
 			} else if lErr == linuxerr.ENOENT {
-				if fs.isReadOnly(rp.Mount()) {
+				if err := fs.beginMountWrite(mnt); err != nil {
 					cur.DecRef(ctx)
-					return nil, linuxerr.EROFS
+					return nil, err
 				}
 				if err := cur.checkPermissions(rp.Credentials(), vfs.MayWrite|vfs.MayExec); err != nil {
+					mnt.EndWrite()
 					cur.DecRef(ctx)
 					return nil, err
 				}
@@ -1401,10 +1463,11 @@ func (fs *filesystem) OpenAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 				// Always create with O_EXCL so a racing host or guest creation
 				// cannot bypass symlink checks or guest VFS permission checks.
 				createFlags := (opts.Flags &^ linux.O_TRUNC) | linux.O_EXCL
-				created, cErr := doMutatingRPC(ctx, fs, func(c goContext.Context, cli Client) (Entry, error) {
+				created, cErr := doMutatingRPC(ctx, fs, mnt, func(c goContext.Context, cli Client) (Entry, error) {
 					return cli.Create(c, rel, uint32(opts.Mode.Permissions()), createFlags)
 				})
 				if cErr != nil {
+					mnt.EndWrite()
 					if cErr == linuxerr.EEXIST && !mustCreate && createRetries < 16 {
 						createRetries++
 						continue
@@ -1481,8 +1544,11 @@ func (fs *filesystem) OpenAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 	if e.Mode&linux.S_IFMT != linux.S_IFREG {
 		return nil, linuxerr.ENXIO
 	}
-	if (writable || truncate) && fs.isReadOnly(rp.Mount()) {
-		return nil, linuxerr.EROFS
+	if (writable || truncate) && !createdHere {
+		if err := fs.beginMountWrite(mnt); err != nil {
+			return nil, err
+		}
+		defer mnt.EndWrite()
 	}
 	if !createdHere {
 		ats := vfs.AccessTypesForOpenFlags(&opts)
@@ -1494,7 +1560,7 @@ func (fs *filesystem) OpenAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 	// trailing Truncate would race with host writers that append after Create.
 	if truncate && !createdHere {
 		rel := d.path()
-		if err := doMutatingRPCErr(ctx, fs, func(c goContext.Context, cli Client) error {
+		if err := doMutatingRPCErr(ctx, fs, mnt, func(c goContext.Context, cli Client) error {
 			return cli.Truncate(c, rel, 0)
 		}); err != nil {
 			return nil, err
@@ -1533,10 +1599,12 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	if opts.Flags != 0 {
 		return linuxerr.EINVAL
 	}
-	if fs.isReadOnly(rp.Mount()) {
-		return linuxerr.EROFS
+	mnt := rp.Mount()
+	if err := fs.beginMountWrite(mnt); err != nil {
+		return err
 	}
-	if rp.Mount() != oldParentVD.Mount() {
+	defer mnt.EndWrite()
+	if mnt != oldParentVD.Mount() {
 		return linuxerr.EXDEV
 	}
 	newParent, err := fs.resolveParent(ctx, rp)
@@ -1577,7 +1645,7 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		return linuxerr.EINVAL
 	}
 
-	if err := doMutatingRPCErr(ctx, fs, func(c goContext.Context, cli Client) error {
+	if err := doMutatingRPCErr(ctx, fs, mnt, func(c goContext.Context, cli Client) error {
 		return cli.Rename(c, oldRel, newRel)
 	}); err != nil {
 		return err
@@ -1638,9 +1706,11 @@ func (fs *filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 }
 
 func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error {
-	if fs.isReadOnly(rp.Mount()) {
-		return linuxerr.EROFS
+	mnt := rp.Mount()
+	if err := fs.beginMountWrite(mnt); err != nil {
+		return err
 	}
+	defer mnt.EndWrite()
 	parent, err := fs.resolveParent(ctx, rp)
 	if err != nil {
 		return err
@@ -1666,7 +1736,7 @@ func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 	if e.Mode&linux.S_IFMT != linux.S_IFDIR {
 		return linuxerr.ENOTDIR
 	}
-	if err := doMutatingRPCErr(ctx, fs, func(c goContext.Context, cli Client) error {
+	if err := doMutatingRPCErr(ctx, fs, mnt, func(c goContext.Context, cli Client) error {
 		return cli.Rmdir(c, rel)
 	}); err != nil {
 		return err
@@ -1677,9 +1747,11 @@ func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 }
 
 func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error {
-	if fs.isReadOnly(rp.Mount()) {
-		return linuxerr.EROFS
+	mnt := rp.Mount()
+	if err := fs.beginMountWrite(mnt); err != nil {
+		return err
 	}
+	defer mnt.EndWrite()
 	parent, err := fs.resolveParent(ctx, rp)
 	if err != nil {
 		return err
@@ -1702,7 +1774,7 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 	if e.Mode&linux.S_IFMT == linux.S_IFDIR {
 		return linuxerr.EISDIR
 	}
-	if err := doMutatingRPCErr(ctx, fs, func(c goContext.Context, cli Client) error {
+	if err := doMutatingRPCErr(ctx, fs, mnt, func(c goContext.Context, cli Client) error {
 		return cli.Unlink(c, rel)
 	}); err != nil {
 		return err
@@ -1760,9 +1832,11 @@ func (fs *filesystem) dropChild(ctx context.Context, parent *dentry, name string
 }
 
 func (fs *filesystem) SymlinkAt(ctx context.Context, rp *vfs.ResolvingPath, target string) error {
-	if fs.isReadOnly(rp.Mount()) {
-		return linuxerr.EROFS
+	mnt := rp.Mount()
+	if err := fs.beginMountWrite(mnt); err != nil {
+		return err
 	}
+	defer mnt.EndWrite()
 	parent, err := fs.resolveParent(ctx, rp)
 	if err != nil {
 		return err
@@ -1776,7 +1850,7 @@ func (fs *filesystem) SymlinkAt(ctx context.Context, rp *vfs.ResolvingPath, targ
 		return linuxerr.EEXIST
 	}
 	rel := joinRel(parent.path(), name)
-	if err := doMutatingRPCErr(ctx, fs, func(c goContext.Context, cli Client) error {
+	if err := doMutatingRPCErr(ctx, fs, mnt, func(c goContext.Context, cli Client) error {
 		return cli.Symlink(c, target, rel)
 	}); err != nil {
 		return err
@@ -1786,9 +1860,10 @@ func (fs *filesystem) SymlinkAt(ctx context.Context, rp *vfs.ResolvingPath, targ
 }
 
 func (fs *filesystem) setStatDentry(ctx context.Context, creds *auth.Credentials, d *dentry, mnt *vfs.Mount, opts vfs.SetStatOptions) error {
-	if fs.isReadOnly(mnt) {
-		return linuxerr.EROFS
+	if err := fs.beginMountWrite(mnt); err != nil {
+		return err
 	}
+	defer mnt.EndWrite()
 	if creds != nil {
 		owner := auth.KUID(d.uid.Load())
 		isOwner := creds.EffectiveKUID == owner || creds.HasCapabilityIn(linux.CAP_FOWNER, creds.UserNamespace)
@@ -1808,7 +1883,7 @@ func (fs *filesystem) setStatDentry(ctx context.Context, creds *auth.Credentials
 	}
 	rel := d.path()
 	if opts.Stat.Mask&linux.STATX_SIZE != 0 {
-		if err := doMutatingRPCErr(ctx, fs, func(c goContext.Context, cli Client) error {
+		if err := doMutatingRPCErr(ctx, fs, mnt, func(c goContext.Context, cli Client) error {
 			return cli.Truncate(c, rel, int64(opts.Stat.Size))
 		}); err != nil {
 			return err
@@ -1816,7 +1891,7 @@ func (fs *filesystem) setStatDentry(ctx context.Context, creds *auth.Credentials
 	}
 	if opts.Stat.Mask&linux.STATX_MODE != 0 {
 		newPerm := uint32(opts.Stat.Mode) & 0o7777
-		if err := doMutatingRPCErr(ctx, fs, func(c goContext.Context, cli Client) error {
+		if err := doMutatingRPCErr(ctx, fs, mnt, func(c goContext.Context, cli Client) error {
 			return cli.Chmod(c, rel, newPerm)
 		}); err != nil {
 			return err
@@ -1826,7 +1901,7 @@ func (fs *filesystem) setStatDentry(ctx context.Context, creds *auth.Credentials
 	setA := opts.Stat.Mask&linux.STATX_ATIME != 0
 	setM := opts.Stat.Mask&linux.STATX_MTIME != 0
 	if setA || setM {
-		if err := doMutatingRPCErr(ctx, fs, func(c goContext.Context, cli Client) error {
+		if err := doMutatingRPCErr(ctx, fs, mnt, func(c goContext.Context, cli Client) error {
 			return cli.Utimens(c, rel, opts.Stat.Atime.ToNsec(), opts.Stat.Mtime.ToNsec(), setA, setM)
 		}); err != nil {
 			return err
@@ -2049,7 +2124,8 @@ func (fd *regularFD) PWrite(ctx context.Context, src usermem.IOSequence, offset 
 	if offset < 0 {
 		return 0, linuxerr.EINVAL
 	}
-	if fd.dentry.fs.isReadOnly(fd.vfsfd.Mount()) {
+	// FileDescription.Init already holds a mount writer count for writable FDs.
+	if fd.dentry.fs.isReadOnlyLocal() {
 		return 0, linuxerr.EROFS
 	}
 	want := src.NumBytes()
@@ -2079,7 +2155,7 @@ func (fd *regularFD) PWrite(ctx context.Context, src usermem.IOSequence, offset 
 		// wait, so it gets its own offset. The slice still shares buf; that
 		// is safe because the loop returns after any failed wait.
 		chunkOff, chunk := offset+total, buf[:copied]
-		written, wErr := doMutatingRPC(ctx, fd.dentry.fs, func(c goContext.Context, cli Client) (int64, error) {
+		written, wErr := doMutatingRPC(ctx, fd.dentry.fs, fd.vfsfd.Mount(), func(c goContext.Context, cli Client) (int64, error) {
 			return cli.Write(c, rel, chunkOff, chunk)
 		})
 		if written < 0 || written > int64(copied) {
@@ -2109,7 +2185,7 @@ func (fd *regularFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
 	if src.NumBytes() == 0 {
-		if fd.dentry.fs.isReadOnly(fd.vfsfd.Mount()) {
+		if fd.dentry.fs.isReadOnlyLocal() {
 			return 0, linuxerr.EROFS
 		}
 		return 0, nil

@@ -80,6 +80,7 @@ func (fs *filesystem) openCreateAt(ctx context.Context, rp *vfs.ResolvingPath, o
 	}
 
 	finishCreate := func(parent, child *dentry, h *hostHandle, name string) (*vfs.FileDescription, error) {
+		defer rp.Mount().EndWrite()
 		defer child.DecRef(ctx)
 		fd, err := child.open(ctx, rp, opts, h)
 		if err != nil {
@@ -182,19 +183,20 @@ func (fs *filesystem) createChildForOpenLocked(rp *vfs.ResolvingPath, parent *de
 	if err := rp.Mount().CheckBeginWrite(); err != nil {
 		return nil, nil, false, err
 	}
-	defer rp.Mount().EndWrite()
 	rel := joinRelPath(parent.relPath, name)
 	uid, gid, _ := newOwner(parent.inode, rp.Credentials())
 	f, e, err := fs.ws.createHandle(rel, uint32(mode)&0o7777, uint32(uid), uint32(gid))
-	if errors.Is(err, iofs.ErrExist) && !mustCreate && !retriedExist {
-		// A host process created the name after the negative entry. Drop
-		// the entry and resolve the name again, once.
-		parent.inode.negDel(name)
-		return nil, nil, true, nil
-	}
 	if err != nil {
+		rp.Mount().EndWrite()
+		if errors.Is(err, iofs.ErrExist) && !mustCreate && !retriedExist {
+			// A host process created the name after the negative entry. Drop
+			// the entry and resolve the name again, once.
+			parent.inode.negDel(name)
+			return nil, nil, true, nil
+		}
 		return nil, nil, false, translateHostError(err)
 	}
+	// finishCreate releases the count after initializing the description.
 	return fs.attachCreatedLocked(parent, name, rel, e), f, false, nil
 }
 
@@ -235,15 +237,16 @@ func (fs *filesystem) mayCreateFirstLocked(rp *vfs.ResolvingPath, parent *dentry
 // createFirstForOpenLocked creates name in parent without a lookup. attempted
 // is false when the mount refused the write before any host call; the caller
 // then takes the lookup path. Otherwise err is the untranslated host error.
+// On success, finishCreate releases the writer count.
 func (fs *filesystem) createFirstForOpenLocked(rp *vfs.ResolvingPath, parent *dentry, name string, mode linux.FileMode) (*dentry, *hostHandle, bool, error) {
 	if err := rp.Mount().CheckBeginWrite(); err != nil {
 		return nil, nil, false, nil
 	}
-	defer rp.Mount().EndWrite()
 	rel := joinRelPath(parent.relPath, name)
 	uid, gid, _ := newOwner(parent.inode, rp.Credentials())
 	f, e, err := fs.ws.createHandle(rel, uint32(mode)&0o7777, uint32(uid), uint32(gid))
 	if err != nil {
+		rp.Mount().EndWrite()
 		return nil, nil, true, err
 	}
 	return fs.attachCreatedLocked(parent, name, rel, e), f, true, nil

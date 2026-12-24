@@ -27,6 +27,15 @@ type Visitor interface {
 	// requiresSplit indicates that entries in the given range should be
 	// split if they are huge or jumbo pages.
 	requiresSplit() bool
+
+	// fillNew is called with a newly allocated, empty table before the
+	// walker links it into the page tables, so no CPU can reach it yet.
+	// Each entry maps size bytes, and [start, end) is the part of the
+	// table's span that the walk covers. If fillNew maps all of
+	// [start, end) itself with plain stores, it returns true and the walker
+	// does not descend into the table. Otherwise it must leave the table
+	// empty and return false.
+	fillNew(start, end uintptr, entries *PTEs, size uintptr) bool
 }
 
 // Walker walks page tables.
@@ -107,4 +116,16 @@ func next(start uintptr, size uintptr) uintptr {
 	start &= ^(size - 1)
 	start += size
 	return start
+}
+
+// addrEnd returns the next size-aligned boundary after addr, or end if that
+// comes first or the boundary overflows. size must be a power of two.
+//
+//go:nosplit
+func addrEnd(addr, end, size uintptr) uintptr {
+	next := (addr + size) &^ (size - 1)
+	if next < addr || next > end {
+		return end
+	}
+	return next
 }

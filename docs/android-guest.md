@@ -181,7 +181,6 @@ The other differences follow.
 | Every guest | The Sentry keeps its own copy of `ds` and `es`. No platform updates it from the hardware. A task that loads `0x2b` into `ds` reads `ds=0` through `PTRACE_GETREGS` on WHPX and systrap. |
 | Every guest | A tracer can store any selector with RPL 3 in `ds`, `es`, `fs`, or `gs`. A write of `0x63` into `fs` stays when the base is 0 and the real selector is nonzero. WHPX refuses a selector other than `0` or `0x2b` and sends `SIGSEGV` on the next return to user mode. |
 | Every guest | A bpffs rename of a directory onto an existing empty directory returns `EEXIST`. |
-| Every guest | A bpffs rename of one name onto another name of the same node returns `EEXIST`. |
 | Every guest | Two hostfs tests fail inside a gvx Linux guest (a sandbox that runs the Go tests): `TestListingReportsTypeAndInodeOfEveryEntry` and `TestDirectoryLinkCountFollowsSubdirectories`. The `readdir` inode differs from the `lstat` inode, and a folder link count stays 2 after a new subfolder. A recorded run shows that both tests pass on Linux under WSL. No run on this branch repeats that result. |
 | Every guest | Four ext4lite tests of hole punching, `FITRIM`, and host `ENOSPC` fail inside a gvx Linux guest (a sandbox that runs the Go tests). The guest file system does not return the space of punched holes. The race run of 2026-11-27 recorded this result, and no run on this branch repeats it. |
 

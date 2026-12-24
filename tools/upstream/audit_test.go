@@ -515,3 +515,142 @@ func TestAuditNonGoSourcesMustMatchUpstream(t *testing.T) {
 		}
 	})
 }
+
+func TestAuditBudgetChargesModifiedLines(t *testing.T) {
+	t.Parallel()
+
+	t.Run("one line seam in a large file charges one line", func(t *testing.T) {
+		t.Parallel()
+		var body strings.Builder
+		body.WriteString("package erofs\n\n")
+		for i := range 200 {
+			fmt.Fprintf(&body, "var v%d = %d\n", i, i)
+		}
+		upText := body.String()
+		repoText := strings.Replace(upText, "var v100 = 100", "var v100 = 999", 1)
+
+		up := with(baseUpstream(), "pkg/erofs/erofs.go", upText)
+		repo := with(cleanRepo(), "pkg/erofs/erofs.go", repoText)
+		report, err := auditFixture{
+			upstream: up,
+			repo:     repo,
+			patches:  "seam pkg/erofs/erofs.go\n",
+			ratio:    0.01,
+		}.run(t)
+		if err != nil {
+			t.Fatalf("RunAudit: %v", err)
+		}
+		if report.Seam != 1 || report.SeamChangedLines != 1 || report.BudgetedLines != 1 {
+			t.Fatalf("unexpected seam line counts: seam=%d seamLines=%d budgetedLines=%d",
+				report.Seam, report.SeamChangedLines, report.BudgetedLines)
+		}
+		if report.BudgetedRatio >= 0.01 || report.FileBudgetedRatio <= 0.01 {
+			t.Fatalf("expected line ratio < 0.01 and file ratio > 0.01, got line=%.4f file=%.4f",
+				report.BudgetedRatio, report.FileBudgetedRatio)
+		}
+	})
+
+	t.Run("large seam exceeding max ratio by lines fails", func(t *testing.T) {
+		t.Parallel()
+		var added strings.Builder
+		added.WriteString("package erofs\n\nfunc F() {}\n")
+		for i := range 20 {
+			fmt.Fprintf(&added, "var extra%d = %d\n", i, i)
+		}
+		_, err := auditFixture{
+			upstream: baseUpstream(),
+			repo:     with(cleanRepo(), "pkg/erofs/erofs.go", added.String()),
+			patches:  "seam pkg/erofs/erofs.go\n",
+			ratio:    0.10,
+		}.run(t)
+		if !errors.Is(err, errDiffBudgetExceeded) {
+			t.Fatalf("RunAudit err = %v, want %v", err, errDiffBudgetExceeded)
+		}
+	})
+
+	t.Run("shadow file charges normalized diff lines only", func(t *testing.T) {
+		t.Parallel()
+		up := with(baseUpstream(), "pkg/rawfile/shadow_darwin.go", "//go:build darwin\n// +build darwin\n\npackage rawfile\n")
+		repo := with(cleanRepo(), "pkg/rawfile/shadow_darwin.go", "//go:build darwin\n\npackage rawfile\n")
+		report, err := auditFixture{upstream: up, repo: repo, ratio: 0.01}.run(t)
+		if err != nil {
+			t.Fatalf("RunAudit: %v", err)
+		}
+		if report.Shadow != 1 || report.ShadowChangedLines != 0 || report.BudgetedLines != 0 {
+			t.Fatalf("shadow normalized diff = shadow:%d lines:%d budgeted:%d, want 1, 0, 0",
+				report.Shadow, report.ShadowChangedLines, report.BudgetedLines)
+		}
+	})
+
+	t.Run("tests added and format-only edits charge zero lines", func(t *testing.T) {
+		t.Parallel()
+		up := with(baseUpstream(), "pkg/erofs/erofs_state_autogen.go", "package erofs\nfunc  g( ) {\n}\n")
+		repo := with(cleanRepo(),
+			"pkg/erofs/erofs_state_autogen.go", "package erofs\n\nfunc g() {\n}\n",
+			"pkg/fd/fd_extra_test.go", "package fd\n\nfunc TestExtra() {}\n",
+		)
+		report, err := auditFixture{upstream: up, repo: repo, ratio: 0.01}.run(t)
+		if err != nil {
+			t.Fatalf("RunAudit: %v", err)
+		}
+		if report.Format != 1 || report.TestsAdded != 1 || report.BudgetedLines != 0 {
+			t.Fatalf("unexpected report: format=%d tests=%d budgetedLines=%d",
+				report.Format, report.TestsAdded, report.BudgetedLines)
+		}
+	})
+
+	t.Run("expand, fence, edited shadow, and added file line accounting", func(t *testing.T) {
+		t.Parallel()
+		repo := with(cleanRepo(),
+			"pkg/memutil/mmap.go", "//go:build linux || darwin\n\npackage memutil\n",
+			"pkg/hostsyscall/sys.go", "//go:build linux\n\npackage hostsyscall\n",
+			"pkg/rawfile/shadow_darwin.go", "package rawfile\n\nvar S = 1\n",
+			"pkg/fd/new_extra.go", "package fd\n\nvar A = 1\nvar B = 2\n",
+		)
+		f := auditFixture{
+			upstream: baseUpstream(),
+			repo:     repo,
+			patches:  "expr pkg/memutil/mmap.go linux || darwin\nlinux-only pkg/hostsyscall/\n",
+			ratio:    0.5,
+		}
+		report, err := f.run(t)
+		if err != nil {
+			t.Fatalf("RunAudit: %v", err)
+		}
+		assertStats := func(name string, got, want lineDiffStats) {
+			t.Helper()
+			if got != want {
+				t.Fatalf("%s lines = %+v, want %+v", name, got, want)
+			}
+		}
+		assertStats("expand", lineDiffStats{report.ExpandAddedLines, report.ExpandDeletedLines, report.ExpandChangedLines}, lineDiffStats{2, 0, 2})
+		assertStats("fence", lineDiffStats{report.FenceAddedLines, report.FenceDeletedLines, report.FenceChangedLines}, lineDiffStats{2, 0, 2})
+		assertStats("shadow", lineDiffStats{report.ShadowAddedLines, report.ShadowDeletedLines, report.ShadowChangedLines}, lineDiffStats{2, 0, 2})
+		assertStats("budgeted", lineDiffStats{report.BudgetedAddedLines, report.BudgetedDeletedLines, report.BudgetedLines}, lineDiffStats{8, 0, 8})
+		if report.AddedChangedLines != 4 || report.StrictLines != 10 {
+			t.Fatalf("AddedChangedLines=%d StrictLines=%d, want 4 and 10", report.AddedChangedLines, report.StrictLines)
+		}
+		if report.FileStrictRatio <= report.FileBudgetedRatio {
+			t.Fatalf("fileStrict=%.4f <= fileBudget=%.4f", report.FileStrictRatio, report.FileBudgetedRatio)
+		}
+
+		f.fences = true
+		strictReport, err := f.run(t)
+		if err != nil {
+			t.Fatalf("strict RunAudit: %v", err)
+		}
+		assertStats("strict budgeted", lineDiffStats{strictReport.BudgetedAddedLines, strictReport.BudgetedDeletedLines, strictReport.BudgetedLines}, lineDiffStats{10, 0, 10})
+		if strictReport.BudgetedLines != strictReport.StrictLines {
+			t.Fatalf("strict BudgetedLines=%d != StrictLines=%d", strictReport.BudgetedLines, strictReport.StrictLines)
+		}
+	})
+
+	t.Run("zero-byte upstream baseline returns errNoBaseline", func(t *testing.T) {
+		t.Parallel()
+		empty := map[string]string{"pkg/fd/empty.go": ""}
+		_, err := auditFixture{upstream: empty, repo: empty, ratio: 0.05}.run(t)
+		if !errors.Is(err, errNoBaseline) {
+			t.Fatalf("RunAudit err = %v, want %v", err, errNoBaseline)
+		}
+	})
+}

@@ -182,10 +182,11 @@ const (
 	SA_ONESHOT   = SA_RESETHAND
 )
 
-// Signal stack flags for signalstack(2), from include/uapi/linux/signal.h.
+// Signal stack flags for sigaltstack(2), from include/uapi/linux/signal.h.
 const (
-	SS_ONSTACK = 1
-	SS_DISABLE = 2
+	SS_ONSTACK    = 1
+	SS_DISABLE    = 2
+	SS_AUTODISARM = 1 << 31
 )
 
 // SIGPOLL si_codes.

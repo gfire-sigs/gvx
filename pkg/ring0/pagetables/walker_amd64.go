@@ -17,20 +17,6 @@
 
 package pagetables
 
-// When walking page tables, get the address of the next boundary,
-// or the end address of the range if that comes earlier.
-// addrEnd calculates the end of the address range for the given size covering addr.
-// addrEnd is a power of two.
-//
-//go:nosplit
-func addrEnd(addr, end, size uintptr) uintptr {
-	next := (addr + size) &^ (size - 1)
-	if next < addr || next > end {
-		return end
-	}
-	return next
-}
-
 // walkPTEs iterates over the PTEs in the given range and calls the visitor for each one.
 // Clear entries are counted if the visitor does not require allocation.
 //
@@ -270,9 +256,15 @@ func (w *Walker) iterateRangeCanonical(start, end uintptr) bool {
 					continue
 				}
 
-				// Allocate a new pgd.
+				// Allocate a new pgd. Let the visitor fill it
+				// before it is published.
 				pudEntries = w.pageTables.Allocator.NewPTEs() // escapes: depends on allocator.
+				filled := w.visitor.fillNew(start, nextBoundary, pudEntries, pudSize)
 				pgdEntry.setPageTable(w.pageTables, pudEntries)
+				if filled {
+					start = nextBoundary
+					continue
+				}
 			} else {
 				pudEntries = w.pageTables.Allocator.LookupPTEs(pgdEntry.Address()) // escapes: see above.
 			}
@@ -316,9 +308,15 @@ func (w *Walker) iterateRangeCanonical(start, end uintptr) bool {
 						p4dStart = nextP4DBoundary
 						continue
 					}
-					// Allocate a new pud.
+					// Allocate a new pud. Let the visitor fill
+					// it before it is published.
 					pudEntries = w.pageTables.Allocator.NewPTEs() // escapes: depends on allocator.
+					filled := w.visitor.fillNew(p4dStart, nextP4DBoundary, pudEntries, pudSize)
 					p4dEntry.setPageTable(w.pageTables, pudEntries)
+					if filled {
+						p4dStart = nextP4DBoundary
+						continue
+					}
 				} else {
 					pudEntries = w.pageTables.Allocator.LookupPTEs(p4dEntry.Address()) // escapes: see above.
 				}

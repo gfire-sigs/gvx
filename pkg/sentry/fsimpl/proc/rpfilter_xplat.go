@@ -27,7 +27,7 @@ import (
 )
 
 // The files net/ipv4/conf/{all,default}/rp_filter belong to the network
-// namespace of the reader, and net/ipv4/conf/<link>/rp_filter belongs to one
+// namespace of the opener, and net/ipv4/conf/<link>/rp_filter belongs to one
 // link. Each holds one integer, as the proc_dointvec handler of Linux does. See
 // netstack.Stack.EffectiveRPFilter for the rules that combine the values.
 
@@ -61,10 +61,7 @@ func parseRPFilter(ctx context.Context, src usermem.IOSequence, offset int64) (v
 //
 // +stateify savable
 type nsRPFilter struct {
-	kernfs.DynamicBytesFile
-
-	// stack is the stack of the root network namespace. It serves a caller that
-	// has no network namespace of its own.
+	// stack is the fallback for direct calls without a namespace.
 	stack inet.Stack
 	// isDefault selects conf/default/rp_filter.
 	isDefault bool
@@ -72,26 +69,18 @@ type nsRPFilter struct {
 
 var _ vfs.WritableDynamicBytesSource = (*nsRPFilter)(nil)
 
-func (f *nsRPFilter) rpStack(ctx context.Context) (rpFilterStack, error) {
-	s, ok := sysctlStack(ctx, f.stack).(rpFilterStack)
-	if !ok {
-		return nil, linuxerr.ENOENT
-	}
-	return s, nil
-}
-
 // Generate implements vfs.DynamicBytesSource.Generate.
 func (f *nsRPFilter) Generate(ctx context.Context, buf *bytes.Buffer) error {
-	s, err := f.rpStack(ctx)
-	if err != nil {
-		return err
-	}
-	v := s.RPFilterAll()
-	if f.isDefault {
-		v = s.RPFilterDefault()
-	}
-	fmt.Fprintf(buf, "%d\n", v)
-	return nil
+	return withSysctlStack(ctx, f.stack, func(s rpFilterStack) error {
+		var v int32
+		if f.isDefault {
+			v = s.RPFilterDefault()
+		} else {
+			v = s.RPFilterAll()
+		}
+		fmt.Fprintf(buf, "%d\n", v)
+		return nil
+	})
 }
 
 // Write implements vfs.WritableDynamicBytesSource.Write.
@@ -100,14 +89,15 @@ func (f *nsRPFilter) Write(ctx context.Context, _ *vfs.FileDescription, src user
 	if err != nil || n == 0 {
 		return 0, err
 	}
-	s, err := f.rpStack(ctx)
-	if err != nil {
+	if err := withSysctlStack(ctx, f.stack, func(s rpFilterStack) error {
+		if f.isDefault {
+			s.SetRPFilterDefault(v)
+		} else {
+			s.SetRPFilterAll(v)
+		}
+		return nil
+	}); err != nil {
 		return 0, err
-	}
-	if f.isDefault {
-		s.SetRPFilterDefault(v)
-	} else {
-		s.SetRPFilterAll(v)
 	}
 	return n, nil
 }

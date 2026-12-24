@@ -59,13 +59,13 @@ type rpcMountEntry struct {
 	client             rpcfs.Client
 }
 
-func (s *Sandbox) rpcSaveQuiescers() []saveQuiescer {
+func (s *Sandbox) rpcSaveQuiescers() []*rpcfs.Handle {
 	s.rpcMountsMu.Lock()
 	defer s.rpcMountsMu.Unlock()
 	if len(s.rpcMounts) == 0 {
 		return nil
 	}
-	out := make([]saveQuiescer, 0, len(s.rpcMounts))
+	out := make([]*rpcfs.Handle, 0, len(s.rpcMounts))
 	for _, e := range s.rpcMounts {
 		if e.handle != nil {
 			out = append(out, e.handle)

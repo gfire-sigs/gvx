@@ -16,6 +16,8 @@
 package veth
 
 import (
+	"context"
+
 	"z.gfire.dev/gvx/pkg/tcpip"
 	"z.gfire.dev/gvx/pkg/tcpip/header"
 	"z.gfire.dev/gvx/pkg/tcpip/stack"
@@ -25,6 +27,7 @@ import (
 const DefaultBacklogSize = 1000
 
 var _ stack.LinkEndpoint = (*Endpoint)(nil)
+var _ stack.PausableLinkEndpoint = (*Endpoint)(nil)
 var _ stack.GSOEndpoint = (*Endpoint)(nil)
 
 // +stateify savable
@@ -34,7 +37,26 @@ type veth struct {
 	// +checklocks:mu
 	closed bool
 
+	// paused is true after pause or load, until resume starts a new worker.
+	// While paused and closed are both false, a worker runs and stop is
+	// open.
+	//
+	// +checklocks:mu
+	paused bool `state:"nosave"`
+
+	// backlogQueue holds the packets for the worker to deliver. It is never
+	// closed.
 	backlogQueue chan vethPacket `state:"nosave"`
+
+	// stop is closed to tell the current worker to exit.
+	//
+	// +checklocks:mu
+	stop chan struct{} `state:"nosave"`
+
+	// done is closed when no worker runs.
+	//
+	// +checklocks:mu
+	done chan struct{} `state:"nosave"`
 
 	// +checklocks:mu
 	mtu uint32
@@ -42,20 +64,98 @@ type veth struct {
 	endpoints [2]Endpoint
 }
 
-// close shuts down both endpoints, invoking close callbacks after unlocking.
+// worker delivers the packets in q until stop is closed. It closes done when
+// it exits.
+func worker(q <-chan vethPacket, stop <-chan struct{}, done chan<- struct{}) {
+	defer close(done)
+	for {
+		select {
+		case <-stop:
+			return
+		default:
+		}
+		// Receive from q alone while it has packets, because a select on
+		// two channels costs more for each packet.
+		var t vethPacket
+		select {
+		case t = <-q:
+		default:
+			select {
+			case <-stop:
+				return
+			case t = <-q:
+			}
+		}
+		t.e.InjectInbound(t.protocol, t.pkt)
+		t.pkt.DecRef()
+	}
+}
+
+// startWorkerLocked starts a new worker.
 //
-// The caller must not hold either endpoint's mutex. checklocks cannot name
-// those mutexes through the endpoints array.
+// +checklocks:v.mu
+func (v *veth) startWorkerLocked() {
+	v.stop = make(chan struct{})
+	v.done = make(chan struct{})
+	go worker(v.backlogQueue, v.stop, v.done)
+}
+
+// pause stops the worker and waits for it to exit. The packets that stay in
+// backlogQueue are delivered after resume.
+//
+// The caller must not hold a lock that the inbound delivery path can acquire
+// (such as Stack.mu or BridgeEndpoint.mu).
+//
+// +checklocksexclude:v.mu
+func (v *veth) pause() {
+	v.mu.Lock()
+	// stop is open only while a worker runs, that is, while closed and
+	// paused are both false. Otherwise an earlier pause or close already
+	// closed stop, or stop is nil after load.
+	if !v.closed && !v.paused {
+		close(v.stop)
+	}
+	v.paused = true
+	done := v.done
+	v.mu.Unlock()
+	<-done
+}
+
+// resume starts a new worker if pause stopped the worker. It does not start a
+// worker on a loaded veth, which has no backlog queue.
+//
+// +checklocksexclude:v.mu
+func (v *veth) resume() {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.closed || !v.paused || v.backlogQueue == nil {
+		return
+	}
+	v.paused = false
+	v.startWorkerLocked()
+}
+
+// close shuts down both endpoints. It tells the worker to exit, discards the
+// queued packets, and then calls the close callbacks. It does not wait for the
+// worker to exit.
+//
+// The caller must not hold the mutex of either endpoint. checklocks cannot
+// name those mutexes through the endpoints array.
 //
 // +checklocksexclude:v.mu
 func (v *veth) close() {
 	v.mu.Lock()
-	closed := v.closed
-	v.closed = true
-	v.mu.Unlock()
-	if closed {
+	if v.closed {
+		v.mu.Unlock()
 		return
 	}
+	v.closed = true
+	if !v.paused {
+		close(v.stop)
+	}
+	v.mu.Unlock()
+
+	v.discardQueue()
 
 	for i := range v.endpoints {
 		e := &v.endpoints[i]
@@ -67,7 +167,33 @@ func (v *veth) close() {
 			action()
 		}
 	}
-	close(v.backlogQueue)
+}
+
+// discardQueue releases the queued packets. It stops when the queue is empty
+// and does not wait for the worker, which can take packets until it sees
+// stop. The caller must set closed first, so that WritePackets does not add
+// packets.
+func (v *veth) discardQueue() {
+	for {
+		select {
+		case t := <-v.backlogQueue:
+			t.pkt.DecRef()
+		default:
+			return
+		}
+	}
+}
+
+// afterLoad is invoked by stateify. A loaded veth has no backlog queue, so
+// WritePackets fails with ErrNoBufferSpace and resume does not start a worker.
+//
+// +checklocksexclude:v.mu
+func (v *veth) afterLoad(context.Context) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.paused = true
+	v.done = make(chan struct{})
+	close(v.done)
 }
 
 // +stateify savable
@@ -98,7 +224,7 @@ type Endpoint struct {
 
 // NewPair creates a new veth pair.
 func NewPair(mtu, backlogQueueSize uint32) (*Endpoint, *Endpoint) {
-	veth := veth{
+	v := &veth{
 		backlogQueue: make(chan vethPacket, backlogQueueSize),
 		mtu:          mtu,
 		endpoints: [2]Endpoint{
@@ -110,24 +236,21 @@ func NewPair(mtu, backlogQueueSize uint32) (*Endpoint, *Endpoint) {
 			},
 		},
 	}
-	a := &veth.endpoints[0]
-	b := &veth.endpoints[1]
+	a := &v.endpoints[0]
+	b := &v.endpoints[1]
 	a.peer = b
 	b.peer = a
-	a.veth = &veth
-	b.veth = &veth
-	go func() {
-		for t := range veth.backlogQueue {
-			t.e.InjectInbound(t.protocol, t.pkt)
-			t.pkt.DecRef()
-		}
-
-	}()
+	a.veth = v
+	b.veth = v
+	v.mu.Lock()
+	v.startWorkerLocked()
+	v.mu.Unlock()
 	return a, b
 }
 
-// Close closes e. Further packet injections will return an error, and all pending
-// packets are discarded. Close may be called concurrently with WritePackets.
+// Close closes e. Later writes drop their packets. The pending packets are
+// discarded, except for at most one that the worker already took. Close may be
+// called concurrently with WritePackets.
 //
 // +checklocksexclude:e.veth.mu
 // +checklocksexclude:e.mu
@@ -266,8 +389,30 @@ func (e *Endpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) 
 	return n, nil
 }
 
-// Wait implements stack.LinkEndpoint.Wait.
-func (*Endpoint) Wait() {}
+// Wait implements stack.LinkEndpoint.Wait. It blocks until Close or Pause
+// stops the worker.
+//
+// +checklocksexclude:e.veth.mu
+func (e *Endpoint) Wait() {
+	e.veth.mu.RLock()
+	done := e.veth.done
+	e.veth.mu.RUnlock()
+	<-done
+}
+
+// Pause implements stack.PausableLinkEndpoint.Pause.
+//
+// +checklocksexclude:e.veth.mu
+func (e *Endpoint) Pause() {
+	e.veth.pause()
+}
+
+// Resume implements stack.PausableLinkEndpoint.Resume.
+//
+// +checklocksexclude:e.veth.mu
+func (e *Endpoint) Resume() {
+	e.veth.resume()
+}
 
 // ARPHardwareType implements stack.LinkEndpoint.ARPHardwareType.
 func (*Endpoint) ARPHardwareType() header.ARPHardwareType {

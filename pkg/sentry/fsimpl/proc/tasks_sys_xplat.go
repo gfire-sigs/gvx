@@ -330,38 +330,25 @@ type bridgeNetfilterStack interface {
 }
 
 // nsBridgeNetfilter is bridge-nf-call-iptables or bridge-nf-call-ip6tables. The
-// value belongs to the network namespace of the caller. At 1, a bridge of that
+// value belongs to the network namespace of the opener. At 1, a bridge of that
 // namespace passes the IP frames that it forwards between two ports through
 // the iptables hooks. Any non-zero write stores 1, as on Linux.
 //
 // +stateify savable
 type nsBridgeNetfilter struct {
-	kernfs.DynamicBytesFile
-
-	// stack is the stack of the root network namespace. It serves a caller that
-	// has no network namespace of its own.
+	// stack is the fallback for direct calls without a namespace.
 	stack    inet.Stack
 	protocol tcpip.NetworkProtocolNumber
 }
 
 var _ vfs.WritableDynamicBytesSource = (*nsBridgeNetfilter)(nil)
 
-func (f *nsBridgeNetfilter) bridgeStack(ctx context.Context) (bridgeNetfilterStack, error) {
-	s, ok := sysctlStack(ctx, f.stack).(bridgeNetfilterStack)
-	if !ok {
-		return nil, linuxerr.ENOENT
-	}
-	return s, nil
-}
-
 // Generate implements vfs.DynamicBytesSource.Generate.
 func (f *nsBridgeNetfilter) Generate(ctx context.Context, buf *bytes.Buffer) error {
-	s, err := f.bridgeStack(ctx)
-	if err != nil {
-		return err
-	}
-	fmt.Fprintf(buf, "%d\n", boolToInt32(s.BridgeNetfilter(f.protocol)))
-	return nil
+	return withSysctlStack(ctx, f.stack, func(s bridgeNetfilterStack) error {
+		fmt.Fprintf(buf, "%d\n", boolToInt32(s.BridgeNetfilter(f.protocol)))
+		return nil
+	})
 }
 
 // Write implements vfs.WritableDynamicBytesSource.Write.
@@ -374,11 +361,12 @@ func (f *nsBridgeNetfilter) Write(ctx context.Context, _ *vfs.FileDescription, s
 	if err != nil || n == 0 {
 		return 0, err
 	}
-	s, err := f.bridgeStack(ctx)
-	if err != nil {
+	if err := withSysctlStack(ctx, f.stack, func(s bridgeNetfilterStack) error {
+		s.SetBridgeNetfilter(f.protocol, buf[0] != 0)
+		return nil
+	}); err != nil {
 		return 0, err
 	}
-	s.SetBridgeNetfilter(f.protocol, buf[0] != 0)
 	return n, nil
 }
 
@@ -390,8 +378,8 @@ func (f *nsBridgeNetfilter) Write(ctx context.Context, _ *vfs.FileDescription, s
 func (fs *filesystem) sysBridgeNetfilterFiles(ctx context.Context, root *auth.Credentials, stack inet.Stack) map[string]kernfs.Inode {
 	files := make(map[string]kernfs.Inode)
 	if _, ok := stack.(bridgeNetfilterStack); ok {
-		files["bridge-nf-call-iptables"] = fs.newInode(ctx, root, 0644, &nsBridgeNetfilter{stack: stack, protocol: header.IPv4ProtocolNumber})
-		files["bridge-nf-call-ip6tables"] = fs.newInode(ctx, root, 0644, &nsBridgeNetfilter{stack: stack, protocol: header.IPv6ProtocolNumber})
+		files["bridge-nf-call-iptables"] = fs.newNetnsSysctlInode(ctx, root, 0644, &nsBridgeNetfilter{protocol: header.IPv4ProtocolNumber})
+		files["bridge-nf-call-ip6tables"] = fs.newNetnsSysctlInode(ctx, root, 0644, &nsBridgeNetfilter{protocol: header.IPv6ProtocolNumber})
 	}
 	for name, initial := range map[string]int32{
 		"bridge-nf-call-arptables":      1,

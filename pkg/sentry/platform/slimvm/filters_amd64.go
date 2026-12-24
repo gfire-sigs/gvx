@@ -33,11 +33,6 @@ func (*SlimVM) SeccompInfo() platform.SeccompInfo {
 			unix.SYS_FUTEX:        seccomp.MatchAll{},
 			unix.SYS_GETTIMEOFDAY: seccomp.MatchAll{},
 			unix.SYS_IOCTL:        seccomp.MatchAll{},
-			unix.SYS_MADVISE: seccomp.PerArg{
-				seccomp.AnyValue{},
-				seccomp.EqualTo(nrDummyBytes),
-				seccomp.EqualTo(unix.MADV_DONTNEED),
-			},
 			unix.SYS_MEMBARRIER: seccomp.PerArg{
 				seccomp.EqualTo(linux.MEMBARRIER_CMD_PRIVATE_EXPEDITED),
 				seccomp.EqualTo(0),

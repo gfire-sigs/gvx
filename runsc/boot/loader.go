@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/netip"
 	"os"
 	"runtime"
 	runtimedebug "runtime/debug"
@@ -141,8 +142,7 @@ type containerInfo struct {
 	goferFilestoreFDs []*fd.FD
 
 	// goferMountConfs contains information about how the gofer mounts have been
-	// configured. The first entry is for rootfs and the following entries are
-	// for bind mounts in Spec.Mounts (in the same order).
+	// configured, in the order that [specutils.MountConfs] takes them.
 	goferMountConfs []specutils.GoferMountConf
 
 	// nvidiaHostSettings holds information on the Nvidia GPU driver.
@@ -530,8 +530,7 @@ type Args struct {
 	// overlayfs mount for certain gofer mounts.
 	GoferFilestoreFDs []int
 	// GoferMountConfs contains information about how the gofer mounts have been
-	// configured. The first entry is for rootfs and the following entries are
-	// for bind mounts in Spec.Mounts (in the same order).
+	// configured, in the order that [specutils.MountConfs] takes them.
 	GoferMountConfs []specutils.GoferMountConf
 	// NumCPU is the number of CPUs to create inside the sandbox.
 	NumCPU int
@@ -1557,19 +1556,11 @@ func (l *Loader) installSeccompFilters(hostFS filter.HostFSAccess) error {
 				return fmt.Errorf("NVIDIA capabilities: %w", err)
 			}
 		}
-		madvFree, err := filter.HostSupportsMadvFree()
-		if err != nil {
-			return err
-		}
-		if !madvFree {
-			log.Infof("SECURITY: Host kernel does not support MADV_FREE, falling back to MADV_DONTNEED")
-		}
 		opts := filter.Options{
 			Platform:              l.k.Platform.SeccompInfo(),
 			HostNetwork:           hostnet,
 			HostNetworkRawSockets: hostnet && l.root.conf.EnableRaw,
 			HostFS:                hostFS,
-			NoMadvFree:            !madvFree,
 			ProcSelfFD:            uint32(l.procSelfFD),
 			ProfileEnable:         l.root.conf.ProfileEnable,
 			NVProxy:               nvproxyEnabled,
@@ -1771,7 +1762,7 @@ func (l *Loader) run() error {
 	}
 	// LINT.IfChange
 	l.startupTimer.Reached("kernel started")
-	// LINT.ThenChange(../container/boot_bench_test.go)
+	// LINT.ThenChange(../../tools/bootprofile/bootoutput/bootoutput.go)
 	l.root.procArgs.StartupTimeline.End()
 	l.root.procArgs.StartupTimeline = nil
 	switch l.state {
@@ -2693,7 +2684,7 @@ func (c *sandboxNetstackCreator) createStack(loopbackUp bool) (inet.Stack, error
 		DeliverLinkPackets: true,
 		Disabled:           !loopbackUp,
 	}
-	var addrs []sentryapi.IPWithPrefix
+	var addrs []netip.Prefix
 	if loopbackUp {
 		addrs = link.Addresses
 	}

@@ -60,6 +60,34 @@ This release boots an unmodified Android 16 image to `sys.boot_completed=1` with
 
 - **Android guest**: `docs/android-guest.md` lists the limits of the Android guest and its differences from Linux.
 
+## [v0.43.10032026122400] - 2026-12-24
+
+- Updated gVisor to `release-20261224.0` (`06fa0e486e`). Checkpoints from earlier `v0.43.x` releases won't load because the saved state of procfs, mounts, and TCP connections changed.
+- Added `mount_setattr(2)` on `amd64` and `arm64`. Switching a mount to read-only now returns `EBUSY` during active mutations in `rpcfs`, `hostfs`, and `ext4lite`.
+- `rpcfs` now returns `EAGAIN` at 64 pending mutations per filesystem. Interrupted writes count until the peer replies or disconnects. Checkpointing returns `EBUSY` if the attached mounts don't drain within five seconds.
+- Open files for forwarding, `rp_filter` under `all` and `default`, bridge netfilter switches, and other per-namespace network settings now keep using the opener's network namespace. Per-link `conf/<link>` entries still use the root namespace.
+- Updated TCP listener locking and D-SACK tracking. The Linux event loop no longer rearms unchanged epoll interests.
+
+## [v0.43.10022026122300] - 2026-12-23
+
+- Synced upstream gVisor from `release-20261214.0` to `release-20261223.0` (`2f1afbf170ab`, 246 commits). Checkpoints saved by earlier `v0.43.x` releases are not load-compatible because upstream state schemas changed across netstack, filesystems, and VFIO.
+- Enforced read permission checks and `IN_MASK_CREATE` / `IN_MASK_ADD` validation in `inotify_add_watch(2)` across `hostfs`, `ext4lite`, `rpcfs`, and upstream filesystems, and wired Landlock `LANDLOCK_ACCESS_FS_TRUNCATE` checks on `truncate(2)` and `ftruncate(2)`.
+- Retired the temporary `NoMadvFree` Linux Sentry seccomp option after upstream reverted `madvdontneed=0` and restored unconditional `MADV_DONTNEED` alongside `MADV_FREE`, and updated `systrap` stub filter lookups for upstream stub process filtering.
+- Adopted two-phase `veth` and netstack pause, resume, and restore across root and child network namespaces, streaming `tun` reads (`TUN_PKT_STRIP` on truncation, `EFAULT` on partial header copies) with `MaxWriteSize()` validation, `NETLINK_NETFILTER` batch ack and error delivery, and `seqcount`-based clock calibration.
+
+## [v0.43.10012026121400] - 2026-12-23
+
+- Fixed a Sentry panic when guests query `iptables` or `ip6tables` after checkpoint restore, in child network namespaces, or when running with `NetRaw` disabled.
+
+## [v0.43.10002026121400] - 2026-12-22
+
+- Windows sandboxes release resident image pages from the working set periodically. Use `memory.image.release_interval` (default `1m`) to tune the minimum interval.
+- On WHPX, copy-on-write after `fork` copies 16 KiB instead of up to 2 MiB, lowering host memory use in forked guests at the cost of slower random writes over large forked regions.
+- `fs.import` preserves literal backslashes in tar entry paths on Linux-backed mounts and returns `EINVAL` on `rpcfs` (including overlays backed by `rpcfs`).
+- Guest `lo` now has `::1/128` configured alongside `127.0.0.1/8`, including after restore.
+- Fixed a deadlock when restoring checkpoints with active TCP connections in child network namespaces, and fixed cross-sandbox interference during concurrent TCP restores.
+- Netstack supports `RTN_LOCAL` routes in netlink and policy routing, keeping packet marks intact on loopback delivery. Route lookups also respect `SO_BINDTODEVICE`.
+
 ## [v0.42.10042026121400] - 2026-12-22
 
 - Guest monotonic clocks guard against timestamp jumps when Linux resumes from suspend-to-idle.

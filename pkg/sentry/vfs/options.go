@@ -28,6 +28,10 @@ type GetDentryOptions struct {
 	// the returned Dentry is a directory for which creds has search
 	// permission.
 	CheckSearchable bool
+
+	// If CheckReadable is true, FilesystemImpl.GetDentryAt() must check that
+	// creds has read permission for the returned Dentry.
+	CheckReadable bool
 }
 
 // MkdirOptions contains options to VirtualFilesystem.MkdirAt() and
@@ -100,7 +104,7 @@ type MountFlags struct {
 	NoSUID bool
 }
 
-// MountOptions contains options to VirtualFilesystem.MountAt(), and VirtualFilesystem.RemountAt()
+// MountOptions contains options to VirtualFilesystem.MountAt(), VirtualFilesystem.RemountAt() and VirtualFilesystem.SetMountAttrAt()
 //
 // +stateify savable
 type MountOptions struct {

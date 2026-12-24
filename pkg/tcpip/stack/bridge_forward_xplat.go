@@ -237,6 +237,9 @@ func (s *Stack) ValidateNICCoordinator(id, mid tcpip.NICID) (bool, tcpip.Error) 
 		return false, &tcpip.ErrEndpointBusy{}
 	}
 	_, isBridge := m.NetworkLinkEndpoint.(*BridgeEndpoint)
+	if isBridge && nic.NetworkLinkEndpoint.ARPHardwareType() != header.ARPHardwareEther {
+		return false, &tcpip.ErrInvalidOptionValue{}
+	}
 	return isBridge, nil
 }
 
@@ -381,7 +384,7 @@ func (s *Stack) SetNICStackWithName(id tcpip.NICID, peer *Stack, newName string)
 		origOpts := NICOptions{
 			Name:      nic.Name(),
 			Kind:      nic.kind,
-			Multicast: nic.multicast,
+			Multicast: nic.multicast.Load(),
 			MinMTU:    nic.minMTU,
 			MaxMTU:    nic.maxMTU,
 			Disabled:  !nic.Enabled(),

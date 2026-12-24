@@ -221,16 +221,15 @@ func (d *bpfDir) Rename(ctx context.Context, oldname, newname string, child, dst
 // replaceTarget validates a rename of child onto the existing name newname of dst.
 // A regular file replaces a regular file of another node, and it removes the replaced
 // name from dst. A regular file onto a directory gives EISDIR, and a directory onto a
-// regular file gives ENOTDIR, as in rename(2). Two directories give EEXIST. So does the
-// same node under two names. These two EEXIST results differ from rename(2). For two
-// directories, rename(2) replaces an empty directory. For the same node, rename(2)
-// succeeds without a change. Android renames only files in bpffs, so replaceTarget
-// keeps both EEXIST results.
+// regular file gives ENOTDIR, as in rename(2). Two directories give EEXIST. This result
+// differs from rename(2), which replaces an empty directory. Android renames only files
+// in bpffs, so replaceTarget keeps the EEXIST result. The two nodes always differ,
+// because kernfs ends a rename onto another name of the same node before this call.
 func replaceTarget(ctx context.Context, dst *bpfDir, newname string, child, target kernfs.Inode) error {
 	targetDir := target.Mode().IsDir()
 	childDir := child.Mode().IsDir()
 	switch {
-	case target == child || (targetDir && childDir):
+	case targetDir && childDir:
 		return linuxerr.EEXIST
 	case targetDir:
 		return linuxerr.EISDIR
