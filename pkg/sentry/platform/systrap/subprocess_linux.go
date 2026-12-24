@@ -27,6 +27,7 @@ import (
 	"z.gfire.dev/gvx/pkg/seccomp"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
 	"z.gfire.dev/gvx/pkg/sentry/platform/systrap/stubfilter"
+	"z.gfire.dev/gvx/pkg/sentry/platform/systrap/sysmsg"
 )
 
 // createStub creates a fresh stub processes.
@@ -40,7 +41,7 @@ func createStub() (*thread, error) {
 	// transitively) will be killed as well. It's simply not possible to
 	// safely handle a single stub getting killed: the exact state of
 	// execution is unknown and not recoverable.
-	t, err := attachedThread(unix.CLONE_FILES | uintptr(unix.SIGCHLD))
+	t, err := attachedThread(unix.CLONE_FILES|uintptr(unix.SIGCHLD), &archState)
 	if err != nil {
 		return nil, err
 	}
@@ -57,9 +58,9 @@ func createStub() (*thread, error) {
 // attachedThread returns a new attached thread.
 //
 // Precondition: the runtime OS thread must be locked.
-func attachedThread(flags uintptr) (*thread, error) {
+func attachedThread(flags uintptr, state *sysmsg.ArchState) (*thread, error) {
 	vars := stubfilter.StubProcessVars(stubLayout())
-	return forkStub(flags, renderStubFilter(stubfilter.StubProcessName, vars))
+	return forkStub(flags, renderStubFilter(stubProcessFilterName(state), vars))
 }
 
 // In the child, this function must not acquire any locks, because they might

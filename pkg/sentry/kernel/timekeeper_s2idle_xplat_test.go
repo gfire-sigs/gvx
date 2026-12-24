@@ -698,3 +698,52 @@ func TestTimekeeperEndRestoreSkipsVDSOWriteWhenVDSODisabled(t *testing.T) {
 		t.Fatalf("lastRefreshResets after disabled-VDSO endRestore = %d, want 2", got)
 	}
 }
+
+func TestTimekeeperMaybeRefreshWhileUpdaterParked(t *testing.T) {
+	vdsoPage := newTestVDSOParamPage(t)
+	const postSleepCycles = sentrytime.TSCValue(10_000_000 + 3600*1_000_000_000)
+
+	clocks := &controlledResetClocks{
+		cycles: 10_000_000,
+		monoNS: 5_000_000_000,
+		realNS: 1_700_000_000_000_000_000,
+		freq:   1_000_000_000,
+	}
+
+	tk := NewTimekeeper()
+	tk.SetClocks(clocks, vdsoPage)
+	t.Cleanup(tk.Destroy)
+	stopAfterFuncScheduler(tk)
+
+	// SetClocks calls GetTime during initialization, leaving the updater active.
+	// Stop the timer and transition to updaterParked without mutating tk.timer
+	// itself (which the updater goroutine reads). maybeRefreshAfterClockReset
+	// must then refresh VDSO via update(true) without calling timer.Reset.
+	tk.updateMu.Lock()
+	tk.timer.Stop()
+	tk.updaterState.Store(updaterParked)
+	tk.updateMu.Unlock()
+
+	clocks.mu.Lock()
+	clocks.cycles = postSleepCycles
+	clocks.mu.Unlock()
+	clocks.resets.Add(1)
+
+	updatesBefore := clocks.updates.Load()
+	tk.maybeRefreshAfterClockReset(time.Millisecond)
+	time.Sleep(25 * time.Millisecond)
+
+	if got := tk.updaterState.Load(); got != updaterParked {
+		t.Fatalf("updaterState = %d, want updaterParked (%d)", got, updaterParked)
+	}
+	if got := clocks.updates.Load(); got != updatesBefore+1 {
+		t.Fatalf("Update calls while parked = %d, want %d (timer reset unexpectedly?)", got, updatesBefore+1)
+	}
+	if got := tk.lastRefreshResets.Load(); got != 1 {
+		t.Fatalf("lastRefreshResets = %d, want 1", got)
+	}
+	_, paramsAfter := readVDSOPage(t, tk, vdsoPage)
+	if paramsAfter.monotonicBaseCycles != int64(postSleepCycles) {
+		t.Fatalf("VDSO monotonicBaseCycles = %d, want %d", paramsAfter.monotonicBaseCycles, postSleepCycles)
+	}
+}

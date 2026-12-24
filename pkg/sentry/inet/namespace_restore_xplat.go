@@ -44,13 +44,32 @@ type childStackCallbackSetter interface {
 	SetChildStackCallbacks(pause, resume, restore func())
 }
 
+type childLinkCallbackSetter interface {
+	SetChildLinkCallbacks(pauseLinks, resumeLinks func())
+}
+
+type phasedLifecycleStack interface {
+	PauseLinkEndpoints()
+	PauseProtocolsAndClock()
+	ResumeProtocolsAndClock()
+	ResumeLinkEndpoints()
+	RestoreWithoutLinks()
+}
+
 func (n *Namespace) bindStackCallbacks() {
 	if n == nil || !n.isRoot || n.stack == nil {
 		return
 	}
-	if setter, ok := n.stack.(childStackCallbackSetter); ok {
-		setter.SetChildStackCallbacks(n.PauseChildStacks, n.ResumeChildStacks, n.RestoreChildStacks)
+	setter, ok := n.stack.(childStackCallbackSetter)
+	if !ok {
+		return
 	}
+	if linkSetter, ok := n.stack.(childLinkCallbackSetter); ok {
+		setter.SetChildStackCallbacks(n.pauseChildProtocolsAndClocks, n.resumeChildProtocolsAndClocks, n.restoreChildStacksPhased)
+		linkSetter.SetChildLinkCallbacks(n.pauseChildLinkEndpoints, n.resumeChildLinkEndpoints)
+		return
+	}
+	setter.SetChildStackCallbacks(n.PauseChildStacks, n.ResumeChildStacks, n.RestoreChildStacks)
 }
 
 func (n *Namespace) rootNamespace() *Namespace {
@@ -110,32 +129,76 @@ func (n *Namespace) markRestored() bool {
 	return true
 }
 
-// PauseChildStacks pauses all active child network namespace stacks registered
-// under n.
-func (n *Namespace) PauseChildStacks() {
+func (n *Namespace) pauseChildLinkEndpoints() {
 	for _, child := range n.childrenSlice() {
-		if st := child.Stack(); st != nil {
+		if st, ok := child.Stack().(phasedLifecycleStack); ok {
+			st.PauseLinkEndpoints()
+		}
+	}
+}
+
+func (n *Namespace) resumeChildLinkEndpoints() {
+	for _, child := range n.childrenSlice() {
+		if st, ok := child.Stack().(phasedLifecycleStack); ok {
+			st.ResumeLinkEndpoints()
+		}
+	}
+}
+
+func (n *Namespace) pauseChildProtocolsAndClocks() {
+	for _, child := range n.childrenSlice() {
+		st := child.Stack()
+		if st == nil {
+			continue
+		}
+		if ps, ok := st.(phasedLifecycleStack); ok {
+			ps.PauseProtocolsAndClock()
+		} else {
 			st.Pause()
 		}
 	}
 }
 
-// ResumeChildStacks resumes all active child network namespace stacks
-// registered under n.
-func (n *Namespace) ResumeChildStacks() {
+func (n *Namespace) resumeChildProtocolsAndClocks() {
 	for _, child := range n.childrenSlice() {
-		if st := child.Stack(); st != nil {
+		st := child.Stack()
+		if st == nil {
+			continue
+		}
+		if ps, ok := st.(phasedLifecycleStack); ok {
+			ps.ResumeProtocolsAndClock()
+		} else {
 			st.Resume()
 		}
 	}
 }
 
-// RestoreChildStacks restores all active child network namespace stacks
-// registered under n.
-func (n *Namespace) RestoreChildStacks() {
+// PauseChildStacks pauses all active child network namespace stacks registered
+// under n in two phases (link endpoints first, then clocks and protocols).
+func (n *Namespace) PauseChildStacks() {
+	n.pauseChildLinkEndpoints()
+	n.pauseChildProtocolsAndClocks()
+}
+
+// ResumeChildStacks resumes all active child network namespace stacks
+// registered under n in two phases (protocols and clocks first, then links).
+func (n *Namespace) ResumeChildStacks() {
+	n.resumeChildProtocolsAndClocks()
+	n.resumeChildLinkEndpoints()
+}
+
+func (n *Namespace) restoreChildStacksPhased() {
 	for _, child := range n.childrenSlice() {
-		child.restoreChildFromRoot(n.stack)
+		child.restoreChildFromRoot(n.stack, true /* deferLinks */)
 	}
+}
+
+// RestoreChildStacks restores all active child network namespace stacks
+// registered under n in two phases (protocols and link backlog first, then
+// starting link workers).
+func (n *Namespace) RestoreChildStacks() {
+	n.restoreChildStacksPhased()
+	n.resumeChildLinkEndpoints()
 }
 
 func creatorFromStack(s Stack) NetworkStackCreator {
@@ -247,31 +310,22 @@ func (n *Namespace) restoreRootStack(stack Stack) {
 		switch {
 		case n.stack == nil:
 			n.stack = stack
-			n.subscribeInterfaceEvents()
-			if n.stack != nil {
-				n.stack.Restore()
-			}
 		case stack != nil && n.stack != stack:
 			if replacer, ok := n.stack.(stackConfigReplacer); ok {
 				n.stack.ResetConfig()
 				replacer.ReplaceConfig(stack)
-				n.subscribeInterfaceEvents()
-				n.stack.Restore()
 			} else {
 				n.stack = stack
-				n.subscribeInterfaceEvents()
-				n.stack.Restore()
 			}
-		default:
-			n.subscribeInterfaceEvents()
-			if n.stack != nil {
-				n.stack.Restore()
-			}
+		}
+		n.subscribeInterfaceEvents()
+		n.bindStackCallbacks()
+		if n.stack != nil {
+			n.stack.Restore()
 		}
 		if c := creatorFromStack(n.stack); c != nil && n.creator == nil {
 			n.creator = c
 		}
-		n.bindStackCallbacks()
 		n.RestoreChildStacks()
 		return
 	}
@@ -280,10 +334,10 @@ func (n *Namespace) restoreRootStack(stack Stack) {
 	if rootStack == nil && n.root != nil {
 		rootStack = n.root.stack
 	}
-	n.restoreChildFromRoot(rootStack)
+	n.restoreChildFromRoot(rootStack, false /* deferLinks */)
 }
 
-func (n *Namespace) restoreChildFromRoot(rootStack Stack) {
+func (n *Namespace) restoreChildFromRoot(rootStack Stack, deferLinks bool) {
 	if !n.markRestored() {
 		return
 	}
@@ -308,7 +362,15 @@ func (n *Namespace) restoreChildFromRoot(rootStack Stack) {
 	}
 	if n.stack != nil {
 		n.subscribeInterfaceEvents()
-		n.stack.Restore()
+		if deferLinks {
+			if ps, ok := n.stack.(phasedLifecycleStack); ok {
+				ps.RestoreWithoutLinks()
+			} else {
+				n.stack.Restore()
+			}
+		} else {
+			n.stack.Restore()
+		}
 		if restorer, ok := n.stack.(childStackRestorer); ok {
 			restorer.RestoreChildStack(rootStack)
 		}

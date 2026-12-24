@@ -76,19 +76,19 @@ func SyncFileRange(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (u
 	nbytes := args[2].Int64()
 	flags := args[3].Uint()
 
-	// Check for negative values and overflow.
-	if offset < 0 || offset+nbytes < 0 {
-		return 0, nil, linuxerr.EINVAL
-	}
-	if flags&^(linux.SYNC_FILE_RANGE_WAIT_BEFORE|linux.SYNC_FILE_RANGE_WRITE|linux.SYNC_FILE_RANGE_WAIT_AFTER) != 0 {
-		return 0, nil, linuxerr.EINVAL
-	}
-
 	file := t.GetFile(fd)
 	if file == nil {
 		return 0, nil, linuxerr.EBADF
 	}
 	defer file.DecRef(t)
+
+	// Check for negative values and overflow.
+	if offset < 0 || nbytes < 0 || offset+nbytes < 0 {
+		return 0, nil, linuxerr.EINVAL
+	}
+	if flags&^(linux.SYNC_FILE_RANGE_WAIT_BEFORE|linux.SYNC_FILE_RANGE_WRITE|linux.SYNC_FILE_RANGE_WAIT_AFTER) != 0 {
+		return 0, nil, linuxerr.EINVAL
+	}
 
 	// TODO(gvisor.dev/issue/1897): Currently, the only file syncing we support
 	// is a full-file sync, i.e. fsync(2). As a result, there are severe

@@ -180,4 +180,10 @@ func TestValidateTopologyAdditionsRejectsConflictsAndMalformedSpecs(t *testing.T
 			t.Fatalf("err = %v, want ErrInvalidTopology", err)
 		}
 	})
+	t.Run("reserved pci bus name rejected", func(t *testing.T) {
+		a := TopologyAddition{Bus: []NodeSpec{{Name: "pci", Kind: NodeDir}}}
+		if err := ValidateTopologyAdditions([]TopologyAddition{a}); !errors.Is(err, ErrTopologyConflict) {
+			t.Fatalf("err = %v, want ErrTopologyConflict", err)
+		}
+	})
 }

@@ -19,6 +19,8 @@ package cmd
 import (
 	"context"
 	"os"
+	"slices"
+	"strings"
 
 	"github.com/google/subcommands"
 	"z.gfire.dev/gvx/runsc/cmd/metricserver/metricservercmd"
@@ -36,7 +38,7 @@ type MetricServer struct {
 func (m *MetricServer) Execute(ctx context.Context, f *flag.FlagSet, args ...any) subcommands.ExitStatus {
 	err := gvisorbinaries.MetricServer.Exec(gvisorbinaries.Options{
 		Argv: os.Args,
-		Envv: os.Environ(),
+		Envv: slices.DeleteFunc(os.Environ(), func(env string) bool { return strings.HasPrefix(env, "GOMAXPROCS=") }),
 	})
 	// Unreachable unless `MetricServer.Exec` fails.
 	util.Fatalf("metric server: %v", err)

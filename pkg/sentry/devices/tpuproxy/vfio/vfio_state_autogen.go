@@ -266,7 +266,9 @@ func (t *tpuproxy) StateTypeName() string {
 }
 
 func (t *tpuproxy) StateFields() []string {
-	return []string{}
+	return []string{
+		"devices",
+	}
 }
 
 func (t *tpuproxy) beforeSave() {}
@@ -274,12 +276,14 @@ func (t *tpuproxy) beforeSave() {}
 // +checklocksignore
 func (t *tpuproxy) StateSave(stateSinkObject state.Sink) {
 	t.beforeSave()
+	stateSinkObject.Save(0, &t.devices)
 }
 
 func (t *tpuproxy) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (t *tpuproxy) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &t.devices)
 }
 
 func (dev *tpuDevice) StateTypeName() string {
@@ -290,6 +294,7 @@ func (dev *tpuDevice) StateFields() []string {
 	return []string{
 		"minor",
 		"num",
+		"hostNum",
 		"useDevGofer",
 		"tpuproxy",
 	}
@@ -302,18 +307,24 @@ func (dev *tpuDevice) StateSave(stateSinkObject state.Sink) {
 	dev.beforeSave()
 	stateSinkObject.SaveUint32(0, &dev.minor)
 	stateSinkObject.SaveUint32(1, &dev.num)
-	stateSinkObject.SaveBool(2, &dev.useDevGofer)
-	stateSinkObject.Save(3, &dev.tpuproxy)
+	stateSinkObject.SaveUint32(2, &dev.hostNum)
+	stateSinkObject.SaveBool(3, &dev.useDevGofer)
+	stateSinkObject.Save(4, &dev.tpuproxy)
 }
-
-func (dev *tpuDevice) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (dev *tpuDevice) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.LoadUint32(0, &dev.minor)
 	stateSourceObject.LoadUint32(1, &dev.num)
-	stateSourceObject.LoadBool(2, &dev.useDevGofer)
-	stateSourceObject.Load(3, &dev.tpuproxy)
+	stateSourceObject.LoadUint32(2, &dev.hostNum)
+	stateSourceObject.LoadBool(3, &dev.useDevGofer)
+	stateSourceObject.Load(4, &dev.tpuproxy)
+	stateSourceObject.AfterLoadTo(dev)
+}
+
+// +checklocksignore
+func (dev *tpuDevice) StateAfterLoad(ctx context.Context) {
+	dev.afterLoad(ctx)
 }
 
 func (dev *vfioDevice) StateTypeName() string {
@@ -409,7 +420,7 @@ func init() {
 	state.RegisterStruct((*pciDeviceFD)(nil))
 	state.RegisterStruct((*tpuFD)(nil))
 	state.RegisterNoHooks((*tpuproxy)(nil))
-	state.RegisterNoHooks((*tpuDevice)(nil))
+	state.RegisterStruct((*tpuDevice)(nil))
 	state.RegisterNoHooks((*vfioDevice)(nil))
 	state.RegisterStruct((*vfioFD)(nil))
 }

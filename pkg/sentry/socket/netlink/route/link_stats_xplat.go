@@ -104,12 +104,13 @@ func addBridgePortLinkMessage(ms *nlmsg.MessageSet, idx int32, i inet.Interface,
 	m.PutNestedAttr(linux.IFLA_PROTINFO|linux.NLA_F_NESTED, protInfo)
 }
 
-func writeLinkInfoWithStack(m *nlmsg.Message, idx int32, i inet.Interface, stack inet.Stack) {
+func writeLinkInfoWithStack(m *nlmsg.Message, idx int32, i inet.Interface, change uint32, stack inet.Stack) {
 	m.Put(&linux.InterfaceInfoMessage{
 		Family: linux.AF_UNSPEC,
 		Type:   i.DeviceType,
 		Index:  idx,
 		Flags:  i.Flags,
+		Change: change,
 	})
 
 	m.PutAttrString(linux.IFLA_IFNAME, i.Name)
@@ -162,7 +163,7 @@ func (p *Protocol) addNewLinkMessageWithStats(ms *nlmsg.MessageSet, stack inet.S
 	m := ms.AddMessage(linux.NetlinkMessageHeader{
 		Type: linux.RTM_NEWLINK,
 	})
-	writeLinkInfoWithStack(m, idx, i, stack)
+	writeLinkInfoWithStack(m, idx, i, 0 /* change */, stack)
 
 	var dev inet.StatDev
 	if err := stack.Statistics(&dev, i.Name); err != nil {

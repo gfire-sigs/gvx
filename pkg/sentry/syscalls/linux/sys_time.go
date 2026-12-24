@@ -202,6 +202,20 @@ func ClockNanosleep(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (
 	addr := args[2].Pointer()
 	rem := args[3].Pointer()
 
+	// Reject invalid and non-sleepable fixed clocks before reading the
+	// request. Resolve dynamic clock IDs only after checking the request.
+	if clockID >= 0 {
+		switch clockID {
+		case linux.CLOCK_REALTIME, linux.CLOCK_MONOTONIC, linux.CLOCK_BOOTTIME, linux.CLOCK_PROCESS_CPUTIME_ID:
+		case linux.CLOCK_REALTIME_ALARM, linux.CLOCK_BOOTTIME_ALARM, linux.CLOCK_TAI:
+			// These clocks accept a sleep request, but getClock doesn't implement them.
+		case linux.CLOCK_MONOTONIC_RAW, linux.CLOCK_REALTIME_COARSE, linux.CLOCK_MONOTONIC_COARSE, linux.CLOCK_THREAD_CPUTIME_ID:
+			return 0, nil, linuxerr.EOPNOTSUPP
+		default:
+			return 0, nil, linuxerr.EINVAL
+		}
+	}
+
 	req, err := copyTimespecIn(t, addr)
 	if err != nil {
 		return 0, nil, err
@@ -209,17 +223,6 @@ func ClockNanosleep(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (
 
 	if !req.Valid() {
 		return 0, nil, linuxerr.EINVAL
-	}
-
-	// Only allow clock constants also allowed by Linux. (CLOCK_TAI is
-	// unimplemented.)
-	if clockID > 0 {
-		if clockID != linux.CLOCK_REALTIME &&
-			clockID != linux.CLOCK_MONOTONIC &&
-			clockID != linux.CLOCK_BOOTTIME &&
-			clockID != linux.CLOCK_PROCESS_CPUTIME_ID {
-			return 0, nil, linuxerr.EINVAL
-		}
 	}
 
 	c, err := getClock(t, clockID)

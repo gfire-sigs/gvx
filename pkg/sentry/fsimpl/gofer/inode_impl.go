@@ -640,7 +640,8 @@ func (d *dentry) restoreFile(ctx context.Context, opts *vfs.CompleteRestoreOptio
 	}
 }
 
-// Precondition: d.handleMu is read locked.
+// +checklocksread:d.inode.handleMu
+// +checklocksexcludewrite:d.inode.handleMu
 func (d *dentry) readHandleForDeleted(ctx context.Context) (handle, error) {
 	if d.inode.isReadHandleOk() {
 		return d.inode.readHandle(), nil

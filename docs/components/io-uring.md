@@ -663,7 +663,9 @@ The io_uring worker context implements `rpcfs.SideEffectTracker` (`MarkSideEffec
 - A write stops between chunks after an interruption and reports the count that the peer confirmed. `writeRegularLoop` also stops after an interruption.
 - `Client.Create` applies `O_TRUNC` to an existing file in its own open, on the local peer and on the stream peer. `OpenAt` therefore sends no `Truncate` after its own `Create`. An older `rungvx mount serve` ignores `O_TRUNC` on the same `gvx-ctrl/2` protocol, so upgrade it together with the sandbox ([`control-protocol.md`](../control-protocol.md)).
 
-Contexts without `SideEffectTracker` (guest tasks) keep the previous `rpcfs` behavior.
+An interrupted guest task or an abandoned worker can stop waiting for a mutating RPC. The peer can still apply it. Until the peer replies or disconnects, `rpcfs` keeps a mount writer and counts the request against the filesystem's limit of 64 pending mutations. At the limit, a new mutation returns `EAGAIN` without reaching the peer. This limit applies to ordinary guest tasks too.
+
+Checkpointing gives all attached `rpcfs` mounts a shared five seconds to drain, or less if the caller cancels earlier. If requests remain, the checkpoint fails with `EBUSY` and the mounts resume accepting requests. The timeout doesn't cancel pending writes or release their mount writers.
 
 #### 9.2.4 Outcome Rules
 

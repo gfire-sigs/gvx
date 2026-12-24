@@ -141,15 +141,6 @@ func optionsToPrecompile() ([]Options, error) {
 			return []Options{rdmaProxyYes, rdmaProxyNo}, nil
 		},
 
-		// Expand hosts with and without `madvise(MADV_FREE)`.
-		func(opt Options) ([]Options, error) {
-			madvFree := opt
-			madvFree.NoMadvFree = false
-			noMadvFree := opt
-			noMadvFree.NoMadvFree = true
-			return []Options{madvFree, noMadvFree}, nil
-		},
-
 		// Expand the sets of vendor syscalls that may be available.
 		func(opt Options) ([]Options, error) {
 			noVendorSyscalls := opt
@@ -167,15 +158,6 @@ func optionsToPrecompile() ([]Options, error) {
 		// FD. Of the directfs levels, only HostFSReadWrite allows that.
 		func(opt Options) ([]Options, error) {
 			if opt.HostFS != HostFSNone && opt.HostFS != HostFSReadWrite && (opt.NVProxy || opt.TPUProxy || opt.RDMAProxy) {
-				return nil, nil
-			}
-			return []Options{opt}, nil
-		},
-
-		// Without `madvise(MADV_FREE)`, only options with no device proxy
-		// are precompiled. Limits binary size growth.
-		func(opt Options) ([]Options, error) {
-			if opt.NoMadvFree && (opt.NVProxy || opt.TPUProxy || opt.RDMAProxy) {
 				return nil, nil
 			}
 			return []Options{opt}, nil

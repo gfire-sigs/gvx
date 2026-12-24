@@ -54,6 +54,10 @@ Both `whpx` and `hvf` register backing chunks of `pgalloc.MemoryFile` with the h
 
 `Platform.MapUnit` returns 2 MiB on both backends, and `SupportsAddressSpaceIO` returns false so Sentry accesses guest memory directly. On `arm64`, mapping executable pages flushes the guest instruction cache for ELF loading, `mprotect`, and copy-on-write. During teardown, `Sandbox.Close` closes the platform before releasing `pgalloc.MemoryFile` chunks.
 
+After a `fork`, the parent and the child share their pages until one of them writes. A private mapping of a file shares the pages of the file in the same way. `Platform.CopyUnit` sets how much the Sentry then copies for one write. `whpx` returns 16 KiB, because a page fault costs it little and each copied page uses host memory. A platform without this method copies up to 2 MiB. When a process writes a range in order, each copy is twice as long as the private memory beside it, up to 2 MiB (`mm/copyunit_xplat.go`).
+
+One copy never passes the end of a part of memory with its own backing range. Small copies split a mapping into such parts. A process that writes all of a split mapping after a later `fork` makes one page fault for each part. The unit does not apply to stacks and executable mappings, which have their own copy sizes.
+
 ### 2.2 Syscall Traps, Thread Affinity, and Register State
 
 - **`whpx` (`amd64`)**: Ring-3 `SYSCALL` enters `MSR_LSTAR`, spills syscall GPRs to `CommPage`, and halts (`HLT`). The host writes `CR3` only when the recorded address space changes; kicks and releases invalidate it. Fast paths leave `YMM0..15` and AVX-512 inside the vCPU; cold paths convert XSAVE via `fp.go`.

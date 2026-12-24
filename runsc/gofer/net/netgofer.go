@@ -42,6 +42,7 @@ import (
 	"z.gfire.dev/gvx/pkg/tcpip/transport/tcp"
 	"z.gfire.dev/gvx/pkg/tcpip/transport/udp"
 	"z.gfire.dev/gvx/pkg/waiter"
+	bootpprof "z.gfire.dev/gvx/runsc/boot/pprof"
 	"z.gfire.dev/gvx/runsc/cmd/sandboxsetup"
 	"z.gfire.dev/gvx/runsc/cmd/util"
 	"z.gfire.dev/gvx/runsc/config"
@@ -194,8 +195,13 @@ func (n *Netgofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subc
 		}
 	}
 
+	// Initialize custom profilers and start profiling before installing seccomp
+	// filters in runPasstMode/runProxyMode.
 	profileOpts := profile.MakeOpts(&n.profileFDs, conf.ProfileGCInterval)
 	n.profileEnabled = profileOpts.Enabled()
+	if profileOpts.PprofEnabled() {
+		bootpprof.Initialize()
+	}
 	stopProfiling := profile.Start(profileOpts)
 	defer stopProfiling()
 

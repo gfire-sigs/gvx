@@ -228,6 +228,8 @@ Repository files fall into three isolation tiers so upstream synchronization rem
 | **Tier 2: Sibling Files** | `*_windows*`, `*_darwin*`, and `*_xplat*` files placed inside upstream packages | `0.0%` | Selected by Go build tags beside unmodified `*_linux.go` files; zero diff budget. |
 | **Tier 3: Build-Tag and Seam Patches** | Allowlisted pure-Go upstream files (`tools/upstream/buildtag_allowlist.txt`) | `< 5.0%` | Re-applied by `tools/upstream -mode=retag`; `runsc`/`shim`/`gofer` fences stay separate. |
 
+The `< 5.0%` Tier 3 ceiling measures modified code lines against the upstream Go and assembly line baseline, charging `max(added, deleted)` lines per hunk.
+
 [`tier2-index.md`](tier2-index.md) lists every non-test Tier 2 source file with its leading doc sentence. Run `go run ./tools/upstream -mode=index` after adding, removing, or renaming a Tier 2 file. Re-run it after editing a file's leading doc comment. The `docs` workflow runs `-mode=index -check` and fails when the index is stale.
 
 `go run ./tools/upstream -mode=doccheck` verifies documentation references against the repository. The `docs` workflow runs it on every change and fails on each defect below:
@@ -246,7 +248,7 @@ flowchart LR
     upstream["1. google/gvisor<br/>(upstream/go branch)"]
     merge["2. git merge --no-commit<br/>upstream/go + gostateify"]
     retag["3. tools/upstream -mode=retag<br/>Rewrite //go:build linux || windows || darwin"]
-    audit["4. tools/upstream -mode=audit<br/>Verify touched upstream files &lt; 5.0%"]
+    audit["4. tools/upstream -mode=audit<br/>Verify modified upstream code &lt; 5.0%"]
     verify["5. Update UPSTREAM_COMMIT<br/>Build & test all 5 OS/Arch targets"]
 
     upstream -->|"git fetch"| merge

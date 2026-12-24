@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -310,11 +311,23 @@ func isRootNetNS() (bool, error) {
 	}
 }
 
-func addrBitLength(ip net.IP) int {
-	if ip.To4() != nil {
-		return 8 * net.IPv4len
+// prefixFromIPNet preserves the host bits needed by interface addresses. Route
+// callers mask the resulting prefix separately.
+func prefixFromIPNet(ipNet *net.IPNet) (netip.Prefix, error) {
+	addr, ok := netip.AddrFromSlice(ipNet.IP)
+	if !ok {
+		return netip.Prefix{}, fmt.Errorf("invalid IP address: %v", ipNet.IP)
 	}
-	return 8 * net.IPv6len
+	ones, bits := ipNet.Mask.Size()
+	if bits == 8*net.IPv4len {
+		// Go can represent an IPv4 address in its 16-byte mapped form.
+		addr = addr.Unmap()
+	}
+	// A mapped address with an IPv6 mask cannot describe an IPv4 route.
+	if bits != addr.BitLen() || addr.Is4In6() {
+		return netip.Prefix{}, fmt.Errorf("unsupported prefix: IP %v, mask %x", ipNet.IP, []byte(ipNet.Mask))
+	}
+	return netip.PrefixFrom(addr, ones), nil
 }
 
 // rdmaNetdevs returns the netdevs associated with RDMA ports in the current
@@ -358,25 +371,21 @@ func rdmaNetdevs() (map[string]bool, error) {
 }
 
 // removeLinkAddresses removes IP addresses from the host NIC for a link.
-func removeLinkAddresses(linkName string, addresses []sentryapi.IPWithPrefix) error {
+func removeLinkAddresses(linkName string, addresses []netip.Prefix) error {
 	ifaceLink, err := netlink.LinkByName(linkName)
 	if err != nil {
 		return fmt.Errorf("getting link for interface %q: %w", linkName, err)
 	}
 	for _, addr := range addresses {
-		ipNet := &net.IPNet{
-			IP:   addr.Address,
-			Mask: net.CIDRMask(addr.PrefixLen, addrBitLength(addr.Address)),
-		}
-		if err := removeAddress(ifaceLink, ipNet.String()); err != nil {
+		if err := removeAddress(ifaceLink, addr); err != nil {
 			// If we encounter an error while deleting the ip,
 			// verify the ip is still present on the interface.
-			if present, err := isAddressOnInterface(linkName, ipNet); err != nil {
-				return fmt.Errorf("checking if address %v is on interface %q: %w", ipNet, linkName, err)
+			if present, err := isAddressOnInterface(linkName, addr); err != nil {
+				return fmt.Errorf("checking if address %v is on interface %q: %w", addr, linkName, err)
 			} else if !present {
 				continue
 			}
-			return fmt.Errorf("removing address %v from device %q: %w", ipNet, linkName, err)
+			return fmt.Errorf("removing address %v from device %q: %w", addr, linkName, err)
 		}
 	}
 	return nil
@@ -431,19 +440,23 @@ func collectLinksAndRoutes(conf *config.Config, disableIPv6, excludeRDMADevices 
 			continue
 		}
 
-		var ipAddrs []*net.IPNet
+		var addresses []netip.Prefix
 		for _, ifaddr := range allAddrs {
 			ipNet, ok := ifaddr.(*net.IPNet)
 			if !ok {
 				return sentryapi.CreateLinksAndRoutesArgs{}, fmt.Errorf("address is not IPNet: %+v", ifaddr)
 			}
+			addr, err := prefixFromIPNet(ipNet)
+			if err != nil {
+				return sentryapi.CreateLinksAndRoutesArgs{}, err
+			}
 			// Do not add IPv6 addresses when IPv6 is disabled.
-			if disableIPv6 && ipNet.IP.To4() == nil {
+			if disableIPv6 && addr.Addr().Is6() {
 				continue
 			}
-			ipAddrs = append(ipAddrs, ipNet)
+			addresses = append(addresses, addr)
 		}
-		if len(ipAddrs) == 0 {
+		if len(addresses) == 0 {
 			log.Warningf("No usable IP addresses found for interface %q, skipping", iface.Name)
 			continue
 		}
@@ -459,9 +472,13 @@ func collectLinksAndRoutes(conf *config.Config, disableIPv6, excludeRDMADevices 
 			// There are only two "good" states NUD_PERMANENT and NUD_REACHABLE,
 			// but NUD_REACHABLE is fully dynamic and will be re-probed anyway.
 			if n.State == netlink.NUD_PERMANENT {
+				addr, ok := netip.AddrFromSlice(n.IP)
+				if !ok {
+					return sentryapi.CreateLinksAndRoutesArgs{}, fmt.Errorf("invalid neighbor address: %v", n.IP)
+				}
 				log.Debugf("Copying a static ARP entry: %+v %+v", n.IP, n.HardwareAddr)
 				// No flags are copied because Stack.AddStaticNeighbor does not support flags right now.
-				neighbors = append(neighbors, sentryapi.Neighbor{IP: n.IP, HardwareAddr: n.HardwareAddr})
+				neighbors = append(neighbors, sentryapi.Neighbor{IP: addr.Unmap(), HardwareAddr: n.HardwareAddr})
 			}
 		}
 
@@ -493,13 +510,6 @@ func collectLinksAndRoutes(conf *config.Config, disableIPv6, excludeRDMADevices 
 			return sentryapi.CreateLinksAndRoutesArgs{}, fmt.Errorf("getting link for interface %q: %w", iface.Name, err)
 		}
 		linkAddress := ifaceLink.Attrs().HardwareAddr
-
-		// Collect the addresses for the interface.
-		var addresses []sentryapi.IPWithPrefix
-		for _, addr := range ipAddrs {
-			prefix, _ := addr.Mask.Size()
-			addresses = append(addresses, sentryapi.IPWithPrefix{Address: addr.IP, PrefixLen: prefix})
-		}
 
 		if conf.XDP.Mode == config.XDPModeNS {
 			args.XDPLinks = append(args.XDPLinks, sentryapi.XDPLink{
@@ -755,7 +765,7 @@ func (s *Sandbox) startProxy(conf *config.Config, spec *specs.Spec, udsHost *os.
 		lfOpts.Test = specutils.TestName(conf, spec)
 	}
 	if specutils.IsDebugCommand(conf, "netgofer") {
-		if err := donations.DonateDebugLogFile("debug-log-fd", conf.DebugLog, lfOpts); err != nil {
+		if _, err := donations.DonateDebugLogFile("debug-log-fd", conf.DebugLog, lfOpts); err != nil {
 			return fmt.Errorf("donating debug log file: %w", err)
 		}
 	}
@@ -861,7 +871,7 @@ func initPluginStack(conn *urpc.Client, pid int, conf *config.Config) error {
 }
 
 // isAddressOnInterface checks if an address is on an interface
-func isAddressOnInterface(ifaceName string, addr *net.IPNet) (bool, error) {
+func isAddressOnInterface(ifaceName string, addr netip.Prefix) (bool, error) {
 	iface, err := net.InterfaceByName(ifaceName)
 	if err != nil {
 		return false, fmt.Errorf("getting interface by name %q: %w", ifaceName, err)
@@ -876,7 +886,11 @@ func isAddressOnInterface(ifaceName string, addr *net.IPNet) (bool, error) {
 			log.Warningf("Can't cast address to *net.IPNet, skipping: %+v", ifaceAddr)
 			continue
 		}
-		if ipNet.String() == addr.String() {
+		prefix, err := prefixFromIPNet(ipNet)
+		if err != nil {
+			return false, err
+		}
+		if prefix == addr {
 			return true, nil
 		}
 	}
@@ -967,33 +981,30 @@ func loopbackLink(conf *config.Config, iface net.Interface, addrs []net.Addr, di
 			return sentryapi.LoopbackLink{}, fmt.Errorf("address is not IPNet: %+v", addr)
 		}
 
-		if disableIPv6 && ipNet.IP.To4() == nil {
+		prefix, err := prefixFromIPNet(ipNet)
+		if err != nil {
+			return sentryapi.LoopbackLink{}, err
+		}
+		if disableIPv6 && prefix.Addr().Is6() {
 			continue
 		}
-		prefix, _ := ipNet.Mask.Size()
-		dst := *ipNet
-		if conf.Netgofer.AllowLoopback() && ipNet.IP.To4() != nil && ipNet.IP.IsLoopback() {
+		if conf.Netgofer.AllowLoopback() && prefix.Addr().Is4() && prefix.Addr().IsLoopback() {
 			// Narrow the in-sandbox loopback address to a /32 host route (e.g.
 			// 127.0.0.1/32) so that other loopback addresses in 127.0.0.0/8 (such
 			// as Docker Compose's embedded DNS server at 127.0.0.11 or
 			// systemd-resolved at 127.0.0.53) are not claimed by the sentry's
 			// internal loopback NIC and instead route over the UDS proxy link to
 			// netgofer.
-			prefix = net.IPv4len * 8
-			dst.Mask = net.CIDRMask(prefix, net.IPv4len*8)
+			prefix = netip.PrefixFrom(prefix.Addr(), prefix.Addr().BitLen())
 		}
-		link.Addresses = append(link.Addresses, sentryapi.IPWithPrefix{
-			Address:   ipNet.IP,
-			PrefixLen: prefix,
-		})
+		link.Addresses = append(link.Addresses, prefix)
 
 		// Synthesize a subnet route from the address. These routes
 		// (e.g. 127.0.0.0/8) are in the kernel's "local" routing table
 		// and won't be returned by routesForIface which queries the
 		// main routing table.
-		dst.IP = dst.IP.Mask(dst.Mask)
 		link.Routes = append(link.Routes, sentryapi.Route{
-			Destination: dst,
+			Destination: prefix.Masked(),
 		})
 	}
 
@@ -1011,7 +1022,7 @@ func loopbackLink(conf *config.Config, iface net.Interface, addrs []net.Addr, di
 }
 
 // routesForIface iterates over all routes for the given interface and converts
-// them to boot.Routes. It also returns the a default v4/v6 route if found.
+// them to sentryapi.Routes. It also returns a default v4/v6 route if found.
 func routesForIface(iface net.Interface, disableIPv6 bool) ([]sentryapi.Route, *sentryapi.Route, *sentryapi.Route, error) {
 	link, err := netlink.LinkByIndex(iface.Index)
 	if err != nil {
@@ -1026,6 +1037,14 @@ func routesForIface(iface net.Interface, disableIPv6 bool) ([]sentryapi.Route, *
 	var routes []sentryapi.Route
 	for _, r := range rs {
 		mtu := uint32(r.MTU)
+		var gateway netip.Addr
+		if r.Gw != nil {
+			var ok bool
+			gateway, ok = netip.AddrFromSlice(r.Gw)
+			if !ok {
+				return nil, nil, nil, fmt.Errorf("invalid gateway address: %v for route: %+v", r.Gw, r)
+			}
+		}
 
 		// Is it a default route?
 		if r.Dst == nil {
@@ -1033,63 +1052,62 @@ func routesForIface(iface net.Interface, disableIPv6 bool) ([]sentryapi.Route, *
 				return nil, nil, nil, fmt.Errorf("default route with no gateway %q: %+v", iface.Name, r)
 			}
 			// Create a catch all route to the gateway.
-			switch len(r.Gw) {
-			case net.IPv4len:
+			switch {
+			case gateway.Is4():
 				if defv4 != nil {
 					return nil, nil, nil, fmt.Errorf("more than one default route found %q, def: %+v, route: %+v", iface.Name, defv4, r)
 				}
 				defv4 = &sentryapi.Route{
-					Destination: net.IPNet{
-						IP:   net.IPv4zero,
-						Mask: net.IPMask(net.IPv4zero),
-					},
-					Gateway: r.Gw,
-					MTU:     mtu,
+					Destination: netip.PrefixFrom(netip.IPv4Unspecified(), 0),
+					Gateway:     gateway,
+					MTU:         mtu,
 				}
-			case net.IPv6len:
+			case gateway.Is6():
 				if defv6 != nil {
 					return nil, nil, nil, fmt.Errorf("more than one default route found %q, def: %+v, route: %+v", iface.Name, defv6, r)
 				}
 
 				if !disableIPv6 {
 					defv6 = &sentryapi.Route{
-						Destination: net.IPNet{
-							IP:   net.IPv6zero,
-							Mask: net.IPMask(net.IPv6zero),
-						},
-						Gateway: r.Gw,
-						MTU:     mtu,
+						Destination: netip.PrefixFrom(netip.IPv6Unspecified(), 0),
+						Gateway:     gateway,
+						MTU:         mtu,
 					}
 				}
-			default:
-				return nil, nil, nil, fmt.Errorf("unexpected address size for gateway: %+v for route: %+v", r.Gw, r)
 			}
 			continue
 		}
 
-		dst := *r.Dst
-		if disableIPv6 && dst.IP.To4() == nil {
+		dst, err := prefixFromIPNet(r.Dst)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+		if disableIPv6 && dst.Addr().Is6() {
 			continue
 		}
-		dst.IP = dst.IP.Mask(dst.Mask)
 		routes = append(routes, sentryapi.Route{
-			Destination: dst,
-			Gateway:     r.Gw,
+			Destination: dst.Masked(),
+			Gateway:     gateway,
 			MTU:         mtu,
 		})
 	}
 	return routes, defv4, defv6, nil
 }
 
-// removeAddress removes IP address from network device. It's equivalent to:
-//
-//	ip addr del <ipAndMask> dev <name>
-func removeAddress(source netlink.Link, ipAndMask string) error {
-	addr, err := netlink.ParseAddr(ipAndMask)
-	if err != nil {
-		return err
+func prefixIPNet(prefix netip.Prefix) *net.IPNet {
+	if !prefix.IsValid() {
+		return nil
 	}
-	return netlink.AddrDel(source, addr)
+	return &net.IPNet{IP: prefix.Addr().AsSlice(), Mask: net.CIDRMask(prefix.Bits(), prefix.Addr().BitLen())}
+}
+
+// removeAddress removes an IP address and prefix from a network device.
+func removeAddress(source netlink.Link, prefix netip.Prefix) error {
+	ipNet := prefixIPNet(prefix)
+	if ipNet == nil {
+		return fmt.Errorf("invalid interface prefix %v", prefix)
+	}
+	return netlink.AddrDel(source, &netlink.Addr{IPNet: ipNet})
 }
 
 func pcapAndNAT(args *sentryapi.CreateLinksAndRoutesArgs, conf *config.Config) error {

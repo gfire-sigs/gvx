@@ -27,7 +27,7 @@ import (
 const (
 	// landlockABIVersion is the Landlock ABI version that
 	// landlock_create_ruleset(2) reports for LANDLOCK_CREATE_RULESET_VERSION.
-	landlockABIVersion = 1
+	landlockABIVersion = 3
 
 	// landlockErrata is the errata bitmask that landlock_create_ruleset(2)
 	// reports for LANDLOCK_CREATE_RULESET_ERRATA. Bit N-1 stands for erratum
@@ -38,12 +38,6 @@ const (
 	// landlockRulesetAttrMinSize is the size of struct landlock_ruleset_attr
 	// in Landlock ABI version 1: a single u64, handled_access_fs.
 	landlockRulesetAttrMinSize = 8
-
-	// landlockFileAccessFS is the set of filesystem rights that a rule on a
-	// file that is not a directory may grant.
-	landlockFileAccessFS = linux.LANDLOCK_ACCESS_FS_EXECUTE |
-		linux.LANDLOCK_ACCESS_FS_WRITE_FILE |
-		linux.LANDLOCK_ACCESS_FS_READ_FILE
 )
 
 // LandlockCreateRuleset implements Linux syscall landlock_create_ruleset(2).
@@ -100,7 +94,7 @@ func LandlockCreateRuleset(t *kernel.Task, sysno uintptr, args arch.SyscallArgum
 	if _, err := handledAccessFS.CopyIn(t, addr); err != nil {
 		return 0, nil, err
 	}
-	if uint64(handledAccessFS)&^linux.LANDLOCK_ACCESS_FS_V1 != 0 {
+	if uint64(handledAccessFS)&^linux.LANDLOCK_ACCESS_FS_V3 != 0 {
 		return 0, nil, linuxerr.EINVAL
 	}
 	if handledAccessFS == 0 {
@@ -175,7 +169,7 @@ func LandlockAddRule(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) 
 	if err != nil {
 		return 0, nil, err
 	}
-	if stat.Mode&linux.S_IFMT != linux.S_IFDIR && attr.AllowedAccess&^landlockFileAccessFS != 0 {
+	if stat.Mode&linux.S_IFMT != linux.S_IFDIR && attr.AllowedAccess&^vfs.LandlockFileAccessFS != 0 {
 		return 0, nil, linuxerr.EINVAL
 	}
 	obj, err := parent.Mount().Filesystem().LandlockObject(parent.Dentry())

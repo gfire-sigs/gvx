@@ -63,9 +63,9 @@ func TestInotifyReadSmallBufferOnEmptyAndQueuedEvents(t *testing.T) {
 	}
 	defer rootVD.DecRef(env.ctx)
 
-	wd := in.AddWatch(rootVD.Dentry(), linux.IN_CREATE)
-	if wd <= 0 {
-		t.Fatalf("AddWatch(/) = %d, want > 0", wd)
+	wd, err := in.AddWatch(rootVD.Dentry(), linux.IN_CREATE)
+	if err != nil || wd <= 0 {
+		t.Fatalf("AddWatch(/) = (%d, %v), want (> 0, nil)", wd, err)
 	}
 
 	// On an empty queue, any buffer smaller than struct inotify_event must

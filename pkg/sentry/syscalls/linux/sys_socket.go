@@ -823,6 +823,13 @@ func recvSingleMsg(t *kernel.Task, s socket.Socket, msgPtr hostarch.Addr, flags 
 		return 0, err
 	}
 
+	// Linux ignores msg_controllen if msg_control is NULL (and reports
+	// msg_controllen as 0 on return).
+	origControlLen := msg.ControlLen
+	if msg.Control == 0 {
+		msg.ControlLen = 0
+	}
+
 	if msg.IovLen > linux.UIO_MAXIOV {
 		return 0, linuxerr.EMSGSIZE
 	}
@@ -840,6 +847,13 @@ func recvSingleMsg(t *kernel.Task, s socket.Socket, msgPtr hostarch.Addr, flags 
 		}
 		if err != nil {
 			return 0, linuxerr.ConvertIntr(err.ToError(), linuxerr.ERESTARTSYS)
+		}
+
+		if origControlLen != 0 && msg.ControlLen == 0 {
+			// Report msg_controllen = 0 to the caller.
+			if _, err := primitive.CopyUint64Out(t, msgPtr+controlLenOffset, 0); err != nil {
+				return 0, err
+			}
 		}
 
 		if int(msg.Flags) != mflags {

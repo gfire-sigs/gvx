@@ -424,6 +424,12 @@ func (w *workerContext) Value(key any) any {
 			return w.id.ipcns
 		}
 		return nil
+	case inet.CtxNamespace:
+		if w.id == nil || w.id.netns == nil {
+			return (*inet.Namespace)(nil)
+		}
+		w.id.netns.IncRef()
+		return w.id.netns
 	case inet.CtxStack:
 		if w.id != nil && w.id.netns != nil {
 			return w.id.netns.Stack()

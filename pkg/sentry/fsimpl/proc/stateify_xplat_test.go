@@ -113,11 +113,14 @@ func writeProcPath(t *testing.T, ctx context.Context, vfsObj *vfs.VirtualFilesys
 func buildPopulatedTier2SysDir(ctx context.Context, procfs *filesystem, creds *auth.Credentials, k *kernel.Kernel, st inet.Stack, path string) kernfs.Inode {
 	dir := procfs.newLazySysDir(ctx, creds, nil, path).(*lazySysDir)
 	subdirs := sysSubdirs(path)
-	children := make(map[string]kernfs.Inode, len(subdirs))
-	if xplatFiles, ok := procfs.sysNetXplatFiles(ctx, creds, st, path); ok {
-		for name, inode := range xplatFiles {
-			children[name] = inode
-		}
+	var children map[string]kernfs.Inode
+	if path == "net/ipv4" {
+		children = procfs.sysDirFiles(ctx, creds, k, path)
+	} else {
+		children, _ = procfs.sysNetXplatFiles(ctx, creds, st, path)
+	}
+	if children == nil {
+		children = make(map[string]kernfs.Inode, len(subdirs))
 	}
 	procfs.addNodeSysctlFiles(ctx, creds, k, st, path, children)
 	for _, name := range subdirs {
@@ -135,48 +138,55 @@ func buildPopulatedTier2SysDir(ctx context.Context, procfs *filesystem, creds *a
 	return dir
 }
 
+func openProcCheckpointFiles(t *testing.T, ctx context.Context, root vfs.VirtualDentry, paths []string) []*vfs.FileDescription {
+	t.Helper()
+	adminCtx := context.WithValue(ctx, auth.CtxCredentials, procNetAdmin(auth.CredentialsFromContext(ctx).UserNamespace))
+	fds := make([]*vfs.FileDescription, 0, len(paths))
+	for _, path := range paths {
+		if path == procKeepalive {
+			fd := requireProcNetnsOpen(t, adminCtx, root, path, linux.O_RDWR)
+			t.Cleanup(func() { fd.DecRef(ctx) })
+			fds = append(fds, fd)
+			continue
+		}
+		fd, err := openProcNetnsFile(ctx, root, path, linux.O_RDWR)
+		if err != nil {
+			fd = requireProcNetnsOpen(t, ctx, root, path, linux.O_RDONLY)
+		}
+		t.Cleanup(func() { fd.DecRef(ctx) })
+		fds = append(fds, fd)
+	}
+	return fds
+}
+
 func TestProcTier2NodesAndOpenFDsSaveLoadRoundTrip(t *testing.T) {
 	creds := auth.NewRootCredentials(auth.NewRootUserNamespace())
 	kOrig := &kernel.Kernel{}
 	kOrig.SetAndroidGuest() // The round trip writes files that only an Android guest keeps.
 	stOrig := newProcTestStack(t)
-	ctx := newProcStateCtx(kOrig, creds, stOrig)
+	baseCtx := newProcStateCtx(kOrig, creds, stOrig)
 
 	vfsObj := &vfs.VirtualFilesystem{}
-	if err := vfsObj.Init(ctx); err != nil {
+	if err := vfsObj.Init(baseCtx); err != nil {
 		t.Fatalf("VirtualFilesystem.Init: %v", err)
 	}
+	t.Cleanup(func() { vfsObj.Release(baseCtx) })
+	nsMnt := newProcNamespaceMount(t, baseCtx, vfsObj)
+	ns := inet.NewRootNamespace(stOrig, nil, creds.UserNamespace)
+	bindProcNamespace(t, baseCtx, nsMnt, ns)
+	ctx := &netnsBoundContext{baseCtx, ns}
 	if err := kOrig.VFS().Init(ctx); err != nil {
 		t.Fatalf("kOrig.VFS().Init: %v", err)
 	}
 	t.Cleanup(func() { kOrig.VFS().Release(ctx) })
 	testDisk(t, blockdev.Of(kOrig.VFS()), 2048)
 
-	devMinor, err := vfsObj.GetAnonBlockDevMinor()
-	if err != nil {
-		t.Fatalf("GetAnonBlockDevMinor: %v", err)
-	}
-	procfs := &filesystem{devMinor: devMinor}
-	procfs.MaxCachedDentries = defaultMaxCachedDentries
-	procfs.NoNegativeDentries = true
-	ft := FilesystemType{}
-	procfs.VFSFilesystem().Init(vfsObj, &ft, procfs)
-
-	rootInode := procfs.newStaticDir(ctx, creds, map[string]kernfs.Inode{
-		"sys":        buildPopulatedTier2SysDir(ctx, procfs, creds, kOrig, stOrig, ""),
-		"diskstats":  procfs.newInode(ctx, creds, 0444, &diskstatsData{}),
-		"partitions": procfs.newInode(ctx, creds, 0444, &partitionsData{}),
-	})
-	var rootD kernfs.Dentry
-	rootD.InitRoot(&procfs.Filesystem, rootInode)
-	mnt := vfsObj.NewDisconnectedMount(procfs.VFSFilesystem(), rootD.VFSDentry(), &vfs.MountOptions{})
-	root := vfs.MakeVirtualDentry(mnt, rootD.VFSDentry())
-	root.IncRef()
-	t.Cleanup(func() {
-		root.DecRef(ctx)
-		mnt.DecRef(ctx)
-		procfs.VFSFilesystem().DecRef(ctx)
-		vfsObj.Release(ctx)
+	root := mountProcTestTree(t, ctx, vfsObj, vfs.MountOptions{}, func(procfs *filesystem) kernfs.Inode {
+		return procfs.newStaticDir(ctx, creds, map[string]kernfs.Inode{
+			"sys":        buildPopulatedTier2SysDir(ctx, procfs, creds, kOrig, stOrig, ""),
+			"diskstats":  procfs.newInode(ctx, creds, 0444, &diskstatsData{}),
+			"partitions": procfs.newInode(ctx, creds, 0444, &partitionsData{}),
+		})
 	})
 
 	// Exercise Tier 2 sysctl and dynamic node families before checkpointing.
@@ -213,29 +223,13 @@ func TestProcTier2NodesAndOpenFDsSaveLoadRoundTrip(t *testing.T) {
 		"/sys/kernel/kptr_restrict",
 		"/sys/vm/mmap_rnd_bits",
 	}
-	openFDs := make([]*vfs.FileDescription, len(openPaths))
-	for i, p := range openPaths {
-		pop := &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse(p)}
-		fd, err := vfsObj.OpenAt(ctx, creds, pop, &vfs.OpenOptions{Flags: linux.O_RDWR})
-		if err != nil {
-			fd, err = vfsObj.OpenAt(ctx, creds, pop, &vfs.OpenOptions{Flags: linux.O_RDONLY})
-		}
-		if err != nil {
-			t.Fatalf("OpenAt(%s): %v", p, err)
-		}
-		openFDs[i] = fd
-	}
-	t.Cleanup(func() {
-		for _, fd := range openFDs {
-			fd.DecRef(ctx)
-		}
-	})
+	openFDs := openProcCheckpointFiles(t, ctx, root, openPaths)
 
 	if err := vfsObj.PrepareSave(ctx, vfs.PrepareSaveOptions{}); err != nil {
 		t.Fatalf("PrepareSave: %v", err)
 	}
 	klogOrig := kOrig.KernelLog()
-	bundle := []any{vfsObj, procfs.VFSFilesystem(), mnt, root, creds, stOrig, klogOrig, openFDs}
+	bundle := []any{vfsObj, root.Mount().Filesystem(), root.Mount(), root, creds, stOrig, klogOrig, openFDs, ns, nsMnt}
 	var saveBuf bytes.Buffer
 	if _, err := state.Save(ctx, &saveBuf, &bundle); err != nil {
 		t.Fatalf("state.Save: %v", err)
@@ -256,14 +250,12 @@ func TestProcTier2NodesAndOpenFDsSaveLoadRoundTrip(t *testing.T) {
 	restoredCreds := loaded[4].(*auth.Credentials)
 	restoredStack := loaded[5].(*netstack.Stack)
 	restoredFDs := loaded[7].([]*vfs.FileDescription)
-	t.Cleanup(func() { restoredStack.Stack.Close() })
-	restoredStack.Stack.ResetConfig()
-	restoredStack.Stack.ReplaceConfig(stRestoredNet.Stack)
-	restoredStack.Stack.Restore()
+	restoredNS := loaded[8].(*inet.Namespace)
+	restoredNSMnt := loaded[9].(*vfs.Mount)
+	restoredNS.RestoreRootStack(stRestoredNet)
 
-	// Populate per-stack sysctls on the restored stack and register a disk on kRestored.VFS()
-	// so both restored open FDs and freshly opened paths read live state.
-	loadCtx = newProcStateCtx(kRestored, restoredCreds, restoredStack)
+	// Fresh opens use the restored namespace, and disk stats use kRestored's registry.
+	loadCtx = &netnsBoundContext{newProcStateCtx(kRestored, restoredCreds, restoredStack), restoredNS}
 	if err := kRestored.VFS().Init(loadCtx); err != nil {
 		t.Fatalf("kRestored.VFS().Init: %v", err)
 	}
@@ -280,6 +272,8 @@ func TestProcTier2NodesAndOpenFDsSaveLoadRoundTrip(t *testing.T) {
 		restoredRoot.DecRef(loadCtx)
 		restoredMnt.DecRef(loadCtx)
 		restoredVFSFS.DecRef(loadCtx)
+		restoredNS.DecRef(loadCtx)
+		restoredNSMnt.DecRef(loadCtx)
 		restoredVFS.Release(loadCtx)
 	})
 
@@ -323,13 +317,7 @@ func TestProcTier2NodesAndOpenFDsSaveLoadRoundTrip(t *testing.T) {
 		t.Errorf("/sys/vm/mmap_rnd_bits after restore = %q, want \"30\\n\"", got)
 	}
 
-	// Verify restored network-backed sysctl FDs accept writes and reflect them on fresh reads.
-	if _, err := restoredFDs[2].PWrite(loadCtx, usermem.BytesIOSequence([]byte("90\n")), 0, vfs.WriteOptions{}); err != nil {
-		t.Fatalf("PWrite on restored tcp_keepalive_time FD: %v", err)
-	}
-	if got := readProcFD(t, loadCtx, restoredFDs[2]); got != "90\n" {
-		t.Errorf("restored tcp_keepalive_time FD = %q, want \"90\\n\"", got)
-	}
+	checkRestoredNetnsSysctl(t, restoredFDs[2], restoredRoot, loadCtx, ctx)
 	if _, err := restoredFDs[4].PWrite(loadCtx, usermem.BytesIOSequence([]byte("2\n")), 0, vfs.WriteOptions{}); err != nil {
 		t.Fatalf("PWrite on restored lo/rp_filter FD: %v", err)
 	}

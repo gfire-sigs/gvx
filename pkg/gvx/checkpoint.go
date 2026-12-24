@@ -675,8 +675,23 @@ func (s *Sandbox) AcceptCheckpointConn() (net.Conn, error) {
 	return ln.Accept()
 }
 
-// saveQuiescer pauses host I/O sources (network backends, rpcfs mounts, and
-// stdio readers) while a checkpoint serializes kernel state.
+// quiesceRPCMounts returns the prefix the caller must resume, even on error.
+// Share a single drain deadline across all attached RPC filesystems.
+func quiesceRPCMounts(ctx context.Context, mounts []*rpcfs.Handle) ([]*rpcfs.Handle, error) {
+	if len(mounts) == 0 {
+		return nil, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for i, m := range mounts {
+		if err := m.QuiesceForSave(ctx); err != nil {
+			return mounts[:i], fmt.Errorf("gvx: quiesce rpcfs mount: %w", err)
+		}
+	}
+	return mounts, nil
+}
+
+// saveQuiescer pauses network backends and stdio readers during a checkpoint.
 type saveQuiescer interface {
 	QuiesceForSave()
 	ResumeAfterSave() error
@@ -961,7 +976,7 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	kCtx := k.SupervisorContext()
 	nicsBefore := s.guestNICCount()
 	quiescedHere := false
-	rpcQuiescedHere := false
+	var pausedRPC []*rpcfs.Handle
 	guestTCPDrained := false
 	defer func() {
 		if !paused {
@@ -992,11 +1007,9 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 			guestTCPDrained = false
 			s.guestTCP.Resume()
 		}
-		if rpcQuiescedHere {
-			for _, q := range rpcQuiescers {
-				if err := q.ResumeAfterSave(); err != nil {
-					retErr = errors.Join(retErr, fmt.Errorf("gvx: resume rpcfs mount after checkpoint: %w", err))
-				}
+		for _, q := range pausedRPC {
+			if err := q.ResumeAfterSave(); err != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("gvx: resume rpcfs mount after checkpoint: %w", err))
 			}
 		}
 		if quiescedHere {
@@ -1046,11 +1059,9 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	if s.hasOpenPublishedUDPSessions() {
 		return ErrCheckpointPublishedUDPActive
 	}
-	if len(rpcQuiescers) > 0 {
-		for _, q := range rpcQuiescers {
-			q.QuiesceForSave()
-		}
-		rpcQuiescedHere = true
+	pausedRPC, retErr = quiesceRPCMounts(ctx, rpcQuiescers)
+	if retErr != nil {
+		return retErr
 	}
 	s.drainDialedUnixConnsForSave()
 	if err := s.guestTCP.Drain(ctx); err != nil {
@@ -1341,7 +1352,7 @@ func (s *Sandbox) checkpointStreamRun(
 	kCtx := k.SupervisorContext()
 	nicsBefore := s.guestNICCount()
 	quiescedHere := false
-	rpcQuiescedHere := false
+	var pausedRPC []*rpcfs.Handle
 	guestTCPDrained := false
 	resumeOrRestore := func(err error) error {
 		if !paused {
@@ -1373,11 +1384,9 @@ func (s *Sandbox) checkpointStreamRun(
 			guestTCPDrained = false
 			s.guestTCP.Resume()
 		}
-		if rpcQuiescedHere {
-			for _, q := range rpcQuiescers {
-				if rErr := q.ResumeAfterSave(); rErr != nil {
-					err = errors.Join(err, fmt.Errorf("gvx: resume rpcfs mount after checkpoint: %w", rErr))
-				}
+		for _, q := range pausedRPC {
+			if rErr := q.ResumeAfterSave(); rErr != nil {
+				err = errors.Join(err, fmt.Errorf("gvx: resume rpcfs mount after checkpoint: %w", rErr))
 			}
 		}
 		if quiescedHere {
@@ -1432,11 +1441,9 @@ func (s *Sandbox) checkpointStreamRun(
 	if s.hasOpenPublishedUDPSessions() {
 		return ErrCheckpointPublishedUDPActive
 	}
-	if len(rpcQuiescers) > 0 {
-		for _, q := range rpcQuiescers {
-			q.QuiesceForSave()
-		}
-		rpcQuiescedHere = true
+	pausedRPC, retErr = quiesceRPCMounts(ctx, rpcQuiescers)
+	if retErr != nil {
+		return retErr
 	}
 	s.drainDialedUnixConnsForSave()
 	if err := s.guestTCP.Drain(ctx); err != nil {

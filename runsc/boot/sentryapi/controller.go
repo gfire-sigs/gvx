@@ -80,8 +80,7 @@ type StartArgs struct {
 	IsDevIoFilePresent bool
 
 	// GoferMountConfs contains information about how the gofer mounts have been
-	// configured. The first entry is for rootfs and the following entries are
-	// for bind mounts in Spec.Mounts (in the same order).
+	// configured, in the order that [specutils.MountConfs] takes them.
 	GoferMountConfs []specutils.GoferMountConf
 
 	// IsRootfsUpperTarFilePresent indicates whether the rootfs upper tar file is present.

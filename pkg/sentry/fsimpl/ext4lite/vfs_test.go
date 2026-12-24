@@ -1882,3 +1882,39 @@ func TestXattrListSkipsEntryWithEmptyName(t *testing.T) {
 		t.Fatalf("ListXattrAt = %q, want [user.a]", names)
 	}
 }
+
+func TestGetDentryAtCheckReadable(t *testing.T) {
+	e := newEnv(t)
+	e.writeFile("secret", []byte("top-secret"))
+	if err := e.setStat("secret", linux.Statx{Mask: linux.STATX_MODE | linux.STATX_UID | linux.STATX_GID, Mode: 0o600, UID: 1000, GID: 1000}); err != nil {
+		t.Fatalf("setStat(secret): %v", err)
+	}
+	e.writeFile("public", []byte("hello"))
+	if err := e.setStat("public", linux.Statx{Mask: linux.STATX_MODE | linux.STATX_UID | linux.STATX_GID, Mode: 0o644, UID: 1000, GID: 1000}); err != nil {
+		t.Fatalf("setStat(public): %v", err)
+	}
+
+	other := userCreds(2000, 2000)
+	if vd, err := e.vfsObj.GetDentryAt(e.ctx, other, e.fpop("secret"), &vfs.GetDentryOptions{CheckReadable: true}); !linuxerr.Equals(linuxerr.EACCES, err) {
+		if err == nil {
+			vd.DecRef(e.ctx)
+		}
+		t.Fatalf("GetDentryAt(secret, CheckReadable=true) = %v, want EACCES", err)
+	}
+	if vd, err := e.vfsObj.GetDentryAt(e.ctx, other, e.fpop("secret"), &vfs.GetDentryOptions{}); err != nil {
+		t.Fatalf("GetDentryAt(secret, CheckReadable=false) = %v, want nil", err)
+	} else {
+		vd.DecRef(e.ctx)
+	}
+	if vd, err := e.vfsObj.GetDentryAt(e.ctx, other, e.fpop("public"), &vfs.GetDentryOptions{CheckReadable: true}); err != nil {
+		t.Fatalf("GetDentryAt(public, CheckReadable=true) = %v, want nil", err)
+	} else {
+		vd.DecRef(e.ctx)
+	}
+	owner := userCreds(1000, 1000)
+	if vd, err := e.vfsObj.GetDentryAt(e.ctx, owner, e.fpop("secret"), &vfs.GetDentryOptions{CheckReadable: true}); err != nil {
+		t.Fatalf("GetDentryAt(secret, owner, CheckReadable=true) = %v, want nil", err)
+	} else {
+		vd.DecRef(e.ctx)
+	}
+}

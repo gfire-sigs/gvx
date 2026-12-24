@@ -331,3 +331,13 @@ func (vfs *VirtualFilesystem) afterLoad(goContext.Context) {
 		vfs.dynCharDevMajorShared = make(map[SharedDynamicCharDevMajorKey]uint32)
 	}
 }
+
+// afterLoad is called by stateify.
+func (fs *Filesystem) afterLoad(goContext.Context) {
+	fs.initLandlockCheckedOps()
+}
+
+// afterLoad is called by stateify.
+func (d *LandlockDomain) afterLoad(goContext.Context) {
+	d.initDerived()
+}

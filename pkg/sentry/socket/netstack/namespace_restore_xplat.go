@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 
 	"z.gfire.dev/gvx/pkg/sentry/inet"
+	"z.gfire.dev/gvx/pkg/sentry/socket/netfilter"
 	"z.gfire.dev/gvx/pkg/state"
 	"z.gfire.dev/gvx/pkg/tcpip"
 	"z.gfire.dev/gvx/pkg/tcpip/header"
@@ -73,6 +74,7 @@ func (c *restoredStackCreator) CreateStack() (inet.Stack, error) {
 		Clock:                    clock,
 		HandleLocal:              true,
 		AllowPacketEndpointWrite: true,
+		DefaultIPTables:          netfilter.DefaultLinuxTables,
 	})
 	loEP := packetsocket.New(ethernet.New(loopback.New()))
 	if err := st.CreateNICWithOptions(1, loEP, stack.NICOptions{
@@ -155,11 +157,62 @@ func (s *Stack) RestoreChildStack(rootStack inet.Stack) {
 	}
 }
 
+func (s *Stack) ensureLinuxIPTables() {
+	if s.Stack != nil && s.Stack.IPTables() == nil {
+		s.Stack.SetIPTables(netfilter.DefaultLinuxTables(s.Stack.Clock(), s.Stack.InsecureRNG()))
+	}
+}
+
 // SetChildStackCallbacks forwards child stack lifecycle callbacks to the
 // underlying tcpip.Stack.
 func (s *Stack) SetChildStackCallbacks(pause, resume, restore func()) {
 	if s != nil && s.Stack != nil {
 		s.Stack.SetChildStackCallbacks(pause, resume, restore)
+	}
+}
+
+// SetChildLinkCallbacks forwards child link-endpoint pause/resume callbacks to
+// the underlying tcpip.Stack.
+func (s *Stack) SetChildLinkCallbacks(pauseLinks, resumeLinks func()) {
+	if s != nil && s.Stack != nil {
+		s.Stack.SetChildLinkCallbacks(pauseLinks, resumeLinks)
+	}
+}
+
+// PauseLinkEndpoints pauses pausable link endpoints on s.
+func (s *Stack) PauseLinkEndpoints() {
+	if s != nil && s.Stack != nil {
+		s.Stack.PauseLinkEndpoints()
+	}
+}
+
+// PauseProtocolsAndClock pauses clocks and transport protocols on s.
+func (s *Stack) PauseProtocolsAndClock() {
+	if s != nil && s.Stack != nil {
+		s.Stack.PauseProtocolsAndClock()
+	}
+}
+
+// ResumeProtocolsAndClock resumes endpoints, hooks, transport protocols, and
+// clocks on s without resuming pausable link endpoints.
+func (s *Stack) ResumeProtocolsAndClock() {
+	if s != nil && s.Stack != nil {
+		s.Stack.ResumeProtocolsAndClock()
+	}
+}
+
+// ResumeLinkEndpoints resumes pausable link endpoints on s.
+func (s *Stack) ResumeLinkEndpoints() {
+	if s != nil && s.Stack != nil {
+		s.Stack.ResumeLinkEndpoints()
+	}
+}
+
+// RestoreWithoutLinks restores NICs, routes, endpoints, and transport
+// protocols on s without starting pausable link endpoints.
+func (s *Stack) RestoreWithoutLinks() {
+	if s != nil && s.Stack != nil {
+		s.Stack.RestoreWithoutLinks()
 	}
 }
 

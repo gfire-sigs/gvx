@@ -27,15 +27,12 @@ import (
 // selects.
 func (s *Sandbox) stackOptions() netbackend.StackOptions {
 	hostRAM, _ := hostMemory()
-	opts := netbackend.StackOptions{
+	return netbackend.StackOptions{
 		RawSockets:        s.cfg.NetRaw,
+		IPTables:          netfilter.DefaultLinuxTables,
 		PacketSocketWrite: s.cfg.AllowPacketSocketWrite,
 		MemoryBytes:       reportedMemory(s.cfg.Resources.MemoryBytes, hostRAM),
 	}
-	if s.cfg.NetRaw {
-		opts.IPTables = netfilter.DefaultLinuxTables
-	}
-	return opts
 }
 
 // initNetstack builds the Netstack for the configured mode and pre-binds

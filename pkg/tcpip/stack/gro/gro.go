@@ -205,6 +205,15 @@ func (gb *groBucket) found(gd *GRO, groPkt *groPacket, flushGROPkt bool, pkt *st
 	flags := tcpHdr.Flags()
 	dataOff := tcpHdr.DataOffset()
 	tcpPayloadSize := pkt.Data().Size() - len(ipHdr) - int(dataOff)
+	// A packet larger than the first one in groPkt is not merged, so that
+	// all segments in a GRO packet are the first one's size, except possibly
+	// a smaller last one. A packet that host GRO already coalesced is not
+	// merged with anything, since its GROSegmentSize describes only its own
+	// segments.
+	hostGRO := pkt.GROSegmentSize != 0
+	if groPkt != nil && (pktSize > groPkt.initialLength || hostGRO) {
+		flushGROPkt = true
+	}
 	if flushGROPkt {
 		// Flush the existing GRO packet.
 		pkt := groPkt.pkt
@@ -227,18 +236,18 @@ func (gb *groBucket) found(gd *GRO, groPkt *groPacket, flushGROPkt bool, pkt *st
 		pkt = nil
 	}
 
-	// Flush if the packet isn't the same size as the previous packets or
-	// if certain flags are set. The reason for checking size equality is:
-	// - If the packet is smaller than the others, this is likely the end
-	//   of some message. Peers will send MSS-sized packets until they have
-	//   insufficient data to do so.
-	// - If the packet is larger than the others, this packet is either
-	//   malformed, a local GSO packet, or has already been handled by host
-	//   GRO.
+	// Flush if the packet isn't the same size as the previous packets, if
+	// certain flags are set, or if it cannot start a GRO packet. A packet
+	// smaller than the others is likely the end of some message: peers send
+	// MSS-sized packets until they have insufficient data to do so. A packet
+	// with fewer than header.TCPMinimumMSS payload bytes does not start a GRO
+	// packet, since forwarding does not segment one with segments that small.
 	flush := header.TCPFlags(flags)&(header.TCPFlagUrg|header.TCPFlagPsh|header.TCPFlagRst|header.TCPFlagSyn|header.TCPFlagFin) != 0
-	flush = flush || tcpPayloadSize == 0
+	flush = flush || tcpPayloadSize == 0 || hostGRO
 	if groPkt != nil {
 		flush = flush || pktSize != groPkt.initialLength
+	} else {
+		flush = flush || tcpPayloadSize < header.TCPMinimumMSS
 	}
 
 	switch {
@@ -364,6 +373,12 @@ func (gd *GRO) dispatch4(pkt *stack.PacketBuffer) {
 		return
 	}
 	ipHdr := header.IPv4(hdrBytes)
+	// Let normal IP processing trim link padding before transport checksum
+	// validation.
+	if int(ipHdr.TotalLength()) != pkt.Data().Size() {
+		gd.handlePacket(pkt)
+		return
+	}
 
 	// We don't handle fragments. That should be the vast majority of
 	// traffic, and simplifies handling.
@@ -429,6 +444,12 @@ func (gd *GRO) dispatch6(pkt *stack.PacketBuffer) {
 		return
 	}
 	ipHdr := header.IPv6(hdrBytes)
+	// Let normal IP processing trim link padding before transport checksum
+	// validation.
+	if int(ipHdr.PayloadLength()) != pkt.Data().Size()-header.IPv6MinimumSize {
+		gd.handlePacket(pkt)
+		return
+	}
 
 	// Getting the IP header (+ extension headers) size is a bit of a pain
 	// on IPv6.
@@ -441,6 +462,7 @@ func (gd *GRO) dispatch6(pkt *stack.PacketBuffer) {
 		transProto = tcpip.TransportProtocolNumber(it.NextHeaderIdentifier())
 		extHdr, done, err := it.Next()
 		if err != nil {
+			it.Release()
 			gd.handlePacket(pkt)
 			return
 		}
@@ -463,6 +485,7 @@ func (gd *GRO) dispatch6(pkt *stack.PacketBuffer) {
 			break
 		}
 	}
+	it.Release()
 
 	hdrBytes, ok = pkt.Data().PullUp(ipHdrSize + header.TCPMinimumSize)
 	if !ok {

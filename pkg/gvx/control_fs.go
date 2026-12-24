@@ -29,6 +29,7 @@ import (
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/gvx/control"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/overlay"
+	"z.gfire.dev/gvx/pkg/sentry/fsimpl/rpcfs"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
@@ -544,18 +545,38 @@ func exportEntryToTar(
 }
 
 func cleanRelativeTarName(raw string) (string, bool) {
-	norm := strings.ReplaceAll(raw, `\`, "/")
-	for _, seg := range strings.Split(norm, "/") {
+	if strings.ContainsRune(raw, 0) {
+		return "", false
+	}
+	for seg := range strings.SplitSeq(raw, "/") {
 		if seg == ".." {
 			return "", false
 		}
 	}
-	cleaned := path.Clean("/" + strings.TrimPrefix(norm, "/"))
+	cleaned := path.Clean("/" + strings.TrimPrefix(raw, "/"))
 	cleaned = strings.TrimPrefix(cleaned, "/")
 	if cleaned == "" || cleaned == "." {
 		return "", false
 	}
 	return cleaned, true
+}
+
+func rejectRPCFSBackslash(vd vfs.VirtualDentry, seg string) error {
+	if !strings.ContainsRune(seg, '\\') {
+		return nil
+	}
+	mnt := vd.Mount()
+	if mnt == nil {
+		return nil
+	}
+	fs := mnt.Filesystem()
+	if fs == nil {
+		return nil
+	}
+	if fs.FilesystemType().Name() == rpcfs.Name || overlay.HasLayerFilesystemType(fs, rpcfs.Name) {
+		return control.NewErrorf(control.CodeInvalidArgument, "tar import rejects backslash component %q on rpcfs mount", seg)
+	}
+	return nil
 }
 
 // resolveImportDirUnder walks relDir component by component beneath destVD
@@ -577,6 +598,10 @@ func resolveImportDirUnder(
 	for _, seg := range strings.Split(relDir, "/") {
 		if seg == "" || seg == "." {
 			continue
+		}
+		if err := rejectRPCFSBackslash(cur, seg); err != nil {
+			cur.DecRef(sctx)
+			return vfs.VirtualDentry{}, err
 		}
 		pop := vfs.PathOperation{
 			Root:               destVD,
@@ -721,6 +746,9 @@ func (s *Sandbox) withImportTargetVFS(
 			return err
 		}
 		defer parentVD.DecRef(sctx)
+		if err := rejectRPCFSBackslash(parentVD, target.baseName); err != nil {
+			return err
+		}
 		pop := vfs.PathOperation{
 			Root:               destVD,
 			Start:              parentVD,
@@ -884,7 +912,11 @@ func (s *Sandbox) importLinkEntry(target importTarget, hdr *tar.Header) error {
 			return control.NewErrorf(control.CodeInvalidArgument, "resolve hard link target %q: %v", linkRel, tpErr)
 		}
 		defer targetParentVD.DecRef(sctx)
-		targetPop := vfs.PathOperation{Root: destVD, Start: targetParentVD, Path: makeFPath(path.Base(linkRel)), FollowFinalSymlink: false}
+		targetBase := path.Base(linkRel)
+		if err := rejectRPCFSBackslash(targetParentVD, targetBase); err != nil {
+			return err
+		}
+		targetPop := vfs.PathOperation{Root: destVD, Start: targetParentVD, Path: makeFPath(targetBase), FollowFinalSymlink: false}
 		_ = vfsObj.UnlinkAt(sctx, rootCreds, pop)
 		if err := vfsObj.LinkAt(sctx, rootCreds, &targetPop, pop); err != nil {
 			return control.NewErrorf(control.CodeInternal, "link %q -> %q: %v", target.fullPath, linkRel, err)
@@ -1047,6 +1079,9 @@ func (s *Sandbox) importTarToGuest(ctx context.Context, stream *control.Stream, 
 		}
 		rel, ok := cleanRelativeTarName(hdr.Name)
 		if !ok {
+			if strings.ContainsRune(hdr.Name, 0) {
+				return 0, 0, control.NewErrorf(control.CodeInvalidArgument, "unsafe tar path %q contains NUL byte", hdr.Name)
+			}
 			if strings.Contains(hdr.Name, "..") {
 				return 0, 0, control.NewErrorf(control.CodeInvalidArgument, "unsafe tar path %q escapes destination", hdr.Name)
 			}

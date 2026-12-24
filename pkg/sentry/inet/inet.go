@@ -98,6 +98,11 @@ type Stack interface {
 	// RouteTable returns the network stack's route table.
 	RouteTable() []Route
 
+	// MulticastGroups returns the multicast groups of the given address
+	// family (AF_INET or AF_INET6) that each network interface has joined, as
+	// a mapping from interface indexes to groups.
+	MulticastGroups(family int) map[int32][]MulticastGroup
+
 	// RemoveRoute deletes the specified route.
 	RemoveRoute(ctx context.Context, msg *nlmsg.Message) *syserr.Error
 
@@ -191,7 +196,9 @@ type Interface struct {
 	Kind string
 }
 
-// InterfaceAddr contains information about a network interface address.
+// InterfaceAddr is the address record exchanged with rtnetlink. Family is
+// taken from the message header, and Addr retains the attribute bytes for
+// both IP and non-IP address families.
 type InterfaceAddr struct {
 	// Family is the address family, a Linux AF_* constant.
 	Family uint8
@@ -224,7 +231,18 @@ type TCPBufferSize struct {
 // interface.
 type StatDev [16]uint64
 
-// Route contains information about a network route.
+// MulticastGroup is a multicast group that a network interface has joined.
+type MulticastGroup struct {
+	// Addr is the group address in network byte order.
+	Addr []byte
+
+	// Users is the number of active joins.
+	Users uint64
+}
+
+// Route is a rtnetlink route record. Family and the prefix lengths belong
+// to the message header. The address attributes retain their wire bytes,
+// including non-IP addresses and absent attributes.
 type Route struct {
 	// Family is the address family, a Linux AF_* constant.
 	Family uint8

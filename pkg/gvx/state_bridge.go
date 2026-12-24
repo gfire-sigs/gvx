@@ -382,15 +382,12 @@ func newGuestNetnsCreator(k *kernel.Kernel, opts netbackend.StackOptions) *guest
 }
 
 func (c *guestNetnsCreator) stackOptions() netbackend.StackOptions {
-	opts := netbackend.StackOptions{
+	return netbackend.StackOptions{
 		RawSockets:        c.rawSockets,
+		IPTables:          netfilter.DefaultLinuxTables,
 		PacketSocketWrite: c.packetSocketWrite,
 		MemoryBytes:       c.memoryBytes,
 	}
-	if c.rawSockets {
-		opts.IPTables = netfilter.DefaultLinuxTables
-	}
-	return opts
 }
 
 func (c *guestNetnsCreator) afterLoad(ctx context.Context) {

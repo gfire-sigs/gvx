@@ -27,12 +27,7 @@ import (
 	"z.gfire.dev/gvx/pkg/seccomp/precompiledseccomp"
 )
 
-// StubProcessWithInitGSBase returns StubProcess plus an allow rule for
-// arch_prctl(ARCH_SET_GS) from initStubProcess with a stub stack address.
-// setStubGSBase injects that call from initRegs.Rip so a host Sentry stops
-// patching the syscall instructions of the stub on amd64.
-func StubProcessWithInitGSBase(vars precompiledseccomp.Values) *seccomp.Program {
-	p := StubProcess(vars)
+func withInitGSBase(p *seccomp.Program, vars precompiledseccomp.Values) *seccomp.Program {
 	stubStart := stubAddr(vars, stubStartLow32Var)
 	stubSysmsgStart := stubAddr(vars, stubSysmsgStartLow32Var)
 	stubROMapEnd := stubAddr(vars, stubROMapEndLow32Var)
@@ -48,17 +43,41 @@ func StubProcessWithInitGSBase(vars precompiledseccomp.Values) *seccomp.Program 
 	return p
 }
 
-// RuntimePrecompiledPrograms compiles the StubProcess seccomp program for amd64
-// with the initStubProcess ARCH_SET_GS rule at runtime.
+// StubProcessWithInitGSBase returns StubProcess plus an allow rule for
+// arch_prctl(ARCH_SET_GS) from initStubProcess with a stub stack address.
+// setStubGSBase injects that call from initRegs.Rip so a host Sentry stops
+// patching the syscall instructions of the stub on amd64.
+func StubProcessWithInitGSBase(vars precompiledseccomp.Values) *seccomp.Program {
+	return withInitGSBase(StubProcess(vars), vars)
+}
+
+// StubProcessPlusArchPrctlWithInitGSBase returns StubProcessPlusArchPrctl plus
+// the initStubProcess arch_prctl(ARCH_SET_GS) allow rule for amd64 hosts
+// without FSGSBASE.
+func StubProcessPlusArchPrctlWithInitGSBase(vars precompiledseccomp.Values) *seccomp.Program {
+	return withInitGSBase(StubProcessPlusArchPrctl(vars), vars)
+}
+
+// RuntimePrecompiledPrograms compiles both amd64 stub process seccomp programs
+// (FSGSBASE and non-FSGSBASE) with the initStubProcess ARCH_SET_GS rule at
+// runtime.
 func RuntimePrecompiledPrograms() ([]precompiledseccomp.Program, error) {
 	vars := stubProcessVars(StubLayout{})
-	p, err := precompiledseccomp.Precompile(
-		StubProcessName,
-		slices.Collect(maps.Keys(vars)),
-		StubProcessWithInitGSBase,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("cannot precompile seccomp program %q: %w", StubProcessName, err)
+	varNames := slices.Collect(maps.Keys(vars))
+	specs := []struct {
+		name string
+		fn   func(precompiledseccomp.Values) *seccomp.Program
+	}{
+		{StubProcessName, StubProcessWithInitGSBase},
+		{StubProcessArchPrctlName, StubProcessPlusArchPrctlWithInitGSBase},
 	}
-	return []precompiledseccomp.Program{p}, nil
+	programs := make([]precompiledseccomp.Program, 0, len(specs))
+	for _, spec := range specs {
+		p, err := precompiledseccomp.Precompile(spec.name, varNames, spec.fn)
+		if err != nil {
+			return nil, fmt.Errorf("cannot precompile seccomp program %q: %w", spec.name, err)
+		}
+		programs = append(programs, p)
+	}
+	return programs, nil
 }
