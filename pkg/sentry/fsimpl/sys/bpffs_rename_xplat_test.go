@@ -95,10 +95,9 @@ func TestBPFPinRenameDirectoryOntoDirectoryIsEEXIST(t *testing.T) {
 	}
 }
 
-// TestBPFPinRenameOntoSameNodeIsEEXIST pins the present result for a rename onto another
-// name of the same node. Linux succeeds without a change here, so the rename gives EEXIST
-// and keeps both names.
-func TestBPFPinRenameOntoSameNodeIsEEXIST(t *testing.T) {
+// TestBPFPinRenameOntoSameNodeKeepsBothNames verifies a rename onto another name of the
+// same node. As rename(2) requires, it succeeds without a change and keeps both names.
+func TestBPFPinRenameOntoSameNodeKeepsBothNames(t *testing.T) {
 	e := newSysfsEnv(t)
 	if err := e.mountBPF("/fs/bpf"); err != nil {
 		t.Fatalf("mount bpffs: %v", err)
@@ -110,14 +109,16 @@ func TestBPFPinRenameOntoSameNodeIsEEXIST(t *testing.T) {
 	if err := e.vfs.LinkAt(e.ctx, e.creds, e.pop("/fs/bpf/sa"), e.pop("/fs/bpf/sb")); err != nil {
 		t.Fatalf("link: %v", err)
 	}
-	requireErrno(t, "rename onto another name of the same node", e.renameTo("/fs/bpf/sa", "/fs/bpf/sb"), linuxerr.EEXIST)
+	if err := e.renameTo("/fs/bpf/sa", "/fs/bpf/sb"); err != nil {
+		t.Fatalf("rename onto another name of the same node: %v", err)
+	}
 	for _, path := range []string{"/fs/bpf/sa", "/fs/bpf/sb"} {
 		if st, err := e.stat(path); err != nil || st.Nlink != 2 {
-			t.Errorf("stat %s after the failed rename: nlink = %d, err = %v, want 2", path, st.Nlink, err)
+			t.Errorf("stat %s after the rename: nlink = %d, err = %v, want 2", path, st.Nlink, err)
 		}
 	}
 	if ref.dropped != 0 {
-		t.Errorf("after the failed rename: dropped = %d, want 0", ref.dropped)
+		t.Errorf("after the rename: dropped = %d, want 0", ref.dropped)
 	}
 }
 

@@ -98,3 +98,10 @@ func (p *PageTables) cloneUpperShared() {
 	p.archPageTables.root = p.upperSharedPageTables.archPageTables.root
 	p.archPageTables.rootPhysical = p.upperSharedPageTables.archPageTables.rootPhysical
 }
+
+// fillNew is used for map. It leaves new tables to the walker, which maps
+// them entry by entry. With the 64K granule, entries is a 64K table (see
+// as64K).
+//
+//go:nosplit
+func (*mapVisitor) fillNew(start, end uintptr, entries *PTEs, size uintptr) bool { return false }

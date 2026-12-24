@@ -211,6 +211,8 @@ func alignStubStart(start, length uintptr) uintptr {
 //     system calls, memory faults, etc.
 //   - precompiled seccomp rules to trap application system calls.
 //   - reserved space for stub-thread stack regions.
+//
+// Precondition: `archState` is initialized.
 func stubInit() {
 	// *--------stubStart-------------------*
 	// |--------stubInitProcess-------------|
@@ -356,8 +358,7 @@ func stubInit() {
 	*stubGlobal(targetSlice, sysmsg.Sighandler_blob_offset____export_deep_sleep_timeout) = deepSleepTimeout
 	*stubGlobal(targetSlice, sysmsg.Sighandler_blob_offset____export_context_region) = uint64(stubContextRegion)
 	*stubGlobal(targetSlice, sysmsg.Sighandler_blob_offset____export_stub_start) = uint64(stubStart)
-	archState := (*sysmsg.ArchState)(unsafe.Pointer(&targetSlice[sysmsg.Sighandler_blob_offset____export_arch_state]))
-	archState.Init()
+	*(*sysmsg.ArchState)(unsafe.Pointer(&targetSlice[sysmsg.Sighandler_blob_offset____export_arch_state])) = archState
 	initStubArchGlobals(targetSlice)
 	*stubGlobal(targetSlice, sysmsg.Sighandler_blob_offset____export_context_queue_addr) = uint64(stubContextQueueRegion)
 	*stubGlobal(targetSlice, sysmsg.Sighandler_blob_offset____export_spinning_queue_addr) = uint64(stubSpinningThreadQueueAddr)

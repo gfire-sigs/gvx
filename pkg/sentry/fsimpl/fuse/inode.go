@@ -554,6 +554,20 @@ func (i *inode) CheckPermissions(ctx context.Context, creds *auth.Credentials, a
 	return nil
 }
 
+var _ kernfs.InodeCachedPermissionChecker = (*inode)(nil)
+
+// CheckCachedPermissions implements
+// kernfs.InodeCachedPermissionChecker.CheckCachedPermissions. It makes the
+// same checks as SetStat.
+func (i *inode) CheckCachedPermissions(ctx context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error {
+	if !i.allowCredentials(creds) {
+		return linuxerr.EACCES
+	}
+	i.attrMu.Lock()
+	defer i.attrMu.Unlock()
+	return vfs.GenericCheckPermissions(creds, ats, i.filemode(), nil, auth.KUID(i.uid.Load()), auth.KGID(i.gid.Load()))
+}
+
 // Open implements kernfs.Inode.Open.
 func (i *inode) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernfs.Dentry, opts vfs.OpenOptions) (*vfs.FileDescription, error) {
 	i.attrMu.Lock()

@@ -509,6 +509,8 @@ func (p *PrimedCalibratedClocks) Update(parked bool) UpdateResult {
 	return res
 }
 
+// Preconditions: c.seq is in a writer critical section.
+//
 // +checklocks:c.mu
 func resetClockLockedIfPopulated(c *CalibratedClock, reason string) {
 	if c.ready || len(c.ref.samples) > 0 {
@@ -517,8 +519,8 @@ func resetClockLockedIfPopulated(c *CalibratedClock, reason string) {
 }
 
 // resetAllAtomic locks clocks in canonical order and resets all populated
-// clocks. It updates resets and suspend state before unlocking so readers see
-// resets before !ready.
+// clocks. It updates resets and suspend state while holding each clock's
+// SeqCount writer section so lockless readers see resets before !ready.
 //
 // +checklocksexclude:p.inner.monotonic.mu
 // +checklocksexclude:p.inner.realtime.mu
@@ -532,7 +534,11 @@ func (p *PrimedCalibratedClocks) resetAllAtomic(reason string, countReset bool, 
 		p.resetAllWithRawLocked(reason, countReset, nextSuspend)
 		return
 	}
+	p.inner.monotonic.seq.BeginWrite()
+	p.inner.realtime.seq.BeginWrite()
 	p.resetAllCoreLocked(reason, countReset, nextSuspend)
+	p.inner.realtime.seq.EndWrite()
+	p.inner.monotonic.seq.EndWrite()
 }
 
 // +checklocks:p.inner.monotonic.mu
@@ -541,10 +547,18 @@ func (p *PrimedCalibratedClocks) resetAllAtomic(reason string, countReset bool, 
 func (p *PrimedCalibratedClocks) resetAllWithRawLocked(reason string, countReset bool, nextSuspend *suspendBaseline) {
 	p.inner.monotonicRaw.mu.Lock()
 	defer p.inner.monotonicRaw.mu.Unlock()
+	p.inner.monotonic.seq.BeginWrite()
+	p.inner.realtime.seq.BeginWrite()
+	p.inner.monotonicRaw.seq.BeginWrite()
 	resetClockLockedIfPopulated(p.inner.monotonicRaw, reason)
 	p.resetAllCoreLocked(reason, countReset, nextSuspend)
+	p.inner.monotonicRaw.seq.EndWrite()
+	p.inner.realtime.seq.EndWrite()
+	p.inner.monotonic.seq.EndWrite()
 }
 
+// Preconditions: monotonic.seq and realtime.seq are in writer critical sections.
+//
 // +checklocks:p.inner.monotonic.mu
 // +checklocks:p.inner.realtime.mu
 func (p *PrimedCalibratedClocks) resetAllCoreLocked(reason string, countReset bool, nextSuspend *suspendBaseline) {
@@ -563,7 +577,7 @@ func (p *PrimedCalibratedClocks) resetAllCoreLocked(reason string, countReset bo
 
 // resetDivergedClock locks clocks in canonical order and verifies that clock
 // id still holds params. On match, it clears unverified learned frequency,
-// resets all clocks, and increments resets.
+// resets all clocks, and increments resets before ending SeqCount writes.
 //
 // +checklocksexclude:p.inner.monotonic.mu
 // +checklocksexclude:p.inner.realtime.mu
@@ -577,10 +591,28 @@ func (p *PrimedCalibratedClocks) resetDivergedClock(id ClockID, params Parameter
 		p.resetDivergedWithRawLocked(id, params, msg, args...)
 		return
 	}
-	if !p.resetDivergedPrimaryLocked(id, params, msg, args...) {
+	if !p.divergedClockMatchesPrimaryLocked(id, params) {
 		return
 	}
+	p.inner.monotonic.seq.BeginWrite()
+	p.inner.realtime.seq.BeginWrite()
+	p.resetDivergedPrimaryLocked(id, msg, args...)
 	p.finishDivergedResetLocked()
+	p.inner.realtime.seq.EndWrite()
+	p.inner.monotonic.seq.EndWrite()
+}
+
+// +checklocks:p.inner.monotonic.mu
+// +checklocks:p.inner.realtime.mu
+func (p *PrimedCalibratedClocks) divergedClockMatchesPrimaryLocked(id ClockID, params Parameters) bool {
+	switch id {
+	case Monotonic:
+		return p.inner.monotonic.ready && p.inner.monotonic.params == params
+	case Realtime:
+		return p.inner.realtime.ready && p.inner.realtime.params == params
+	default:
+		return false
+	}
 }
 
 // +checklocks:p.inner.monotonic.mu
@@ -593,39 +625,44 @@ func (p *PrimedCalibratedClocks) resetDivergedWithRawLocked(id ClockID, params P
 		if !p.inner.monotonicRaw.ready || p.inner.monotonicRaw.params != params {
 			return
 		}
+		p.inner.monotonic.seq.BeginWrite()
+		p.inner.realtime.seq.BeginWrite()
+		p.inner.monotonicRaw.seq.BeginWrite()
 		p.inner.monotonicRaw.resetLocked(msg, args...)
 		resetClockLockedIfPopulated(p.inner.monotonic, "sibling calibrated clock diverged")
 		resetClockLockedIfPopulated(p.inner.realtime, "sibling calibrated clock diverged")
 		p.finishDivergedResetLocked()
+		p.inner.monotonicRaw.seq.EndWrite()
+		p.inner.realtime.seq.EndWrite()
+		p.inner.monotonic.seq.EndWrite()
 		return
 	}
-	if !p.resetDivergedPrimaryLocked(id, params, msg, args...) {
+	if !p.divergedClockMatchesPrimaryLocked(id, params) {
 		return
 	}
+	p.inner.monotonic.seq.BeginWrite()
+	p.inner.realtime.seq.BeginWrite()
+	p.inner.monotonicRaw.seq.BeginWrite()
+	p.resetDivergedPrimaryLocked(id, msg, args...)
 	resetClockLockedIfPopulated(p.inner.monotonicRaw, "sibling calibrated clock diverged")
 	p.finishDivergedResetLocked()
+	p.inner.monotonicRaw.seq.EndWrite()
+	p.inner.realtime.seq.EndWrite()
+	p.inner.monotonic.seq.EndWrite()
 }
 
+// Preconditions: monotonic.seq and realtime.seq are in writer critical sections.
+//
 // +checklocks:p.inner.monotonic.mu
 // +checklocks:p.inner.realtime.mu
-func (p *PrimedCalibratedClocks) resetDivergedPrimaryLocked(id ClockID, params Parameters, msg string, args ...any) bool {
+func (p *PrimedCalibratedClocks) resetDivergedPrimaryLocked(id ClockID, msg string, args ...any) {
 	switch id {
 	case Monotonic:
-		if !p.inner.monotonic.ready || p.inner.monotonic.params != params {
-			return false
-		}
 		p.inner.monotonic.resetLocked(msg, args...)
 		resetClockLockedIfPopulated(p.inner.realtime, "sibling calibrated clock diverged")
-		return true
 	case Realtime:
-		if !p.inner.realtime.ready || p.inner.realtime.params != params {
-			return false
-		}
 		p.inner.realtime.resetLocked(msg, args...)
 		resetClockLockedIfPopulated(p.inner.monotonic, "sibling calibrated clock diverged")
-		return true
-	default:
-		return false
 	}
 }
 
@@ -644,11 +681,15 @@ func (p *PrimedCalibratedClocks) finishDivergedResetLocked() {
 // +checklocksexclude:p.inner.monotonicRaw.mu
 func (p *PrimedCalibratedClocks) resetSecondaryClocks(reason string) {
 	p.inner.realtime.mu.Lock()
+	p.inner.realtime.seq.BeginWrite()
 	resetClockLockedIfPopulated(p.inner.realtime, reason)
+	p.inner.realtime.seq.EndWrite()
 	p.inner.realtime.mu.Unlock()
 	if p.inner.monotonicRaw != nil {
 		p.inner.monotonicRaw.mu.Lock()
+		p.inner.monotonicRaw.seq.BeginWrite()
 		resetClockLockedIfPopulated(p.inner.monotonicRaw, reason)
+		p.inner.monotonicRaw.seq.EndWrite()
 		p.inner.monotonicRaw.mu.Unlock()
 	}
 }
@@ -730,6 +771,11 @@ func (p *PrimedCalibratedClocks) resolveSeedConfig(fixedSeed uint64, trackLearne
 func (p *PrimedCalibratedClocks) updateClockWithGuard(c *CalibratedClock, parked bool, fixedSeed uint64, trackLearned bool) clockUpdateResult {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// Hold c.seq across the update, matching CalibratedClock.Update so readers
+	// using old parameters finished reading the TSC or reference clock before
+	// the new sample.
+	c.seq.BeginWrite()
+	defer c.seq.EndWrite()
 
 	seedFreq, seededFlag, wasSeeded := p.resolveSeedConfig(fixedSeed, trackLearned)
 	hadRefFreq := seedFreq > 0
@@ -790,6 +836,8 @@ func clearBoolFlag(flag *atomic.Bool) {
 	}
 }
 
+// Preconditions: c.seq is in a writer critical section.
+//
 // +checklocks:c.mu
 func reprimeOrResetLocked(c *CalibratedClock, seedFreq uint64, allowReprime bool, seededFlag *atomic.Bool, wasSeeded, hadRefFreq bool) clockUpdateResult {
 	if !allowReprime || seedFreq == 0 {
@@ -815,6 +863,8 @@ func reprimeOrResetLocked(c *CalibratedClock, seedFreq uint64, allowReprime bool
 	return clockUpdateResult{params: c.params, ok: true, wasSeeded: wasSeeded, hadRefFreq: hadRefFreq}
 }
 
+// Preconditions: c.seq is in a writer critical section.
+//
 // +checklocks:c.mu
 func installSeedLocked(c *CalibratedClock, newest sample, seedFreq uint64, seededFlag *atomic.Bool) {
 	c.params = Parameters{
@@ -848,8 +898,8 @@ func freqDeviatesBeyond(got, ref uint64) bool {
 //
 // +checklocksexclude:c.mu
 func reuseRecentSingleSample(c *CalibratedClock) (params Parameters, ok bool, skip bool) {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if len(c.ref.samples) != 1 {
 		return Parameters{}, false, false
 	}
@@ -919,12 +969,14 @@ func primeClockFromBootSample(c *CalibratedClock, boot sample) (Parameters, bool
 	if !ok || maxHz < minHz || maxHz-minHz > minHz/maxBootRelSpreadDiv {
 		return Parameters{}, false
 	}
+	c.seq.BeginWrite()
 	c.params = Parameters{
 		Frequency:  minHz + (maxHz-minHz)/2,
 		BaseRef:    newest.ref,
 		BaseCycles: newest.after,
 	}
 	c.ready = true
+	c.seq.EndWrite()
 	return c.params, true
 }
 
@@ -961,13 +1013,10 @@ func sampleDiverged(params Parameters, samp sample) bool {
 // +checklocksexclude:p.inner.monotonic.mu
 func (p *PrimedCalibratedClocks) checkMonotonicDivergence() {
 	c := p.inner.monotonic
-	c.mu.RLock()
-	if !c.ready {
-		c.mu.RUnlock()
+	params, ok := c.Params()
+	if !ok {
 		return
 	}
-	params := c.params
-	c.mu.RUnlock()
 
 	samp, err := c.ref.clocks.Sample(c.ref.clockID)
 	if err != nil || samp.before > samp.after {
@@ -993,26 +1042,43 @@ func (p *PrimedCalibratedClocks) verifyStaleCalibratedClock(id ClockID, c *Calib
 	return int64(samp.ref), nil
 }
 
-// getCalibratedTimeGuarded reads c and guards against host suspend jumps.
-// It runs a throttled Linux suspend check and a bracketed reference check
-// whenever counter age exceeds maxUnverifiedCalibratedAge.
+// getCalibratedTimeGuarded reads c locklessly via SeqCount and guards against
+// host suspend jumps. It runs a throttled Linux suspend check and a bracketed
+// reference check whenever counter age exceeds maxUnverifiedCalibratedAge.
 //
 // +checklocksexclude:c.mu
 func (p *PrimedCalibratedClocks) getCalibratedTimeGuarded(id ClockID, c *CalibratedClock) (int64, error) {
-	c.mu.RLock()
-	if !c.ready {
-		c.mu.RUnlock()
-		now, err := c.ref.Syscall()
-		return int64(now), err
+	var (
+		now        TSCValue
+		params     Parameters
+		baseBefore *suspendBaseline
+		lastCheck  int64
+	)
+	for {
+		epoch := c.seq.BeginRead()
+		var ok bool
+		params, ok = SeqAtomicTryLoadParameters(&c.seq, epoch, &c.params)
+		if !ok {
+			continue
+		}
+		if params.Frequency == 0 {
+			refNow, err := c.ref.Syscall()
+			if !c.seq.ReadOk(epoch) {
+				continue
+			}
+			return int64(refNow), err
+		}
+		now = c.ref.Cycles()
+		baseBefore = p.suspendState.Load()
+		lastCheck = p.lastSuspendCheckCycles.Load()
+		if !c.seq.ReadOk(epoch) {
+			continue
+		}
+		break
 	}
 
-	now := c.ref.Cycles()
-	params := c.params
-	baseBefore := p.suspendState.Load()
-	lastCheck := p.lastSuspendCheckCycles.Load()
 	v, ok := params.ComputeTime(now)
 	if !ok {
-		c.mu.RUnlock()
 		p.resetDivergedClock(id, params, "Time computation overflowed. params = %+v, now = %v.", params, now)
 		refNow, err := c.ref.Syscall()
 		return int64(refNow), err
@@ -1020,7 +1086,6 @@ func (p *PrimedCalibratedClocks) getCalibratedTimeGuarded(id ClockID, c *Calibra
 
 	needSuspendCheck := baseBefore != nil && shouldCheckHostSuspend(now, lastCheck, params.Frequency)
 	staleAge := v < int64(params.BaseRef) || uint64(v)-uint64(params.BaseRef) > uint64(maxUnverifiedCalibratedAge)
-	c.mu.RUnlock()
 
 	if needSuspendCheck {
 		switch p.checkHostSuspendAndReset(now, baseBefore) {

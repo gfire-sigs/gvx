@@ -123,6 +123,7 @@ func RegisterFlags(flagSet *flag.FlagSet) {
 	flagSet.Int("profile-heap-rate", 0, "sets the Sentry heap sampling interval in bytes; 0 keeps the Go runtime default, 1 records every allocation. Requires -profile=true.")
 	flagSet.String("profile-mutex", "", "collects a mutex profile to this file path for the duration of the container execution. Requires -profile=true.")
 	flagSet.String("trace", "", "collects a Go runtime execution trace to this file path for the duration of the container execution.")
+	flagSet.Int("gctrace", 0, "sets GODEBUG=gctrace=<N> for the sandbox: 0 (default) disables gctrace, 1 writes a summary line to stderr (see --panic-log) on each GC cycle, and >1 also dumps runtime scan stats.")
 	flagSet.Bool("rootless", false, "it allows the sandbox to be started with a user that is not root. Sandbox and Gofer processes may run with same privileges as current user.")
 	flagSet.Var(leakModePtr(refs.NoLeakChecking), "ref-leak-mode", "sets reference leak check mode: disabled (default), log-names, log-traces.")
 	flagSet.Bool("cpu-num-from-quota", true, "set cpu number to cpu quota (least integer greater or equal to quota value, but not less than 2)")
@@ -166,7 +167,9 @@ func RegisterFlags(flagSet *flag.FlagSet) {
 	flagSet.Bool("gvisor-marker-file", false, "enable the presence of the /proc/gvisor/kernel_is_gvisor file that can be used by applications to detect that gVisor is in use")
 	flagSet.String("override-procs", "", "comma-separated list of proc files to override with stubs (e.g. kallsyms)")
 
-	flagSet.Bool("ignore-cgroups", false, "don't configure cgroups.")
+	flagSet.Var(DeviceCgroupEnforce.Ptr(), "device-cgroup", "sandbox host device restrictions: enforce (default, abort if device cgroup setup fails), best-effort (warn if installation fails), or skip (omit device rules).")
+	flagSet.Bool("ignore-cgroups", false, "skip host cgroup setup for the sandbox and its containers, including device rules, regardless of --device-cgroup.")
+	flagSet.Var(UTSNamespacePolicyEnforce.Ptr(), "uts-namespace-policy", "how to handle a non-empty UTS namespace path in root container specs: enforce (default, reject joining an existing UTS namespace) or ignore (bypass check and use the sandbox's virtualized UTS namespace).")
 	flagSet.Var(inSandboxCgroupTypePtr(InSandboxCgroupV1), flagInSandboxCgroup, "cgroup setup to use inside the sandbox: v1 (default), v2.")
 	flagSet.Int("fdlimit", -1, "Specifies a limit on the number of host file descriptors that can be open. Applies separately to the sentry and gofer. Note: each file in the sandbox holds more than one host FD open.")
 	flagSet.Int("dcache", -1, "Set the global dentry cache size. This acts as a coarse-grained control on the number of host FDs simultaneously open by the sentry. If negative, per-mount caches are used.")

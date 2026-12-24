@@ -29,6 +29,7 @@ import (
 	"time"
 
 	gvcontext "z.gfire.dev/gvx/pkg/context"
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/gvx/control"
 	"z.gfire.dev/gvx/pkg/gvx/tuning"
 	"z.gfire.dev/gvx/pkg/hostlockdown"
@@ -474,7 +475,7 @@ func mapControlErr(err error) error {
 		return control.NewError(control.CodeSandboxExiting, err.Error())
 	case errors.Is(err, ErrCheckpointRPCFSActive), errors.Is(err, ErrCheckpointNATTunnelActive),
 		errors.Is(err, ErrCheckpointIOUringBusy), errors.Is(err, ErrPauseIOUringBusy),
-		errors.Is(err, ErrCheckpointPublishedUDPActive):
+		errors.Is(err, ErrCheckpointPublishedUDPActive), errors.Is(err, linuxerr.EBUSY):
 		return control.NewError(control.CodeBusy, err.Error())
 	case errors.Is(err, ErrInvalidConfig):
 		return control.NewError(control.CodeInvalidArgument, err.Error())

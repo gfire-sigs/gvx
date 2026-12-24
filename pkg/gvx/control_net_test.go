@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/gvx/control"
 	"z.gfire.dev/gvx/pkg/netbackend"
 	"z.gfire.dev/gvx/pkg/tcpip"
@@ -360,6 +361,13 @@ func TestCheckpointShapedNetDialDoesNotStallSubsequentTX(t *testing.T) {
 
 func TestCheckpointGuestTCPDrainTimeoutIsBusy(t *testing.T) {
 	err := fmt.Errorf("%w: %w", ErrCheckpointNATTunnelActive, context.DeadlineExceeded)
+	if got := mapControlErr(err); !control.IsCode(got, control.CodeBusy) {
+		t.Fatalf("mapControlErr(%v) = %v; want BUSY", err, got)
+	}
+}
+
+func TestCheckpointRPCDrainTimeoutIsBusy(t *testing.T) {
+	err := fmt.Errorf("quiesce rpcfs mount: %w", linuxerr.EBUSY)
 	if got := mapControlErr(err); !control.IsCode(got, control.CodeBusy) {
 		t.Fatalf("mapControlErr(%v) = %v; want BUSY", err, got)
 	}

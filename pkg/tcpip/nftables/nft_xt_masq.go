@@ -19,7 +19,6 @@ package nftables
 
 import (
 	"fmt"
-	"math"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/marshal/primitive"
@@ -58,30 +57,9 @@ func (op *compatMASQTarget) evaluate(regs *registerSet, evalCtx opEvalCtx) {
 	if evalCtx.pkt.NetworkProtocolNumber != opInfo.netProto {
 		return
 	}
-	pkt := evalCtx.pkt
-	portsOrIdents := stack.PortOrIdentRange{Start: 0, Size: 1}
-	// Determine the port range to masquerade.
-	if opInfo.hasPortRange {
-		portsOrIdents = opInfo.portsOrIdents
-	} else {
-		switch pkt.TransportProtocolNumber {
-		case header.UDPProtocolNumber:
-			if len(pkt.TransportHeader().Slice()) >= header.UDPMinimumSize {
-				portsOrIdents = targetPortRangeForTCPAndUDP(header.UDP(pkt.TransportHeader().Slice()).SourcePort())
-			}
-		case header.TCPProtocolNumber:
-			if len(pkt.TransportHeader().Slice()) >= header.TCPMinimumSize {
-				portsOrIdents = targetPortRangeForTCPAndUDP(header.TCP(pkt.TransportHeader().Slice()).SourcePort())
-			}
-		case header.ICMPv4ProtocolNumber, header.ICMPv6ProtocolNumber:
-			portsOrIdents = stack.PortOrIdentRange{Start: 0, Size: math.MaxUint16 + 1}
-		default:
-			portsOrIdents = stack.PortOrIdentRange{Start: 0, Size: 1}
-		}
-	}
 
 	// Configure NAT Masq.
-	if !pkt.ConfigureMasquerade(portsOrIdents, evalCtx.route, evalCtx.outNICID, evalCtx.nftState.stack, true /* changePort */) {
+	if !evalCtx.pkt.ConfigureMasquerade(opInfo.portsOrIdents, evalCtx.route, evalCtx.outNICID, evalCtx.nftState.stack, opInfo.hasPortRange) {
 		regs.verdict.Code = VC(linux.NF_DROP)
 		return
 	}

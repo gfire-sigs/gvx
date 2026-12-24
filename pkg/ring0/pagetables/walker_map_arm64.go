@@ -35,9 +35,16 @@ func (w *mapWalker) iterateRangeCanonical(start, end uintptr) bool {
 				continue
 			}
 
-			// Allocate a new pgd.
+			// Allocate a new pgd. Let the visitor fill it before it
+			// is published.
 			pudEntries = w.pageTables.Allocator.NewPTEs()
+			tableEnd := mapaddrEnd(start, end, pgdSize4K)
+			filled := w.visitor.fillNew(start, tableEnd, pudEntries, pudSize4K)
 			pgdEntry.setPageTable(w.pageTables, pudEntries)
+			if filled {
+				start = tableEnd
+				continue
+			}
 		} else {
 			pudEntries = w.pageTables.Allocator.LookupPTEs(pgdEntry.Address())
 		}
@@ -253,9 +260,16 @@ func (w *mapWalker) iterateRangeCanonical64K(start, end uintptr) bool {
 				continue
 			}
 
-			// Allocate a new pgd.
+			// Allocate a new pgd. Let the visitor fill it before it
+			// is published.
 			pmdEntries = w.pageTables.Allocator.NewPTEs().as64K()
+			tableEnd := mapaddrEnd(start, end, pgdSize64K)
+			filled := w.visitor.fillNew(start, tableEnd, pmdEntries.ptes(), pmdSize64K)
 			pgdEntry.setPageTable(w.pageTables, pmdEntries.ptes())
+			if filled {
+				start = tableEnd
+				continue
+			}
 		} else {
 			pmdEntries = w.pageTables.Allocator.LookupPTEs(pgdEntry.Address()).as64K()
 		}
@@ -449,4 +463,16 @@ func mapnext(start uintptr, size uintptr) uintptr {
 	start &= ^(size - 1)
 	start += size
 	return start
+}
+
+// addrEnd returns the next size-aligned boundary after addr, or end if that
+// comes first or the boundary overflows. size must be a power of two.
+//
+//go:nosplit
+func mapaddrEnd(addr, end, size uintptr) uintptr {
+	next := (addr + size) &^ (size - 1)
+	if next < addr || next > end {
+		return end
+	}
+	return next
 }

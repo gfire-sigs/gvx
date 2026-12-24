@@ -35,7 +35,7 @@ func inotifyAddWatchXplat(t *kernel.Task, sysno uintptr, args arch.SyscallArgume
 	addr := args[1].Pointer()
 	mask := args[2].Uint()
 
-	if mask&linux.ALL_INOTIFY_BITS == 0 {
+	if mask == 0 || mask&^linux.ALL_INOTIFY_BITS != 0 {
 		return 0, nil, linuxerr.EINVAL
 	}
 
@@ -49,6 +49,9 @@ func inotifyAddWatchXplat(t *kernel.Task, sysno uintptr, args arch.SyscallArgume
 		return 0, nil, err
 	}
 	defer f.DecRef(t)
+	if mask&linux.IN_MASK_ADD != 0 && mask&linux.IN_MASK_CREATE != 0 {
+		return 0, nil, linuxerr.EINVAL
+	}
 
 	path, err := copyInPath(t, addr)
 	if err != nil {
@@ -62,7 +65,9 @@ func inotifyAddWatchXplat(t *kernel.Task, sysno uintptr, args arch.SyscallArgume
 		return 0, nil, err
 	}
 	defer tpop.Release(t)
-	d, err := t.Kernel().VFS().GetDentryAt(t, t.Credentials(), &tpop.pop, &vfs.GetDentryOptions{})
+	d, err := t.Kernel().VFS().GetDentryAt(t, t.Credentials(), &tpop.pop, &vfs.GetDentryOptions{
+		CheckReadable: true,
+	})
 	if err != nil {
 		return 0, nil, err
 	}
@@ -74,5 +79,6 @@ func inotifyAddWatchXplat(t *kernel.Task, sysno uintptr, args arch.SyscallArgume
 		}
 	}
 
-	return uintptr(ino.AddWatch(d.Dentry(), mask)), nil, nil
+	wd, err := ino.AddWatch(d.Dentry(), mask)
+	return uintptr(wd), nil, err
 }

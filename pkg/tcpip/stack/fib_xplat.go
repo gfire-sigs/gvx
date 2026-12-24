@@ -160,11 +160,18 @@ type fibState struct {
 	protocolsPaused atomic.Bool `state:"nosave"`
 	// restoredNICs tracks preserved NICs already restored since load.
 	restoredNICs map[tcpip.NICID]*nic `state:"nosave"`
-	// childPause, childResume, and childRestore propagate lifecycle actions to
-	// child network namespace stacks.
-	childPause   func() `state:"nosave"`
-	childResume  func() `state:"nosave"`
-	childRestore func() `state:"nosave"`
+	// childPause, childResume, childRestore, childPauseLinks, and
+	// childResumeLinks propagate lifecycle actions to child network namespace
+	// stacks.
+	childPause       func() `state:"nosave"`
+	childResume      func() `state:"nosave"`
+	childRestore     func() `state:"nosave"`
+	childPauseLinks  func() `state:"nosave"`
+	childResumeLinks func() `state:"nosave"`
+	// asyncLoading tracks asynchronous transport endpoint restore goroutines
+	// belonging to this stack so concurrent multi-sandbox restores never race
+	// on a process-global WaitGroup.
+	asyncLoading sync.WaitGroup `state:"nosave"`
 	// clockPauseMu serializes per-stack clock pause and resume calls.
 	clockPauseMu sync.Mutex `state:"nosave"`
 	// clockPaused reports whether Pause currently holds a pause on s.clock.
@@ -408,6 +415,9 @@ type RouteFlow struct {
 	// Source is the source address of a forwarded packet. A rule that matches
 	// the source address uses it when the lookup has no local address.
 	Source tcpip.Address
+	// BoundToDevice reports that the caller pinned the lookup to a specific NIC
+	// via SO_BINDTODEVICE, so routes on any other NIC must not be selected.
+	BoundToDevice bool
 }
 
 // routeLookup is the state of one lookup through the rules.
@@ -626,6 +636,7 @@ func (s *Stack) InsertRoute(route tcpip.Route, mode RouteInsert) (RouteInsertRes
 		if mode.Replace {
 			route.RouteEntry = first.RouteEntry
 			*first = route
+			s.fib.routesChanged()
 			res.Replaced = true
 			return res, nil
 		}

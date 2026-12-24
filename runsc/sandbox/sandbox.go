@@ -86,6 +86,16 @@ const (
 	// checkpointGCSOptsFileName is a file that may exist in an image-path
 	// directory that specifies options for storing checkpoint files in GCS.
 	checkpointGCSOptsFileName = "gcs_opts.json"
+
+	// The Go runtime sizes part of its thread pool by the processor
+	// count, so the OS threads present when early boot applies the
+	// sandbox's capabilities grow with GOMAXPROCS, and each capability
+	// call stops the world and signals every thread. The loader raises
+	// GOMAXPROCS to --cpu-num once early boot completes, so the cap
+	// covers that window only.
+	// LINT.IfChange
+	sentryBootstrapGOMAXPROCS = 8
+	// LINT.ThenChange(../cmd/sentry/BUILD)
 )
 
 func controlSocketName(id string) string {
@@ -195,6 +205,10 @@ type Sandbox struct {
 
 	// CPULimits, if set, are the CPU limits of the cgroup in CgroupJSON.
 	CPULimits *CPULimits `json:"cpuLimits,omitempty"`
+
+	// DeviceCgroup is the device cgroup policy that the sandbox was created
+	// with. It also applies when subcontainers extend the device rules.
+	DeviceCgroup config.DeviceCgroupPolicy `json:"deviceCgroup,omitempty"`
 
 	// In a sandbox with no root container and with CPULimits set,
 	// `Creating` is set to true from sandbox creation until its first
@@ -359,8 +373,7 @@ type Args struct {
 	GoferFilestoreFiles []*os.File
 
 	// GoferMountConfs contains information about how the gofer mounts have been
-	// configured. The first entry is for rootfs and the following entries are
-	// for bind mounts in Spec.Mounts (in the same order).
+	// configured, in the order that [specutils.MountConfs] takes them.
 	GoferMountConfs specutils.GoferMountConfFlags
 
 	// MountHints provides extra information about containers mounts that apply
@@ -413,6 +426,10 @@ type Args struct {
 	// NoRootContainer boots without a root container: no gofer FDs, no root
 	// process. See container.Args.NoRootContainer.
 	NoRootContainer bool
+
+	// CheckedPasstBinary, if non-zero, is a passt binary whose version was
+	// already verified by CheckPasstVersion in this process.
+	CheckedPasstBinary CheckedPasstBinary
 }
 
 // New creates the sandbox process. The caller must call Destroy() on the
@@ -424,6 +441,7 @@ func New(conf *config.Config, args *Args) (*Sandbox, error) {
 			Cgroup: args.Cgroup,
 		},
 		CPULimits:           args.CPULimits,
+		DeviceCgroup:        conf.DeviceCgroup,
 		UID:                 -1, // prevent usage before it's set.
 		GID:                 -1, // prevent usage before it's set.
 		MetricMetadata:      conf.MetricMetadata(),
@@ -1166,8 +1184,8 @@ type sandboxProcessEnvOptions struct {
 func sandboxProcessEnv(conf *config.Config, opts sandboxProcessEnvOptions) []string {
 	var env []string
 	if conf.TestOnlyAllowRunAsCurrentUserWithoutChroot {
-		// --TESTONLY-unsafe-nonroot is set, so keep env.
-		env = os.Environ()
+		// --TESTONLY-unsafe-nonroot is set, so keep env, except `GOMAXPROCS`.
+		env = slices.DeleteFunc(os.Environ(), func(env string) bool { return strings.HasPrefix(env, "GOMAXPROCS=") })
 	} else {
 		// Setting cmd.Env = nil causes cmd to inherit the current process's env.
 		// Clear it, except for TMPDIR which must match the parent runsc process
@@ -1193,10 +1211,6 @@ func sentryGODEBUG(conf *config.Config) []string {
 	// of the process to keep GOMAXPROCS in sync with the limit. The sentry
 	// sets GOMAXPROCS itself, so do not hold a host FD that it does not need.
 	godebug := []string{"containermaxprocs=0"}
-	// Make the Go runtime release unused heap memory to the host with
-	// madvise(MADV_FREE) instead of madvise(MADV_DONTNEED). This allows
-	// us to tighten the seccomp filters by blocking MADV_DONTNEED entirely.
-	godebug = append(godebug, "madvdontneed=0")
 	// TODO(b/151157106): syscall tests fail by timeout if asyncpreemptoff
 	// isn't set.
 	if conf.Platform == "kvm" || conf.Platform == "slimvm" {
@@ -1216,6 +1230,9 @@ func sentryGODEBUG(conf *config.Config) []string {
 		godebug = append(godebug, "memprofilerate=0")
 	} else if conf.ProfileHeapRate != 0 {
 		godebug = append(godebug, "memprofilerate="+strconv.Itoa(conf.ProfileHeapRate))
+	}
+	if conf.GCTrace > 0 {
+		godebug = append(godebug, "gctrace="+strconv.Itoa(conf.GCTrace))
 	}
 	return godebug
 }
@@ -1240,8 +1257,10 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		return err
 	}
 	if passtBinary != "" {
-		if err := checkPasstVersion(passtBinary); err != nil {
-			return err
+		if !args.CheckedPasstBinary.verified(passtBinary) {
+			if _, err := CheckPasstVersion(passtBinary); err != nil {
+				return err
+			}
 		}
 	} else if conf.PasstBinary != "" {
 		log.Warningf("Ignoring --passt-binary: passt mode requires rootless mode with --network=sandbox")
@@ -1289,12 +1308,13 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		Test:      specutils.TestName(conf, args.Spec),
 	}
 	if specutils.IsDebugCommand(conf, "boot") {
-		if err := donations.DonateDebugLogFile("debug-log-fd", conf.DebugLog, lfOpts); err != nil {
+		if _, err := donations.DonateDebugLogFile("debug-log-fd", conf.DebugLog, lfOpts); err != nil {
 			return fmt.Errorf("donating debug log file: %w", err)
 		}
 	}
 	lfOpts.Command = "panic"
-	if err := donations.DonateDebugLogFile("panic-log-fd", conf.PanicLog, lfOpts); err != nil {
+	panicLogStderr, err := donations.DonateDebugLogFile("panic-log-fd", conf.PanicLog, lfOpts)
+	if err != nil {
 		return fmt.Errorf("donating panic log file: %w", err)
 	}
 	covFilename := conf.CoverageReport
@@ -1303,7 +1323,7 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 	}
 	if covFilename != "" && coverage.Available() {
 		lfOpts.Command = "cov"
-		if err := donations.DonateDebugLogFile("coverage-fd", covFilename, lfOpts); err != nil {
+		if _, err := donations.DonateDebugLogFile("coverage-fd", covFilename, lfOpts); err != nil {
 			return fmt.Errorf("donating coverage log file: %w", err)
 		}
 	}
@@ -1665,6 +1685,9 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 			cmd.Stderr = os.Stderr
 		}
 	}
+	if panicLogStderr != nil {
+		cmd.Stderr = panicLogStderr
+	}
 	if err := s.configureStdios(conf, stdios[:]); err != nil {
 		return fmt.Errorf("configuring stdios: %w", err)
 	}
@@ -1676,7 +1699,7 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		cmd.Args = append(cmd.Args, "--profiling-metrics-fd-lossy=true")
 	} else if conf.ProfilingMetricsLog != "" {
 		lfOpts.Command = "metrics"
-		if err := donations.DonateDebugLogFile("profiling-metrics-fd", conf.ProfilingMetricsLog, lfOpts); err != nil {
+		if _, err := donations.DonateDebugLogFile("profiling-metrics-fd", conf.ProfilingMetricsLog, lfOpts); err != nil {
 			return err
 		}
 		lfOpts.Command = "boot"
@@ -1687,6 +1710,11 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 	if err != nil {
 		return err
 	}
+
+	// The GOMAXPROCS entry is appended once, after the CPU-discovery
+	// block, so paths that skip the block entirely (e.g. a rootless
+	// sandbox that continues without a cgroup) get the fallback cap too.
+	bootstrapProcs := max(1, min(runtime.NumCPU(), sentryBootstrapGOMAXPROCS))
 
 	cpuCgroup := s.CgroupJSON.Cgroup
 	if cpuCgroup == nil && conf.IgnoreCgroups {
@@ -1712,7 +1740,7 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 			if s.CPULimits != nil {
 				cmd.Args = append(cmd.Args, "--lifecycle-cpu-num", strconv.Itoa(s.CPULimits.lifecycleCPUNum(cgCPUNum)))
 			}
-			cmd.Env = append(cmd.Env, "GOMAXPROCS="+strconv.Itoa(cpuNum))
+			bootstrapProcs = max(1, min(cpuNum, sentryBootstrapGOMAXPROCS))
 			if cpuQuota > 0 {
 				cmd.Args = append(cmd.Args, "--cpu-quota", strconv.FormatInt(cpuQuota, 10))
 			}
@@ -1721,6 +1749,7 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 			}
 		}
 	}
+	cmd.Env = append(cmd.Env, "GOMAXPROCS="+strconv.Itoa(bootstrapProcs))
 
 	if s.CgroupJSON.Cgroup != nil {
 		memLimit, err := s.CgroupJSON.Cgroup.MemoryLimit()
@@ -1730,6 +1759,8 @@ func (s *Sandbox) createSandboxProcess(conf *config.Config, args *Args) error {
 		if memLimit < mem {
 			mem = memLimit
 		}
+	} else if res := args.Spec.Linux.Resources; res != nil && res.Memory != nil && res.Memory.Limit != nil && *res.Memory.Limit > 0 {
+		mem = min(mem, uint64(*res.Memory.Limit))
 	}
 	cmd.Args = append(cmd.Args, "--total-memory", strconv.FormatUint(mem, 10))
 	productName, err := specutils.ProductName(args.Spec)

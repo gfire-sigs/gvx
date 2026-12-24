@@ -104,30 +104,8 @@ func (e *Endpoint) saveState() EndpointState {
 	return e.EndpointState()
 }
 
-// Endpoint loading must be done in the following ordering by their state, to
-// avoid dangling connecting w/o listening peer, and to avoid conflicts in port
-// reservation.
-var connectedLoading sync.WaitGroup
-var listenLoading sync.WaitGroup
-var connectingLoading sync.WaitGroup
-
-// Bound endpoint loading happens last.
-
 // loadState is invoked by stateify.
 func (e *Endpoint) loadState(_ context.Context, epState EndpointState) {
-	// This is to ensure that the loading wait groups include all applicable
-	// endpoints before any asynchronous calls to the Wait() methods.
-	// For restore purposes we treat all endpoints with state after
-	// StateEstablished and before StateClosed like connected endpoint.
-	if epState.connected() {
-		connectedLoading.Add(1)
-	}
-	switch {
-	case epState == StateListen:
-		listenLoading.Add(1)
-	case epState.connecting():
-		connectingLoading.Add(1)
-	}
 	// Directly update the state here rather than using e.setEndpointState
 	// as the endpoint is still being loaded and the stack reference is not
 	// yet initialized.
@@ -138,13 +116,31 @@ func (e *Endpoint) loadState(_ context.Context, epState EndpointState) {
 func (e *Endpoint) afterLoad(ctx context.Context) {
 	// RacyLoad() can be used because we are initializing e.
 	e.origEndpointState = e.state.RacyLoad()
+	epState := EndpointState(e.origEndpointState)
+
+	// e.stack is now available. state.Load runs all afterLoad hooks before
+	// Restore, so each Add on this stack precedes any Wait or Done.
+	// The connected barrier also covers endpoints closing an established
+	// connection.
+	g := loadingGroups(e.stack)
+	if epState.connected() {
+		g.connected.Add(1)
+	}
+	switch {
+	case epState == StateListen:
+		g.listen.Add(1)
+	case epState.connecting():
+		g.connecting.Add(1)
+	}
+
 	// Restore the endpoint to InitialState as it will be moved to
 	// its origEndpointState during Restore.
 	e.state = atomicbitops.FromUint32(uint32(StateInitial))
 	e.stack.RegisterRestoredEndpoint(e)
 }
 
-// Close the endpoint during restore if terminateAtRestore was set for the endpoint.
+// closeEndpointAtRestore closes a connected or connecting endpoint marked
+// for termination and calls Done on its stack's barrier.
 func (e *Endpoint) closeEndpointAtRestore() {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -169,27 +165,33 @@ func (e *Endpoint) closeEndpointAtRestore() {
 	e.closeNoShutdownLocked()
 	tcpip.DeleteDanglingEndpoint(e)
 
+	g := loadingGroups(e.stack)
 	if epState.connected() {
-		connectedLoading.Done()
+		g.connected.Done()
 	} else if epState.connecting() {
-		connectingLoading.Done()
+		g.connecting.Done()
 	}
 }
 
 // Restore implements tcpip.RestoredEndpoint.Restore.
 //
+// Within each stack, restore connected endpoints before listeners so they
+// can reserve their ports. Restore listeners before connecting endpoints
+// so pending connections can find their listeners. Restore bound endpoints
+// last to avoid port conflicts.
+//
 // +checklocksexclude:e.segmentQueue.mu
 // +checklocksexclude:e.pendingProcessingMu
-func (e *Endpoint) Restore(s *stack.Stack) {
+func (e *Endpoint) Restore(_ *stack.Stack) {
 	if !e.EndpointState().closed() {
-		e.keepalive.timer.init(s.Clock(), timerHandler(e, e.keepaliveTimerExpired))
+		e.keepalive.timer.init(e, e.keepaliveTimerExpired)
 	}
 	if snd := e.snd; snd != nil {
-		snd.resendTimer.init(s.Clock(), timerHandler(e, e.snd.retransmitTimerExpired))
-		snd.reorderTimer.init(s.Clock(), timerHandler(e, e.snd.rc.reorderTimerExpired))
-		snd.probeTimer.init(s.Clock(), timerHandler(e, e.snd.probeTimerExpired))
-		snd.corkTimer.init(s.Clock(), timerHandler(e, e.snd.corkTimerExpired))
-		snd.ackTimer.init(s.Clock(), timerHandler(e, e.snd.ackTimerExpired))
+		snd.resendTimer.init(e, e.snd.retransmitTimerExpired)
+		snd.reorderTimer.init(e, e.snd.rc.reorderTimerExpired)
+		snd.probeTimer.init(e, e.snd.probeTimerExpired)
+		snd.corkTimer.init(e, e.snd.corkTimerExpired)
+		snd.ackTimer.init(e, e.snd.ackTimerExpired)
 	}
 	e.ops.InitHandler(e, e.stack, GetTCPSendBufferLimits, GetTCPReceiveBufferLimits)
 	e.segmentQueue.thaw()
@@ -213,6 +215,7 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 		return
 	}
 
+	g := loadingGroups(e.stack)
 	epState := EndpointState(e.origEndpointState)
 	switch {
 	case epState.connected():
@@ -259,7 +262,7 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 			log.Warningf("TCP endpoint connect failed for connected endpoint with ID: %+v err: %v", id, err)
 			e.mu.Unlock()
 			e.Close()
-			connectedLoading.Done()
+			g.connected.Done()
 			return
 		}
 		e.state.Store(e.origEndpointState)
@@ -285,6 +288,18 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 		} else if e.snd.SndUna != e.snd.SndNxt {
 			e.snd.resendTimer.enable(e.snd.RTO)
 		}
+		if e.snd.resendTimer.enabled() {
+			// The sender waits on the peer's ACKs, and ACKs that arrived
+			// after save are lost. A probe makes the peer reply with its
+			// current ACK and window, so the sender does not wait for the
+			// timer, which would resend data that the peer may already
+			// have and reset the congestion window. A peer in this stack
+			// drops segments until its own restore, so the probe is sent
+			// once all endpoints are restored.
+			e.protocol.mu.Lock()
+			e.protocol.restoreProbes = append(e.protocol.restoreProbes, e)
+			e.protocol.mu.Unlock()
+		}
 		e.rcv.delayedACK = e.protocol.delayedACKEnabled()
 		if e.rcv.RcvNxt != e.snd.MaxSentAck {
 			// Rearm the timer for an ACK that was delayed at save.
@@ -292,43 +307,43 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 		}
 		e.mu.Unlock()
 		e.requeueOnRestore()
-		connectedLoading.Done()
+		g.connected.Done()
 	case epState == StateListen:
-		tcpip.AsyncLoading.Add(1)
+		e.stack.AddAsyncLoading(1)
 		go func() {
-			connectedLoading.Wait()
+			g.connected.Wait()
 			e.LockUser()
 			// All endpoints will be moved to initial state after
 			// restore. Set endpoint to its original listen state.
 			e.setEndpointState(StateListen)
 			// Initialize the listening context.
 			rcvWnd := seqnum.Size(e.receiveBufferAvailable())
-			e.listenCtx = newListenContext(e.stack, e.protocol, e, rcvWnd, e.ops.GetV6Only(), e.NetProto)
+			e.listenCtx = newListenContext(e.stack, e.protocol, rcvWnd, e.ops.GetV6Only(), e.NetProto)
 			e.UnlockUser()
 			e.requeueOnRestore()
-			listenLoading.Done()
-			tcpip.AsyncLoading.Done()
+			g.listen.Done()
+			e.stack.DoneAsyncLoading()
 		}()
 	case epState == StateConnecting:
 		// Initial SYN hasn't been sent yet so initiate a connect.
-		tcpip.AsyncLoading.Add(1)
+		e.stack.AddAsyncLoading(1)
 		go func() {
-			connectedLoading.Wait()
-			listenLoading.Wait()
+			g.connected.Wait()
+			g.listen.Wait()
 			bind()
 			err := e.Connect(tcpip.FullAddress{NIC: e.boundNICID, Addr: e.connectingAddress, Port: e.TransportEndpointInfo.ID.Remote.Port()})
 			if _, ok := err.(*tcpip.ErrConnectStarted); !ok {
 				log.Warningf("TCP endpoint connect failed for connecting endpoint with ID: %+v err: %v", id, err)
 				e.Close()
 			}
-			connectingLoading.Done()
-			tcpip.AsyncLoading.Done()
+			g.connecting.Done()
+			e.stack.DoneAsyncLoading()
 		}()
 	case epState == StateSynSent || epState == StateSynRecv:
-		tcpip.AsyncLoading.Add(1)
+		e.stack.AddAsyncLoading(1)
 		go func() {
-			connectedLoading.Wait()
-			listenLoading.Wait()
+			g.connected.Wait()
+			g.listen.Wait()
 			// Initial SYN has been sent/received so we should bind the
 			// ports start the retransmit timer for the SYNs and let it
 			// naturally complete the connection.
@@ -340,8 +355,8 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 				e.mu.Unlock()
 				log.Warningf("FindRoute failed when restoring endpoint w/ ID: %+v err: %v", id, err)
 				e.Close()
-				connectingLoading.Done()
-				tcpip.AsyncLoading.Done()
+				g.connecting.Done()
+				e.stack.DoneAsyncLoading()
 				return
 			}
 			e.route = r
@@ -350,19 +365,19 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 				panic(fmt.Sprintf("newBackOffTimer(_, %s, %s, _) failed: %s", InitialRTO, MaxRTO, err))
 			}
 			e.h.retransmitTimer = timer
-			connectingLoading.Done()
-			tcpip.AsyncLoading.Done()
+			g.connecting.Done()
+			e.stack.DoneAsyncLoading()
 			e.mu.Unlock()
 			e.requeueOnRestore()
 		}()
 	case epState == StateBound:
-		tcpip.AsyncLoading.Add(1)
+		e.stack.AddAsyncLoading(1)
 		go func() {
-			connectedLoading.Wait()
-			listenLoading.Wait()
-			connectingLoading.Wait()
+			g.connected.Wait()
+			g.listen.Wait()
+			g.connecting.Wait()
 			bind()
-			tcpip.AsyncLoading.Done()
+			e.stack.DoneAsyncLoading()
 		}()
 	case epState == StateClose:
 		e.mu.Lock()
@@ -383,6 +398,19 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 // +checklocksexclude:e.segmentQueue.mu
 func (e *Endpoint) Resume() {
 	e.segmentQueue.thaw()
+}
+
+// sendRestoreProbe sends an ACK probe to the peer if the endpoint is still
+// connected, has a route, and still waits on its peer. The retransmission timer
+// covers a probe that fails to send.
+//
+// +checklocksexclude:e.mu
+func (e *Endpoint) sendRestoreProbe() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.EndpointState().connected() && e.route != nil && e.snd.resendTimer.enabled() {
+		e.snd.sendAckProbe()
+	}
 }
 
 // requeueOnRestore re-adds the endpoint to its processor's run-queue if it has

@@ -118,7 +118,7 @@ func SpawnEnviron(env []string) []string {
 	return append(env, fmt.Sprintf("%s=%d", envStartTimeKey, time.Now().UnixNano()))
 }
 
-// LINT.ThenChange(../container/boot_bench_test.go)
+// LINT.ThenChange(../../tools/bootprofile/bootoutput/bootoutput.go)
 
 // ReexecEnviron returns a copy of env for `runsc` to re-exec itself with. The
 // re-exec'd process keeps this process's start time (see Get), and records the

@@ -367,6 +367,11 @@ func mergeTopologyAdditions(additions []TopologyAddition) (*mergedTopology, erro
 		if err := mergeNodeSpecs(mt.class, "/sys/class", add.Class); err != nil {
 			return nil, err
 		}
+		for _, spec := range add.Bus {
+			if spec.Name == "pci" {
+				return nil, fmt.Errorf("%w: /sys/bus/pci is reserved; use BusPCIDevices or BusPCIDrivers", ErrTopologyConflict)
+			}
+		}
 		if err := mergeNodeSpecs(mt.bus, "/sys/bus", add.Bus); err != nil {
 			return nil, err
 		}

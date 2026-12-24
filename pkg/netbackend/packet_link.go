@@ -228,10 +228,7 @@ func configurePacketLinkNIC(s *stack.Stack, chEP *channel.Endpoint, quiesced *at
 	if cfg.gatewayIPv4.IsValid() {
 		defaultRoute.Gateway = tcpip.AddrFrom4(cfg.gatewayIPv4.As4())
 	}
-	s.SetRouteTable([]tcpip.Route{
-		{Destination: header.IPv4LoopbackSubnet, NIC: LoopbackNICID},
-		defaultRoute,
-	})
+	s.SetRouteTable(withLoopbackRoutes(s, defaultRoute))
 	return nil
 }
 

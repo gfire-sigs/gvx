@@ -49,16 +49,17 @@ func (d *dentry) checkBoundEndpointPermissions(creds *auth.Credentials) error {
 	)
 }
 
-// checkSetStat validates metadata changes, honoring FilesystemOptions.Scratch
-// on non-special files for operations that require only file write permission
-// (truncate and UTIME_NOW timestamp updates) while preserving RLIMIT_FSIZE,
-// owner checks (chmod, chown, explicit timestamps), and SGID clearing.
-func (d *dentry) checkSetStat(ctx context.Context, creds *auth.Credentials, opts *vfs.SetStatOptions) error {
+// checkSetStatPermissions validates metadata permissions, honoring
+// FilesystemOptions.Scratch on non-special files for operations that require
+// only file write permission (truncate and UTIME_NOW timestamp updates) while
+// preserving owner checks (chmod, chown, explicit timestamps) and SGID
+// clearing.
+func (d *dentry) checkSetStatPermissions(creds *auth.Credentials, opts *vfs.SetStatOptions) error {
 	mode := linux.FileMode(d.mode.Load())
 	kuid := auth.KUID(d.uid.Load())
 	kgid := auth.KGID(d.gid.Load())
 	if !d.fs.opts.Scratch || mode.IsSpecialFile() {
-		return vfs.CheckSetStat(ctx, creds, opts, mode, d.accessACL.Load(), kuid, kgid)
+		return vfs.CheckSetStatPermissions(creds, opts, mode, d.accessACL.Load(), kuid, kgid)
 	}
 	checkOpts := *opts
 	checkOpts.NeedWritePerm = false
@@ -69,11 +70,20 @@ func (d *dentry) checkSetStat(ctx context.Context, creds *auth.Credentials, opts
 			checkOpts.Stat.Mask &^= linux.STATX_ATIME | linux.STATX_MTIME | linux.STATX_CTIME
 		}
 	}
-	if err := vfs.CheckSetStat(ctx, creds, &checkOpts, mode, d.accessACL.Load(), kuid, kgid); err != nil {
+	if err := vfs.CheckSetStatPermissions(creds, &checkOpts, mode, d.accessACL.Load(), kuid, kgid); err != nil {
 		return err
 	}
 	opts.Stat.Mode = checkOpts.Stat.Mode
 	return nil
+}
+
+// checkSetStat validates metadata changes and enforces RLIMIT_FSIZE, honoring
+// FilesystemOptions.Scratch via checkSetStatPermissions.
+func (d *dentry) checkSetStat(ctx context.Context, creds *auth.Credentials, opts *vfs.SetStatOptions) error {
+	if err := d.checkSetStatPermissions(creds, opts); err != nil {
+		return err
+	}
+	return vfs.CheckSetStatSizeLimit(ctx, opts)
 }
 
 // checkLinkPermissions validates hard-link creation on d. Without Scratch mode,

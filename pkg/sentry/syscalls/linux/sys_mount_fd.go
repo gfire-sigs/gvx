@@ -253,6 +253,114 @@ func FSMount(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr
 	return uintptr(mountFd), nil, nil
 }
 
+// mountSetattrKnownAttrFlags are the MOUNT_ATTR_* flags of mount_setattr(2).
+const mountSetattrKnownAttrFlags = linux.MOUNT_ATTR_RDONLY | linux.MOUNT_ATTR_NOSUID | linux.MOUNT_ATTR_NODEV | linux.MOUNT_ATTR_NOEXEC | linux.MOUNT_ATTR__ATIME | linux.MOUNT_ATTR_NODIRATIME | linux.MOUNT_ATTR_IDMAP | linux.MOUNT_ATTR_NOSYMFOLLOW
+
+// MountSetattr implements Linux syscall mount_setattr(2).
+func MountSetattr(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *kernel.SyscallControl, error) {
+	dirfd := args[0].Int()
+	pathAddr := args[1].Pointer()
+	flags := args[2].Uint()
+	attrAddr := args[3].Pointer()
+	size := args[4].SizeT()
+
+	// TODO(b/270247637): gVisor does not yet support automount, so
+	// AT_NO_AUTOMOUNT is a no-op.
+	if flags&^(linux.AT_EMPTY_PATH|linux.AT_RECURSIVE|linux.AT_SYMLINK_NOFOLLOW|linux.AT_NO_AUTOMOUNT) != 0 {
+		return 0, nil, linuxerr.EINVAL
+	}
+	if size < linux.MOUNT_ATTR_SIZE_VER0 {
+		return 0, nil, linuxerr.EINVAL
+	}
+	if size > uint(hostarch.PageSize) {
+		return 0, nil, linuxerr.E2BIG
+	}
+
+	// Must have CAP_SYS_ADMIN in the current mount namespace's associated user
+	// namespace.
+	//
+	// As on Linux, a Landlock domain does not refuse this call, although
+	// LandlockDomain.CheckMountChange refuses mount(2).
+	creds := t.Credentials()
+	if !creds.HasCapabilityIn(linux.CAP_SYS_ADMIN, t.MountNamespace().Owner) {
+		return 0, nil, linuxerr.EPERM
+	}
+
+	buf := make([]byte, size)
+	if _, err := t.CopyInBytes(attrAddr, buf); err != nil {
+		return 0, nil, err
+	}
+	// Fields of later versions of struct mount_attr must be zero.
+	for _, b := range buf[linux.MOUNT_ATTR_SIZE_VER0:] {
+		if b != 0 {
+			return 0, nil, linuxerr.E2BIG
+		}
+	}
+	var attr linux.MountAttr
+	attr.UnmarshalBytes(buf)
+
+	// A call that changes nothing succeeds without looking up the path.
+	if attr.AttrSet == 0 && attr.AttrClr == 0 && attr.Propagation == 0 {
+		return 0, nil, nil
+	}
+
+	switch attr.Propagation {
+	case 0, linux.MS_SHARED, linux.MS_PRIVATE, linux.MS_SLAVE:
+	case linux.MS_UNBINDABLE:
+		// MS_UNBINDABLE is not supported.
+		t.Kernel().EmitUnimplementedEvent(t, sysno)
+		return 0, nil, linuxerr.EINVAL
+	default:
+		return 0, nil, linuxerr.EINVAL
+	}
+	// Unknown flags are not valid, and attr_clr cannot contain
+	// MOUNT_ATTR_IDMAP.
+	if attr.AttrSet&^mountSetattrKnownAttrFlags != 0 ||
+		attr.AttrClr&^(mountSetattrKnownAttrFlags&^linux.MOUNT_ATTR_IDMAP) != 0 {
+		return 0, nil, linuxerr.EINVAL
+	}
+	// MOUNT_ATTR_IDMAP, MOUNT_ATTR_NODIRATIME and MOUNT_ATTR_NOSYMFOLLOW are not
+	// supported. No mount has the last two, so attr_clr can contain them.
+	if attr.AttrSet&^uint64(fsmountValidAttrFlags) != 0 {
+		t.Kernel().EmitUnimplementedEvent(t, sysno)
+		return 0, nil, linuxerr.EINVAL
+	}
+	// The atime modes are values, not flags. To change the mode, attr_clr must
+	// contain all of MOUNT_ATTR__ATIME.
+	if attr.AttrClr&linux.MOUNT_ATTR__ATIME != 0 {
+		if attr.AttrClr&linux.MOUNT_ATTR__ATIME != linux.MOUNT_ATTR__ATIME {
+			return 0, nil, linuxerr.EINVAL
+		}
+		switch attr.AttrSet & linux.MOUNT_ATTR__ATIME {
+		case linux.MOUNT_ATTR_NOATIME, linux.MOUNT_ATTR_STRICTATIME:
+		case linux.MOUNT_ATTR_RELATIME:
+			// relatime is not supported: atime is updated as with
+			// strictatime, and statfs(2) does not report ST_RELATIME.
+			t.Kernel().EmitUnimplementedEvent(t, sysno)
+			return 0, nil, linuxerr.EINVAL
+		default:
+			return 0, nil, linuxerr.EINVAL
+		}
+	} else if attr.AttrSet&linux.MOUNT_ATTR__ATIME != 0 {
+		return 0, nil, linuxerr.EINVAL
+	}
+	var set, clr vfs.MountOptions
+	parseAttrFlagsIntoMountOpts(uint32(attr.AttrSet), &set)
+	parseAttrFlagsIntoMountOpts(uint32(attr.AttrClr), &clr)
+	clr.Flags.NoATime = attr.AttrClr&linux.MOUNT_ATTR__ATIME != 0
+
+	path, err := copyInPath(t, pathAddr)
+	if err != nil {
+		return 0, nil, err
+	}
+	target, err := getTaskPathOperation(t, dirfd, path, shouldAllowEmptyPath(flags&linux.AT_EMPTY_PATH != 0), shouldFollowFinalSymlink(flags&linux.AT_SYMLINK_NOFOLLOW == 0), 0)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer target.Release(t)
+	return 0, nil, t.Kernel().VFS().SetMountAttrAt(t, creds, &target.pop, &set, &clr, uint32(attr.Propagation), flags&linux.AT_RECURSIVE != 0)
+}
+
 const supportedMoveMountFlags = linux.MOVE_MOUNT_F_EMPTY_PATH | linux.MOVE_MOUNT_T_EMPTY_PATH | linux.MOVE_MOUNT_F_SYMLINKS | linux.MOVE_MOUNT_T_SYMLINKS
 
 // MoveMount implements Linux syscall move_mount(2).

@@ -30,13 +30,17 @@ func (v *veth) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(2, &v.endpoints)
 }
 
-func (v *veth) afterLoad(context.Context) {}
-
 // +checklocksignore
 func (v *veth) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.LoadBool(0, &v.closed)
 	stateSourceObject.LoadUint32(1, &v.mtu)
 	stateSourceObject.Load(2, &v.endpoints)
+	stateSourceObject.AfterLoadTo(v)
+}
+
+// +checklocksignore
+func (v *veth) StateAfterLoad(ctx context.Context) {
+	v.afterLoad(ctx)
 }
 
 func (v *vethPacket) StateTypeName() string {
@@ -105,7 +109,7 @@ func (e *Endpoint) StateLoad(ctx context.Context, stateSourceObject state.Source
 }
 
 func init() {
-	state.RegisterNoHooks((*veth)(nil))
+	state.RegisterStruct((*veth)(nil))
 	state.RegisterNoHooks((*vethPacket)(nil))
 	state.RegisterNoHooks((*Endpoint)(nil))
 }

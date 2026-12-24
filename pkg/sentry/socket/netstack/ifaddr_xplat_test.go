@@ -45,7 +45,7 @@ type addrEventLog struct {
 }
 
 // OnInterfaceChangeEvent implements inet.InterfaceEventSubscriber.
-func (l *addrEventLog) OnInterfaceChangeEvent(context.Context, int32, inet.Interface) {}
+func (l *addrEventLog) OnInterfaceChangeEvent(context.Context, int32, inet.Interface, uint32) {}
 
 // OnInterfaceDeleteEvent implements inet.InterfaceEventSubscriber.
 func (l *addrEventLog) OnInterfaceDeleteEvent(context.Context, int32, inet.Interface) {}

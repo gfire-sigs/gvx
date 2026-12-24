@@ -135,6 +135,10 @@ func (s pciAddressSet) Swap(i, j int) {
 	s[i], s[j] = s[j], s[i]
 }
 
+// noIOMMUGroup indicates a PCI device has no exposed IOMMU group in sysfs
+// (either none on the host or shadowed by a remapped guest group).
+const noIOMMUGroup = -1
+
 // pciDeviceInfo contains information about a PCI device, including the path to
 // it on the host (not including the /sys/devices prefix), its physical and
 // virtual function addresses, and its IOMMU group number.
@@ -179,7 +183,7 @@ func walkPCIDeviceTopology(pciPath, sysDevicesPath string, devices map[string]*p
 	currentPCIDir := path.Base(pciPath)
 	if pciDeviceRegex.MatchString(currentPCIDir) && len(currentPCIDir) <= pciAddressLength {
 		if _, ok := devices[currentPCIDir]; !ok {
-			devices[currentPCIDir] = &pciDeviceInfo{}
+			devices[currentPCIDir] = &pciDeviceInfo{iommuGroup: noIOMMUGroup}
 		}
 	}
 
@@ -230,7 +234,7 @@ func walkPCIDeviceTopology(pciPath, sysDevicesPath string, devices map[string]*p
 				}
 			}
 
-			devices[pciDirChild] = &pciDeviceInfo{path: pciDirChildPath}
+			devices[pciDirChild] = &pciDeviceInfo{path: pciDirChildPath, iommuGroup: noIOMMUGroup}
 			if err := walkPCIDeviceTopology(pciDirChildPath, sysDevicesPath, devices); err != nil {
 				return err
 			}
@@ -406,6 +410,9 @@ func (fs *filesystem) mirrorSysDevicesDir(ctx context.Context, creds *auth.Crede
 				pciInfo, exist := pciInfos[pciDeviceName]
 				if !exist {
 					return nil, fmt.Errorf("no IOMMU group is found for device %v", pciDeviceName)
+				}
+				if pciInfo.iommuGroup == noIOMMUGroup {
+					continue
 				}
 				// A PCI device path looks something like pci0000:00/0000:00:04.0. To
 				// get to the /sys directory, we need to go up as many directories as

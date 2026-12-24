@@ -15,8 +15,6 @@
 package netstack
 
 import (
-	goContext "context"
-
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/atomicbitops"
 	"z.gfire.dev/gvx/pkg/context"
@@ -77,12 +75,6 @@ func (l *vethLink) SetMTU(mtu uint32) {
 	l.mtu.Store(mtu + header.EthernetMinimumSize)
 }
 
-func (l *vethLink) afterLoad(goContext.Context) {
-	if l.Endpoint != nil {
-		l.Endpoint.Restore()
-	}
-}
-
 // newVethNICEndpoint returns the link endpoint that a NIC for one end of a
 // veth pair uses.
 func newVethNICEndpoint(end *veth.Endpoint) stack.LinkEndpoint {
@@ -126,7 +118,7 @@ func (s *Stack) setLinkMTUByName(ctx context.Context, name string, mtu uint32) *
 		if err := s.Stack.SetNICMTU(id, mtu); err != nil {
 			return syserr.TranslateNetstackError(err)
 		}
-		s.sendChangeEvent(ctx, id)
+		s.sendChangeEvent(ctx, id, 0 /* flagChanges */)
 		return nil
 	}
 	return syserr.ErrNoDevice
