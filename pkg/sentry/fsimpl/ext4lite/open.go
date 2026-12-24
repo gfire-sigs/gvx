@@ -29,87 +29,106 @@ func (fs *filesystem) OpenAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 		return fs.openTmpfile(ctx, rp, opts)
 	}
 
-	if opts.Flags&linux.O_CREAT == 0 {
-		fs.lock(ctx)
-		d, err := fs.resolveLocked(ctx, rp)
-		if err != nil {
-			fs.unlock(ctx)
-			return nil, err
-		}
-		d.IncRef()
-		fs.unlock(ctx)
-		defer d.DecRef(ctx)
-		return d.open(ctx, rp, &opts, false)
-	}
-
-	mustCreate := opts.Flags&linux.O_EXCL != 0
-	start := rp.Start().Impl().(*dentry)
 	fs.lock(ctx)
-	unlocked := false
-	unlock := func() {
-		if !unlocked {
-			fs.unlock(ctx)
-			unlocked = true
+	d, created, err := fs.openTargetLocked(ctx, rp, &opts)
+	var parent *dentry
+	var name string
+	if err == nil {
+		d.IncRef()
+		if created {
+			// Capture the creation site before another operation can rename d.
+			parent, name = d.parent, d.name
 		}
 	}
-	defer unlock()
-	if rp.Done() {
-		// Reject attempts to open the mount root with O_CREAT.
-		if rp.MustBeDir() {
-			return nil, linuxerr.EISDIR
-		}
-		if mustCreate {
-			return nil, linuxerr.EEXIST
-		}
-		start.IncRef()
-		defer start.DecRef(ctx)
-		unlock()
-		return start.open(ctx, rp, &opts, false)
-	}
-afterTrailingSymlink:
-	parent, err := fs.walkParentDirLocked(ctx, rp, start)
+	fs.unlock(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if err := parent.inode.checkPermissions(rp.Credentials(), vfs.MayExec); err != nil {
+	if created {
+		defer rp.Mount().EndWrite()
+	}
+	defer d.DecRef(ctx)
+	fd, err := d.open(ctx, rp, &opts, created)
+	if err != nil {
 		return nil, err
 	}
+	if created {
+		fd.SetCreated()
+		parent.inode.watches.Notify(ctx, name, linux.IN_CREATE, 0, vfs.PathEvent, false)
+	}
+	return fd, nil
+}
+
+// openTargetLocked resolves the target of OpenAt. If it creates a file, the
+// caller must end the mount write after opening it.
+//
+// +checklocks:fs.mu
+func (fs *filesystem) openTargetLocked(ctx context.Context, rp *vfs.ResolvingPath, opts *vfs.OpenOptions) (*dentry, bool, error) {
+	if opts.Flags&linux.O_CREAT == 0 {
+		d, err := fs.resolveLocked(ctx, rp)
+		return d, false, err
+	}
+	mustCreate := opts.Flags&linux.O_EXCL != 0
+	start := rp.Start().Impl().(*dentry)
+	if !rp.Done() {
+		return fs.lookupOrCreateLocked(ctx, rp, start, opts, mustCreate)
+	}
+	// Reject attempts to open the mount root with O_CREAT.
 	if rp.MustBeDir() {
-		return nil, linuxerr.EISDIR
+		return nil, false, linuxerr.EISDIR
+	}
+	if mustCreate {
+		return nil, false, linuxerr.EEXIST
+	}
+	return start, false, nil
+}
+
+// +checklocks:fs.mu
+func (fs *filesystem) lookupOrCreateLocked(ctx context.Context, rp *vfs.ResolvingPath, start *dentry, opts *vfs.OpenOptions, mustCreate bool) (*dentry, bool, error) {
+afterTrailingSymlink:
+	parent, err := fs.walkParentDirLocked(ctx, rp, start)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := parent.inode.checkPermissions(rp.Credentials(), vfs.MayExec); err != nil {
+		return nil, false, err
+	}
+	if rp.MustBeDir() {
+		return nil, false, linuxerr.EISDIR
 	}
 	name := rp.Component()
 	child, followed, err := fs.stepLocked(ctx, rp, parent)
 	if followed {
 		if mustCreate {
-			return nil, linuxerr.EEXIST
+			return nil, false, linuxerr.EEXIST
 		}
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		start = parent
 		goto afterTrailingSymlink
 	}
 	if linuxerr.Equals(linuxerr.ENOENT, err) {
-		return fs.createAndOpen(ctx, rp, parent, name, &opts, unlock)
+		child, err := fs.createRegularLocked(rp, parent, name, opts.Mode)
+		return child, err == nil, err
 	}
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if mustCreate {
-		return nil, linuxerr.EEXIST
+		return nil, false, linuxerr.EEXIST
 	}
 	if rp.MustBeDir() && !child.inode.isDir() {
-		return nil, linuxerr.ENOTDIR
+		return nil, false, linuxerr.ENOTDIR
 	}
-	child.IncRef()
-	defer child.DecRef(ctx)
-	unlock()
-	return child.open(ctx, rp, &opts, false)
+	return child, false, nil
 }
 
-// createAndOpen creates a missing regular file with fs.mu held, then calls
-// unlock before opening it.
-func (fs *filesystem) createAndOpen(ctx context.Context, rp *vfs.ResolvingPath, parent *dentry, name string, opts *vfs.OpenOptions, unlock func()) (*vfs.FileDescription, error) {
+// createRegularLocked creates a missing regular file. On success it transfers
+// the mount writer to the caller so the mount stays writable through FD init.
+//
+// +checklocks:fs.mu
+func (fs *filesystem) createRegularLocked(rp *vfs.ResolvingPath, parent *dentry, name string, mode linux.FileMode) (*dentry, error) {
 	if name == "." || name == ".." {
 		return nil, linuxerr.EISDIR
 	}
@@ -124,27 +143,17 @@ func (fs *filesystem) createAndOpen(ctx context.Context, rp *vfs.ResolvingPath, 
 	if err := mnt.CheckBeginWrite(); err != nil {
 		return nil, err
 	}
-	defer mnt.EndWrite()
 	var ino *inode
 	if err := fs.writeOp(mnt, func(policy allocPolicy) error {
 		uid, gid, _ := parent.inode.newOwner(rp.Credentials())
 		var err error
-		ino, err = fs.newChildLocked(parent, name, modeRegular|uint16(opts.Mode&0o7777), uid, gid, 0, nil, policy)
+		ino, err = fs.newChildLocked(parent, name, modeRegular|uint16(mode&0o7777), uid, gid, 0, nil, policy)
 		return err
 	}); err != nil {
+		mnt.EndWrite()
 		return nil, err
 	}
-	child := fs.newDentryLocked(parent, name, ino)
-	child.IncRef()
-	defer child.DecRef(ctx)
-	unlock()
-	fd, err := child.open(ctx, rp, opts, true)
-	if err != nil {
-		return nil, err
-	}
-	fd.SetCreated()
-	parent.inode.watches.Notify(ctx, name, linux.IN_CREATE, 0, vfs.PathEvent, false)
-	return fd, nil
+	return fs.newDentryLocked(parent, name, ino), nil
 }
 
 // open creates the file description of d. The afterCreate flag is set when

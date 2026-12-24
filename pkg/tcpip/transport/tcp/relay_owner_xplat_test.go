@@ -320,11 +320,9 @@ func testListenerReplyPolicyRouting(t *testing.T, cookies, bindToDevice bool) {
 	if err := w.stack.SetForwardingDefaultAndAllNICs(ipv4.ProtocolNumber, true); err != nil {
 		t.Fatalf("enable forwarding: %v", err)
 	}
-	w.stack.AddRoute(tcpip.Route{
-		Destination: header.IPv4EmptySubnet,
-		NIC:         passivePolicyNIC,
-		RouteAttrs:  tcpip.RouteAttrs{Table: table},
-	})
+	route := tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: passivePolicyNIC}
+	route.Table = table
+	w.stack.AddRoute(route)
 	rule := stack.PolicyRule{Priority: 100, Mark: mark, MarkMask: ^uint32(0), Action: stack.RuleActionToTable, Table: table, SuppressPrefixLen: -1}
 	if err := w.stack.AddRule(ipv4.ProtocolNumber, rule, stack.RuleInsert{Excl: true}); err != nil {
 		t.Fatalf("AddRule: %v", err)

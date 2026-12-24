@@ -1695,7 +1695,9 @@ func testRPCFSPendingMutation(t *testing.T, ctx gvcontext.Context, interrupt fun
 	} else {
 		m.client.unblock()
 	}
-	m.fs.quiesceForSave()
+	if err := m.fs.quiesceForSave(goContext.Background()); err != nil {
+		t.Fatal(err)
+	}
 	if err := m.fs.resumeAfterSave(); err != nil {
 		t.Fatal(err)
 	}
@@ -1713,6 +1715,107 @@ func testRPCFSPendingMutation(t *testing.T, ctx gvcontext.Context, interrupt fun
 		want = rpcfsMissingPath
 	}
 	checkRPCFSPath(t, filepath.Join(m.dir, "target"), want)
+}
+
+func TestRPCFSBoundsAbandonedMutations(t *testing.T) {
+	m := newStallMount(t, 0)
+	result := make(chan error, 1)
+	for i := range maxPendingMutations {
+		ctx := newTrackerCtx()
+		go func() { result <- rpcfsMkdirMutation(ctx, m, fmt.Sprintf("pending-%d", i)) }()
+		awaitEnter(t, m.client.entered)
+		ctx.cancel()
+		awaitMutationResult(t, result, linuxerr.ERESTARTSYS)
+	}
+
+	overflow := newTrackerCtx()
+	t.Cleanup(overflow.cancel)
+	go func() { result <- rpcfsMkdirMutation(overflow, m, "overflow") }()
+	awaitMutationResult(t, result, linuxerr.EAGAIN)
+	if overflow.HasSideEffect() {
+		t.Fatal("rejected mutation marked a side effect")
+	}
+	if got := m.client.calls.Load(); got != maxPendingMutations {
+		t.Fatalf("peer received %d mutations, want %d", got, maxPendingMutations)
+	}
+
+	m.client.unblock()
+	if err := m.fs.quiesceForSave(goContext.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.fs.resumeAfterSave(); err != nil {
+		t.Fatal(err)
+	}
+	go func() { result <- rpcfsMkdirMutation(m.ctx, m, "recovered") }()
+	awaitMutationResult(t, result, nil)
+	checkRPCFSPath(t, filepath.Join(m.dir, "recovered"), rpcfsPathState{dir: true})
+}
+
+type saveDrainContext struct {
+	goContext.Context
+	waiting chan struct{}
+}
+
+func (ctx saveDrainContext) Done() <-chan struct{} {
+	select {
+	case ctx.waiting <- struct{}{}:
+	default:
+	}
+	return ctx.Context.Done()
+}
+
+func TestRPCFSQuiesceBusyResumesRPCs(t *testing.T) {
+	m := newStallMount(t, 0)
+	if err := os.WriteFile(filepath.Join(m.dir, "probe"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mutation := newTrackerCtx()
+	result := make(chan error, 1)
+	go func() { result <- rpcfsMkdirMutation(mutation, m, "pending") }()
+	awaitEnter(t, m.client.entered)
+	mutation.cancel()
+	awaitMutationResult(t, result, linuxerr.ERESTARTSYS)
+
+	handle, ok := HandleOf(m.rootVD.Mount().Filesystem())
+	if !ok {
+		t.Fatal("missing rpcfs handle")
+	}
+	ctx, cancel := goContext.WithCancel(goContext.Background())
+	defer cancel()
+	waiting := make(chan struct{}, 1)
+	drainResult := make(chan error, 1)
+	go func() {
+		drainResult <- handle.QuiesceForSave(saveDrainContext{Context: ctx, waiting: waiting})
+	}()
+	awaitEnter(t, waiting)
+
+	probe := newTrackerCtx()
+	t.Cleanup(probe.cancel)
+	statResult := make(chan error, 1)
+	go func() {
+		_, err := m.vfsObj.StatAt(probe, m.creds, m.pop("probe"), &vfs.StatOptions{})
+		statResult <- err
+	}()
+	awaitEnter(t, probe.blocked)
+
+	cancel()
+	awaitMutationResult(t, drainResult, linuxerr.EBUSY)
+	awaitMutationResult(t, statResult, nil)
+	if err := m.remountReadOnly(); err != linuxerr.EBUSY {
+		t.Fatalf("read-only transition after failed drain = %v, want EBUSY", err)
+	}
+
+	m.client.unblock()
+	if err := handle.QuiesceForSave(goContext.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := handle.ResumeAfterSave(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.remountReadOnly(); err != nil {
+		t.Fatalf("read-only transition after reply: %v", err)
+	}
+	checkRPCFSPath(t, filepath.Join(m.dir, "pending"), rpcfsPathState{dir: true})
 }
 
 func TestRPCFSPendingMutationMountSetattr(t *testing.T) {

@@ -115,6 +115,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/hostcpu/hostcpu_windows.go` | CurrentCPU returns the active logical CPU index on Windows. |
 | `pkg/sentry/hostfd/hostfd_darwin.go` | No file comment. |
 | `pkg/sentry/hostfd/hostfd_windows.go` | No file comment. |
+| `pkg/sentry/inet/context_xplat.go` | CtxNamespace is a Context.Value key for a referenced \*Namespace carried by off-task contexts (such as io_uring workerContext). |
 | `pkg/sentry/inet/namespace_restore_xplat.go` | StackCreatorProvider is an optional interface implemented by Stack values that supply a NetworkStackCreator during namespace creation or restore. |
 | `pkg/sentry/kernel/addrhole_xplat.go` | UserAddressHoles implements platform.AddressHolePlatform. |
 | `pkg/sentry/kernel/copyunit_xplat.go` | CopyUnit implements platform.CopyUnitPlatform. |

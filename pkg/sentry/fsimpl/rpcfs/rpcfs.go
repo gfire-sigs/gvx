@@ -44,6 +44,10 @@ const Name = "rpcfs"
 const (
 	rpcfsMagic       = 0x72706366 // "rpcf"
 	defaultChunkSize = 64 << 10
+
+	// Bound dispatches that may outlive their callers, including the writer
+	// refs and request data they keep until the peer replies or disconnects.
+	maxPendingMutations = 64
 )
 
 // Options configures an rpcfs filesystem instance.
@@ -126,7 +130,7 @@ func doRPC[T any](ctx context.Context, fs *filesystem, fn func(goContext.Context
 	if tracked && isAbandoned(tracker) {
 		return zero, linuxerr.ERESTARTSYS
 	}
-	c, release, err := fs.acquireClient(ctx)
+	c, release, err := fs.acquireClient(ctx, false)
 	if err != nil {
 		return zero, err
 	}
@@ -220,14 +224,15 @@ func waitRPC(ctx context.Context, ch <-chan struct{}) error {
 
 // doMutatingRPC requires the caller to hold a mount writer count. It takes
 // another one for the dispatch, so an interrupted or abandoned caller can
-// return without letting a read-only remount race the pending mutation.
+// return without letting a read-only remount race the pending mutation. If all
+// dispatch slots are occupied it returns EAGAIN without sending a request.
 func doMutatingRPC[T any](ctx context.Context, fs *filesystem, mnt *vfs.Mount, fn func(goContext.Context, Client) (T, error)) (T, error) {
 	tracker, tracked := ctx.(SideEffectTracker)
 	var zero T
-	if tracked && isAbandoned(tracker) {
+	if tracked && (isAbandoned(tracker) || (!tracker.HasSideEffect() && ctx.Interrupted())) {
 		return zero, linuxerr.ERESTARTSYS
 	}
-	c, release, err := fs.acquireClient(ctx)
+	c, release, err := fs.acquireClient(ctx, true)
 	if err != nil {
 		return zero, err
 	}
@@ -359,20 +364,20 @@ type filesystem struct {
 	// Never acquired by guest RPCs or VFS callbacks.
 	clientLifecycleMu sync.Mutex `state:"nosave"`
 	// clientMu is a leaf lock protecting client, watcher, clientReadOnly,
-	// label, maxChunk, quiesced, quiesceCh, inFlight, inFlightZero, and
-	// watchCtx/watchCancel/watchNotify/watchDone.
-	clientMu       sync.Mutex           `state:"nosave"`
-	client         Client               `state:"nosave"`
-	watcher        WatchClient          `state:"nosave"`
-	clientReadOnly bool                 `state:"nosave"`
-	quiesced       bool                 `state:"nosave"`
-	quiesceCh      chan struct{}        `state:"nosave"`
-	inFlight       int                  `state:"nosave"`
-	inFlightZero   chan struct{}        `state:"nosave"`
-	watchCtx       goContext.Context    `state:"nosave"`
-	watchCancel    goContext.CancelFunc `state:"nosave"`
-	watchNotify    chan struct{}        `state:"nosave"`
-	watchDone      chan struct{}        `state:"nosave"`
+	// label, maxChunk, quiesceCh, inFlight, inFlightZero, pendingMutations,
+	// and watchCtx/watchCancel/watchNotify/watchDone.
+	clientMu         sync.Mutex           `state:"nosave"`
+	client           Client               `state:"nosave"`
+	watcher          WatchClient          `state:"nosave"`
+	clientReadOnly   bool                 `state:"nosave"`
+	quiesceCh        chan struct{}        `state:"nosave"`
+	inFlight         int                  `state:"nosave"`
+	inFlightZero     chan struct{}        `state:"nosave"`
+	pendingMutations int                  `state:"nosave"`
+	watchCtx         goContext.Context    `state:"nosave"`
+	watchCancel      goContext.CancelFunc `state:"nosave"`
+	watchNotify      chan struct{}        `state:"nosave"`
+	watchDone        chan struct{}        `state:"nosave"`
 
 	// mu protects the dentry child maps. Lock order: fs.mu before fs.ancestryMu.
 	mu sync.Mutex `state:"nosave"`
@@ -394,14 +399,24 @@ type filesystem struct {
 	watchClosed bool                `state:"nosave"`
 }
 
-func (fs *filesystem) acquireClient(ctx context.Context) (Client, func(), error) {
+func (fs *filesystem) acquireClient(ctx context.Context, mutating bool) (Client, func(), error) {
 	for {
 		fs.clientMu.Lock()
-		if !fs.quiesced {
+		if fs.quiesceCh == nil {
 			c := fs.client
 			if c == nil {
 				fs.clientMu.Unlock()
 				return nil, nil, linuxerr.EIO
+			}
+			if mutating {
+				if fs.pendingMutations >= maxPendingMutations {
+					fs.clientMu.Unlock()
+					return nil, nil, linuxerr.EAGAIN
+				}
+				fs.pendingMutations++
+				fs.inFlight++
+				fs.clientMu.Unlock()
+				return c, fs.releaseMutation, nil
 			}
 			fs.inFlight++
 			fs.clientMu.Unlock()
@@ -422,7 +437,7 @@ func (fs *filesystem) acquireClient(ctx context.Context) (Client, func(), error)
 
 func (fs *filesystem) acquireWatcher(expectedCtx goContext.Context) (WatchClient, goContext.Context, func(), bool) {
 	fs.clientMu.Lock()
-	if fs.quiesced || fs.watcher == nil || (expectedCtx != nil && fs.watchCtx != expectedCtx) {
+	if fs.quiesceCh != nil || fs.watcher == nil || (expectedCtx != nil && fs.watchCtx != expectedCtx) {
 		fs.clientMu.Unlock()
 		return nil, nil, nil, false
 	}
@@ -433,14 +448,25 @@ func (fs *filesystem) acquireWatcher(expectedCtx goContext.Context) (WatchClient
 	return wc, wctx, fs.releaseInFlight, true
 }
 
+func (fs *filesystem) releaseMutation() {
+	fs.clientMu.Lock()
+	fs.pendingMutations--
+	fs.releaseInFlightLocked()
+	fs.clientMu.Unlock()
+}
+
 func (fs *filesystem) releaseInFlight() {
 	fs.clientMu.Lock()
+	fs.releaseInFlightLocked()
+	fs.clientMu.Unlock()
+}
+
+func (fs *filesystem) releaseInFlightLocked() {
 	fs.inFlight--
 	if fs.inFlight == 0 && fs.inFlightZero != nil {
 		close(fs.inFlightZero)
 		fs.inFlightZero = nil
 	}
-	fs.clientMu.Unlock()
 }
 
 func (fs *filesystem) maxChunkSize() int64 {
@@ -627,7 +653,7 @@ func cleanNotifyPath(raw string) string {
 
 func (fs *filesystem) deliverNotify(ev NotifyEvent) {
 	fs.clientMu.Lock()
-	if fs.quiesced || fs.watcher == nil {
+	if fs.quiesceCh != nil || fs.watcher == nil {
 		fs.clientMu.Unlock()
 		return
 	}

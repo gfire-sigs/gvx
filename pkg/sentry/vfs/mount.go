@@ -1034,6 +1034,10 @@ func (vfs *VirtualFilesystem) SetMountAttrAt(ctx context.Context, creds *auth.Cr
 	if !vfs.validInMountNSOrAnonRoot(ctx, mnt) {
 		return linuxerr.EINVAL
 	}
+	// A detached mount FD can come from a different user namespace.
+	if mnt.ns.anon && !creds.HasCapabilityIn(linux.CAP_SYS_ADMIN, mnt.ns.Owner) {
+		return linuxerr.EPERM
+	}
 	mnts := []*Mount{mnt}
 	if recursive {
 		mnts = mnt.submountsLocked()

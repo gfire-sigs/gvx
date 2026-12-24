@@ -248,7 +248,9 @@ func newStallMount(t *testing.T, maxChunk int64) *stallMount {
 	// goroutines before closing root.
 	t.Cleanup(func() {
 		client.unblock()
-		fsImpl.quiesceForSave()
+		if err := fsImpl.quiesceForSave(goContext.Background()); err != nil {
+			t.Errorf("quiesce for cleanup: %v", err)
+		}
 	})
 	return &stallMount{
 		ctx:    ctx,
@@ -288,7 +290,9 @@ func openStallWriteFile(t *testing.T, maxChunk int64) (*stallClient, *vfs.FileDe
 	// Drain in-flight RPCs before fd.DecRef and client.Close on teardown.
 	t.Cleanup(func() {
 		m.client.unblock()
-		m.fs.quiesceForSave()
+		if err := m.fs.quiesceForSave(goContext.Background()); err != nil {
+			t.Errorf("quiesce for cleanup: %v", err)
+		}
 	})
 	return m.client, fd, hostPath
 }

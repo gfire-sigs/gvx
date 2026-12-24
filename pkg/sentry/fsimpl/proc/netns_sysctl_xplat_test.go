@@ -16,6 +16,7 @@ package proc
 
 import (
 	"errors"
+	"net/netip"
 	"testing"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
@@ -29,7 +30,6 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/socket/netstack"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
-	"z.gfire.dev/gvx/pkg/tcpip"
 	"z.gfire.dev/gvx/pkg/tcpip/header"
 	"z.gfire.dev/gvx/pkg/tcpip/stack"
 	"z.gfire.dev/gvx/pkg/usermem"
@@ -245,6 +245,7 @@ func (e procNetnsEnv) checkWritableSysctl(t *testing.T, path, rootValue, childVa
 }
 
 func TestProcNetnsSysctlConcurrentWrites(t *testing.T) {
+	t.Parallel()
 	e := newProcNetnsEnv(t, vfs.MountOptions{})
 	for _, tc := range []struct {
 		name, value    string
@@ -284,8 +285,8 @@ func seedProcConntrack(t *testing.T, st *netstack.Stack) {
 		TotalLength: pktLen,
 		Protocol:    uint8(header.UDPProtocolNumber),
 		TTL:         64,
-		SrcAddr:     tcpip.AddrFrom4([4]byte{192, 0, 2, 1}),
-		DstAddr:     tcpip.AddrFrom4([4]byte{192, 0, 2, 2}),
+		SrcAddr:     netip.AddrFrom4([4]byte{192, 0, 2, 1}),
+		DstAddr:     netip.AddrFrom4([4]byte{192, 0, 2, 2}),
 	})
 	ip.SetChecksum(^ip.CalculateChecksum())
 	pkt.NetworkProtocolNumber = header.IPv4ProtocolNumber

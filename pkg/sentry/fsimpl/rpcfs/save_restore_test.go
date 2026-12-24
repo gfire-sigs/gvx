@@ -298,7 +298,9 @@ func TestRPCFSQuiesceBlocksNewRPCsUntilResume(t *testing.T) {
 		t.Fatal("HandleOf returned false")
 	}
 
-	handle.QuiesceForSave()
+	if err := handle.QuiesceForSave(goContext.Background()); err != nil {
+		t.Fatal(err)
+	}
 	done := make(chan error, 1)
 	go func() {
 		_, err := vfsObj.StatAt(ctx, creds, &vfs.PathOperation{

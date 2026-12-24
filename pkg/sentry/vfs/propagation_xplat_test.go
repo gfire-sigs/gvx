@@ -419,7 +419,7 @@ func TestSetMountAttrPropagationAndReadOnly(t *testing.T) {
 	if !strings.Contains(mounts.String(), "none /data tmpfs ro") || !strings.Contains(e.mountInfo(), " shared:") {
 		t.Fatalf("expected a read-only shared mount: %s\n%s", &mounts, e.mountInfo())
 	}
-	if err := e.vfsObj.MkdirAt(e.ctx, e.creds, e.pop("/data/a"), &vfs.MkdirOptions{Mode: 0755}); !linuxerr.Equals(linuxerr.EROFS, err) {
+	if err := e.vfsObj.MkdirAt(e.ctx, e.creds, e.popNoFollow("/data/a"), &vfs.MkdirOptions{Mode: 0755}); !linuxerr.Equals(linuxerr.EROFS, err) {
 		t.Fatalf("mkdir on read-only mount: got %v, want EROFS", err)
 	}
 	if err := e.vfsObj.SetMountAttrAt(e.ctx, e.creds, e.pop("/data"), empty, ro, linux.MS_PRIVATE, false); err != nil {
@@ -435,6 +435,39 @@ type mountNamespaceInodes struct{ mnt *vfs.Mount }
 
 func (g mountNamespaceInodes) GetNamespaceInode(ctx gvcontext.Context, ns vfs.Namespace) refs.TryRefCounter {
 	return nsfs.NewInode(ctx, g.mnt, ns)
+}
+
+func TestSetMountAttrDetachedOwner(t *testing.T) {
+	e := newPropTestEnv(t)
+	child, err := e.creds.NewChildUserNamespace()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs, err := nsfs.NewFilesystem(e.vfsObj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fs.DecRef(e.ctx)
+	mnt := e.vfsObj.NewDisconnectedMount(fs, nil, &vfs.MountOptions{})
+	defer mnt.DecRef(e.ctx)
+	ns, err := e.vfsObj.CloneTreeToAnonNS(e.ctx, e.mntns, e.root, mountNamespaceInodes{mnt}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ns.DecRef(e.ctx)
+	root := ns.Root(e.ctx)
+	defer root.DecRef(e.ctx)
+	pop := &vfs.PathOperation{Root: e.root, Start: root, Path: fspath.Parse(".")}
+	set := &vfs.MountOptions{ReadOnly: true}
+	if err := e.vfsObj.SetMountAttrAt(e.ctx, auth.NewRootCredentials(child), pop, set, &vfs.MountOptions{}, linux.MS_SHARED, false); !linuxerr.Equals(linuxerr.EPERM, err) {
+		t.Fatalf("child changing detached mount: got %v, want EPERM", err)
+	}
+	if root.Mount().ReadOnly() {
+		t.Fatal("denied change left detached mount read-only")
+	}
+	if err := e.vfsObj.SetMountAttrAt(e.ctx, e.creds, pop, set, &vfs.MountOptions{}, 0, false); err != nil {
+		t.Fatalf("owner changing detached mount: %v", err)
+	}
 }
 
 func TestSetMountAttrCannotUnlockInheritedReadOnly(t *testing.T) {

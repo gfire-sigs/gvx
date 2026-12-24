@@ -243,8 +243,6 @@ func (s ipcStore) SetSysctlValue(key, value string) {
 	s.ns.SetShmRmidForced(int32(v))
 }
 
-type ctxBoundNetnsKey struct{}
-
 // netnsBoundContext makes the FD's network namespace take precedence over the
 // caller's. Its owner must hold a reference to netns for the context's lifetime.
 type netnsBoundContext struct {
@@ -253,7 +251,7 @@ type netnsBoundContext struct {
 }
 
 func (c *netnsBoundContext) Value(key any) any {
-	if key == (ctxBoundNetnsKey{}) {
+	if key == inet.CtxNamespace {
 		if c.netns != nil {
 			c.netns.IncRef()
 		}
@@ -265,8 +263,8 @@ func (c *netnsBoundContext) Value(key any) any {
 // sysctlNamespaceRef returns a referenced network namespace. A bound context
 // or a task that has lost its namespace must not fall back to the root.
 func sysctlNamespaceRef(ctx context.Context) (ns *inet.Namespace, bound bool) {
-	if v := ctx.Value(ctxBoundNetnsKey{}); v != nil {
-		return v.(*inet.Namespace), true
+	if ns, bound := inet.NamespaceFromContext(ctx); bound {
+		return ns, true
 	}
 	if t := kernel.TaskFromContext(ctx); t != nil {
 		return t.GetNetworkNamespace(), true
