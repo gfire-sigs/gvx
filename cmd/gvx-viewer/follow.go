@@ -24,6 +24,7 @@ import (
 
 	"z.gfire.dev/gvx/cmd/gvx-viewer/android"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/ctrl"
+	"z.gfire.dev/gvx/cmd/gvx-viewer/panel"
 )
 
 // The limits of the questions to the guest and of the follower.
@@ -34,9 +35,7 @@ const (
 	guestRetry = time.Second
 	// answerLimit is the longest time that a question waits for its answer, and
 	// that a start of logcat waits for its reply.
-	answerLimit = 10 * time.Second
-	// answerBytes is the size of the longest answer.
-	answerBytes = 4 << 20
+	answerLimit = panel.AnswerLimit
 	// lineBytes is the size of the longest line of logcat that the viewer reads.
 	lineBytes = 4 << 10
 	// maxRestarts is the largest number of restarts of logcat in a row.
@@ -46,7 +45,6 @@ const (
 )
 
 var (
-	errAnswerBytes = errors.New("the answer is above the size limit")
 	errLogcatEnded = errors.New("logcat ended")
 	errLogcatStart = errors.New("the sandbox gave no reply to the start of logcat")
 )
@@ -56,27 +54,16 @@ type guest struct {
 	dial func() (control, error) // opens a connection that allows commands
 }
 
-// ask runs argv in the guest on a new connection and returns its standard output.
-// When the server refuses the command, ask returns the error code of the server
-// and no output. A command that fails, or that ends too late, gives no output and
-// no code. ask returns an error only when the connection does not open.
+// ask runs argv in the guest on a new connection, see panel.Ask. It returns an error
+// only when the connection does not open.
 func (g guest) ask(ctx context.Context, argv []string) (out, code string, err error) {
 	c, err := g.dial()
 	if err != nil {
 		return "", "", err
 	}
 	defer c.Close()
-	ctx, cancel := context.WithTimeout(ctx, answerLimit)
-	defer cancel()
-	var a answer
-	res, err := c.Exec(ctx, ctrl.ExecRequest{Argv: argv, Stdout: &a})
-	if refusal, ok := errors.AsType[*ctrl.Error](err); ok {
-		return "", refusal.Code, nil
-	}
-	if err != nil || res.ExitCode != 0 {
-		return "", "", nil
-	}
-	return a.b.String(), "", nil
+	out, code = panel.Ask(ctx, c, argv)
+	return out, code, nil
 }
 
 // state asks the guest for its state. It returns an error only when the connection
@@ -92,17 +79,6 @@ func (g guest) rotation(ctx context.Context) (int, bool, error) {
 	out, _, err := g.ask(ctx, android.DisplaysCommand())
 	r, ok := android.ParseDisplays(out)
 	return r, ok, err
-}
-
-// answer keeps at most answerBytes bytes.
-type answer struct{ b bytes.Buffer }
-
-// Write appends p. It returns an error when the answer gets too long.
-func (a *answer) Write(p []byte) (int, error) {
-	if a.b.Len()+len(p) > answerBytes {
-		return 0, errAnswerBytes
-	}
-	return a.b.Write(p)
 }
 
 // guestState is what the viewer knows about an Android guest.

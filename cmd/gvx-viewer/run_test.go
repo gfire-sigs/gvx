@@ -38,10 +38,12 @@ type fakeDesktop struct {
 	refusals int
 	silent   bool
 	run      func(d *fakeDesktop, h ggwd.Handler) // runs after the window opened
+	panel    startFunc                            // starts the control panel
 
 	host   fakeHost
 	wakes  chan struct{}
-	opened time.Duration // the time of the window since the start; 0 for no window
+	events chan ggwd.Event // the events that run gives to the loop
+	opened time.Duration   // the time of the window since the start; 0 for no window
 
 	mu    sync.Mutex
 	tries []time.Duration // the times of the screen connections
@@ -95,6 +97,8 @@ func (d *fakeDesktop) loop(h ggwd.Handler, _ *ggwd.RunOptions) error {
 		select {
 		case <-d.wakes:
 			h.HandleEvent(ggwd.WakeEvent{})
+		case ev := <-d.events:
+			h.HandleEvent(ev)
 		case <-done:
 			return h.HandleEvent(ggwd.ClosedEvent{})
 		}
@@ -106,6 +110,7 @@ func (d *fakeDesktop) loop(h ggwd.Handler, _ *ggwd.RunOptions) error {
 func (d *fakeDesktop) start(t *testing.T, args ...string) (int, string, time.Duration) {
 	d.t = t
 	d.wakes = make(chan struct{}, 1)
+	d.events = make(chan ggwd.Event)
 	d.host.onWake = func() {
 		select {
 		case d.wakes <- struct{}{}:
@@ -113,7 +118,7 @@ func (d *fakeDesktop) start(t *testing.T, args ...string) (int, string, time.Dur
 		}
 	}
 	d.g.start = time.Now()
-	v := viewer{connect: d.connect, control: d.g.dial, loop: d.loop, host: &d.host}
+	v := viewer{connect: d.connect, control: d.g.dial, loop: d.loop, host: &d.host, panel: d.panel}
 	var stderr bytes.Buffer
 	code := v.run(append([]string{"-connect", testLocal, "-control", "c.sock"}, args...), &stderr)
 	took := time.Since(d.g.start)

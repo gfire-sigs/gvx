@@ -29,6 +29,7 @@ import (
 	"github.com/ironpark/ggwd"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/android"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/ctrl"
+	"z.gfire.dev/gvx/cmd/gvx-viewer/panel"
 )
 
 func main() {
@@ -36,8 +37,12 @@ func main() {
 }
 
 // run starts the viewer with the command line arguments args and returns the exit
-// code. Each error goes to stderr in one line that starts with "gvx-viewer: ".
+// code. Each error goes to stderr in one line that starts with "gvx-viewer: ". With the
+// first argument "panel", it runs the control panel, which the viewer starts.
 func run(args []string, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == panelCommand {
+		return panel.Main(args[1:], os.Stdin, stderr)
+	}
 	return newViewer().run(args, stderr)
 }
 
@@ -48,6 +53,7 @@ type viewer struct {
 	control func(path string, capabilities ...string) (control, error)
 	loop    func(h ggwd.Handler, o *ggwd.RunOptions) error
 	host    host
+	panel   startFunc // starts the control panel
 }
 
 // newViewer returns the viewer of the program.
@@ -61,8 +67,9 @@ func newViewer() viewer {
 			}
 			return c, nil
 		},
-		loop: func(h ggwd.Handler, o *ggwd.RunOptions) error { return wdfx.Run(h, o, nil) },
-		host: ggwdHost{},
+		loop:  func(h ggwd.Handler, o *ggwd.RunOptions) error { return wdfx.Run(h, o, nil) },
+		host:  ggwdHost{},
+		panel: startPanel,
 	}
 }
 
@@ -120,6 +127,9 @@ func (v viewer) open(a *app, stderr io.Writer) error {
 		a.s = s
 		a.follow = newFollower(g, state, a.snapshotOn())
 		a.follow.wait = a.cfg.snapshotAfter // the snapshot has the rotation at its own time
+		if !a.snapshotOn() {
+			a.controls = newControls(v.panel, stderr)
+		}
 		return nil
 	}
 	s, err := dial(v.connect, a.cfg.addr, dialTimeout)

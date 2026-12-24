@@ -272,7 +272,10 @@ func TestDialNeedsEachCapability(t *testing.T) {
 					}
 					return
 				}
-				wantFailure(t, err, "does not allow "+tc.missing+":")
+				wantFailure(t, err, "ctrl: the socket does not allow "+tc.missing+":")
+				if !errors.Is(err, ErrNotAllowed) {
+					t.Errorf("the error %v is not ErrNotAllowed", err)
+				}
 			})
 		})
 	}

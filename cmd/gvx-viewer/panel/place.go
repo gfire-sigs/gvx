@@ -1,0 +1,50 @@
+// Copyright 2026 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package panel
+
+// Rect is a rectangle on a monitor in device-independent pixels. X and Y belong to the
+// top-left corner of the content of a window, without its title bar.
+type Rect struct{ X, Y, W, H float64 }
+
+// The numbers of Place.
+const (
+	panelWidth  = 320
+	panelHeight = 640
+	workSpare   = 40 // the part of the height of the work area that the panel does not use
+	gap         = 16 // the space between the viewer and the panel
+	margin      = 8  // the space between the panel and the side of the work area
+)
+
+// TitleBar is the height of the title bar of a window in device-independent pixels.
+const TitleBar = 32
+
+// Place returns the place and the size of the panel window. viewer is the viewer
+// window, and work is the part of its monitor for windows. The panel comes to the right
+// of the viewer. Without room there, it comes to the left. Without room there also, it
+// comes to the right side of the work area and covers a part of the viewer.
+func Place(viewer, work Rect) Rect {
+	p := Rect{W: panelWidth, H: min(panelHeight, work.H-workSpare)}
+	right, end := viewer.X+viewer.W, work.X+work.W
+	switch {
+	case right+gap+p.W+margin <= end:
+		p.X = right + gap
+	case viewer.X-gap-p.W-margin >= work.X:
+		p.X = viewer.X - gap - p.W
+	default:
+		p.X = end - margin - p.W
+	}
+	p.Y = max(min(viewer.Y, work.Y+work.H-p.H), work.Y+TitleBar)
+	return p
+}

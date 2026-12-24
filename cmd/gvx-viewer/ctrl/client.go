@@ -37,6 +37,9 @@ type Contact struct {
 	Y  int32  `json:"y"`
 }
 
+// ErrNotAllowed tells that the server does not list a capability that the caller named.
+var ErrNotAllowed = errors.New("ctrl: the socket does not allow")
+
 // Error is an error that the server gives in a reply.
 type Error struct {
 	Code      string `json:"code"`
@@ -221,7 +224,7 @@ func handshake(nc net.Conn, token string, timeout time.Duration, capabilities []
 		if name == CapTouch {
 			reason = "the sandbox has no touch screen, or the policy of the socket refuses touch input"
 		}
-		return nil, fmt.Errorf("ctrl: the socket does not allow %s: %s", name, reason)
+		return nil, fmt.Errorf("%w %s: %s", ErrNotAllowed, name, reason)
 	}
 	limit := r.MaxFrameBytes
 	if limit < 1 || limit > maxFrameBytes {

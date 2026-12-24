@@ -42,7 +42,8 @@
 // A change between portrait and landscape exchanges the width and the height of the
 // window, unless the window has the new shape already. A window that is maximized,
 // full screen, or minimized keeps its size. It takes the shape of the picture when it
-// is normal again.
+// is normal again. The new size with the title bar is not above the work area of the
+// monitor.
 //
 // With -android, the viewer can start before Android. It tries the screen
 // connection each second, for at most 180 seconds. The title shows "Android starts"
@@ -53,6 +54,32 @@
 // When logcat ends or does not start eleven times in a row, the last rotation stays,
 // and the title gives the reason. A run of logcat of 60 seconds starts the count
 // again.
+//
+// With -android, the control panel opens in a second window beside the viewer. It has
+// buttons for the keys, the rotation, a screenshot, and a recording. It also sets the size
+// of the screen, the location, and the battery, and it pauses the sandbox. Each button runs
+// commands in the guest through exec. The button Pause also needs lifecycle.pause, and
+// without it the button stays off.
+//
+// The files go to the folder gvx in the folder for pictures of the user. On Windows,
+// OneDrive can hold that folder, and it then uploads the files. The button for the size of
+// the screen changes only the screen of Android. The screen connection keeps the size of
+// its frame.
+//
+// The panel is another process of this program with the command "gvx-viewer panel". The
+// viewer starts it one time, when its window does not change. When Android is ready, the
+// viewer first waits for the rotation, for at most 5 seconds. When the panel fails, the
+// title gives the reason, and the viewer goes on. The panel closes when the viewer closes,
+// and the viewer stays when the user closes the panel. With -snapshot, there is no panel.
+//
+// Before its end, the panel saves a recording, which can take more than a minute, and it
+// continues a sandbox that it paused. It does this also after Ctrl+C in the terminal of
+// the viewer. The end of the viewer counts as the first close of the panel. A second close
+// by the user ends this work at once. The recording is then lost, and the sandbox can stay
+// paused.
+//
+// After a crash of the panel, the pause also stays. The command "rungvx unpause" ends it.
+// The next panel removes the recordings in the guest that are older than one day.
 //
 // The flag -snapshot FILE writes a PNG file and exits. With -android, the file has
 // the direction that the user sees. The viewer asks for it when the delay of
@@ -75,6 +102,10 @@
 //     screen. A change between portrait and landscape can then change the size at once,
 //     or it can have no effect on the window. On Wayland, the viewer also does not see
 //     that the window is minimized, and it changes the size at once.
+//   - Android writes a frame of a recording only after a change of the screen. So the
+//     video ends at the last change. A recording without a change has one frame and the
+//     length 0.
+//   - Android ends a recording after 180 seconds, and the panel then saves it.
 //   - While the sandbox is slow, the moves of one set of contacts merge into the
 //     newest list. When 32 lists wait, each new list takes the place of the
 //     newest waiting list, so a short tap can then be lost.

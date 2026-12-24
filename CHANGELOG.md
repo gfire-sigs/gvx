@@ -29,6 +29,14 @@ This file records the observable changes of each `gvx` release. The release work
   - With `-snapshot`, the PNG file has the direction that the user sees. The viewer exits with the code 3 when the guest gives no rotation in 60 s. After a `-snapshot-after` of more than 50 s, this limit is 10 s after the delay.
   - Without `-android`, the viewer works as before.
   - `bash cmd/gvx-viewer/gate/android.sh rotation` and the stage `early` test the viewer against Android on a Windows host. The script now also needs `GVX_GPU_RENDERER`, and `GVX_GATE_PORT` sets its host port.
+- **Control panel for an Android guest (`cmd/gvx-viewer/panel`, `cmd/gvx-viewer`, `cmd/gvx-viewer/android`)**: `-android` also opens a second window beside the viewer. Its buttons press the keys of the phone, turn the screen, take a screenshot, and record the screen. They also set the size of the screen, the location, and the battery, and they pause the sandbox.
+  - The panel is the command `gvx-viewer panel` in its own process. When it does not start, the title of the viewer gives the reason, and the viewer goes on. The panel closes when the viewer closes.
+  - The panel needs a control socket that lists `exec`. The button Pause also needs `lifecycle.pause`.
+  - The files go to the folder `gvx` in the folder for pictures of the user. The panel overwrites no file, and it removes an incomplete one.
+  - A close during a recording first saves the recording. A close also continues a sandbox that the panel paused. The end of the viewer and Ctrl+C in its terminal do the same. A close of the panel after one of these events ends it at once. The recording is then lost, and the sandbox can stay paused. When this work fails while the viewer runs, the title of the viewer gives the reason.
+  - Android ends a recording after 180 s. A recording of a still screen has one frame and the length 0.
+  - The module needs four more indirect modules for `ggui`: `github.com/ironpark/keychain`, `github.com/ironpark/svgx`, `golang.org/x/image`, and `golang.org/x/text`.
+  - `bash cmd/gvx-viewer/gate/android.sh panel` runs each action against Android and reads its effect with other commands.
 
 ## [v0.43.10042026122500] - 2026-12-25
 

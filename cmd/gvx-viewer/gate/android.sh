@@ -14,9 +14,10 @@
 # limitations under the License.
 
 # Runs one stage of the guest tests of gvx-viewer. The stage client starts a small
-# Linux guest and runs execprobe against it. The stages rotation and early start
-# Android, and they open viewer windows. They need Windows, because they close a
-# window as the user does.
+# Linux guest and runs execprobe against it. The other stages start Android. The stage
+# panel runs each action of the control panel without a window. The stages rotation and
+# early open viewer windows. They need Windows, because they close a window as the user
+# does.
 #
 # Run it from the root of the repository: bash cmd/gvx-viewer/gate/android.sh STAGE
 # GVX_RUNGVX names the program rungvx, and GVX_GPU_RENDERER names its GPU worker.
@@ -41,6 +42,7 @@ esac
 TMP=""
 sandbox_pid=""
 viewer_pid=""
+panel_pid=""
 
 # native prints a path in the form that a native program reads.
 native() {
@@ -57,13 +59,10 @@ fail() {
 	exit 1
 }
 
-# limited runs a command for at most $1 seconds, and then it kills the command.
-# rungvx exec and rungvx stop have no limit while the guest does not start.
-limited() {
-	local end=$((SECONDS + $1)) pid
-	shift
-	"$@" &
-	pid=$!
+# wait_limited waits for the background process $2 for at most $1 seconds, and then it
+# kills the process. It returns the exit code of the process.
+wait_limited() {
+	local end=$((SECONDS + $1)) pid=$2
 	while kill -0 "$pid" 2>/dev/null; do
 		if [ "$SECONDS" -ge "$end" ]; then
 			kill -9 "$pid" 2>/dev/null || true
@@ -74,12 +73,29 @@ limited() {
 	wait "$pid" 2>/dev/null
 }
 
+# limited runs a command for at most $1 seconds, and then it kills the command.
+# rungvx exec and rungvx stop have no limit while the guest does not start.
+limited() {
+	local limit=$1
+	shift
+	"$@" &
+	wait_limited "$limit" $!
+}
+
 # kill_viewer kills the viewer that start_viewer started.
 kill_viewer() {
 	if [ -n "$viewer_pid" ]; then
 		kill -9 "$viewer_pid" 2>/dev/null || true
 		wait "$viewer_pid" 2>/dev/null || true
 		viewer_pid=""
+	fi
+}
+
+# kill_panel kills the control panel that expect_panel found.
+kill_panel() {
+	if [ -n "$panel_pid" ]; then
+		powershell "Stop-Process -Force -Id $panel_pid" >/dev/null 2>&1 || true
+		panel_pid=""
 	fi
 }
 
@@ -103,7 +119,7 @@ stop_sandbox() {
 	sandbox_pid=""
 }
 
-# finish runs on every exit. It stops the viewer and the sandbox. After a success it
+# finish runs on every exit. It stops the viewer, its control panel, and the sandbox. After a success it
 # removes the work directory. After a failure it prints the end of the sandbox log
 # and the path of the work directory. A second INT or TERM does not stop it.
 finish() {
@@ -112,6 +128,7 @@ finish() {
 	trap '' INT TERM
 	set +e
 	kill_viewer
+	kill_panel
 	stop_sandbox
 	# After a signal, a command of limited can still run.
 	for pid in $(jobs -p); do
@@ -137,13 +154,13 @@ trap 'exit 130' INT TERM
 
 stage=${1:-}
 case "$stage" in
-client) ;;
+client | panel) ;;
 rotation | early)
 	if [ -z "$exe" ]; then
 		fail "the stage $stage needs Windows"
 	fi
 	;;
-*) fail "the stage is '$stage', want client, rotation, or early" ;;
+*) fail "the stage is '$stage', want client, rotation, early, or panel" ;;
 esac
 if [ -z "${GVX_RUNGVX:-}" ]; then
 	fail "GVX_RUNGVX is empty, and it must name the program rungvx"
@@ -269,6 +286,33 @@ close_viewer() {
 	viewer_pid=""
 	if [ "$rc" -ne 0 ]; then
 		fail "the viewer ended with the exit code $rc: $(cat "$TMP/viewer.log")"
+	fi
+}
+
+# panel_shown succeeds when the viewer has a control panel with a window. The process of
+# the panel is then in $panel_pid.
+panel_shown() {
+	panel_pid=$(viewer_window 'foreach ($c in Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id)") { if ((Get-Process -Id $c.ProcessId).MainWindowTitle -eq "Android controls") { $c.ProcessId } }' 2>"$TMP/powershell.log")
+	[ -n "$panel_pid" ]
+}
+
+# expect_panel fails when the viewer shows no control panel within 30 seconds.
+expect_panel() {
+	within 30 panel_shown || fail "the viewer has no control panel: $(cat "$TMP/viewer.log")"
+}
+
+# panel_ended succeeds when the process of the control panel has ended.
+panel_ended() {
+	[ "$(powershell "@(Get-Process | Where-Object Id -eq $panel_pid).Count")" = 0 ]
+}
+
+# expect_no_panel fails when the control panel runs 20 seconds after the end of the viewer
+# by $1, or when it wrote an error.
+expect_no_panel() {
+	within 20 panel_ended || fail "the control panel did not end after $1"
+	panel_pid=""
+	if grep '^gvx-viewer: panel: ' "$TMP/viewer.log"; then
+		fail "the control panel failed before $1"
 	fi
 }
 
@@ -402,16 +446,20 @@ rotation_stage() {
 		fail "logcat started $((SECONDS - since)) s after the event, and the test needs less than 10 s"
 	fi
 	within 30 has_shape landscape || fail "the window of the viewer did not turn: $(cat "$TMP/viewer.log")"
+	expect_panel
 	# The viewer knows the rotation 1 now. It asks dumpsys again only after a new start of
 	# logcat. So an event of logcat must turn the window.
 	in_guest /system/bin/cmd window user-rotation lock 0 || fail "cmd window failed"
 	within 20 has_shape portrait || fail "the window of the viewer did not follow a new rotation: $(cat "$TMP/viewer.log")"
 	close_viewer
+	expect_no_panel "WM_CLOSE"
 	expect_no_logcat "WM_CLOSE"
 
 	start_viewer
 	within 60 logcat_runs || fail "the second viewer started no logcat: $(cat "$TMP/viewer.log")"
+	expect_panel
 	kill_viewer
+	expect_no_panel "the kill of the viewer"
 	expect_no_logcat "the kill of the viewer"
 
 	limited 180 "$TMP/viewer.test$exe" -test.run '^TestGuestInputEnd$' -test.v -guest-control "$sock" ||
@@ -463,7 +511,9 @@ early_stage() {
 		fail "the viewer ended during the boot: $(cat "$TMP/viewer.log")"
 	fi
 	within 30 has_devices || fail "the input devices are wrong: $(cat "$TMP/devices.log")"
+	expect_panel
 	close_viewer
+	expect_no_panel "WM_CLOSE"
 
 	wrong_points=""
 	show_pointer 1
@@ -473,12 +523,279 @@ early_stage() {
 	expect_points
 }
 
+# gives succeeds when a line of the output of a command in the guest has the pattern $1.
+# The file guest.log keeps the output.
+gives() {
+	local pattern=$1
+	shift
+	in_guest "$@" 2>&1 | tr -d '\r' >"$TMP/guest.log" || return 1
+	grep -qE -- "$pattern" "$TMP/guest.log"
+}
+
+# expect fails when a command in the guest does not give the pattern $2 within 20
+# seconds. $1 names the action.
+expect() {
+	local what=$1
+	shift
+	within 20 gives "$@" || fail "$what: guest.log has no line with '$1' from the command: ${*:2}"
+}
+
+# action runs one action of the control panel and prints the status line of the panel.
+action() {
+	limited 200 "$TMP/actions$exe" -control "$sock" -out "$TMP/files" "$@" >"$TMP/action.log" ||
+		fail "the action '$*' failed"
+	cat "$TMP/action.log"
+}
+
+# expect_front fails when the activity $2 does not come to the front of Android.
+expect_front() {
+	expect "$1" "topResumedActivity=.*$2" /system/bin/dumpsys activity activities
+	sleep 2
+}
+
+# music_volume prints the volume of the music.
+music_volume() {
+	in_guest /system/bin/cmd media_session volume --stream 3 --get | tr -d '\r' | sed -n 's/.*volume is \([0-9][0-9]*\).*/\1/p'
+}
+
+# expect_volume presses the volume key $1 two times. The first press only shows the
+# volume, so the second one must change it from $2 to $3. The screen must show no volume
+# before the first press.
+expect_volume() {
+	local now
+	sleep 6
+	action key "$1"
+	sleep 1
+	action key "$1"
+	sleep 1
+	now=$(music_volume)
+	if [ "$now" != "$3" ]; then
+		fail "$1: the volume is '$now' after two presses, and it was $2, want $3"
+	fi
+}
+
+# open_settings opens a page of the settings app. $1 is the end of the intent, and $2 is
+# the end of the activity.
+open_settings() {
+	in_guest /system/bin/am start -W -a "android.settings.$1" >/dev/null || fail "am start failed"
+	expect_front "the page $1" "$2"
+}
+
+# panel_keys tests the keys of the panel except Power.
+panel_keys() {
+	local home='[Ll]auncher' settings=SettingsHomepageActivity volume
+	open_settings SETTINGS "$settings"
+	open_settings DISPLAY_SETTINGS DisplaySettingsActivity
+	action key Back
+	expect_front Back "$settings"
+	action key Overview
+	expect_front Overview "$home"
+	action key Back
+	expect_front "Back after Overview" "$settings"
+	action key Home
+	expect_front Home "$home"
+	action key Back
+	sleep 3
+	gives "topResumedActivity=.*$home" /system/bin/dumpsys activity activities ||
+		fail "the launcher did not stay after Home and Back"
+
+	volume=$(music_volume)
+	if [ -z "$volume" ]; then
+		fail "Android gave no volume"
+	fi
+	expect_volume "Volume up" "$volume" $((volume + 1))
+	expect_volume "Volume down" $((volume + 1)) "$volume"
+}
+
+# png_size prints the size of the PNG file $1 in the form 1280x720.
+png_size() {
+	od -An -v -tu1 -j16 -N8 "$1" | awk '{ print ($1 * 256 + $2) * 65536 + $3 * 256 + $4 "x" ($5 * 256 + $6) * 65536 + $7 * 256 + $8 }'
+}
+
+# expect_rotation fails when Android does not turn to the rotation $2.
+expect_rotation() {
+	within 20 has_rotation "$2" || fail "$1: Android did not turn to the rotation $2"
+}
+
+# panel_rotation tests the buttons of the rotation. The launcher is in front.
+panel_rotation() {
+	local size
+	expect_rotation "the start" 0
+	action rotate left
+	expect_rotation "Rotate left" 1
+	action rotate right
+	expect_rotation "Rotate right" 0
+	action rotate left
+	expect_rotation "Rotate left again" 1
+	screenshot "$TMP/turned.png"
+	size=$(png_size "$TMP/turned.png")
+	if [ "$size" != 1280x720 ]; then
+		fail "the screen has the size $size in the rotation 1, want 1280x720"
+	fi
+	action rotate automatic
+	expect_rotation Automatic 0
+	expect Automatic '^free$' /system/bin/cmd window user-rotation
+}
+
+# has_density succeeds when wm density gives only the lines $1.
+has_density() {
+	[ "$(in_guest /system/bin/wm density | tr -d '\r')" = "$1" ]
+}
+
+# expect_profile applies the profile $1. The screen must then have the size $2, and wm
+# density must give the lines $3.
+expect_profile() {
+	action profile "$1"
+	expect "the profile $1" "cur=$2( |\$)" /system/bin/dumpsys window displays
+	within 20 has_density "$3" || fail "the profile $1: wm density does not give '$3'"
+}
+
+# panel_profiles tests each profile and the reset.
+panel_profiles() {
+	local device="Physical density: 320" high=$'\nOverride density: 420'
+	expect_profile Phone 1080x2400 "$device$high"
+	expect_profile "Small phone" 720x1280 "$device"
+	expect_profile Tablet 1600x2560 "$device"
+	expect_profile "Foldable open" 2208x1840 "$device$high"
+	expect_profile Default 720x1280 "$device"
+}
+
+# panel_location tests the location. The mark [mock] must first be there, so its absence
+# after Clear has a meaning.
+panel_location() {
+	local name
+	action location 37.5 127.25
+	for name in gps network; do
+		expect "the location of $name" "last location=.*$name 37\.500000,127\.250000" /system/bin/dumpsys location
+	done
+	expect "the location" '\[mock\]' /system/bin/dumpsys location
+	action location clear
+	gives 'last location' /system/bin/dumpsys location || fail "dumpsys location failed after Clear"
+	if grep -qF '[mock]' "$TMP/guest.log"; then
+		fail "a provider has the mark [mock] after Clear, see guest.log"
+	fi
+}
+
+# expect_battery fails when the battery does not have the level $2, the status $3, and
+# the charger $4.
+expect_battery() {
+	expect "$1" "^ *level: $2\$" /system/bin/dumpsys battery
+	expect "$1" "^ *status: $3\$" /system/bin/dumpsys battery
+	expect "$1" "^ *AC powered: $4\$" /system/bin/dumpsys battery
+}
+
+# panel_battery tests the battery. The battery of this Android has the level 0 and the
+# status 1, which is an unknown one.
+panel_battery() {
+	action battery 37 Discharging
+	expect_battery Discharging 37 3 false
+	action battery 37 Charging
+	expect_battery Charging 37 2 true
+	action battery reset
+	expect "the reset of the battery" '^ *level: 0$' /system/bin/dumpsys battery
+	expect "the reset of the battery" '^ *status: 1$' /system/bin/dumpsys battery
+}
+
+# recordings prints the names of the files with the text gvx-record- in the guest.
+recordings() {
+	in_guest /system/bin/find /data/local/tmp -name '*gvx-record-*' | tr -d '\r' | sed 's,.*/,,' | sort
+}
+
+# panel_old_recordings tests the removal of the old recordings. The start of the panel
+# must remove only the old file with the name of a recording.
+panel_old_recordings() {
+	local dir=/data/local/tmp id=0123456789abcdef left
+	local old=gvx-record-20200101-000000-$id.mp4
+	local fresh=(gvx-record-20261222-205500-$id.mp4 gvx-record-20261222-205501-$id.mp4)
+	local other=(gvx-record-note.mp4 "my-$old" "x$old")
+	in_guest /system/bin/touch "${fresh[@]/#/$dir/}" || fail "touch failed"
+	in_guest /system/bin/touch -d "2020-01-01 00:00:00" "$dir/$old" "${other[@]/#/$dir/}" || fail "touch failed"
+	action start
+	left=$(recordings) || fail "find failed"
+	if [ "$left" != "$(printf '%s\n' "${fresh[@]}" "${other[@]}" | sort)" ]; then
+		fail "the start of the panel left these files, want all files except $old: $left"
+	fi
+	in_guest /system/bin/rm "${fresh[@]/#/$dir/}" "${other[@]/#/$dir/}" || fail "rm failed"
+}
+
+# panel_record tests the recording. Android writes a frame only after a change of the
+# screen, so the notifications move during the recording.
+panel_record() {
+	local pid n left
+	"$TMP/actions$exe" -control "$sock" -out "$TMP/files" record >"$TMP/action.log" &
+	pid=$!
+	for n in 1 2 3 4; do
+		in_guest /system/bin/cmd statusbar expand-notifications || fail "cmd statusbar failed"
+		sleep 1
+		in_guest /system/bin/cmd statusbar collapse || fail "cmd statusbar failed"
+		sleep 1
+	done
+	wait_limited 200 "$pid" || fail "the action 'record' failed"
+	cat "$TMP/action.log"
+	left=$(recordings) || fail "find failed"
+	if [ -n "$left" ]; then
+		fail "the guest still has the recording $left"
+	fi
+}
+
+# panel_screenshot tests the second of two screenshots with another screen.
+panel_screenshot() {
+	local path
+	in_guest /system/bin/input keyevent HOME || fail "input failed"
+	expect_front "the key HOME" '[Ll]auncher'
+	action screenshot
+	open_settings SETTINGS SettingsHomepageActivity
+	within 60 is_still || fail "the screen of Android does not become still"
+	action screenshot
+	path=$(sed 's/^Screenshot: //' "$TMP/action.log")
+	screenshot "$TMP/screen.png"
+	"$TMP/comparepng$exe" "$path" "$TMP/screen.png" || fail "the screenshot of the panel differs from the screen of Android"
+}
+
+# panel_pause tests the button of the sandbox. After the program ends, the pause stays.
+panel_pause() {
+	action pause
+	if in_guest /system/bin/getprop sys.boot_completed >"$TMP/guest.log" 2>&1 ||
+		! grep -qF ALREADY_PAUSED "$TMP/guest.log"; then
+		fail "the sandbox is not paused: $(cat "$TMP/guest.log")"
+	fi
+	action continue
+	expect Continue '^1$' /system/bin/getprop sys.boot_completed
+}
+
+# panel_stage runs each action of the control panel, and it reads the effect with other
+# commands of Android.
+panel_stage() {
+	# The screen must stay on without an input.
+	in_guest /system/bin/settings put system screen_off_timeout 1800000 || fail "settings failed"
+	within 60 is_still || fail "the screen of Android does not become still"
+	panel_keys
+	panel_rotation
+	panel_profiles
+	panel_location
+	panel_battery
+	panel_old_recordings
+	panel_record
+	panel_screenshot
+	action key Power
+	expect Power 'mWakefulness=Asleep' /system/bin/dumpsys power
+	action key Power
+	expect "Power again" 'mWakefulness=Awake' /system/bin/dumpsys power
+	panel_pause
+}
+
 case "$stage" in
 client)
 	(cd "$mod" && go build -o "$TMP/execprobe$exe" ./gate/execprobe)
 	start_linux
 	wait_started
 	"$TMP/execprobe$exe" -control "$sock" || fail "execprobe failed"
+	;;
+panel)
+	(cd "$mod" && go build -o "$TMP/actions$exe" ./gate/actions && go build -o "$TMP/comparepng$exe" ./gate/comparepng)
+	start_android
+	wait_started
+	panel_stage
 	;;
 *)
 	(cd "$mod" && go build -o "$TMP/gvx-viewer$exe" . && go build -o "$TMP/pointer$exe" ./gate/pointer &&

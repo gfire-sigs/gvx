@@ -61,13 +61,14 @@ The script runs these stages in order. A failed stage stops the run and prints t
 
 ## Android guest gate
 
-The script `android.sh` starts one sandbox, runs the programs of one stage against it, and stops it. The stage `client` starts a small Linux guest in place of Android. Run this stage after you change the ctrl package. Run the other two stages after you change the rotation, the geometry, or the start with `-android`.
+The script `android.sh` starts one sandbox, runs the programs of one stage against it, and stops it. The stage `client` starts a small Linux guest in place of Android. Run this stage after you change the ctrl package. Run the stages `rotation` and `early` after you change the rotation, the geometry, or the start with `-android`. Run the stage `panel` after you change the panel package or a command of the control panel.
 
 | Stage | Guest | Programs |
 | :--- | :--- | :--- |
 | `client` | Alpine Linux with the command `sleep 3600` | `execprobe` |
 | `rotation` | Android with its screen server | gvx-viewer, `pointer`, `comparepng`, and the test `TestGuestInputEnd` |
 | `early` | Android with its screen server | gvx-viewer and `pointer` |
+| `panel` | Android with its screen server | `actions` and `comparepng` |
 
 The program `execprobe` proves these facts about the ctrl package:
 
@@ -83,6 +84,7 @@ The stage `rotation` proves these facts about the viewer with `-android`:
 - For the rotations 1, 2, and 3, the PNG file of `-snapshot` is equal to a screenshot of Android.
 - A viewer that starts after a rotation has a window in the landscape shape. The log of Android then has 200 other lines after the rotation.
 - A window that is open takes the portrait shape when Android turns back.
+- The control panel shows its window. Its process ends after its viewer closes, and also after a kill of the viewer.
 - No `logcat` of the viewer runs in Android 3 seconds after its window closes or after a kill of its process.
 - No `logcat` stays when the input of the command ends directly after its start. The test repeats this ten times.
 - A press of the mouse and a touch reach the logical point that the user sees, for each of the three rotations.
@@ -96,9 +98,25 @@ The program `pointer` sends each press through the geometry of the viewer. It th
 The stage `early` starts the viewer while Android starts. It proves these facts:
 
 - Android gives `/dev/input/event0` to its own input device and `/dev/input/event1` to the touch screen of the viewer.
+- The control panel shows its window, and its process ends after the viewer closes.
 - A press of the mouse and a touch then reach the correct point.
 
-The host needs a Go toolchain, rungvx, and the GPU worker of the same build. The first run also needs a network, because rungvx pulls the image. The stage `client` opens no window and publishes no port. The stages `rotation` and `early` need a Windows host with a desktop session, because the script closes a window as the user does. They publish the screen server of Android on a loopback port. rungvx must have the option `-android-devices`.
+The stage `panel` runs each action of the control panel with the program `actions`. This program uses the code of the panel without its window. The stage then reads the effect with other commands of Android. It proves these facts:
+
+- Back, Home, and Overview bring the correct activity to the front. Two presses on a volume key change the volume by one, because the first press only shows the volume.
+- Power turns the screen off, and a second press turns it on.
+- The rotation buttons turn Android by one step in the correct direction, and Automatic gives the rotation back.
+- Each profile gives Android its size and its density, and the profile Default gives the values of the device.
+- Both location providers give the location, and no provider of the panel stays after Clear.
+- The battery has the level, the status, and the charger of the panel. After Reset, it has its first values.
+- The start of the panel removes an old recording. It keeps the new recordings and the old files with a similar name.
+- A recording of 5 seconds is a complete MP4 file with a length from 3 to 6 seconds. The guest keeps no recording.
+- The second of two screenshots shows the present screen of Android.
+- A pause stays after the end of `actions`. The guest then refuses a command, and it runs the command after Continue.
+
+The program `actions` runs one action for each call, for example `actions -control SOCKET -out FOLDER key Home`. It prints the status line of the panel. The exit code is 0 only when the action is done.
+
+The host needs a Go toolchain, rungvx, and the GPU worker of the same build. The first run also needs a network, because rungvx pulls the image. The stages `client` and `panel` open no window. The stages `rotation` and `early` need a Windows host with a desktop session, because the script closes a window as the user does. Each stage with Android publishes its screen server on a loopback port. rungvx must have the option `-android-devices`.
 
 | Variable | Default | Effect |
 | :--- | :--- | :--- |

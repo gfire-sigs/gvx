@@ -26,17 +26,21 @@ import (
 	"time"
 
 	"github.com/ironpark/ggwd"
+	"z.gfire.dev/gvx/cmd/gvx-viewer/panel"
 )
 
 // fakeWindow records the calls of a window.
 type fakeWindow struct {
 	titles []string
-	frames int     // calls of RequestFrame
-	closes int     // calls of Close
-	w, h   float64 // the size
-	max    bool    // the window is maximized
-	full   bool    // the window is full screen
-	min    bool    // the window is minimized
+	frames int                // calls of RequestFrame
+	closes int                // calls of Close
+	w, h   float64            // the size
+	max    bool               // the window is maximized
+	full   bool               // the window is full screen
+	min    bool               // the window is minimized
+	x, y   float64            // the position
+	closed bool               // the window has no monitor
+	onSize func(w, h float64) // runs after a change of the size; nil for none
 }
 
 // SetTitle records the title.
@@ -49,7 +53,13 @@ func (w *fakeWindow) RequestFrame() { w.frames++ }
 func (w *fakeWindow) Close() { w.closes++ }
 
 // SetSize stores the size.
-func (w *fakeWindow) SetSize(width, height float64) { w.w, w.h = width, height }
+func (w *fakeWindow) SetSize(width, height float64) {
+	changed := width != w.w || height != w.h
+	w.w, w.h = width, height
+	if changed && w.onSize != nil {
+		w.onSize(width, height)
+	}
+}
 
 // IsMaximized returns the fake state.
 func (w *fakeWindow) IsMaximized() bool { return w.max }
@@ -59,6 +69,14 @@ func (w *fakeWindow) IsFullscreen() bool { return w.full }
 
 // IsMinimized returns the fake state.
 func (w *fakeWindow) IsMinimized() bool { return w.min }
+
+// Position returns the fake position.
+func (w *fakeWindow) Position() (x, y float64) { return w.x, w.y }
+
+// Monitor returns the monitor of the test.
+func (w *fakeWindow) Monitor() (id string, work panel.Rect, ok bool) {
+	return "monitor 1", panel.Rect{X: 0, Y: 0, W: 1920, H: 1040}, !w.closed
+}
 
 // fakeHost records the calls of the ggwd functions of an app. onWake runs on each
 // call of Wake, which the timers of a snapshot run make from other goroutines.

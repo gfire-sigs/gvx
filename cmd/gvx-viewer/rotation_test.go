@@ -29,6 +29,7 @@ import (
 	"github.com/ironpark/ggwd"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/android"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/ctrl"
+	"z.gfire.dev/gvx/cmd/gvx-viewer/panel"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/screen"
 )
 
@@ -134,6 +135,10 @@ func TestAppTurnsWindow(t *testing.T) {
 		{"no change", 1, 1, nil, 450, 800, 450, 800},
 		{"the user gave the window the shape before", 0, 1, nil, 900, 700, 900, 700},
 		{"the user gave the window another size", 0, 1, nil, 300, 700, 700, 300},
+		{"higher than the monitor", 1, 0, nil, 1600, 900, 567, 1008}, // the work area has 1920 x 1040 DIP
+		{"higher with its title bar", 1, 0, nil, 1020, 510, 504, 1008},
+		{"wider than the monitor", 0, 1, nil, 1000, 2000, 1920, 960},
+		{"no monitor", 1, 0, func(w *fakeWindow) { w.closed = true }, 1600, 900, 900, 1600},
 		{"maximized", 0, 1, func(w *fakeWindow) { w.max = true }, 450, 800, 450, 800},
 		{"full screen", 0, 1, func(w *fakeWindow) { w.full = true }, 450, 800, 450, 800},
 		{"minimized", 0, 1, func(w *fakeWindow) { w.min = true }, 450, 800, 450, 800},
@@ -225,6 +230,9 @@ func (d *desktop) Close()             {}
 func (d *desktop) IsMaximized() bool  { return d.copied.max }
 func (d *desktop) IsFullscreen() bool { return d.copied.full }
 func (d *desktop) IsMinimized() bool  { return d.copied.min }
+
+func (d *desktop) Position() (x, y float64)            { return d.copied.Position() }
+func (d *desktop) Monitor() (string, panel.Rect, bool) { return d.copied.Monitor() }
 
 // Wake puts a WakeEvent into the queue.
 func (d *desktop) Wake() { d.push(ggwd.WakeEvent{}) }

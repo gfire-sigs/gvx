@@ -609,21 +609,22 @@ During restore, `gvx.Restore` validates `IOUring.Enabled` equality across manife
 
 ### 3.16 Guest Screen Viewer (`cmd/gvx-viewer`)
 
-`gvx-viewer` is an optional host program that shows the screen of a guest VNC server. It reads the screen from a published port, and it needs no access to the Sentry. With `-control PATH`, it also connects to the control socket of the sandbox, and it sends the touches of the window through the request `input.touch`. With `-android`, it also turns the picture with the screen of an Android guest. The module has its own `go.mod`, and it imports no root package.
+`gvx-viewer` is an optional host program that shows the screen of a guest VNC server. It reads the screen from a published port, and it needs no access to the Sentry. With `-control PATH`, it also connects to the control socket of the sandbox, and it sends the touches of the window through the request `input.touch`. With `-android`, it also turns the picture with the screen of an Android guest, and it opens a control panel beside its window. The module has its own `go.mod`, and it imports no root package.
 
 | Package | Responsibility |
 | :--- | :--- |
 | `cmd/gvx-viewer/rfb` | Implements the client side of RFB with the standard library only. It validates every size and rectangle that the server sends. |
 | `cmd/gvx-viewer/screen` | Holds the frame, the damaged regions, the geometry, and the key map. Its type `View` maps a window position to a frame pixel and to the touch screen for each rotation. It opens no window. |
-| `cmd/gvx-viewer/android` | Holds the commands that the viewer runs in an Android guest, and the parsers of their output. It has no window code and no network code. |
+| `cmd/gvx-viewer/android` | Holds the commands that the viewer and its control panel run in an Android guest. It also parses their output and the text fields. It has no window code and no network code. |
 | `cmd/gvx-viewer/ctrl` | Holds its own copy of the `gvx-ctrl/2` frames. It sends touch lists, runs commands, imports files, and pauses the sandbox. It reads the token file, sends `HELLO`, and fails when the server does not list each capability that the caller named. It obeys the frame limit of the server and the credit of each stream, and its own frames have a payload limit of 64 KiB. The handshake and each touch list with its reply have a deadline of 10 s. The caller sets the time limit of each other request. |
+| `cmd/gvx-viewer/panel` | Holds the control panel of an Android guest: its window with `ggui`, its place beside the viewer, and its actions with their time limits. The type `Runner` has no window, so the tests and the gate use it alone. |
 | `cmd/gvx-viewer` | Owns the window, the connection, the input queue, and the snapshot. It draws with `ggfx` in a `ggwd` window. The package `ggui/wdfx` connects the two. |
 
-The viewer accepts only a loopback address, unless the user sets `-allow-remote`. It shares the clipboard only with `-clipboard`, because the guest is not trusted. It removes control and format characters from each text of the guest before the text becomes a part of the window title.
+The viewer accepts only a loopback address, unless the user sets `-allow-remote`. It shares the clipboard only with `-clipboard`, because the guest is not trusted. It removes control and format characters from each text of the guest. Only then does the text go into the window title or the control panel.
 
 Android keeps the size of its frame when the screen turns, and it draws the picture turned. With `-android`, the viewer keeps this frame and turns only its picture back. One matrix draws the picture, and its inverse maps each click and each touch. A touch starts only on the picture.
 
-A change between portrait and landscape exchanges the width and the height of the window, unless the window has the new shape already. A window that is maximized, full screen, or minimized takes the new shape when it is normal again. `ggwd` reports a new state and the new size at different moments. So the viewer turns the window only after 300 ms without such a report. The known limits in `cmd/gvx-viewer/doc.go` name the window states that `ggwd` does not report on Linux.
+A change between portrait and landscape exchanges the width and the height of the window, unless the window has the new shape already. A window that is maximized, full screen, or minimized takes the new shape when it is normal again. `ggwd` reports a new state and the new size at different moments. So the viewer turns the window only after 300 ms without such a report. The new size with the title bar is not above the work area of the monitor. The known limits in `cmd/gvx-viewer/doc.go` name the window states that `ggwd` does not report on Linux.
 
 The viewer reads the rotation through `exec.start` on the control socket, on one connection for each command. It first reads the property `sys.boot_completed` each second, until Android is ready. Then a `logcat` in the guest gives each new rotation. After each start of `logcat`, `dumpsys window displays` gives the present rotation. The viewer asks again each second until an answer or an event gives the rotation. When `logcat` gives an event before the answer comes, the event stays.
 
@@ -635,7 +636,20 @@ The viewer obeys these rules for an Android guest:
 - The screen server is a program of Android. While Android starts, the viewer tries the screen connection each second, for at most 180 s.
 - With `-snapshot`, the viewer starts no `logcat`. It waits for the delay of `-snapshot-after` and then asks for the rotation until an answer gives it. It saves the picture in the direction that the user sees.
 
-Run `cmd/gvx-viewer/gate/run.sh` after a change of the viewer. Run `cmd/gvx-viewer/gate/android.sh client` after a change of `cmd/gvx-viewer/ctrl`. Run the stages `rotation` and `early` of the same script after a change of the rotation, of the geometry, or of the start with `-android`. The [README of the gates](../cmd/gvx-viewer/gate/README.md) lists the requirements.
+With `-android`, the viewer starts its own program again with the command `panel`. This second process owns the window of the control panel, because the viewer and `ggui` each own a window loop. A failure of the panel does not end the viewer. The viewer holds the standard input of the panel open and does not wait for the panel.
+
+The panel opens when the viewer window is quiet for 300 ms. When Android is ready, the panel first waits for the rotation, for at most 5 s. The panel does not follow a later change of the window. The panel obeys these rules:
+
+- Each action has its own connection to the control socket, and each of its commands has a time limit. So an action that does not end blocks no other one.
+- The panel reads `sys.boot_completed` each second until Android is ready. A lost connection or the error `ALREADY_PAUSED` turns the actions off and starts these reads again.
+- Each command is an argument list. A text of the user becomes a number before it reaches a command.
+- A screenshot and a recording go into new files on the host, and a failure removes the incomplete file.
+- The panel saves a recording and continues its own pause before it closes. The end of the viewer counts as the first close of the panel. A second close by the user ends this work. The recording is then lost, and the sandbox can stay paused.
+- The panel has no terminal, so Ctrl+C in the terminal of the viewer ends only the viewer.
+- When this last work fails, the panel exits with the code 1. The title of the viewer gives the reason while the viewer runs. The standard error of the viewer also gives it.
+- A recording whose copy fails stays in the guest, and the user can save it again. The first panel after one day removes it.
+
+Run `cmd/gvx-viewer/gate/run.sh` after a change of the viewer. Run `cmd/gvx-viewer/gate/android.sh client` after a change of `cmd/gvx-viewer/ctrl`. Run the stages `rotation` and `early` of the same script after a change of the rotation, of the geometry, or of the start with `-android`. Run the stage `panel` after a change of `cmd/gvx-viewer/panel` or of its commands. The [README of the gates](../cmd/gvx-viewer/gate/README.md) lists the requirements.
 
 ---
 

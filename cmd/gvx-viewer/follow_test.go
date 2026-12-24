@@ -33,6 +33,7 @@ import (
 
 	"z.gfire.dev/gvx/cmd/gvx-viewer/android"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/ctrl"
+	"z.gfire.dev/gvx/cmd/gvx-viewer/panel"
 )
 
 // Two events, as logcat of Android prints them.
@@ -588,8 +589,8 @@ func TestGuestAsk(t *testing.T) {
 		{"a refusal", "", errPausedBy, 0, [2]string{"", "ALREADY_PAUSED"}},
 		{"another error", "", errRefused, 0, [2]string{}},
 		{"an exit code", "text\n", nil, 1, [2]string{}},
-		{"the longest answer", strings.Repeat("x", answerBytes), nil, 0, [2]string{strings.Repeat("x", answerBytes), ""}},
-		{"a longer answer", strings.Repeat("x", answerBytes+1), nil, 0, [2]string{}},
+		{"the longest answer", strings.Repeat("x", panel.AnswerBytes), nil, 0, [2]string{strings.Repeat("x", panel.AnswerBytes), ""}},
+		{"a longer answer", strings.Repeat("x", panel.AnswerBytes+1), nil, 0, [2]string{}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			g := &fakeGuest{code: tt.code, dumpsys: func() (string, error) { return tt.out, tt.err }}

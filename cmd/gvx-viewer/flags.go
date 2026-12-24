@@ -55,7 +55,7 @@ func parseFlags(args []string, stderr io.Writer) (config, error) {
 	fs.StringVar(&c.snapshot, "snapshot", "", "write a PNG of the screen to FILE, then exit")
 	fs.DurationVar(&c.snapshotAfter, "snapshot-after", defaultSnapshotAfter, "delay of the snapshot after the start")
 	fs.StringVar(&c.control, "control", "", "send the touches to the control socket PATH of the sandbox; the token is in PATH.token")
-	fs.BoolVar(&c.android, "android", false, "the guest is Android: turn the picture with the screen of the guest; needs -control")
+	fs.BoolVar(&c.android, "android", false, "the guest is Android: turn the picture with the screen of the guest, and open the control panel; needs -control")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Fprintln(stderr, "usage: gvx-viewer -connect HOST:PORT [flags]")

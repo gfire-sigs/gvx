@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,10 +29,11 @@ import (
 	"github.com/ironpark/ggwd"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/android"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/ctrl"
+	"z.gfire.dev/gvx/cmd/gvx-viewer/panel"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/screen"
 )
 
-// window is the part of a ggwd window that the app uses. *ggwd.Window satisfies it.
+// window is the part of a window that the app uses. ggwdWindow is the production value.
 type window interface {
 	SetTitle(title string)
 	RequestFrame()
@@ -40,6 +42,11 @@ type window interface {
 	IsMaximized() bool
 	IsFullscreen() bool
 	IsMinimized() bool
+	// Position returns the place of the top-left corner of the content on the monitor.
+	Position() (x, y float64)
+	// Monitor returns the ID and the work area of the monitor that the window is on. It
+	// reports false when the window is closed.
+	Monitor() (id string, work panel.Rect, ok bool)
 }
 
 // host is the part of ggwd that the app calls. ggwdHost is the production value.
@@ -57,7 +64,7 @@ type host interface {
 const windowQuiet = 300 * time.Millisecond
 
 var (
-	_ window = (*ggwd.Window)(nil)
+	_ window = ggwdWindow{}
 	_ host   = ggwdHost{}
 )
 
@@ -85,7 +92,20 @@ func (ggwdHost) NewWindow(o *ggwd.WindowOptions) (window, error) {
 	if err != nil {
 		return nil, err
 	}
-	return w, nil
+	return ggwdWindow{w}, nil
+}
+
+// ggwdWindow is a ggwd window.
+type ggwdWindow struct{ *ggwd.Window }
+
+// Monitor returns the ID and the work area of the monitor.
+func (w ggwdWindow) Monitor() (id string, work panel.Rect, ok bool) {
+	m := w.Window.Monitor()
+	if m == nil {
+		return "", panel.Rect{}, false
+	}
+	work.X, work.Y, work.W, work.H = m.WorkArea()
+	return m.ID(), work, true
 }
 
 // app is the ggwd handler of the viewer. ggwd calls it on its event goroutine,
@@ -130,6 +150,9 @@ type app struct {
 	winW, winH  float64
 	windowEvent time.Time
 	windowTimer *time.Timer
+
+	// The control panel, see controls.go.
+	controls controls
 
 	// The snapshot run, see snapshot.go. started is the start of the session.
 	started    time.Time
@@ -210,6 +233,7 @@ func (a *app) onStart() error {
 	a.s.start(a.wake, cut)
 	if a.follow != nil {
 		a.follow.start(a.wake)
+		a.awaitControls()
 	}
 	win.RequestFrame()
 	return nil
@@ -279,6 +303,9 @@ func (a *app) onWake() {
 	}
 	if a.follow != nil && !a.closing {
 		a.applyGuest(a.follow.now())
+		if !a.dead {
+			a.showControls()
+		}
 	}
 	if a.snapshotOn() {
 		a.snapshotWake()
@@ -288,23 +315,33 @@ func (a *app) onWake() {
 	}
 }
 
-// applyGuest stores what the follower knows about the guest and shows it. The newest
-// message comes after the name of the window, unless the title shows the end of the
-// session.
+// showMessage shows message after the name of the window. Without a message, it shows the
+// reason of a control panel that failed.
+func (a *app) showMessage(message string) {
+	title := windowTitle(a.cfg, a.s.conn.Name)
+	if message == "" {
+		message = a.controls.reason
+	}
+	if message != "" {
+		title += ": " + android.CleanText(message)
+	}
+	a.win.SetTitle(title)
+}
+
+// applyGuest stores what the follower knows about the guest and shows it. The title shows
+// a new message, unless it shows the end of the session. The window turns before the control
+// panel starts, because the panel takes its place beside the window.
 func (a *app) applyGuest(g guestState) {
 	old := a.guest
 	a.guest = g
 	if g.message != old.message && !a.dead {
-		title := windowTitle(a.cfg, a.s.conn.Name)
-		if g.message != "" {
-			title += ": " + android.CleanText(g.message)
-		}
-		a.win.SetTitle(title)
+		a.showMessage(g.message)
 	}
 	if (g.state == android.Ready || g.state == android.NotAndroid) && !a.snapshotOn() && !a.dead {
 		a.startTouch()
 	}
 	a.turnWindow()
+	a.openControls()
 }
 
 // turnWindow exchanges the two sides of the window after a change between portrait and
@@ -313,7 +350,8 @@ func (a *app) applyGuest(g guestState) {
 // again. A window that changed a moment ago also waits, see windowQuiet. The window can
 // give its new state before the event for that state, so both must be normal. The system
 // can also change the state during the turn and keep its own size. The shape is then unsure,
-// and turnWindow compares it again.
+// and turnWindow compares it again. The new size with the title bar is not above the work
+// area of the monitor.
 func (a *app) turnWindow() {
 	if time.Since(a.windowEvent) < windowQuiet {
 		return
@@ -331,10 +369,23 @@ func (a *app) turnWindow() {
 		// ggwd ignores a size that is equal to its own value. That value can be wrong
 		// after a full screen, and the first call corrects it.
 		a.win.SetSize(w, h)
-		a.win.SetSize(h, w)
-		a.askW, a.askH = h, w
+		w, h = a.fitMonitor(h, w)
+		a.win.SetSize(w, h)
+		a.askW, a.askH = w, h
 		a.windowChanged()
 	}
+}
+
+// fitMonitor returns the size w x h, or the largest size with the same shape that the work
+// area of the monitor holds together with a title bar.
+func (a *app) fitMonitor(w, h float64) (float64, float64) {
+	_, work, ok := a.win.Monitor()
+	high := work.H - panel.TitleBar
+	if !ok || (w <= work.W && h <= high) {
+		return w, h
+	}
+	scale := min(work.W/w, high/h)
+	return math.Floor(w * scale), math.Floor(h * scale)
 }
 
 // windowChanged notes a change of the window. It wakes the app when the window is quiet
@@ -662,10 +713,12 @@ func (a *app) startTouch() {
 	}
 }
 
-// finish ends the follower and the connections of the app after its window closed. The
-// touch sender sends its last list. Without a sender, the touch connection only closes.
+// finish ends the control panel, the follower, and the connections of the app after its
+// window closed. The touch sender sends its last list. Without a sender, the touch
+// connection only closes.
 func (a *app) finish() {
 	a.woken.Store(true) // the loop of ggwd can also end without a ClosedEvent
+	a.closeControls()
 	if a.follow != nil {
 		a.follow.close()
 	}
