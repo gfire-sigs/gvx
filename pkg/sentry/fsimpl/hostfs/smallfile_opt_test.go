@@ -907,7 +907,10 @@ func TestHasWatchesConcurrentAddRmAndUnlinkedRestore(t *testing.T) {
 		if err != nil {
 			t.Fatalf("NewInotifyFD: %v", err)
 		}
-		wd := inFD.Impl().(*vfs.Inotify).AddWatch(unlinkedFD.VirtualDentry().Dentry(), linux.IN_ATTRIB)
+		wd, err := inFD.Impl().(*vfs.Inotify).AddWatch(unlinkedFD.VirtualDentry().Dentry(), linux.IN_ATTRIB)
+		if err != nil {
+			t.Fatalf("AddWatch: %v", err)
+		}
 
 		// Unlink ghost.txt while keeping unlinkedFD open and watched.
 		if err := vfsObj.UnlinkAt(ctx, creds, pop); err != nil {

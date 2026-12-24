@@ -23,7 +23,9 @@ import (
 	"testing/synctest"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/sentry/fsimpl/nsfs"
 	"z.gfire.dev/gvx/pkg/sentry/inet"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
@@ -526,6 +528,9 @@ func TestWorkerContextFailsClosedForMissingIdentity(t *testing.T) {
 	if got := w.Value(ipc.CtxIPCNamespace); got != nil {
 		t.Fatalf("CtxIPCNamespace = %v, want nil", got)
 	}
+	if ns, bound := inet.NamespaceFromContext(w); !bound || ns != nil {
+		t.Fatalf("missing worker identity: got (%p, %t), want (nil, true)", ns, bound)
+	}
 	if got := w.Value(inet.CtxStack); got != nil {
 		t.Fatalf("inet.CtxStack = %v, want nil", got)
 	}
@@ -562,6 +567,16 @@ func TestWorkerContextKeySweep(t *testing.T) {
 	pidns := &kernel.PIDNamespace{}
 	testStack := inet.NewTestStack()
 	netns := inet.NewRootNamespace(testStack, nil, userNS)
+	nsCtx := context.WithValue(ctx, ktime.CtxRealtimeClock, &ktime.SyntheticClock{})
+	fs, err := nsfs.NewFilesystem(k.VFS())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fs.DecRef(nsCtx)
+	mnt := k.VFS().NewDisconnectedMount(fs, nil, &vfs.MountOptions{})
+	defer mnt.DecRef(nsCtx)
+	netns.SetInode(nsfs.NewInode(nsCtx, mnt, netns))
+	defer netns.DecRef(nsCtx)
 
 	emptyW := newWorkerContext(&capturedIdentity{k: k})
 	populatedW := newWorkerContext(&capturedIdentity{
@@ -732,6 +747,21 @@ func TestWorkerContextKeySweep(t *testing.T) {
 			checkPop:  wantNil,
 		},
 		{
+			name: "inet.CtxNamespace",
+			key:  inet.CtxNamespace,
+			checkZero: func(t *testing.T, v any) {
+				if ns, ok := v.(*inet.Namespace); !ok || ns != nil {
+					t.Fatalf("got %T %v, want typed nil namespace", v, v)
+				}
+			},
+			checkPop: func(t *testing.T, v any) {
+				if v != netns {
+					t.Fatalf("got %v, want captured namespace %p", v, netns)
+				}
+				netns.DecRef(nsCtx)
+			},
+		},
+		{
 			name:      "inet.CtxStack",
 			key:       inet.CtxStack,
 			checkZero: wantNil,
@@ -799,7 +829,11 @@ func TestWorkerContextKeySweep(t *testing.T) {
 		},
 	}
 
-	_ = ctx
+	ns, bound := inet.NamespaceFromContext(populatedW)
+	if !bound || ns != netns {
+		t.Fatalf("captured namespace: got (%p, %t), want (%p, true)", ns, bound, netns)
+	}
+	ns.DecRef(nsCtx)
 	for _, tc := range cases {
 		t.Run(tc.name+"/empty", func(t *testing.T) {
 			tc.checkZero(t, emptyW.Value(tc.key))

@@ -110,9 +110,9 @@ type watcherV2 struct {
 	// prevent duplicate TaskOOM events. A claim does not imply that
 	// publication has finished.
 	//
-	// Membership marks the container as tracked: add inserts and isOOM
-	// deletes at exit, so an id missing here is one the poller has no
-	// business publishing for.
+	// Membership marks the container as tracked: add inserts, and isOOM at
+	// exit or remove at deletion deletes, so an id missing here is one the
+	// poller has no business publishing for.
 	//
 	// +checklocks:mu
 	lastOOM map[string]uint64
@@ -235,6 +235,18 @@ func (w *watcherV2) isOOM(id string) oomStatus {
 	default:
 		return oomNotKilled
 	}
+}
+
+// remove implements oomPoller.remove. It stops tracking the container with the
+// given id, whether or not isOOM was called for it. The watch on the sandbox
+// cgroup keeps running for the other containers of the pod.
+//
+// +checklocksexclude:w.mu
+func (w *watcherV2) remove(id string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	delete(w.cgroups, id)
+	delete(w.lastOOM, id)
 }
 
 // countOOMKills returns the sandbox cgroup's oom_kill count, read from its own

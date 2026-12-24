@@ -51,6 +51,8 @@ func (faultPlatform) NewAddressSpace(platform.AddressSpaceOptions) (platform.Add
 type faultAddressSpace struct{ platform.AddressSpace }
 
 func (faultAddressSpace) Release()                    {}
+func (faultAddressSpace) PreFork()                    {}
+func (faultAddressSpace) PostFork()                   {}
 func (faultAddressSpace) Unmap(hostarch.Addr, uint64) {}
 func (faultAddressSpace) MapFile(hostarch.Addr, memmap.File, memmap.FileRange, hostarch.AccessType, bool) error {
 	return nil

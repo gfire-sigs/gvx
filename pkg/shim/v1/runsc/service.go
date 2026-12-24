@@ -124,6 +124,10 @@ type oomPoller interface {
 	// reference is consumed on the first call, so subsequent calls for the
 	// same id report nothing.
 	isOOM(id string) oomStatus
+	// remove stops monitoring the container with the given id and releases
+	// what add allocated for it. It is a no-op for an id that is not
+	// monitored.
+	remove(id string)
 }
 
 // runscService is the shim implementation of a remote shim over gRPC. It converts
@@ -372,6 +376,10 @@ func (s *runscService) Delete(ctx context.Context, r *task.DeleteRequest) (*task
 		delete(s.containers, r.ID)
 		hasCont := len(s.containers) > 0
 		s.mu.Unlock()
+
+		// The sandbox cgroup outlives the container when other containers of
+		// the pod remain, so OOM monitoring for it does not end by itself.
+		s.oomPoller.remove(r.ID)
 
 		if !hasCont && s.platform != nil {
 			s.platform.Close()

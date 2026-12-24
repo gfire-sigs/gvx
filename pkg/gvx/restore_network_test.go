@@ -15,16 +15,21 @@
 package gvx
 
 import (
+	"bytes"
 	"context"
 	"net"
 	"testing"
 	"time"
 
 	"z.gfire.dev/gvx/pkg/netbackend"
+	"z.gfire.dev/gvx/pkg/sentry/socket/netfilter"
 	"z.gfire.dev/gvx/pkg/sentry/socket/netstack"
+	"z.gfire.dev/gvx/pkg/state"
 	"z.gfire.dev/gvx/pkg/tcpip"
 	"z.gfire.dev/gvx/pkg/tcpip/adapters/gonet"
+	"z.gfire.dev/gvx/pkg/tcpip/faketime"
 	"z.gfire.dev/gvx/pkg/tcpip/network/ipv4"
+	"z.gfire.dev/gvx/pkg/tcpip/stack"
 )
 
 func TestRestoreNATClosesTheInitialGuestStack(t *testing.T) {
@@ -110,4 +115,107 @@ func TestNewAndRestoreCloseTheCheckpointListenerOnEarlyFailure(t *testing.T) {
 			t.Fatal("Restore returned an error and left the checkpoint listener open")
 		}
 	})
+}
+
+func assertWrappedIPTables(t *testing.T, label string, it *stack.IPTables) {
+	t.Helper()
+	if it == nil {
+		t.Fatalf("%s: IPTables() = nil", label)
+	}
+	count := 0
+	it.VisitTargets(func(tgt stack.Target) stack.Target {
+		count++
+		switch tgt.(type) {
+		case *stack.AcceptTarget, *stack.ErrorTarget:
+			t.Errorf("%s: found raw default target %T", label, tgt)
+		}
+		return tgt
+	})
+	if count == 0 {
+		t.Fatalf("%s: IPTables has 0 targets", label)
+	}
+}
+
+func TestStackOptionsSupplyDefaultLinuxTablesWhenNetRawFalse(t *testing.T) {
+	sb := &Sandbox{cfg: Config{NetRaw: false}}
+	opts := sb.stackOptions()
+	if opts.RawSockets {
+		t.Fatal("Sandbox.stackOptions().RawSockets = true, want false")
+	}
+	if opts.IPTables == nil {
+		t.Fatal("Sandbox.stackOptions().IPTables = nil when NetRaw=false")
+	}
+	st, err := netbackend.NewLoopbackStack(opts)
+	if err != nil {
+		t.Fatalf("NewLoopbackStack: %v", err)
+	}
+	defer st.Close()
+	assertWrappedIPTables(t, "Sandbox(NetRaw=false)", st.IPTables())
+
+	// Also verify guestNetnsCreator across save and restore with rawSockets=false.
+	creator := newGuestNetnsCreator(nil, netbackend.StackOptions{RawSockets: false})
+	var buf bytes.Buffer
+	if _, err := state.Save(context.Background(), &buf, &creator); err != nil {
+		t.Fatalf("state.Save(guestNetnsCreator): %v", err)
+	}
+	var restored *guestNetnsCreator
+	if _, err := state.Load(context.Background(), bytes.NewReader(buf.Bytes()), &restored); err != nil {
+		t.Fatalf("state.Load(guestNetnsCreator): %v", err)
+	}
+	if restored.stackOptions().IPTables == nil {
+		t.Fatal("restored guestNetnsCreator.stackOptions().IPTables = nil when rawSockets=false")
+	}
+	childInet, err := restored.CreateStack()
+	if err != nil {
+		t.Fatalf("restored guestNetnsCreator.CreateStack: %v", err)
+	}
+	defer childInet.Destroy()
+	assertWrappedIPTables(t, "restored guestNetnsCreator(rawSockets=false)", childInet.(*netstack.Stack).Stack.IPTables())
+}
+
+func TestRestoreConfigureNetworkPreservesWrappedLinuxIPTables(t *testing.T) {
+	for _, mode := range []NetworkMode{NetModeNone, NetModeNAT} {
+		t.Run(string(mode), func(t *testing.T) {
+			origRaw, err := netbackend.NewLoopbackStack(netbackend.StackOptions{
+				Clock:    faketime.NewManualClock(),
+				IPTables: netfilter.DefaultLinuxTables,
+			})
+			if err != nil {
+				t.Fatalf("NewLoopbackStack: %v", err)
+			}
+			orig := netstack.NewStack(origRaw, 1)
+			defer orig.Destroy()
+
+			orig.Pause()
+			var buf bytes.Buffer
+			if _, err := state.Save(context.Background(), &buf, &orig); err != nil {
+				orig.Resume()
+				t.Fatalf("state.Save: %v", err)
+			}
+			orig.Resume()
+
+			var restored *netstack.Stack
+			if _, err := state.Load(context.Background(), bytes.NewReader(buf.Bytes()), &restored); err != nil {
+				t.Fatalf("state.Load: %v", err)
+			}
+			defer restored.Destroy()
+
+			sb := &Sandbox{cfg: Config{NetworkMode: mode}}
+			if mode == NetModeNAT {
+				oldStack, nf, err := netbackend.NewNATStack(netbackend.NATConfig{
+					Stack: netbackend.StackOptions{IPTables: netfilter.DefaultLinuxTables},
+				})
+				if err != nil {
+					t.Fatalf("NewNATStack: %v", err)
+				}
+				t.Cleanup(func() { _ = nf.Close() })
+				sb.natForwarder = nf
+				sb.netStack = oldStack
+			}
+			if err := (restoreNetworkArgs{sb: sb}).ConfigureNetwork(restored); err != nil {
+				t.Fatalf("ConfigureNetwork(%s): %v", mode, err)
+			}
+			assertWrappedIPTables(t, "ConfigureNetwork("+string(mode)+")", restored.Stack.IPTables())
+		})
+	}
 }

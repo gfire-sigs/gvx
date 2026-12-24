@@ -17,6 +17,7 @@ package rpcfs
 import (
 	goContext "context"
 	"fmt"
+	"time"
 
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
@@ -146,10 +147,11 @@ func (h *Handle) Detached() bool {
 	return detached
 }
 
-// QuiesceForSave blocks new RPCs and waits until all in-flight RPCs and notify
-// deliveries finish so the filesystem state is immutable during checkpoint save.
-func (h *Handle) QuiesceForSave() {
-	h.fs.quiesceForSave()
+// QuiesceForSave blocks new RPCs and waits for in-flight RPCs and notification
+// deliveries. If the drain does not complete before the timeout or ctx ends,
+// it lifts the barrier and returns EBUSY without canceling pending mutations.
+func (h *Handle) QuiesceForSave(ctx goContext.Context) error {
+	return h.fs.quiesceForSave(ctx)
 }
 
 // ResumeAfterSave lifts the save quiesce barrier and triggers pending watch
@@ -170,34 +172,59 @@ func (h *Handle) AttachClient(client Client, readOnly bool, label string) error 
 	return h.fs.attachClient(client, readOnly, label)
 }
 
-func (fs *filesystem) quiesceForSave() {
+const saveDrainTimeout = 5 * time.Second
+
+func (fs *filesystem) quiesceForSave(ctx goContext.Context) error {
 	fs.clientMu.Lock()
-	if !fs.quiesced {
-		fs.quiesced = true
+	if fs.quiesceCh == nil {
 		fs.quiesceCh = make(chan struct{})
 	}
-	var waitCh chan struct{}
-	if fs.inFlight > 0 {
-		if fs.inFlightZero == nil {
-			fs.inFlightZero = make(chan struct{})
-		}
-		waitCh = fs.inFlightZero
+	if fs.inFlight == 0 {
+		fs.clientMu.Unlock()
+		return nil
 	}
+	if fs.inFlightZero == nil {
+		fs.inFlightZero = make(chan struct{})
+	}
+	gate, drained := fs.quiesceCh, fs.inFlightZero
 	fs.clientMu.Unlock()
-	if waitCh != nil {
-		<-waitCh
+
+	timer := time.NewTimer(saveDrainTimeout)
+	defer timer.Stop()
+	select {
+	case <-drained:
+	case <-gate:
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+
+	fs.clientMu.Lock()
+	// A concurrent resume or detach may have lifted this barrier. Don't
+	// report success or lift a new barrier installed since then.
+	if fs.quiesceCh != gate {
+		fs.clientMu.Unlock()
+		return linuxerr.EBUSY
+	}
+	if fs.inFlight == 0 {
+		fs.clientMu.Unlock()
+		return nil
+	}
+	fs.releaseQuiesceLocked()
+	fs.clientMu.Unlock()
+	fs.signalWatchReconcile()
+	return linuxerr.EBUSY
+}
+
+func (fs *filesystem) releaseQuiesceLocked() {
+	if fs.quiesceCh != nil {
+		close(fs.quiesceCh)
+		fs.quiesceCh = nil
 	}
 }
 
 func (fs *filesystem) resumeAfterSave() error {
 	fs.clientMu.Lock()
-	if fs.quiesced {
-		fs.quiesced = false
-		if fs.quiesceCh != nil {
-			close(fs.quiesceCh)
-			fs.quiesceCh = nil
-		}
-	}
+	fs.releaseQuiesceLocked()
 	fs.clientMu.Unlock()
 	fs.signalWatchReconcile()
 	return nil
@@ -216,13 +243,7 @@ func (fs *filesystem) detachClientLocked() {
 	fs.watchCancel = nil
 	fs.watchNotify = nil
 	fs.watchDone = nil
-	if fs.quiesced {
-		fs.quiesced = false
-		if fs.quiesceCh != nil {
-			close(fs.quiesceCh)
-			fs.quiesceCh = nil
-		}
-	}
+	fs.releaseQuiesceLocked()
 	fs.clientMu.Unlock()
 
 	if oldWatcher != nil {
@@ -328,9 +349,8 @@ func (fs *filesystem) attachClientLocked(client Client, readOnly bool, label str
 }
 
 // PrepareSave implements vfs.FilesystemImplSaveRestoreExtension.PrepareSave.
-func (fs *filesystem) PrepareSave(_ context.Context, _ vfs.PrepareSaveOptions) error {
-	fs.quiesceForSave()
-	return nil
+func (fs *filesystem) PrepareSave(ctx context.Context, _ vfs.PrepareSaveOptions) error {
+	return fs.quiesceForSave(ctx)
 }
 
 // BeforeResume implements vfs.FilesystemImplSaveRestoreExtension.BeforeResume.

@@ -57,8 +57,10 @@ type RouteProtocol interface {
 	Protocol
 
 	// AddNewLinkMessage is called when an interface is mutated or created by the stack.
-	// It is the rough equivalent of Linux's rtnetlink_event().
-	AddNewLinkMessage(ms *nlmsg.MessageSet, idx int32, i inet.Interface)
+	// It is the rough equivalent of Linux's rtnetlink_event(). change holds
+	// the interface flags that the mutation changed (ifi_change); it is zero
+	// for replies to RTM_GETLINK.
+	AddNewLinkMessage(ms *nlmsg.MessageSet, idx int32, i inet.Interface, change uint32)
 
 	// AddDelLinkMessage is called when an interface is deleted by the stack.
 	AddDelLinkMessage(ms *nlmsg.MessageSet, idx int32, i inet.Interface)

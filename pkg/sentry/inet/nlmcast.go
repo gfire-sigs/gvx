@@ -58,8 +58,10 @@ func NetlinkOriginFromContext(ctx context.Context) NetlinkOrigin {
 // It is a rough parallel to the objects in Linux that subscribe to netdev
 // events by calling register_netdevice_notifier().
 type InterfaceEventSubscriber interface {
-	// OnInterfaceChangeEvent is called by InterfaceEventPublishers when an interface change event takes place.
-	OnInterfaceChangeEvent(ctx context.Context, idx int32, i Interface)
+	// OnInterfaceChangeEvent is called by InterfaceEventPublishers when an
+	// interface change event takes place. change holds the interface flags
+	// that the event changed, like Linux's ifi_change.
+	OnInterfaceChangeEvent(ctx context.Context, idx int32, i Interface, change uint32)
 
 	// OnInterfaceDeleteEvent is called by InterfaceEventPublishers when an interface delete event takes place.
 	OnInterfaceDeleteEvent(ctx context.Context, idx int32, i Interface)
@@ -92,8 +94,9 @@ type NetlinkSocket interface {
 	Groups() uint64
 
 	// HandleInterfaceChangeEvent is called on NetlinkSockets that are members of the RTNLGRP_LINK
-	// multicast group when an interface is modified.
-	HandleInterfaceChangeEvent(context.Context, int32, Interface)
+	// multicast group when an interface is modified. The last argument holds
+	// the interface flags that the change modified.
+	HandleInterfaceChangeEvent(context.Context, int32, Interface, uint32)
 
 	// HandleInterfaceDeleteEvent is called on NetlinkSockets that are members of the RTNLGRP_LINK
 	// multicast group when an interface is deleted.
@@ -171,10 +174,10 @@ func (m *McastTable) ForEachMcastSock(protocol int, mcastGroup int, fn func(s Ne
 }
 
 // OnInterfaceChangeEvent implements InterfaceEventSubscriber.OnInterfaceChangeEvent.
-func (m *McastTable) OnInterfaceChangeEvent(ctx context.Context, idx int32, i Interface) {
+func (m *McastTable) OnInterfaceChangeEvent(ctx context.Context, idx int32, i Interface, change uint32) {
 	// Relay the event to RTNLGRP_LINK subscribers.
 	m.ForEachMcastSock(routeProtocol, routeLinkMcastGroup, func(s NetlinkSocket) {
-		s.HandleInterfaceChangeEvent(ctx, idx, i)
+		s.HandleInterfaceChangeEvent(ctx, idx, i, change)
 	})
 }
 

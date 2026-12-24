@@ -275,19 +275,20 @@ func ShouldClearSGID(creds *auth.Credentials, mode linux.FileMode, kuid auth.KUI
 }
 
 // CheckSetStat checks that creds has permission to change the metadata of a
-// file with the given permissions, UID, and GID as specified by stat, subject
-// to the rules of Linux's fs/attr.c:setattr_prepare(). Might mutate `opts`.
+// file with the given permissions, UID, and GID as specified by opts, and
+// enforces RLIMIT_FSIZE if STATX_SIZE is set. Might mutate `opts`.
 func CheckSetStat(ctx context.Context, creds *auth.Credentials, opts *SetStatOptions, mode linux.FileMode, acl *PosixACL, kuid auth.KUID, kgid auth.KGID) error {
-	stat := &opts.Stat
-	if stat.Mask&linux.STATX_SIZE != 0 {
-		limit, err := CheckLimit(ctx, 0, int64(stat.Size))
-		if err != nil {
-			return err
-		}
-		if limit < int64(stat.Size) {
-			return linuxerr.ErrExceedsFileSizeLimit
-		}
+	if err := CheckSetStatPermissions(creds, opts, mode, acl, kuid, kgid); err != nil {
+		return err
 	}
+	return CheckSetStatSizeLimit(ctx, opts)
+}
+
+// CheckSetStatPermissions checks that creds has permission to change the
+// metadata of a file with the given permissions, UID, and GID as specified by
+// opts, without checking RLIMIT_FSIZE. Might mutate `opts`.
+func CheckSetStatPermissions(creds *auth.Credentials, opts *SetStatOptions, mode linux.FileMode, acl *PosixACL, kuid auth.KUID, kgid auth.KGID) error {
+	stat := &opts.Stat
 	if stat.Mask&linux.STATX_MODE != 0 {
 		if !CanActAsOwner(creds, kuid) {
 			return linuxerr.EPERM
@@ -324,6 +325,23 @@ func CheckSetStat(ctx context.Context, creds *auth.Credentials, opts *SetStatOpt
 				return err
 			}
 		}
+	}
+	return nil
+}
+
+// CheckSetStatSizeLimit enforces RLIMIT_FSIZE if opts.Stat.Mask contains
+// STATX_SIZE.
+func CheckSetStatSizeLimit(ctx context.Context, opts *SetStatOptions) error {
+	stat := &opts.Stat
+	if stat.Mask&linux.STATX_SIZE == 0 {
+		return nil
+	}
+	limit, err := CheckLimit(ctx, 0, int64(stat.Size))
+	if err != nil {
+		return err
+	}
+	if limit < int64(stat.Size) {
+		return linuxerr.ErrExceedsFileSizeLimit
 	}
 	return nil
 }

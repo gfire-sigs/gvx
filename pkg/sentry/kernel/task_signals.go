@@ -867,22 +867,31 @@ func (t *Task) SigaltStack(setaddr hostarch.Addr, oldaddr hostarch.Addr) (*Sysca
 		return CtrlDoExit, linuxerr.EFAULT
 	}
 
-	alt := t.SignalStack()
-	if oldaddr != 0 {
-		if _, err := alt.CopyOut(t, oldaddr); err != nil {
-			return nil, err
-		}
-	}
+	old := t.SignalStack()
 	if setaddr != 0 {
+		var alt linux.SignalStack
 		if _, err := alt.CopyIn(t, setaddr); err != nil {
 			return nil, err
 		}
-		// The signal stack cannot be changed if the task is currently
-		// on the stack. This is enforced at the lowest level because
-		// these semantics apply to changing the signal stack via a
-		// ucontext during a signal handler.
-		if !t.SetSignalStack(alt) {
+		if old.Flags&linux.SS_ONSTACK != 0 {
 			return nil, linuxerr.EPERM
+		}
+		// SS_AUTODISARM is accepted but ignored.
+		switch alt.Flags &^ linux.SS_AUTODISARM {
+		case linux.SS_DISABLE:
+			// The stack size is ignored.
+		case 0, linux.SS_ONSTACK:
+			if alt.Size < linux.MINSIGSTKSZ {
+				return nil, linuxerr.ENOMEM
+			}
+		default:
+			return nil, linuxerr.EINVAL
+		}
+		t.installSignalStack(alt)
+	}
+	if oldaddr != 0 {
+		if _, err := old.CopyOut(t, oldaddr); err != nil {
+			return nil, err
 		}
 	}
 	return nil, nil
@@ -904,7 +913,14 @@ func (t *Task) SetSignalStack(alt linux.SignalStack) bool {
 	if t.onSignalStack(t.signalStack) {
 		return false
 	}
+	t.installSignalStack(alt)
+	return true
+}
 
+// installSignalStack stores the task-private signal stack.
+//
+// Preconditions: The task is not on its signal stack.
+func (t *Task) installSignalStack(alt linux.SignalStack) {
 	if alt.Flags&linux.SS_DISABLE != 0 {
 		// Don't record anything beyond the flags.
 		t.signalStack = linux.SignalStack{
@@ -915,7 +931,6 @@ func (t *Task) SetSignalStack(alt linux.SignalStack) bool {
 		alt.Flags &= linux.SS_DISABLE
 		t.signalStack = alt
 	}
-	return true
 }
 
 // IgnoredAndCaughtSignals returns the sets of signals that tg ignores and
