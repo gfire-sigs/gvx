@@ -186,9 +186,6 @@ func (s *Sandbox) syscallFilterWithMapsFD(mapsFD int) func() error {
 			// The race rules of runsc allow clone and openat with any arguments.
 			// raceRuntimeRules adds the one call that the race runtime needs.
 			OmitInstrumentation: true,
-			// gvx does not force GODEBUG=madvdontneed=0, and both the Go
-			// runtime and pgalloc call madvise(MADV_DONTNEED).
-			NoMadvFree: true,
 		}
 		deviceRules := s.extensionDeviceSeccompRules(&opt)
 		rules, denyRules := config.Rules(opt)

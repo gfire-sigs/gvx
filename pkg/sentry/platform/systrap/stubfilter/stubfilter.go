@@ -34,6 +34,7 @@ import (
 // Program names.
 const (
 	// StubProcessName is the program installed in stub processes.
+	// amd64 hosts without FSGSBASE use `StubProcessArchPrctlName` instead.
 	StubProcessName = "systrap_stub_process"
 
 	// SysmsgThreadName is the program installed in sysmsg threads.
@@ -295,7 +296,7 @@ func StubProcess(vars precompiledseccomp.Values) *seccomp.Program {
 		Action: seccomp.Allow,
 	}}
 	return &seccomp.Program{
-		RuleSets: slices.Concat(rules, stubProcessArchRules(stubSysmsgStart, stubExecMapEnd, stubROMapEnd)),
+		RuleSets: rules,
 		Options: seccomp.ProgramOptions{
 			DefaultAction: seccomp.Trap,
 			BadArchAction: seccomp.Trap,
@@ -385,18 +386,21 @@ func SyscallThread(precompiledseccomp.Values) *seccomp.Program {
 	}
 }
 
+// stubProgram is a seccomp program to precompile.
+type stubProgram struct {
+	name string
+	vars precompiledseccomp.Values
+	fn   func(precompiledseccomp.Values) *seccomp.Program
+}
+
 // PrecompiledPrograms returns the set of seccomp programs to precompile.
 func PrecompiledPrograms() ([]precompiledseccomp.Program, error) {
 	var programs []precompiledseccomp.Program
-	for _, p := range []struct {
-		name string
-		vars precompiledseccomp.Values
-		fn   func(precompiledseccomp.Values) *seccomp.Program
-	}{
+	for _, p := range slices.Concat([]stubProgram{
 		{StubProcessName, stubProcessVars(StubLayout{}), StubProcess},
 		{SysmsgThreadName, SysmsgThreadVars(0, 0), SysmsgThread},
 		{SyscallThreadName, nil, SyscallThread},
-	} {
+	}, archPrograms()) {
 		program, err := precompiledseccomp.Precompile(p.name, slices.Collect(maps.Keys(p.vars)), p.fn)
 		if err != nil {
 			return nil, fmt.Errorf("cannot precompile seccomp program %q: %w", p.name, err)

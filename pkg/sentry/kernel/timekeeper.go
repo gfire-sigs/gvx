@@ -136,7 +136,16 @@ type Timekeeper struct {
 	// startUpdater/stopUpdater move in/out of stopped (under updateMu)
 	updaterState atomicbitops.Int32 `state:"nosave"`
 
-	// (runningTasks > 0 ? 1 : 0) + number_of_tasks_running_GetTime
+	// updaterStateSeq invalidates optimistic clock reads across updater
+	// state transitions (markUpdaterIdle, parkUpdater, and stopUpdater),
+	// including when markUpdaterIdle restores updaterActive, so every
+	// optimistic read that passes ReadOk finishes before the last
+	// update(false) preceding a park. These transitions are serialized by
+	// updateMu.
+	updaterStateSeq sync.SeqCount `state:"nosave"`
+
+	// (runningTasks > 0 ? 1 : 0) + GetTime slow paths that require the updater
+	// to remain active.
 	refs atomicbitops.Int64 `state:"nosave"`
 
 	// guards updates of the vDSO parameter page and of updaterState
@@ -308,6 +317,36 @@ func (t *Timekeeper) update(parked bool) {
 	t.recordClockResetsLocked(resetsAtStart)
 }
 
+// markUpdaterIdle transitions updaterState from active to idle, unless a
+// reference requires the updater to remain active.
+//
+// +checklocks:t.updateMu
+func (t *Timekeeper) markUpdaterIdle() {
+	t.updaterStateSeq.BeginWrite()
+	t.updaterState.Store(updaterIdle)
+	if t.refs.Load() != 0 {
+		t.updaterState.Store(updaterActive)
+	}
+	t.updaterStateSeq.EndWrite()
+}
+
+// parkUpdater transitions an updater that selected the idle state to parked,
+// unless a concurrent addRef reactivated it or still holds a reference.
+//
+// +checklocks:t.updateMu
+func (t *Timekeeper) parkUpdater() bool {
+	t.updaterStateSeq.BeginWrite()
+	defer t.updaterStateSeq.EndWrite()
+	if !t.updaterState.CompareAndSwap(updaterIdle, updaterParked) {
+		return false
+	}
+	if t.refs.Load() != 0 {
+		t.updaterState.Store(updaterActive)
+		return false
+	}
+	return true
+}
+
 // vdsoParamsLocked returns the VDSO parameters for the clock parameters in res.
 //
 // Preconditions: updateMu must be held
@@ -390,18 +429,12 @@ func (t *Timekeeper) startUpdater(params *VDSOParamPage) {
 
 			case updaterActive:
 				// store-then-load to synchronize with addRef
-				t.updaterState.Store(updaterIdle)
-				if t.refs.Load() != 0 {
-					t.updaterState.Store(updaterActive)
-				}
+				t.markUpdaterIdle()
 
 			case updaterIdle:
 				// no Timekeeper usage for a whole interval: park
 				// store-then-load to synchronize with addRef
-				t.updaterState.Store(updaterParked)
-				if t.refs.Load() != 0 {
-					t.updaterState.Store(updaterActive)
-				} else {
+				if t.parkUpdater() {
 					t.updateMu.Unlock()
 					continue
 				}
@@ -422,8 +455,8 @@ func (t *Timekeeper) addRef() {
 	switch t.updaterState.Load() {
 	case updaterActive:
 	case updaterIdle:
-		// this is enough because the goroutine will
-		// itself recheck refs after parking
+		// The updater rechecks refs after changing state, so this CAS is enough
+		// to reactivate it without contending on updateMu.
 		t.updaterState.CompareAndSwap(updaterIdle, updaterActive)
 	case updaterParked:
 		t.updateMu.Lock()
@@ -459,7 +492,9 @@ func (t *Timekeeper) stopUpdater() {
 
 	// lock to ensure it can't be taken out of stopped by non-startUpdater code
 	t.updateMu.Lock()
+	t.updaterStateSeq.BeginWrite()
 	t.updaterState.Store(updaterStopped)
+	t.updaterStateSeq.EndWrite()
 	t.updateMu.Unlock()
 
 	// this wakes up the goroutine
@@ -509,6 +544,22 @@ func (t *Timekeeper) Resume(params *VDSOParamPage) {
 	}
 	t.pausableClock.Store(ktime.FromNanoseconds(nsec))
 	t.startAfterFuncSchedulerLocked()
+}
+
+func (t *Timekeeper) getTime(c sentrytime.ClockID) (int64, error) {
+	epoch := t.updaterStateSeq.BeginRead()
+	if t.updaterState.Load() == updaterActive {
+		now, err := t.clocks.GetTime(c)
+		if t.updaterStateSeq.ReadOk(epoch) {
+			return now, err
+		}
+	}
+
+	// The updater was inactive or changed state during the optimistic read.
+	// Hold a reference so that a parked updater recalibrates before retrying.
+	t.addRef()
+	defer t.release()
+	return t.clocks.GetTime(c)
 }
 
 // endRestore computes the offsets of monotonic and boot time from the base
@@ -606,12 +657,7 @@ func (t *Timekeeper) GetTime(c sentrytime.ClockID) (int64, error) {
 		return t.saveMonotonic, nil
 	}
 
-	// update the calibration if needed and keep the timekeeper calibrated
-	// during the read
-	t.addRef()
-	defer t.release()
-
-	now, err := t.clocks.GetTime(c)
+	now, err := t.getTime(c)
 	t.maybeRefreshAfterClockReset(sentrytime.ApproxUpdateInterval)
 	if err == nil && c == sentrytime.Monotonic {
 		now += t.monotonicOffset

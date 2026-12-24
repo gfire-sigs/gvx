@@ -123,8 +123,8 @@ func TestVnetHdrSizeBoundsAndAttachMismatch(t *testing.T) {
 	if err := d.SetVnetHdrSize(12); !linuxerr.Equals(linuxerr.EBADFD, err) {
 		t.Fatalf("SetVnetHdrSize before SetIff = %v, want EBADFD", err)
 	}
-	if _, err := d.ReadWithLimit(0); !linuxerr.Equals(linuxerr.EBADFD, err) {
-		t.Fatalf("ReadWithLimit(0) before SetIff = %v, want EBADFD", err)
+	if _, err := readBytes(&d, 0); !linuxerr.Equals(linuxerr.EBADFD, err) {
+		t.Fatalf("Read(0) before SetIff = %v, want EBADFD", err)
 	}
 
 	if err := d.SetIff(ctx, s, "tun0", Flags{TUN: true, NoPacketInfo: true, VnetHdr: true}); err != nil {
@@ -136,11 +136,11 @@ func TestVnetHdrSizeBoundsAndAttachMismatch(t *testing.T) {
 	if sz, err := d.VnetHdrSize(); err != nil || sz != header.VirtioNetHeaderSize {
 		t.Fatalf("default VnetHdrSize = (%d, %v), want (%d, nil)", sz, err, header.VirtioNetHeaderSize)
 	}
-	if v, err := d.ReadWithLimit(0); err != nil || v.Size() != 0 {
-		t.Fatalf("ReadWithLimit(0) after SetIff = (size=%d, %v), want (0, nil)", v.Size(), err)
+	if got, err := readBytes(&d, 0); err != nil || len(got) != 0 {
+		t.Fatalf("Read(0) after SetIff = (len=%d, %v), want (0, nil)", len(got), err)
 	}
-	if mw := d.MaxWriteSize(1500); mw != maxGSOIPv6Len+header.VirtioNetHeaderSize {
-		t.Fatalf("MaxWriteSize(1500) = %d, want %d", mw, maxGSOIPv6Len+header.VirtioNetHeaderSize)
+	if mw, err := d.MaxWriteSize(); err != nil || mw != maxGSOIPv6Len+header.VirtioNetHeaderSize {
+		t.Fatalf("MaxWriteSize() = (%d, %v), want (%d, nil)", mw, err, maxGSOIPv6Len+header.VirtioNetHeaderSize)
 	}
 
 	for _, bad := range []int32{-1, 0, 9, maxVnetHdrSize + 1} {
@@ -154,8 +154,8 @@ func TestVnetHdrSizeBoundsAndAttachMismatch(t *testing.T) {
 	if sz, err := d.VnetHdrSize(); err != nil || sz != 12 {
 		t.Fatalf("VnetHdrSize after SetVnetHdrSize(12) = (%d, %v), want (12, nil)", sz, err)
 	}
-	if mw := d.MaxWriteSize(1500); mw != maxGSOIPv6Len+12 {
-		t.Fatalf("MaxWriteSize(1500) after SetVnetHdrSize(12) = %d, want %d", mw, maxGSOIPv6Len+12)
+	if mw, err := d.MaxWriteSize(); err != nil || mw != maxGSOIPv6Len+12 {
+		t.Fatalf("MaxWriteSize() after SetVnetHdrSize(12) = (%d, %v), want (%d, nil)", mw, err, maxGSOIPv6Len+12)
 	}
 
 	// Attaching a TAP descriptor to an existing TUN interface must return EINVAL.
@@ -473,11 +473,11 @@ func TestWriteAndReadVnetFramingAndErrors(t *testing.T) {
 	if err := d.SetVnetHdrSize(12); err != nil {
 		t.Fatalf("SetVnetHdrSize(12): %v", err)
 	}
-	if v, err := d.ReadWithLimit(0); err != nil || v.Size() != 0 {
-		t.Fatalf("ReadWithLimit(0) = (size=%d, %v), want (0, nil)", v.Size(), err)
+	if got, err := readBytes(&d, 0); err != nil || len(got) != 0 {
+		t.Fatalf("Read(0) = (len=%d, %v), want (0, nil)", len(got), err)
 	}
-	if _, err := d.ReadWithLimit(4); !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
-		t.Fatalf("ReadWithLimit(4) on empty queue = %v, want ErrWouldBlock", err)
+	if _, err := readBytes(&d, 4); !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
+		t.Fatalf("Read(4) on empty queue = %v, want ErrWouldBlock", err)
 	}
 
 	writeBytes := func(b []byte) (int64, error) {
@@ -552,16 +552,14 @@ func TestWriteAndReadVnetFramingAndErrors(t *testing.T) {
 		}
 	}
 	enqueueOut()
-	if _, err := d.ReadWithLimit(PacketInfoHeaderSize + 11); !linuxerr.Equals(linuxerr.EINVAL, err) {
-		t.Fatalf("ReadWithLimit(15 < 16) with queued packet = %v, want EINVAL", err)
+	if _, err := readBytes(&d, PacketInfoHeaderSize+11); !linuxerr.Equals(linuxerr.EINVAL, err) {
+		t.Fatalf("Read(15 < 16) with queued packet = %v, want EINVAL", err)
 	}
 	enqueueOut()
-	v, err := d.ReadWithLimit(PacketInfoHeaderSize + 12 + 4)
+	got, err := readBytes(&d, PacketInfoHeaderSize+12+4)
 	if err != nil {
-		t.Fatalf("ReadWithLimit: %v", err)
+		t.Fatalf("Read: %v", err)
 	}
-	defer v.Release()
-	got := v.Flatten()
 	if len(got) != 4+12+4 {
 		t.Fatalf("Read len = %d, want 20", len(got))
 	}
@@ -700,17 +698,16 @@ func TestVnetStateSaveRestoreRoundTrip(t *testing.T) {
 		}
 	}
 	enqueueRestored()
-	if _, err := dst.ReadWithLimit(19); !linuxerr.Equals(linuxerr.EINVAL, err) {
-		t.Fatalf("restored ReadWithLimit(19 < 20) = %v, want EINVAL", err)
+	if _, err := readBytes(&dst, 19); !linuxerr.Equals(linuxerr.EINVAL, err) {
+		t.Fatalf("restored Read(19 < 20) = %v, want EINVAL", err)
 	}
 	enqueueRestored()
-	v, err := dst.ReadWithLimit(24)
+	got, err := readBytes(&dst, 24)
 	if err != nil {
-		t.Fatalf("restored ReadWithLimit: %v", err)
+		t.Fatalf("restored Read: %v", err)
 	}
-	defer v.Release()
 	want := append(make([]byte, 20), 0x45, 0x00, 0x00, 0x14)
-	if got := v.Flatten(); !bytes.Equal(got, want) {
+	if !bytes.Equal(got, want) {
 		t.Fatalf("restored Read = %x (len %d), want %x", got, len(got), want)
 	}
 }

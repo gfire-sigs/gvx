@@ -469,8 +469,9 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 						copyAR = pseg.Range().Intersect(stackMaskAR)
 					} else {
 						// Hugepage-align the range to be copied, for the same
-						// reasons as for private anonymous allocations.
-						copyAR = pseg.Range().Intersect(hugeMaskAR)
+						// reasons as for private anonymous allocations, unless
+						// the platform asks for smaller copies.
+						copyAR = mm.copyRangeLocked(pseg, ar, hugeMaskAR)
 					}
 					// Get internal mappings from the pma to copy from.
 					ims, err := pseg.getInternalMappingsLocked(copyAR)

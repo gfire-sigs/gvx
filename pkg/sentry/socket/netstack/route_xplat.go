@@ -253,7 +253,16 @@ func (req *routeRequest) validateNewRoute(loopback tcpip.NICID) *syserr.Error {
 			rt.NIC = loopback
 		}
 		rt.Gateway = tcpip.Address{}
-	case linux.RTN_NAT, linux.RTN_XRESOLVE, linux.RTN_LOCAL, linux.RTN_BROADCAST, linux.RTN_ANYCAST, linux.RTN_MULTICAST:
+	case linux.RTN_LOCAL:
+		// A local route has a device and no gateway: fib_check_nh() rejects a
+		// gateway for the scope host.
+		if rt.Gateway.BitLen() != 0 {
+			return syserr.ErrInvalidArgument
+		}
+		if rt.NIC == 0 {
+			return syserr.ErrNoDevice
+		}
+	case linux.RTN_NAT, linux.RTN_XRESOLVE, linux.RTN_BROADCAST, linux.RTN_ANYCAST, linux.RTN_MULTICAST:
 		return syserr.ErrNotSupported
 	default:
 		return syserr.ErrInvalidArgument

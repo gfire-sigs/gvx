@@ -119,6 +119,7 @@ func (e *endpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) 
 		// or struct fields set.
 		newPkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 			Payload: pkt.ToBuffer(),
+			Mark:    pkt.Mark,
 		})
 		if d != nil {
 			d.DeliverNetworkPacket(pkt.NetworkProtocolNumber, newPkt)

@@ -29,6 +29,7 @@ import (
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"z.gfire.dev/gvx/internal/xsys/unix"
 	"z.gfire.dev/gvx/pkg/abi/nvgpu"
+	"z.gfire.dev/gvx/pkg/log"
 	"z.gfire.dev/gvx/pkg/sentry/platform/platformdesc"
 	"z.gfire.dev/gvx/runsc/cgroup"
 	"z.gfire.dev/gvx/runsc/cmd/sandboxsetup"
@@ -231,9 +232,14 @@ func parseDeviceMajors(r io.Reader, names []string) ([]int64, error) {
 }
 
 // allowDevices extends the sandbox cgroup cg with the host devices that the
-// sandbox opens on behalf of a container with the given spec.
-func allowDevices(conf *config.Config, cg cgroup.Cgroup, spec *specs.Spec) error {
+// sandbox opens on behalf of a container with the given spec, as the device
+// cgroup policy allows.
+func allowDevices(conf *config.Config, policy config.DeviceCgroupPolicy, cg cgroup.Cgroup, spec *specs.Spec) error {
 	if cg == nil {
+		return nil
+	}
+	if policy == config.DeviceCgroupSkip {
+		log.Warningf("SECURITY: Skipping sandbox device cgroup rules (--device-cgroup=%s)", policy)
 		return nil
 	}
 	rules, err := sandboxDeviceRules(conf, spec)
@@ -241,7 +247,11 @@ func allowDevices(conf *config.Config, cg cgroup.Cgroup, spec *specs.Spec) error
 		return err
 	}
 	if err := cg.AllowDevices(rules); err != nil {
-		return handleCgroupInstallErr(conf, "device cgroup", err)
+		if policy == config.DeviceCgroupBestEffort {
+			log.Warningf("SECURITY: Could not apply sandbox device cgroup rules (--device-cgroup=%s): %v", policy, err)
+			return nil
+		}
+		return fmt.Errorf("configuring device cgroup: %w", err)
 	}
 	return nil
 }

@@ -86,6 +86,21 @@ type FileDescription struct {
 
 	usedLockBSD atomicbitops.Uint32
 
+	// landlockDeniedAccess is the set of Landlock filesystem rights in
+	// landlockFDAccessFS that operations through the file description must
+	// not use, because the Landlock domain of the task that opened it denied
+	// them on its file; 0 if they are unrestricted. If it contains
+	// LANDLOCK_ACCESS_FS_TRUNCATE, ftruncate(2) through the file description
+	// fails with EACCES. It also contains LANDLOCK_ACCESS_FS_TRUNCATE for some
+	// file descriptions that are not writable (see
+	// ResolvingPath.setLandlockDeniedFDAccess), which ftruncate(2) refuses
+	// with EINVAL first. As with the access mode, the rights do not change
+	// after the open, and they apply to every task that uses the file
+	// description, with or without a domain: for example, to a task that
+	// receives it over a Unix domain socket. It is set once, before the file
+	// description is visible to other goroutines, and is immutable after.
+	landlockDeniedAccess uint16
+
 	// impl is the FileDescriptionImpl associated with this Filesystem. impl is
 	// immutable. This should be the last field in FileDescription.
 	impl FileDescriptionImpl
@@ -628,7 +643,14 @@ func (fd *FileDescription) Stat(ctx context.Context, opts StatOptions) (linux.St
 
 // SetStat updates metadata for the file represented by fd.
 func (fd *FileDescription) SetStat(ctx context.Context, opts SetStatOptions) error {
+	if opts.Stat.Mask&linux.STATX_SIZE != 0 && fd.landlockDeniedAccess&linux.LANDLOCK_ACCESS_FS_TRUNCATE != 0 {
+		return linuxerr.EACCES
+	}
 	if fd.opts.UseDentryMetadata {
+		// The right to truncate through fd comes from the open, which is
+		// checked above, not from the caller's current domain:
+		// FilesystemImpl.SetStatAt checks the caller's domain only for
+		// truncate(2), which sets opts.NeedWritePerm.
 		vfsObj := fd.vd.mount.vfs
 		rp := vfsObj.getResolvingPath(auth.CredentialsFromContext(ctx), &PathOperation{
 			Root:  fd.vd,

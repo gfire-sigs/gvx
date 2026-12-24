@@ -46,6 +46,7 @@ func TestVFSOptionStructParity(t *testing.T) {
 			sample: vfs.GetDentryOptions{},
 			fields: []string{
 				"CheckSearchable:bool",
+				"CheckReadable:bool",
 			},
 		},
 		{

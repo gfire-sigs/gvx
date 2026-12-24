@@ -83,10 +83,15 @@ func (t *Timekeeper) maybeRefreshAfterClockReset(updateInterval time.Duration) {
 	}
 	t.updateMu.Lock()
 	defer t.updateMu.Unlock()
-	if t.updaterState.Load() == updaterStopped || t.params == nil || resetsAfter <= t.lastRefreshResets.Load() {
+	state := t.updaterState.Load()
+	if state == updaterStopped || t.params == nil || resetsAfter <= t.lastRefreshResets.Load() {
 		return
 	}
-	if t.timer != nil {
+	if state == updaterParked {
+		t.update(true)
+		return
+	}
+	if state == updaterActive && t.timer != nil {
 		t.timer.Reset(updateInterval)
 	}
 	t.update(false)

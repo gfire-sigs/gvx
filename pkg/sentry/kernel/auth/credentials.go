@@ -169,12 +169,12 @@ func (c *Credentials) Fork() *Credentials {
 }
 
 // WithoutLandlockDomain returns credentials equal to c but without a Landlock
-// domain: c itself if c has no domain, and otherwise a copy of c whose
-// LandlockDomain is nil. They let the sentry do work that is not the task's
-// own, such as populating a new filesystem instance, without checking it
-// against the task's domain.
+// domain: c itself if c is nil or has no domain, and otherwise a copy of c
+// whose LandlockDomain is nil. They let the sentry do work that is not the
+// task's own, such as populating a new filesystem instance, without checking
+// it against the task's domain.
 func (c *Credentials) WithoutLandlockDomain() *Credentials {
-	if c.LandlockDomain == nil {
+	if c == nil || c.LandlockDomain == nil {
 		return c
 	}
 	nc := c.Fork()

@@ -46,8 +46,18 @@ func TestMountedVolumeIsOneDiskWithTheNumbersOfItsFiles(t *testing.T) {
 			t.Errorf("st_dev of %s = %d:%d, want the disk number %d:%d", p, st.DevMajor, st.DevMinor, d.Major, d.Minor)
 		}
 	}
-	if got := e.fs.MountSource(); got != "/dev/vda" {
-		t.Errorf("MountSource = %q, want /dev/vda", got)
+	if err := e.setMountReadOnly(true); err != nil {
+		t.Fatalf("read-only remount: %v", err)
+	}
+	var mounts bytes.Buffer
+	if err := e.vfsObj.GenerateProcMounts(e.ctx, e.root, &mounts); err != nil {
+		t.Fatalf("generate /proc/mounts: %v", err)
+	}
+	if !bytes.HasPrefix(mounts.Bytes(), []byte("/dev/vda / "+Name+" ro ")) {
+		t.Errorf("/proc/mounts = %q, want /dev/vda as the read-only root source", &mounts)
+	}
+	if err := e.setMountReadOnly(false); err != nil {
+		t.Fatalf("read-write remount: %v", err)
 	}
 	// The size of a disk does not change while the volume is mounted, although
 	// the free space of the host does.

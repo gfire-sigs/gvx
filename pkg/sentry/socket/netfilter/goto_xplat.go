@@ -14,7 +14,15 @@
 
 package netfilter
 
-import "z.gfire.dev/gvx/pkg/tcpip/stack"
+import (
+	"sync/atomic"
+	"time"
+
+	"z.gfire.dev/gvx/pkg/log"
+	"z.gfire.dev/gvx/pkg/tcpip"
+	"z.gfire.dev/gvx/pkg/tcpip/header"
+	"z.gfire.dev/gvx/pkg/tcpip/stack"
+)
 
 // IPT_F_GOTO is the flag of struct ipt_ip that turns the jump of a rule into a
 // goto. ip6tables uses linux.IP6T_F_GOTO for the same flag.
@@ -68,12 +76,48 @@ func asJumpTarget(target stack.Target) (*JumpTarget, bool) {
 	}
 }
 
+const rawTargetWireWarnInterval = time.Minute
+
+var (
+	rawTargetWireEpoch    = time.Now()
+	rawTargetWireLastWarn atomic.Int64
+)
+
+func isIPProtocol(proto tcpip.NetworkProtocolNumber) bool {
+	return proto == header.IPv4ProtocolNumber || proto == header.IPv6ProtocolNumber
+}
+
+func warnRawTargetWire(tgt stack.Target) {
+	now := int64(time.Since(rawTargetWireEpoch)) + 1
+	prev := rawTargetWireLastWarn.Load()
+	if prev != 0 && now-prev < int64(rawTargetWireWarnInterval) {
+		return
+	}
+	if rawTargetWireLastWarn.CompareAndSwap(prev, now) {
+		log.Warningf("netfilter: adapting unwrapped %T during wire marshaling", tgt)
+	}
+}
+
 // marshalTargetForWire serializes target into an xtables target payload,
 // encoding GotoTarget as a standard jump target whose goto bit lives in the
-// enclosing entry flags.
+// enclosing entry flags and adapting raw default AcceptTarget and ErrorTarget
+// values to their netfilter wrappers.
 func marshalTargetForWire(target stack.Target) []byte {
-	if gt, ok := target.(*GotoTarget); ok {
-		return marshalTarget(&gt.JumpTarget)
+	switch t := target.(type) {
+	case *GotoTarget:
+		if t != nil {
+			return marshalTarget(&t.JumpTarget)
+		}
+	case *stack.AcceptTarget:
+		if t != nil && isIPProtocol(t.NetworkProtocol) {
+			warnRawTargetWire(t)
+			return marshalTarget(&acceptTarget{AcceptTarget: *t})
+		}
+	case *stack.ErrorTarget:
+		if t != nil && isIPProtocol(t.NetworkProtocol) {
+			warnRawTargetWire(t)
+			return marshalTarget(&errorTarget{ErrorTarget: *t})
+		}
 	}
 	return marshalTarget(target)
 }

@@ -61,6 +61,11 @@ func (fs *filesystem) openTmpfile(ctx context.Context, rp *vfs.ResolvingPath, op
 	if parent.dead {
 		return nil, linuxerr.ENOENT
 	}
+	// Keep the mount writable until the unnamed inode has a description.
+	if err := rp.Mount().CheckBeginWrite(); err != nil {
+		return nil, err
+	}
+	defer rp.Mount().EndWrite()
 	var ino *inode
 	if err := fs.writeOp(rp.Mount(), func(policy allocPolicy) error {
 		uid, gid, _ := parent.inode.newOwner(creds)

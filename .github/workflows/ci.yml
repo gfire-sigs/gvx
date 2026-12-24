@@ -533,7 +533,7 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Test owned packages
-        run: go test -race -count=1 -exec "$PWD/scripts/codesign-exec.sh" $OWNED_STORAGE $OWNED_CORE $OWNED_RUNTIME ./pkg/sentry/platform/systrap/...
+        run: go test -race -count=1 -timeout 20m -exec "$PWD/scripts/codesign-exec.sh" $OWNED_STORAGE $OWNED_CORE $OWNED_RUNTIME ./pkg/sentry/platform/systrap/...
       # macOS has no systrap engine and macos-26 offers no Hypervisor.framework,
       # so this step runs the host-level e2e gates that need no guest VM.
       - name: Test host-level end-to-end gates

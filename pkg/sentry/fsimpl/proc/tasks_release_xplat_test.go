@@ -48,7 +48,7 @@ func checkProcRelease(t *testing.T, k *kernel.Kernel, release string) {
 		"version": procfs.newInode(ctx, creds, 0o444, &versionData{}),
 		"cmdline": procfs.newInode(ctx, creds, 0o444, &cmdLineData{}),
 		"sys": procfs.newStaticDir(ctx, creds, map[string]kernfs.Inode{
-			"kernel": procfs.newStaticDir(ctx, creds, procfs.sysDirFiles(ctx, creds, k, nil, "kernel")),
+			"kernel": procfs.newStaticDir(ctx, creds, procfs.sysDirFiles(ctx, creds, k, "kernel")),
 		}),
 	})
 	var rootD kernfs.Dentry

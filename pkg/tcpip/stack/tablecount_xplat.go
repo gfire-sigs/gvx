@@ -14,6 +14,8 @@
 
 package stack
 
+import "z.gfire.dev/gvx/pkg/tcpip"
+
 // All routing tables share one list of routes, so a lookup in a table that has
 // no route would still read the whole list. The default rules name the table
 // local, and a node holds one host route for each pod, so that read cost a
@@ -26,6 +28,8 @@ package stack
 type routeTableCounts struct {
 	gen uint64
 	n   map[uint32]int
+	// local counts the local routes of all tables. See local_route_xplat.go.
+	local int
 }
 
 // routesChanged marks the counts stale. The caller holds routeMu for writing.
@@ -38,14 +42,25 @@ func (f *fibState) routesChanged() {
 //
 // +checklocksread:s.routeMu
 func (s *Stack) tableHasRoutes(table uint32) bool {
+	return s.routeCountsRLocked().n[table] != 0
+}
+
+// routeCountsRLocked returns the counts of the current generation, counting
+// again when the list changed.
+//
+// +checklocksread:s.routeMu
+func (s *Stack) routeCountsRLocked() *routeTableCounts {
 	gen := s.fib.routeGen.Load()
 	c := s.fib.routeTables.Load()
 	if c == nil || c.gen != gen {
 		c = &routeTableCounts{gen: gen, n: make(map[uint32]int)}
 		for r := s.routeTable.Front(); r != nil; r = r.Next() {
 			c.n[r.TableID()]++
+			if r.RouteType() == tcpip.RouteTypeLocal {
+				c.local++
+			}
 		}
 		s.fib.routeTables.Store(c)
 	}
-	return c.n[table] != 0
+	return c
 }

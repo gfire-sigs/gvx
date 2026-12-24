@@ -451,6 +451,11 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 		return 0, linuxerr.EPERM
 	}
 
+	// Only shared mappings can be copied.
+	if oldSize == 0 && vseg.ValuePtr().private {
+		return 0, linuxerr.EINVAL
+	}
+
 	if vma := vseg.ValuePtr(); newSize > oldSize && vma.mappable != nil {
 		// Check that offset+length does not overflow.
 		offset := vseg.mappableOffsetAt(oldAddr)

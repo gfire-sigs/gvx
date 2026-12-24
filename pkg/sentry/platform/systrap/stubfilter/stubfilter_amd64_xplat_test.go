@@ -46,8 +46,8 @@ func TestStubProcessWithInitGSBase(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RuntimePrecompiledPrograms: %v", err)
 	}
-	if len(programs) != 1 || programs[0].Name != StubProcessName {
-		t.Fatalf("got %d programs (%+v), want only %q", len(programs), programs, StubProcessName)
+	if len(programs) != 2 || programs[0].Name != StubProcessName || programs[1].Name != StubProcessArchPrctlName {
+		t.Fatalf("got %d programs (%+v), want [%q, %q]", len(programs), programs, StubProcessName, StubProcessArchPrctlName)
 	}
 
 	layout := StubLayout{
@@ -59,14 +59,6 @@ func TestStubProcessWithInitGSBase(t *testing.T) {
 		SyscallRules:   0x0000_7fff_1000_6000,
 		ROMapEnd:       0x0000_7fff_1000_7000,
 	}
-	instrs, err := programs[0].RenderInstructions(StubProcessVars(layout))
-	if err != nil {
-		t.Fatalf("RenderInstructions: %v", err)
-	}
-	compiled, err := bpf.Compile(instrs, true)
-	if err != nil {
-		t.Fatalf("Compile: %v", err)
-	}
 
 	initIP := layout.Start + 0x42
 	sysmsgIP := layout.SysmsgStart + 0x42
@@ -74,20 +66,19 @@ func TestStubProcessWithInitGSBase(t *testing.T) {
 	stackHigher32LowZero := ((layout.ROMapEnd >> 32) + 1) << 32
 	stackLower32HighLow := (((layout.ROMapEnd >> 32) - 1) << 32) | 0xffff_f000
 
-	cases := []struct {
+	type testCase struct {
 		name string
 		ip   uint64
 		op   uint64
 		addr uint64
 		want linux.BPFAction
-	}{
+	}
+
+	commonCases := []testCase{
 		{"init ARCH_SET_GS at ROMapEnd", initIP, linux.ARCH_SET_GS, layout.ROMapEnd, linux.SECCOMP_RET_ALLOW},
 		{"init ARCH_SET_GS in stub stack", initIP, linux.ARCH_SET_GS, stackSameHigh, linux.SECCOMP_RET_ALLOW},
 		{"init ARCH_SET_GS higher high32 lower low32", initIP, linux.ARCH_SET_GS, stackHigher32LowZero, linux.SECCOMP_RET_ALLOW},
 		{"init ARCH_SET_GS at SysmsgStart end boundary", layout.SysmsgStart, linux.ARCH_SET_GS, stackSameHigh, linux.SECCOMP_RET_ALLOW},
-		{"sysmsg ARCH_SET_GS preserved", sysmsgIP, linux.ARCH_SET_GS, 0, linux.SECCOMP_RET_ALLOW},
-		{"sysmsg ARCH_SET_GS at ExecMapEnd boundary", layout.ExecMapEnd, linux.ARCH_SET_GS, 0, linux.SECCOMP_RET_ALLOW},
-		{"sysmsg ARCH_SET_FS preserved", sysmsgIP, linux.ARCH_SET_FS, 0, linux.SECCOMP_RET_ALLOW},
 		{"init ARCH_SET_GS below ROMapEnd rejected", initIP, linux.ARCH_SET_GS, layout.ROMapEnd - 1, linux.SECCOMP_RET_TRAP},
 		{"init ARCH_SET_GS lower high32 higher low32 rejected", initIP, linux.ARCH_SET_GS, stackLower32HighLow, linux.SECCOMP_RET_TRAP},
 		{"init ARCH_SET_GS zero rejected", initIP, linux.ARCH_SET_GS, 0, linux.SECCOMP_RET_TRAP},
@@ -100,11 +91,46 @@ func TestStubProcessWithInitGSBase(t *testing.T) {
 		{"past ExecMapEnd rejected", layout.ExecMapEnd + 2, linux.ARCH_SET_GS, stackSameHigh, linux.SECCOMP_RET_TRAP},
 	}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := execStubProcessArchPrctl(t, compiled, tc.ip, tc.op, tc.addr)
-			if got != tc.want {
-				t.Errorf("ip=%#x op=%#x addr=%#x: got %#x, want %#x", tc.ip, tc.op, tc.addr, uint32(got), uint32(tc.want))
+	programCases := []struct {
+		idx   int
+		extra []testCase
+	}{
+		{
+			idx: 0, // FSGSBASE host: sysmsg arch_prctl remains trapped.
+			extra: []testCase{
+				{"sysmsg ARCH_SET_GS trapped on FSGSBASE", sysmsgIP, linux.ARCH_SET_GS, 0, linux.SECCOMP_RET_TRAP},
+				{"sysmsg ARCH_SET_GS at ExecMapEnd trapped on FSGSBASE", layout.ExecMapEnd, linux.ARCH_SET_GS, 0, linux.SECCOMP_RET_TRAP},
+				{"sysmsg ARCH_SET_FS trapped on FSGSBASE", sysmsgIP, linux.ARCH_SET_FS, 0, linux.SECCOMP_RET_TRAP},
+			},
+		},
+		{
+			idx: 1, // Non-FSGSBASE host: sysmsg arch_prctl is allowed.
+			extra: []testCase{
+				{"sysmsg ARCH_SET_GS preserved", sysmsgIP, linux.ARCH_SET_GS, 0, linux.SECCOMP_RET_ALLOW},
+				{"sysmsg ARCH_SET_GS at ExecMapEnd boundary", layout.ExecMapEnd, linux.ARCH_SET_GS, 0, linux.SECCOMP_RET_ALLOW},
+				{"sysmsg ARCH_SET_FS preserved", sysmsgIP, linux.ARCH_SET_FS, 0, linux.SECCOMP_RET_ALLOW},
+			},
+		},
+	}
+
+	for _, pc := range programCases {
+		prog := programs[pc.idx]
+		t.Run(prog.Name, func(t *testing.T) {
+			instrs, err := prog.RenderInstructions(StubProcessVars(layout))
+			if err != nil {
+				t.Fatalf("RenderInstructions: %v", err)
+			}
+			compiled, err := bpf.Compile(instrs, true)
+			if err != nil {
+				t.Fatalf("Compile: %v", err)
+			}
+			for _, tc := range append(append([]testCase(nil), commonCases...), pc.extra...) {
+				t.Run(tc.name, func(t *testing.T) {
+					got := execStubProcessArchPrctl(t, compiled, tc.ip, tc.op, tc.addr)
+					if got != tc.want {
+						t.Errorf("ip=%#x op=%#x addr=%#x: got %#x, want %#x", tc.ip, tc.op, tc.addr, uint32(got), uint32(tc.want))
+					}
+				})
 			}
 		})
 	}

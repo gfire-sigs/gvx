@@ -894,7 +894,10 @@ type inodeDirectory interface {
 	// HasChildren returns true if the directory inode has any children.
 	HasChildren() bool
 
-	// NewFile creates a new regular file inode.
+	// NewFile creates a new regular file inode. If opts.Flags has O_EXCL,
+	// NewFile never returns an existing file, and fails with EEXIST if name
+	// exists. NewFile does not truncate an existing file unless opts.Flags
+	// has O_TRUNC.
 	NewFile(ctx context.Context, name string, opts vfs.OpenOptions) (Inode, error)
 
 	// NewDir creates a new directory inode.
@@ -996,6 +999,24 @@ func landlockFileType(inode Inode) linux.FileMode {
 		return t.LandlockFileType()
 	}
 	return inode.Mode().FileType()
+}
+
+// InodeCachedPermissionChecker is implemented by kernfs Inodes whose
+// CheckPermissions may ask a remote server, such as FUSE inodes.
+type InodeCachedPermissionChecker interface {
+	// CheckCachedPermissions is like CheckPermissions, but it uses only the
+	// attributes that the inode has cached and never asks the server.
+	CheckCachedPermissions(ctx context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error
+}
+
+// checkCachedPermissions checks that creds may access inode as ats allows,
+// using only cached attributes if inode implements
+// InodeCachedPermissionChecker.
+func checkCachedPermissions(ctx context.Context, inode Inode, creds *auth.Credentials, ats vfs.AccessTypes) error {
+	if c, ok := inode.(InodeCachedPermissionChecker); ok {
+		return c.CheckCachedPermissions(ctx, creds, ats)
+	}
+	return inode.CheckPermissions(ctx, creds, ats)
 }
 
 // InodeWithXattrs should be implemented by kernfs Inodes that support xattrs.

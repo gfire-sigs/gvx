@@ -25,6 +25,8 @@ import (
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/fspath"
 	"z.gfire.dev/gvx/pkg/memutil"
+	"z.gfire.dev/gvx/pkg/refs"
+	"z.gfire.dev/gvx/pkg/sentry/fsimpl/nsfs"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/overlay"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/tmpfs"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
@@ -402,10 +404,138 @@ func TestUmountPropagatedFollowerWithNonCoveringSubmountIsSkipped(t *testing.T) 
 	}
 }
 
+func TestSetMountAttrPropagationAndReadOnly(t *testing.T) {
+	e := newPropTestEnv(t)
+	e.mkdirAll("/data")
+	e.mountTmpfs("/data")
+	ro, empty := &vfs.MountOptions{ReadOnly: true}, &vfs.MountOptions{}
+	if err := e.vfsObj.SetMountAttrAt(e.ctx, e.creds, e.pop("/data"), ro, empty, linux.MS_SHARED, false); err != nil {
+		t.Fatal(err)
+	}
+	var mounts bytes.Buffer
+	if err := e.vfsObj.GenerateProcMounts(e.ctx, e.root, &mounts); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(mounts.String(), "none /data tmpfs ro") || !strings.Contains(e.mountInfo(), " shared:") {
+		t.Fatalf("expected a read-only shared mount: %s\n%s", &mounts, e.mountInfo())
+	}
+	if err := e.vfsObj.MkdirAt(e.ctx, e.creds, e.popNoFollow("/data/a"), &vfs.MkdirOptions{Mode: 0755}); !linuxerr.Equals(linuxerr.EROFS, err) {
+		t.Fatalf("mkdir on read-only mount: got %v, want EROFS", err)
+	}
+	if err := e.vfsObj.SetMountAttrAt(e.ctx, e.creds, e.pop("/data"), empty, ro, linux.MS_PRIVATE, false); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(e.mountInfo(), " shared:") {
+		t.Fatalf("mount stayed shared: %s", e.mountInfo())
+	}
+	e.mkdirAll("/data/a")
+}
+
+type mountNamespaceInodes struct{ mnt *vfs.Mount }
+
+func (g mountNamespaceInodes) GetNamespaceInode(ctx gvcontext.Context, ns vfs.Namespace) refs.TryRefCounter {
+	return nsfs.NewInode(ctx, g.mnt, ns)
+}
+
+func TestSetMountAttrRecursiveRollback(t *testing.T) {
+	e := newPropTestEnv(t)
+	e.mkdirAll("/tree")
+	e.mountTmpfs("/tree")
+	e.mkdirAll("/tree/sub")
+	e.mountTmpfs("/tree/sub")
+	fd, err := e.vfsObj.OpenAt(e.ctx, e.creds, e.pop("/tree/sub/busy"), &vfs.OpenOptions{Flags: linux.O_CREAT | linux.O_WRONLY, Mode: 0600})
+	if err != nil {
+		t.Fatal(err)
+	}
+	share := func() error {
+		return e.vfsObj.SetMountAttrAt(e.ctx, e.creds, e.pop("/tree"), &vfs.MountOptions{ReadOnly: true}, &vfs.MountOptions{}, linux.MS_SHARED, true)
+	}
+	err = share()
+	fd.DecRef(e.ctx)
+	if !linuxerr.Equals(linuxerr.EBUSY, err) || strings.Contains(e.mountInfo(), " shared:") {
+		t.Fatalf("busy subtree: got %v, want EBUSY and no shared mounts: %s", err, e.mountInfo())
+	}
+	e.mkdirAll("/tree/after-rollback")
+	if err := share(); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(e.mountInfo(), " shared:") != 2 {
+		t.Fatalf("expected both mounts to be shared: %s", e.mountInfo())
+	}
+}
+
+func TestSetMountAttrDetachedOwner(t *testing.T) {
+	e := newPropTestEnv(t)
+	child, err := e.creds.NewChildUserNamespace()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs, err := nsfs.NewFilesystem(e.vfsObj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fs.DecRef(e.ctx)
+	mnt := e.vfsObj.NewDisconnectedMount(fs, nil, &vfs.MountOptions{})
+	defer mnt.DecRef(e.ctx)
+	ns, err := e.vfsObj.CloneTreeToAnonNS(e.ctx, e.mntns, e.root, mountNamespaceInodes{mnt}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ns.DecRef(e.ctx)
+	root := ns.Root(e.ctx)
+	defer root.DecRef(e.ctx)
+	pop := &vfs.PathOperation{Root: e.root, Start: root, Path: fspath.Parse(".")}
+	set := &vfs.MountOptions{ReadOnly: true}
+	if err := e.vfsObj.SetMountAttrAt(e.ctx, auth.NewRootCredentials(child), pop, set, &vfs.MountOptions{}, linux.MS_SHARED, false); !linuxerr.Equals(linuxerr.EPERM, err) {
+		t.Fatalf("child changing detached mount: got %v, want EPERM", err)
+	}
+	if root.Mount().ReadOnly() {
+		t.Fatal("denied change left detached mount read-only")
+	}
+	if err := e.vfsObj.SetMountAttrAt(e.ctx, e.creds, pop, set, &vfs.MountOptions{}, 0, false); err != nil {
+		t.Fatalf("owner changing detached mount: %v", err)
+	}
+}
+
+func TestSetMountAttrCannotUnlockInheritedReadOnly(t *testing.T) {
+	e := newPropTestEnv(t)
+	ro, empty := &vfs.MountOptions{ReadOnly: true}, &vfs.MountOptions{}
+	if err := e.vfsObj.SetMountAttrAt(e.ctx, e.creds, e.pop("/"), ro, empty, 0, false); err != nil {
+		t.Fatal(err)
+	}
+	child, err := e.creds.NewChildUserNamespace()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs, err := nsfs.NewFilesystem(e.vfsObj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fs.DecRef(e.ctx)
+	mnt := e.vfsObj.NewDisconnectedMount(fs, nil, empty)
+	defer mnt.DecRef(e.ctx)
+	var root, cwd vfs.VirtualDentry
+	ns, err := e.vfsObj.CloneMountNamespace(e.ctx, child, e.mntns, &root, &cwd, mountNamespaceInodes{mnt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ns.DecRef(e.ctx)
+	root = ns.Root(e.ctx)
+	defer root.DecRef(e.ctx)
+	ctx := vfs.WithRoot(vfs.WithMountNamespace(e.ctx, ns), root)
+	pop := &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("/")}
+	if err := e.vfsObj.SetMountAttrAt(ctx, auth.NewRootCredentials(child), pop, empty, ro, 0, false); !linuxerr.Equals(linuxerr.EPERM, err) {
+		t.Fatalf("clearing inherited read-only flag: got %v, want EPERM", err)
+	}
+}
+
 func TestUmountTargetMountReturnsEBUSYWhenHeld(t *testing.T) {
 	e := newPropTestEnv(t)
 	e.mkdirAll("/solo")
 	e.mountTmpfs("/solo")
+	if err := e.vfsObj.SetMountAttrAt(e.ctx, e.creds, e.pop("/solo"), &vfs.MountOptions{ReadOnly: true}, &vfs.MountOptions{}, 0, false); err != nil {
+		t.Fatal(err)
+	}
 
 	held, err := e.vfsObj.GetDentryAt(e.ctx, e.creds, e.pop("/solo"), &vfs.GetDentryOptions{})
 	if err != nil {

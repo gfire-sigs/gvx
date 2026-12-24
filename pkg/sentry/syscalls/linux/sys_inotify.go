@@ -81,7 +81,7 @@ func InotifyAddWatch(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) 
 
 	// "EINVAL: The given event mask contains no valid events."
 	//	-- inotify_add_watch(2)
-	if mask&linux.ALL_INOTIFY_BITS == 0 {
+	if mask == 0 || mask&^linux.ALL_INOTIFY_BITS != 0 {
 		return 0, nil, linuxerr.EINVAL
 	}
 
@@ -97,6 +97,9 @@ func InotifyAddWatch(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) 
 		return 0, nil, err
 	}
 	defer f.DecRef(t)
+	if mask&linux.IN_MASK_ADD != 0 && mask&linux.IN_MASK_CREATE != 0 {
+		return 0, nil, linuxerr.EINVAL
+	}
 
 	path, err := copyInPath(t, addr)
 	if err != nil {
@@ -110,13 +113,18 @@ func InotifyAddWatch(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) 
 		return 0, nil, err
 	}
 	defer tpop.Release(t)
-	d, err := t.Kernel().VFS().GetDentryAt(t, t.Credentials(), &tpop.pop, &vfs.GetDentryOptions{})
+	// "EACCES: Read access to the given file is not permitted."
+	//	-- inotify_add_watch(2)
+	d, err := t.Kernel().VFS().GetDentryAt(t, t.Credentials(), &tpop.pop, &vfs.GetDentryOptions{
+		CheckReadable: true,
+	})
 	if err != nil {
 		return 0, nil, err
 	}
 	defer d.DecRef(t)
 
-	return uintptr(ino.AddWatch(d.Dentry(), mask)), nil, nil
+	wd, err := ino.AddWatch(d.Dentry(), mask)
+	return uintptr(wd), nil, err
 }
 
 // InotifyRmWatch implements the inotify_rm_watch() syscall.

@@ -825,7 +825,12 @@ func (s *Sandbox) executeActiveKernel(ctx context.Context, k *kernel.Kernel, tg 
 			k.Unpause()
 		}
 		dog.Start()
-		stopGuard = sync.OnceFunc(s.startKernelMemoryGuard(ctx, k, tg, dog, mf, hostRAM, &memoryExceeded))
+		stopMemoryGuard := s.startKernelMemoryGuard(ctx, k, tg, dog, mf, hostRAM, &memoryExceeded)
+		stopImageRelease := s.startImagePageRelease(ctx, k)
+		stopGuard = sync.OnceFunc(func() {
+			stopImageRelease()
+			stopMemoryGuard()
+		})
 		started = true
 		return nil
 	}()

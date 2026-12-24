@@ -171,7 +171,7 @@ func (r *SocketReader) ReadVec(bufs [][]byte) (int, error) {
 	}
 
 	if int(n) > length {
-		return length, errMessageTruncated
+		return length, ErrMessageTruncated
 	}
 
 	return int(n), nil
