@@ -118,6 +118,7 @@ seam pkg/sentry/pgalloc/pgalloc.go
 # /proc/sys/net/ipv4/conf and ipv6/conf list the links, and /proc/sys/net/bridge exists
 # (pkg/sentry/fsimpl/proc/tasks_sys_xplat.go). /proc/net lists the iptables tables
 # (pkg/sentry/fsimpl/proc/task_net_xplat.go).
+# Network sysctls hold a reference to the opener's namespace through FD release.
 seam pkg/sentry/fsimpl/proc/tasks_sys.go
 seam pkg/sentry/fsimpl/proc/task_net.go
 # Content seams: RTM_SETLINK accepts the hairpin mode of a bridge port
@@ -285,7 +286,7 @@ seam pkg/tcpip/stack/transport_demuxer.go
 # nat_bandwidth_xplat.go. Reassembly keeps original IP byte counts. The UDP
 # forwarder sets the relay owner before registration.
 seam pkg/tcpip/transport/udp/forwarder.go
-# The private NAT peer can abort a pending TCP handshake on cancellation.
+# Listener replies honor SO_MARK and SO_BINDTODEVICE, including SYN cookies.
 seam pkg/tcpip/transport/tcp/accept.go
 # A NIC with MTU bounds loses IPv6 below an MTU of 1280, as in Linux
 # (pkg/tcpip/stack/nic_mtu_xplat.go). The seams are one call in SetNICMTU (stack.go), one test

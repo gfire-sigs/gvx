@@ -2,6 +2,13 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [Unreleased]
+
+- Updated gVisor to `release-20261224.0` (`06fa0e486e`). Checkpoints from earlier `v0.43.x` releases won't load because the saved state of procfs, mounts, and TCP connections changed.
+- Added `mount_setattr(2)` on `amd64` and `arm64`. Switching a mount to read-only now returns `EBUSY` during active mutations in `rpcfs`, `hostfs`, and `ext4lite`.
+- Open files for forwarding, `rp_filter` under `all` and `default`, bridge netfilter switches, and other per-namespace network settings now keep using the opener's network namespace. Per-link `conf/<link>` entries still use the root namespace.
+- Updated TCP listener locking and D-SACK tracking. The Linux event loop no longer rearms unchanged epoll interests.
+
 ## [v0.43.10022026122300] - 2026-12-23
 
 - Synced upstream gVisor from `release-20261214.0` to `release-20261223.0` (`2f1afbf170ab`, 246 commits). Checkpoints saved by earlier `v0.43.x` releases are not load-compatible because upstream state schemas changed across netstack, filesystems, and VFIO.

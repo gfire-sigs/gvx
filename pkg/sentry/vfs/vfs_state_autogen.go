@@ -1584,6 +1584,7 @@ func (m *mountLockFlags) StateFields() []string {
 		"noExec",
 		"noDev",
 		"noSUID",
+		"atime",
 	}
 }
 
@@ -1596,6 +1597,7 @@ func (m *mountLockFlags) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.SaveBool(1, &m.noExec)
 	stateSinkObject.SaveBool(2, &m.noDev)
 	stateSinkObject.SaveBool(3, &m.noSUID)
+	stateSinkObject.SaveBool(4, &m.atime)
 }
 
 func (m *mountLockFlags) afterLoad(context.Context) {}
@@ -1606,6 +1608,7 @@ func (m *mountLockFlags) StateLoad(ctx context.Context, stateSourceObject state.
 	stateSourceObject.LoadBool(1, &m.noExec)
 	stateSourceObject.LoadBool(2, &m.noDev)
 	stateSourceObject.LoadBool(3, &m.noSUID)
+	stateSourceObject.LoadBool(4, &m.atime)
 }
 
 func (mnt *Mount) StateTypeName() string {

@@ -94,12 +94,13 @@ func (c *trackerCtx) Abandoned() <-chan struct{} { return c.abandonCh }
 // A nonzero maxChunk sets the write chunk size of the mount.
 type stallClient struct {
 	*localRootClient
-	maxChunk    int64
-	calls       atomic.Int32
-	entered     chan struct{}
-	release     chan struct{}
-	releaseOnce sync.Once
-	onTruncate  func()
+	maxChunk     int64
+	calls        atomic.Int32
+	entered      chan struct{}
+	release      chan struct{}
+	disconnected chan struct{}
+	releaseOnce  sync.Once
+	onTruncate   func()
 }
 
 func (c *stallClient) unblock() { c.releaseOnce.Do(func() { close(c.release) }) }
@@ -112,7 +113,12 @@ func (c *stallClient) waitStall(ctx goContext.Context) error {
 	}
 	select {
 	case <-c.release:
+		if ctx.Err() != nil {
+			return linuxerr.EINTR
+		}
 		return nil
+	case <-c.disconnected:
+		return linuxerr.EIO
 	case <-ctx.Done():
 		return linuxerr.EINTR
 	}
@@ -195,6 +201,7 @@ func (c *stallClient) Symlink(ctx goContext.Context, target, linkRel string) err
 func (c *stallClient) MaxChunkBytes() int64 { return c.maxChunk }
 
 type stallMount struct {
+	ctx    gvcontext.Context
 	dir    string
 	client *stallClient
 	vfsObj *vfs.VirtualFilesystem
@@ -215,6 +222,7 @@ func newStallMount(t *testing.T, maxChunk int64) *stallMount {
 		maxChunk:        maxChunk,
 		entered:         make(chan struct{}, 16),
 		release:         make(chan struct{}),
+		disconnected:    make(chan struct{}),
 	}
 	t.Cleanup(func() { _ = client.Close() })
 
@@ -225,14 +233,16 @@ func newStallMount(t *testing.T, maxChunk int64) *stallMount {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { vfsObj.Release(ctx) })
-	vfsFS, rootD, err := NewFilesystem(ctx, vfsObj, client, "host-dir", false)
+	fsType := testRPCFSRootType{client: client}
+	vfsObj.MustRegisterFilesystemType(fsType.Name(), fsType, &vfs.RegisterFilesystemTypeOptions{})
+	mntns, err := vfsObj.NewMountNamespace(ctx, creds, "", fsType.Name(), &vfs.MountOptions{}, nil)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("NewMountNamespace: %v", err)
 	}
-	mnt := vfsObj.NewDisconnectedMount(vfsFS, rootD, &vfs.MountOptions{})
-	fsImpl := vfsFS.Impl().(*filesystem)
-	vfsFS.DecRef(ctx)
-	rootVD := vfs.MakeVirtualDentry(mnt, rootD)
+	t.Cleanup(func() { mntns.DecRef(ctx) })
+	ctx = vfs.WithMountNamespace(ctx, mntns)
+	rootVD := mntns.Root(ctx)
+	fsImpl := rootVD.Mount().Filesystem().Impl().(*filesystem)
 	t.Cleanup(func() { rootVD.DecRef(ctx) })
 	// Register quiesce drain last so LIFO cleanup waits for all in-flight RPC
 	// goroutines before closing root.
@@ -241,6 +251,7 @@ func newStallMount(t *testing.T, maxChunk int64) *stallMount {
 		fsImpl.quiesceForSave()
 	})
 	return &stallMount{
+		ctx:    ctx,
 		dir:    dir,
 		client: client,
 		vfsObj: vfsObj,

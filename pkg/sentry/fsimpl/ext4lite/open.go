@@ -90,35 +90,7 @@ afterTrailingSymlink:
 		goto afterTrailingSymlink
 	}
 	if linuxerr.Equals(linuxerr.ENOENT, err) {
-		if name == "." || name == ".." {
-			return nil, linuxerr.EISDIR
-		}
-		if parent.dead {
-			return nil, linuxerr.ENOENT
-		}
-		if err := parent.inode.checkPermissions(rp.Credentials(), vfs.MayWrite); err != nil {
-			return nil, err
-		}
-		var ino *inode
-		if err := fs.writeOp(rp.Mount(), func(policy allocPolicy) error {
-			uid, gid, _ := parent.inode.newOwner(rp.Credentials())
-			var err error
-			ino, err = fs.newChildLocked(parent, name, modeRegular|uint16(opts.Mode&0o7777), uid, gid, 0, nil, policy)
-			return err
-		}); err != nil {
-			return nil, err
-		}
-		child = fs.newDentryLocked(parent, name, ino)
-		child.IncRef()
-		defer child.DecRef(ctx)
-		unlock()
-		fd, err := child.open(ctx, rp, &opts, true)
-		if err != nil {
-			return nil, err
-		}
-		fd.SetCreated()
-		parent.inode.watches.Notify(ctx, name, linux.IN_CREATE, 0, vfs.PathEvent, false)
-		return fd, nil
+		return fs.createAndOpen(ctx, rp, parent, name, &opts, unlock)
 	}
 	if err != nil {
 		return nil, err
@@ -133,6 +105,46 @@ afterTrailingSymlink:
 	defer child.DecRef(ctx)
 	unlock()
 	return child.open(ctx, rp, &opts, false)
+}
+
+// createAndOpen creates a missing regular file with fs.mu held, then calls
+// unlock before opening it.
+func (fs *filesystem) createAndOpen(ctx context.Context, rp *vfs.ResolvingPath, parent *dentry, name string, opts *vfs.OpenOptions, unlock func()) (*vfs.FileDescription, error) {
+	if name == "." || name == ".." {
+		return nil, linuxerr.EISDIR
+	}
+	if parent.dead {
+		return nil, linuxerr.ENOENT
+	}
+	if err := parent.inode.checkPermissions(rp.Credentials(), vfs.MayWrite); err != nil {
+		return nil, err
+	}
+	// Keep the mount writable from inode creation through FD init.
+	mnt := rp.Mount()
+	if err := mnt.CheckBeginWrite(); err != nil {
+		return nil, err
+	}
+	defer mnt.EndWrite()
+	var ino *inode
+	if err := fs.writeOp(mnt, func(policy allocPolicy) error {
+		uid, gid, _ := parent.inode.newOwner(rp.Credentials())
+		var err error
+		ino, err = fs.newChildLocked(parent, name, modeRegular|uint16(opts.Mode&0o7777), uid, gid, 0, nil, policy)
+		return err
+	}); err != nil {
+		return nil, err
+	}
+	child := fs.newDentryLocked(parent, name, ino)
+	child.IncRef()
+	defer child.DecRef(ctx)
+	unlock()
+	fd, err := child.open(ctx, rp, opts, true)
+	if err != nil {
+		return nil, err
+	}
+	fd.SetCreated()
+	parent.inode.watches.Notify(ctx, name, linux.IN_CREATE, 0, vfs.PathEvent, false)
+	return fd, nil
 }
 
 // open creates the file description of d. The afterCreate flag is set when
@@ -164,17 +176,10 @@ func (d *dentry) open(ctx context.Context, rp *vfs.ResolvingPath, opts *vfs.Open
 	}
 	switch ino.kind {
 	case modeRegular:
-		fd, err := d.openRegular(ctx, rp, opts, afterCreate)
-		if err != nil {
-			return nil, err
-		}
 		if !afterCreate && opts.Flags&linux.O_TRUNC != 0 {
-			if err := d.clearPrivsAfterTruncate(rp.Mount(), rp.Credentials()); err != nil {
-				fd.DecRef(ctx)
-				return nil, err
-			}
+			return d.openTruncated(ctx, rp, opts)
 		}
-		return fd, nil
+		return d.openRegular(ctx, rp, opts, afterCreate)
 	case modeDir:
 		return d.openDir(ctx, rp, opts, ats)
 	case modeSymlink:
@@ -183,6 +188,25 @@ func (d *dentry) open(ctx context.Context, rp *vfs.ResolvingPath, opts *vfs.Open
 	default:
 		return d.openSpecial(ctx, rp, opts)
 	}
+}
+
+// openTruncated holds the mount writer count across both the truncate and
+// privilege clearing, including when the resulting FD is read-only.
+func (d *dentry) openTruncated(ctx context.Context, rp *vfs.ResolvingPath, opts *vfs.OpenOptions) (*vfs.FileDescription, error) {
+	mnt := rp.Mount()
+	if err := mnt.CheckBeginWrite(); err != nil {
+		return nil, err
+	}
+	defer mnt.EndWrite()
+	fd, err := d.openRegular(ctx, rp, opts, false)
+	if err != nil {
+		return nil, err
+	}
+	if err := d.clearPrivsAfterTruncate(mnt, rp.Credentials()); err != nil {
+		fd.DecRef(ctx)
+		return nil, err
+	}
+	return fd, nil
 }
 
 // clearSUIDAndSGID clears the set-user-ID and set-group-ID bits of a

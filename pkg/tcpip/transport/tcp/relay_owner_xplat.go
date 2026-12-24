@@ -18,6 +18,7 @@ import (
 	"context"
 
 	"z.gfire.dev/gvx/pkg/tcpip"
+	"z.gfire.dev/gvx/pkg/tcpip/header"
 	"z.gfire.dev/gvx/pkg/tcpip/stack"
 	"z.gfire.dev/gvx/pkg/waiter"
 )
@@ -71,11 +72,64 @@ func (r *ForwarderRequest) CreateNATRelayEndpoint(ctx context.Context, queue *wa
 	}
 
 	owner := r.segment.pkt.NATInput().RelayOwner()
-	ep, err := r.forwarder.listen.performHandshakeCancelable(r.segment, r.synOptions, queue, owner, ctx.Done())
+	ep, err := r.forwarder.performHandshakeCancelable(r.segment, r.synOptions, queue, owner, ctx.Done())
 	if err != nil {
 		return nil, err
 	}
 	return ep, nil
+}
+
+// performHandshakeCancelable copies upstream (*Forwarder).performHandshake
+// as of 06fa0e486e, with owner assignment and cancellation.
+func (f *Forwarder) performHandshakeCancelable(s *segment, opts header.TCPSynOptions, queue *waiter.Queue, owner tcpip.PacketOwner, cancel <-chan struct{}) (*Endpoint, tcpip.Error) {
+	waitEntry, notifyCh := waiter.NewChannelEntry(waiter.WritableEvents)
+	queue.EventRegister(&waitEntry)
+	defer queue.EventUnregister(&waitEntry)
+
+	isn := generateSecureISN(s.id, f.listen.stack.Clock(), f.listen.protocol.seqnumSecret)
+	route, err := f.listen.findReplyRoute(s)
+	if err != nil {
+		return nil, err
+	}
+	child := f.listen.createConnectingEndpoint(s, route, opts, nil /* listener */, queue)
+	child.owner = owner
+	if _, err := child.startPassiveHandshake(isn, s.sequenceNumber, opts, nil /* listener */, 0 /* deferAccept */); err != nil {
+		return nil, err
+	}
+
+	select {
+	case <-notifyCh:
+	case <-cancel:
+	}
+	// If both are ready, cancellation wins even if the child just connected.
+	select {
+	case <-cancel:
+		child.Abort()
+		return nil, &tcpip.ErrAborted{}
+	default:
+	}
+
+	child.mu.Lock()
+	if !child.EndpointState().connected() {
+		child.stack.Stats().TCP.FailedConnectionAttempts.Increment()
+		child.stats.FailedConnectionAttempts.Increment()
+		child.h = nil
+		child.mu.Unlock()
+		child.Close()
+		child.notifyAborted()
+		child.drainClosingSegmentQueue()
+		err := child.LastError()
+		if err == nil {
+			err = &tcpip.ErrConnectionAborted{}
+		}
+		return nil, err
+	}
+
+	child.isConnectNotified = true
+	child.rcv.RcvWndScale = child.h.effectiveRcvWndScale()
+	child.h = nil
+	child.mu.Unlock()
+	return child, nil
 }
 
 // CompleteNATRejection admits the retained SYN as packet-only traffic before
