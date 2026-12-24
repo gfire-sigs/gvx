@@ -184,6 +184,20 @@ const (
 	AT_RECURSIVE           = 0x8000
 )
 
+// MountAttr is struct mount_attr, the argument of mount_setattr(2).
+//
+// +marshal
+type MountAttr struct {
+	_           structs.HostLayout
+	AttrSet     uint64
+	AttrClr     uint64
+	Propagation uint64
+	UsernsFD    uint64
+}
+
+// MOUNT_ATTR_SIZE_VER0 is the size of the first version of struct mount_attr.
+const MOUNT_ATTR_SIZE_VER0 = 32
+
 // Constants for open_tree(2).
 const (
 	OPEN_TREE_CLONE     = (1 << 0)

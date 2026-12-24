@@ -120,16 +120,6 @@ type conntrackStack interface {
 	ConntrackBuckets() int
 }
 
-// conntrackStackOf returns the connection tracker of the network namespace of
-// the caller.
-func conntrackStackOf(ctx context.Context, fallback inet.Stack) (conntrackStack, error) {
-	s, ok := sysctlStack(ctx, fallback).(conntrackStack)
-	if !ok {
-		return nil, linuxerr.ENOENT
-	}
-	return s, nil
-}
-
 // conntrackMaxFile is nf_conntrack_max in /proc/sys/net/netfilter and in
 // /proc/sys/net. Like Linux, the file holds one value for the kernel, shows it
 // in every network namespace, and lets only the root network namespace write it.
@@ -149,12 +139,10 @@ var _ vfs.WritableDynamicBytesSource = (*conntrackMaxFile)(nil)
 
 // Generate implements vfs.DynamicBytesSource.Generate.
 func (f *conntrackMaxFile) Generate(ctx context.Context, buf *bytes.Buffer) error {
-	s, err := conntrackStackOf(ctx, f.stack)
-	if err != nil {
-		return err
-	}
-	fmt.Fprintf(buf, "%d\n", s.ConntrackMax())
-	return nil
+	return withSysctlStack(ctx, f.stack, func(s conntrackStack) error {
+		fmt.Fprintf(buf, "%d\n", s.ConntrackMax())
+		return nil
+	})
 }
 
 // Write implements vfs.WritableDynamicBytesSource.Write.
@@ -166,16 +154,24 @@ func (f *conntrackMaxFile) Write(ctx context.Context, _ *vfs.FileDescription, sr
 	if err != nil || n == 0 {
 		return 0, err
 	}
-	if k := kernel.KernelFromContext(ctx); k != nil {
-		if ns := sysctlNamespace(ctx); ns != nil && ns != k.RootNetworkNamespace() {
-			// Linux gives the file the mode 0444 in a network namespace
-			// that is not the initial one.
+	ns, bound := sysctlNamespaceRef(ctx)
+	var st inet.Stack
+	switch {
+	case ns != nil:
+		defer ns.DecRef(ctx)
+		if !isRootConntrackNamespace(ctx, ns) {
+			// Linux gives this file mode 0444 outside the initial netns.
 			return 0, linuxerr.EACCES
 		}
+		st = ns.Stack()
+	case bound:
+		return 0, linuxerr.ENOENT
+	default:
+		st = fallbackSysctlStack(ctx, f.stack)
 	}
-	s, err := conntrackStackOf(ctx, f.stack)
-	if err != nil {
-		return 0, err
+	s, ok := st.(conntrackStack)
+	if !ok {
+		return 0, linuxerr.ENOENT
 	}
 	sysctlWriteMu.Lock()
 	defer sysctlWriteMu.Unlock()
@@ -190,13 +186,19 @@ func (f *conntrackMaxFile) Write(ctx context.Context, _ *vfs.FileDescription, sr
 	return n, nil
 }
 
+func isRootConntrackNamespace(ctx context.Context, ns *inet.Namespace) bool {
+	if !ns.IsRoot() {
+		return false
+	}
+	k := kernel.KernelFromContext(ctx)
+	return k == nil || k.RootNetworkNamespace() == nil || k.RootNetworkNamespace() == ns
+}
+
 // conntrackCountFile is nf_conntrack_count or nf_conntrack_buckets. Both files
 // are read-only.
 //
 // +stateify savable
 type conntrackCountFile struct {
-	kernfs.DynamicBytesFile
-
 	stack   inet.Stack
 	buckets bool
 }
@@ -205,16 +207,14 @@ var _ vfs.DynamicBytesSource = (*conntrackCountFile)(nil)
 
 // Generate implements vfs.DynamicBytesSource.Generate.
 func (f *conntrackCountFile) Generate(ctx context.Context, buf *bytes.Buffer) error {
-	s, err := conntrackStackOf(ctx, f.stack)
-	if err != nil {
-		return err
-	}
-	if f.buckets {
-		fmt.Fprintf(buf, "%d\n", s.ConntrackBuckets())
-	} else {
-		fmt.Fprintf(buf, "%d\n", s.ConntrackCount())
-	}
-	return nil
+	return withSysctlStack(ctx, f.stack, func(s conntrackStack) error {
+		if f.buckets {
+			fmt.Fprintf(buf, "%d\n", s.ConntrackBuckets())
+		} else {
+			fmt.Fprintf(buf, "%d\n", s.ConntrackCount())
+		}
+		return nil
+	})
 }
 
 // addConntrackFiles adds the connection tracker files that are not stored
@@ -226,7 +226,7 @@ func (fs *filesystem) addConntrackFiles(ctx context.Context, root *auth.Credenti
 		files["nf_conntrack_max"] = fs.newInode(ctx, root, 0644, &conntrackMaxFile{stack: stack})
 	case "net/netfilter":
 		files["nf_conntrack_max"] = fs.newInode(ctx, root, 0644, &conntrackMaxFile{stack: stack})
-		files["nf_conntrack_count"] = fs.newInode(ctx, root, 0444, &conntrackCountFile{stack: stack})
-		files["nf_conntrack_buckets"] = fs.newInode(ctx, root, 0444, &conntrackCountFile{stack: stack, buckets: true})
+		files["nf_conntrack_count"] = fs.newNetnsSysctlInode(ctx, root, 0444, &conntrackCountFile{})
+		files["nf_conntrack_buckets"] = fs.newNetnsSysctlInode(ctx, root, 0444, &conntrackCountFile{buckets: true})
 	}
 }

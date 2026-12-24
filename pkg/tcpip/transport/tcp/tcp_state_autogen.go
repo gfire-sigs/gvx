@@ -1137,6 +1137,7 @@ func (s *sender) StateFields() []string {
 		"cc",
 		"rc",
 		"spuriousRecovery",
+		"peerReportsDSACK",
 		"retransmitTS",
 		"startCork",
 	}
@@ -1165,8 +1166,9 @@ func (s *sender) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(15, &s.cc)
 	stateSinkObject.Save(16, &s.rc)
 	stateSinkObject.SaveBool(17, &s.spuriousRecovery)
-	stateSinkObject.SaveUint32(18, &s.retransmitTS)
-	stateSinkObject.SaveBool(19, &s.startCork)
+	stateSinkObject.SaveBool(18, &s.peerReportsDSACK)
+	stateSinkObject.SaveUint32(19, &s.retransmitTS)
+	stateSinkObject.SaveBool(20, &s.startCork)
 }
 
 func (s *sender) afterLoad(context.Context) {}
@@ -1191,8 +1193,9 @@ func (s *sender) StateLoad(ctx context.Context, stateSourceObject state.Source) 
 	stateSourceObject.Load(15, &s.cc)
 	stateSourceObject.Load(16, &s.rc)
 	stateSourceObject.LoadBool(17, &s.spuriousRecovery)
-	stateSourceObject.LoadUint32(18, &s.retransmitTS)
-	stateSourceObject.LoadBool(19, &s.startCork)
+	stateSourceObject.LoadBool(18, &s.peerReportsDSACK)
+	stateSourceObject.LoadUint32(19, &s.retransmitTS)
+	stateSourceObject.LoadBool(20, &s.startCork)
 }
 
 func (wl *protectedWriteList) StateTypeName() string {

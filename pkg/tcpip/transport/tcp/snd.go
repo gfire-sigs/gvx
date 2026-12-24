@@ -17,6 +17,7 @@ package tcp
 import (
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"time"
 
@@ -201,6 +202,10 @@ type sender struct {
 	// spuriousRecovery indicates whether the sender entered recovery
 	// spuriously as described in RFC3522 Section 3.2.
 	spuriousRecovery bool
+
+	// peerReportsDSACK records whether this peer has ever reported a
+	// duplicate segment on this connection (RFC 3522, section 3.2).
+	peerReportsDSACK bool
 
 	// retransmitTS is the timestamp at which the sender sends retransmitted
 	// segment after entering an RTO for the first time as described in
@@ -1377,50 +1382,43 @@ func (s *sender) isDupAck(seg *segment) bool {
 		s.SndWnd == seg.window
 }
 
+// validSACKBlock excludes duplicate, empty and unsent ranges from both the
+// scoreboard and RACK. Offsets from ack preserve ordering across wraparound.
+func validSACKBlock(sb header.SACKBlock, ack, sndNxt seqnum.Value) bool {
+	return ack.LessThan(sndNxt) && sb.Start != ack &&
+		sb.Start-ack < sb.End-ack && sb.End-ack <= sndNxt-ack
+}
+
 // Iterate the writeList and update RACK for each segment which is newly acked
 // either cumulatively or selectively. Loop through the segments which are
 // sacked, and update the RACK related variables and check for reordering.
-// Returns true when the DSACK block has been detected in the received ACK.
 //
 // See: https://tools.ietf.org/html/draft-ietf-tcpm-rack-08#section-7.2
 // steps 2 and 3.
 //
 // +checklocks:s.ep.mu
-func (s *sender) walkSACK(rcvdSeg *segment) bool {
-	s.rc.setDSACKSeen(false)
-
-	// Look for DSACK block.
-	hasDSACK := false
-	idx := 0
-	n := len(rcvdSeg.parsedOptions.SACKBlocks)
-	if checkDSACK(rcvdSeg) {
-		dsackBlock := rcvdSeg.parsedOptions.SACKBlocks[0]
-		numDSACK := uint64(dsackBlock.End-dsackBlock.Start) / uint64(s.MaxPayloadSize)
-		// numDSACK can be zero when DSACK is sent for subsegments.
-		if numDSACK < 1 {
-			numDSACK = 1
-		}
-		s.ep.stack.Stats().TCP.SegmentsAckedWithDSACK.IncrementBy(numDSACK)
-		s.rc.setDSACKSeen(true)
-		idx = 1
-		n--
-		hasDSACK = true
+func (s *sender) walkSACK(rcvdSeg *segment, hasDSACK bool) {
+	s.rc.setDSACKSeen(hasDSACK)
+	sackBlocks := rcvdSeg.parsedOptions.SACKBlocks
+	if hasDSACK {
+		sackBlocks = sackBlocks[1:]
 	}
-
-	if n == 0 {
-		return hasDSACK
+	if len(sackBlocks) == 0 {
+		return
 	}
 
 	// Sort the SACK blocks. The first block is the most recent unacked
 	// block. The following blocks can be in arbitrary order.
-	sackBlocks := make([]header.SACKBlock, n)
-	copy(sackBlocks, rcvdSeg.parsedOptions.SACKBlocks[idx:])
+	sackBlocks = slices.Clone(sackBlocks)
 	sort.Slice(sackBlocks, func(i, j int) bool {
 		return sackBlocks[j].Start.LessThan(sackBlocks[i].Start)
 	})
 
 	seg := s.writeList.Front()
 	for _, sb := range sackBlocks {
+		if !validSACKBlock(sb, rcvdSeg.ackNumber, s.SndNxt) || !s.SndUna.LessThan(sb.Start) {
+			continue
+		}
 		for seg != nil && seg.sequenceNumber.LessThan(sb.End) && seg.xmitCount != 0 {
 			if sb.Start.LessThanEq(seg.sequenceNumber) && !seg.acked {
 				s.rc.update(seg, rcvdSeg)
@@ -1431,19 +1429,18 @@ func (s *sender) walkSACK(rcvdSeg *segment) bool {
 			seg = seg.Next()
 		}
 	}
-	return hasDSACK
 }
 
 // checkDSACK checks if a DSACK is reported.
-func checkDSACK(rcvdSeg *segment) bool {
+func checkDSACK(rcvdSeg *segment, sndNxt seqnum.Value) bool {
 	n := len(rcvdSeg.parsedOptions.SACKBlocks)
-	if n == 0 {
+	if n == 0 || sndNxt.LessThan(rcvdSeg.ackNumber) {
 		return false
 	}
 
 	sb := rcvdSeg.parsedOptions.SACKBlocks[0]
-	// Check if SACK block is invalid.
-	if sb.End.LessThan(sb.Start) {
+	// A duplicate must cover at least one byte, including across wraparound.
+	if sb.End.LessThanEq(sb.Start) {
 		return false
 	}
 
@@ -1459,23 +1456,14 @@ func checkDSACK(rcvdSeg *segment) bool {
 	//		SACK block is reporting duplicate data that lies above the
 	//		cumulative ACK.
 	if sb.Start.LessThan(rcvdSeg.ackNumber) {
-		return true
+		return sb.End.LessThanEq(rcvdSeg.ackNumber)
 	}
 
-	if n > 1 {
-		sb1 := rcvdSeg.parsedOptions.SACKBlocks[1]
-		if sb1.End.LessThan(sb1.Start) {
-			return false
-		}
-
-		// If the first SACK block is fully covered by second SACK
-		// block, then the first block is a DSACK block.
-		if sb.End.LessThanEq(sb1.End) && sb1.Start.LessThanEq(sb.Start) {
-			return true
-		}
+	if n < 2 {
+		return false
 	}
-
-	return false
+	outer := rcvdSeg.parsedOptions.SACKBlocks[1]
+	return validSACKBlock(outer, rcvdSeg.ackNumber, sndNxt) && outer.Contains(sb)
 }
 
 // +checklocks:s.ep.mu
@@ -1536,8 +1524,7 @@ func (s *sender) detectSpuriousRecovery(hasDSACK bool, tsEchoReply uint32) {
 	// previously received an ACK with a DSACK option, or the acceptable ACK
 	// does not acknowledge all outstanding data, then proceed to next step,
 	// else return.
-	numDSACK := s.ep.stack.Stats().TCP.SegmentsAckedWithDSACK.Value()
-	if numDSACK == 0 && s.SndUna == s.SndNxt {
+	if !s.peerReportsDSACK && s.SndUna == s.SndNxt {
 		return
 	}
 
@@ -1595,6 +1582,14 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 	// Insert SACKBlock information into our scoreboard.
 	hasDSACK := false
 	if s.ep.SACKPermitted {
+		hasDSACK = checkDSACK(rcvdSeg, s.SndNxt)
+		if hasDSACK {
+			s.peerReportsDSACK = true
+			block := rcvdSeg.parsedOptions.SACKBlocks[0]
+			// A duplicate smaller than one full segment still counts.
+			n := max(1, uint64(block.End-block.Start)/uint64(s.MaxPayloadSize))
+			s.ep.stack.Stats().TCP.SegmentsAckedWithDSACK.IncrementBy(n)
+		}
 		for _, sb := range rcvdSeg.parsedOptions.SACKBlocks {
 			// Only insert the SACK block if the following holds
 			// true:
@@ -1608,7 +1603,7 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 			// NOTE: This check specifically excludes DSACK blocks
 			// which have start/end before sndUna and are used to
 			// indicate spurious retransmissions.
-			if rcvdSeg.ackNumber.LessThan(sb.Start) && s.SndUna.LessThan(sb.Start) && sb.End.LessThanEq(s.SndNxt) && !s.ep.scoreboard.IsSACKED(sb) {
+			if validSACKBlock(sb, rcvdSeg.ackNumber, s.SndNxt) && s.SndUna.LessThan(sb.Start) && !s.ep.scoreboard.IsSACKED(sb) {
 				s.ep.scoreboard.Insert(sb)
 				rcvdSeg.hasNewSACKInfo = true
 			}
@@ -1628,7 +1623,7 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 		//		RACK.fack, then the corresponding packet has been
 		//		reordered and RACK.reord is set to TRUE.
 		if s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0 {
-			hasDSACK = s.walkSACK(rcvdSeg)
+			s.walkSACK(rcvdSeg, hasDSACK)
 		}
 		s.SetPipe()
 	}

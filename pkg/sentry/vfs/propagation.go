@@ -152,17 +152,16 @@ func (vfs *VirtualFilesystem) SetMountPropagation(mnt *Mount, propFlag uint32, r
 
 // +checklocks:vfs.mountMu
 func (vfs *VirtualFilesystem) setMountPropagationLocked(mnt *Mount, propFlag uint32, recursive bool) error {
+	mnts := []*Mount{mnt}
+	if recursive {
+		mnts = mnt.submountsLocked()
+	}
 	if propFlag == linux.MS_SHARED {
-		if err := vfs.allocMountGroupIDs(mnt, recursive); err != nil {
+		if err := vfs.allocMountGroupIDs(mnts); err != nil {
 			return err
 		}
 	}
-
-	if !recursive {
-		vfs.setPropagation(mnt, propFlag)
-		return nil
-	}
-	for _, m := range mnt.submountsLocked() {
+	for _, m := range mnts {
 		vfs.setPropagation(m, propFlag)
 	}
 	return nil
@@ -519,18 +518,10 @@ func (vfs *VirtualFilesystem) cleanupGroupIDs(mnts []*Mount) {
 	}
 }
 
-// allocMountGroupIDs allocates a new group id for mnt. If recursive is true, it
-// also allocates a new group id for all mounts children. It is analogous to
-// fs/namespace.c:invent_group_ids() in Linux.
+// allocMountGroupIDs assigns missing group IDs to the mounts being shared.
 //
 // +checklocks:vfs.mountMu
-func (vfs *VirtualFilesystem) allocMountGroupIDs(mnt *Mount, recursive bool) error {
-	var mnts []*Mount
-	if recursive {
-		mnts = mnt.submountsLocked()
-	} else {
-		mnts = []*Mount{mnt}
-	}
+func (vfs *VirtualFilesystem) allocMountGroupIDs(mnts []*Mount) error {
 	for _, m := range mnts {
 		if m.groupID == 0 && !m.isShared {
 			if err := vfs.allocateGroupID(m); err != nil {

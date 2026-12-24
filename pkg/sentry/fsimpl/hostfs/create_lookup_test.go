@@ -326,6 +326,31 @@ func TestOpenCreateAtUnlinkedDirFDReturnsENOENT(t *testing.T) {
 	}
 }
 
+func TestMountSetattrAfterCreateRetry(t *testing.T) {
+	e, _, clock := newCountEnv(t)
+	const path = "target"
+	if err := os.WriteFile(e.host(path), []byte("existing"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a negative entry cached before the host created the file.
+	root := e.root.Dentry().Impl().(*dentry)
+	root.fs.mu.Lock()
+	root.inode.negAdd(path, clock.now())
+	root.fs.mu.Unlock()
+	fd := e.mustOpen(path, linux.O_CREAT|linux.O_RDONLY)
+	created := fd.IsCreated()
+	fd.DecRef(e.ctx)
+	if created {
+		t.Fatal("O_CREAT reported creating the host's existing file")
+	}
+	if err := e.setMountReadOnly(true); err != nil {
+		t.Fatalf("read-only remount after create retry: %v", err)
+	}
+	if got := string(e.readFile(path)); got != "existing" {
+		t.Fatalf("file after create retry = %q, want existing", got)
+	}
+}
+
 // TestOpenCreateExistingUncachedFileSucceedsWhenMetaFull verifies that O_CREAT
 // still opens an existing uncached file (and O_CREAT|O_EXCL returns EEXIST)
 // even when .gvx_meta is at maxMetaBytes and the directory has createFirst set.
@@ -361,5 +386,8 @@ func TestOpenCreateExistingUncachedFileSucceedsWhenMetaFull(t *testing.T) {
 			fd.DecRef(e.ctx)
 		}
 		t.Errorf("O_CREAT on missing file when meta full = %v, want ENOSPC", err)
+	}
+	if err := e.setMountReadOnly(true); err != nil {
+		t.Fatalf("read-only remount after failed creates: %v", err)
 	}
 }

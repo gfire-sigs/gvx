@@ -1144,6 +1144,8 @@ var boundaryExceptions = []importException{
 
 // boundaryTestExceptions apply to _test.go files only.
 var boundaryTestExceptions = []importException{
+	{[]string{"pkg/sentry/fsimpl/proc", "pkg/sentry/vfs", "pkg/sentry/iouring"}, "pkg/sentry/fsimpl/nsfs", "sysctl, mount and worker identity tests use reference-counted namespace inodes"},
+	{[]string{"pkg/sentry/vfs"}, "pkg/refs", "the mount namespace clone fixture implements NamespaceInodeGetter"},
 	{[]string{"internal/gvxshim"}, "github.com/containerd/containerd/v2/*", "interop tests exercise the pinned containerd lifecycle"},
 	{[]string{"internal/gvxshim"}, "github.com/containerd/typeurl/v2", "interop tests marshal an OCI specification"},
 	{[]string{"internal/gvxshim"}, "github.com/containerd/errdefs", "interop tests assert unsupported-operation errors"},

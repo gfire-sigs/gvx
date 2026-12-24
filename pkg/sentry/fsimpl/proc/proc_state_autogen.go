@@ -3095,206 +3095,88 @@ func (m *maxUserNamespacesData) StateLoad(ctx context.Context, stateSourceObject
 	stateSourceObject.Load(0, &m.DynamicBytesFile)
 }
 
-func (d *ipv6KeepAddrOnDown) StateTypeName() string {
-	return "pkg/sentry/fsimpl/proc.ipv6KeepAddrOnDown"
+func (f *netnsSysctlFile) StateTypeName() string {
+	return "pkg/sentry/fsimpl/proc.netnsSysctlFile"
 }
 
-func (d *ipv6KeepAddrOnDown) StateFields() []string {
+func (f *netnsSysctlFile) StateFields() []string {
 	return []string{
 		"DynamicBytesFile",
-		"stack",
+		"sysctl",
 	}
 }
 
-func (d *ipv6KeepAddrOnDown) beforeSave() {}
+func (f *netnsSysctlFile) beforeSave() {}
 
 // +checklocksignore
-func (d *ipv6KeepAddrOnDown) StateSave(stateSinkObject state.Sink) {
+func (f *netnsSysctlFile) StateSave(stateSinkObject state.Sink) {
+	f.beforeSave()
+	stateSinkObject.Save(0, &f.DynamicBytesFile)
+	stateSinkObject.SaveInt(1, (*int)(&f.sysctl))
+}
+
+func (f *netnsSysctlFile) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (f *netnsSysctlFile) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &f.DynamicBytesFile)
+	stateSourceObject.LoadInt(1, (*int)(&f.sysctl))
+}
+
+func (fd *netnsSysctlFD) StateTypeName() string {
+	return "pkg/sentry/fsimpl/proc.netnsSysctlFD"
+}
+
+func (fd *netnsSysctlFD) StateFields() []string {
+	return []string{
+		"DynamicBytesFD",
+		"netns",
+	}
+}
+
+func (fd *netnsSysctlFD) beforeSave() {}
+
+// +checklocksignore
+func (fd *netnsSysctlFD) StateSave(stateSinkObject state.Sink) {
+	fd.beforeSave()
+	stateSinkObject.Save(0, &fd.DynamicBytesFD)
+	stateSinkObject.Save(1, &fd.netns)
+}
+
+func (fd *netnsSysctlFD) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (fd *netnsSysctlFD) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &fd.DynamicBytesFD)
+	stateSourceObject.Load(1, &fd.netns)
+}
+
+func (d *netnsSysctlData) StateTypeName() string {
+	return "pkg/sentry/fsimpl/proc.netnsSysctlData"
+}
+
+func (d *netnsSysctlData) StateFields() []string {
+	return []string{
+		"netns",
+		"file",
+	}
+}
+
+func (d *netnsSysctlData) beforeSave() {}
+
+// +checklocksignore
+func (d *netnsSysctlData) StateSave(stateSinkObject state.Sink) {
 	d.beforeSave()
-	stateSinkObject.Save(0, &d.DynamicBytesFile)
-	stateSinkObject.Save(1, &d.stack)
+	stateSinkObject.Save(0, &d.netns)
+	stateSinkObject.Save(1, &d.file)
 }
 
-func (d *ipv6KeepAddrOnDown) afterLoad(context.Context) {}
+func (d *netnsSysctlData) afterLoad(context.Context) {}
 
 // +checklocksignore
-func (d *ipv6KeepAddrOnDown) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &d.DynamicBytesFile)
-	stateSourceObject.LoadWait(1, &d.stack)
-}
-
-func (d *tcpSackData) StateTypeName() string {
-	return "pkg/sentry/fsimpl/proc.tcpSackData"
-}
-
-func (d *tcpSackData) StateFields() []string {
-	return []string{
-		"DynamicBytesFile",
-		"stack",
-	}
-}
-
-func (d *tcpSackData) beforeSave() {}
-
-// +checklocksignore
-func (d *tcpSackData) StateSave(stateSinkObject state.Sink) {
-	d.beforeSave()
-	stateSinkObject.Save(0, &d.DynamicBytesFile)
-	stateSinkObject.Save(1, &d.stack)
-}
-
-func (d *tcpSackData) afterLoad(context.Context) {}
-
-// +checklocksignore
-func (d *tcpSackData) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &d.DynamicBytesFile)
-	stateSourceObject.LoadWait(1, &d.stack)
-}
-
-func (d *tcpRecoveryData) StateTypeName() string {
-	return "pkg/sentry/fsimpl/proc.tcpRecoveryData"
-}
-
-func (d *tcpRecoveryData) StateFields() []string {
-	return []string{
-		"DynamicBytesFile",
-		"stack",
-	}
-}
-
-func (d *tcpRecoveryData) beforeSave() {}
-
-// +checklocksignore
-func (d *tcpRecoveryData) StateSave(stateSinkObject state.Sink) {
-	d.beforeSave()
-	stateSinkObject.Save(0, &d.DynamicBytesFile)
-	stateSinkObject.Save(1, &d.stack)
-}
-
-func (d *tcpRecoveryData) afterLoad(context.Context) {}
-
-// +checklocksignore
-func (d *tcpRecoveryData) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &d.DynamicBytesFile)
-	stateSourceObject.LoadWait(1, &d.stack)
-}
-
-func (d *tcpMemData) StateTypeName() string {
-	return "pkg/sentry/fsimpl/proc.tcpMemData"
-}
-
-func (d *tcpMemData) StateFields() []string {
-	return []string{
-		"DynamicBytesFile",
-		"dir",
-		"stack",
-	}
-}
-
-func (d *tcpMemData) beforeSave() {}
-
-// +checklocksignore
-func (d *tcpMemData) StateSave(stateSinkObject state.Sink) {
-	d.beforeSave()
-	stateSinkObject.Save(0, &d.DynamicBytesFile)
-	stateSinkObject.SaveInt(1, (*int)(&d.dir))
-	stateSinkObject.Save(2, &d.stack)
-}
-
-func (d *tcpMemData) afterLoad(context.Context) {}
-
-// +checklocksignore
-func (d *tcpMemData) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &d.DynamicBytesFile)
-	stateSourceObject.LoadInt(1, (*int)(&d.dir))
-	stateSourceObject.LoadWait(2, &d.stack)
-}
-
-func (ipf *ipForwarding) StateTypeName() string {
-	return "pkg/sentry/fsimpl/proc.ipForwarding"
-}
-
-func (ipf *ipForwarding) StateFields() []string {
-	return []string{
-		"DynamicBytesFile",
-		"stack",
-		"protocol",
-	}
-}
-
-func (ipf *ipForwarding) beforeSave() {}
-
-// +checklocksignore
-func (ipf *ipForwarding) StateSave(stateSinkObject state.Sink) {
-	ipf.beforeSave()
-	stateSinkObject.Save(0, &ipf.DynamicBytesFile)
-	stateSinkObject.Save(1, &ipf.stack)
-	stateSinkObject.Save(2, &ipf.protocol)
-}
-
-func (ipf *ipForwarding) afterLoad(context.Context) {}
-
-// +checklocksignore
-func (ipf *ipForwarding) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &ipf.DynamicBytesFile)
-	stateSourceObject.LoadWait(1, &ipf.stack)
-	stateSourceObject.Load(2, &ipf.protocol)
-}
-
-func (rl *routeLocalnetData) StateTypeName() string {
-	return "pkg/sentry/fsimpl/proc.routeLocalnetData"
-}
-
-func (rl *routeLocalnetData) StateFields() []string {
-	return []string{
-		"DynamicBytesFile",
-		"stack",
-	}
-}
-
-func (rl *routeLocalnetData) beforeSave() {}
-
-// +checklocksignore
-func (rl *routeLocalnetData) StateSave(stateSinkObject state.Sink) {
-	rl.beforeSave()
-	stateSinkObject.Save(0, &rl.DynamicBytesFile)
-	stateSinkObject.Save(1, &rl.stack)
-}
-
-func (rl *routeLocalnetData) afterLoad(context.Context) {}
-
-// +checklocksignore
-func (rl *routeLocalnetData) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &rl.DynamicBytesFile)
-	stateSourceObject.LoadWait(1, &rl.stack)
-}
-
-func (pr *portRange) StateTypeName() string {
-	return "pkg/sentry/fsimpl/proc.portRange"
-}
-
-func (pr *portRange) StateFields() []string {
-	return []string{
-		"DynamicBytesFile",
-		"stack",
-	}
-}
-
-func (pr *portRange) beforeSave() {}
-
-// +checklocksignore
-func (pr *portRange) StateSave(stateSinkObject state.Sink) {
-	pr.beforeSave()
-	stateSinkObject.Save(0, &pr.DynamicBytesFile)
-	stateSinkObject.Save(1, &pr.stack)
-}
-
-func (pr *portRange) afterLoad(context.Context) {}
-
-// +checklocksignore
-func (pr *portRange) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &pr.DynamicBytesFile)
-	stateSourceObject.LoadWait(1, &pr.stack)
+func (d *netnsSysctlData) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &d.netns)
+	stateSourceObject.Load(1, &d.file)
 }
 
 func (f *atomicInt32File) StateTypeName() string {
@@ -3480,13 +3362,9 @@ func init() {
 	state.RegisterNoHooks((*domainnameData)(nil))
 	state.RegisterNoHooks((*uuidData)(nil))
 	state.RegisterNoHooks((*maxUserNamespacesData)(nil))
-	state.RegisterNoHooks((*ipv6KeepAddrOnDown)(nil))
-	state.RegisterNoHooks((*tcpSackData)(nil))
-	state.RegisterNoHooks((*tcpRecoveryData)(nil))
-	state.RegisterNoHooks((*tcpMemData)(nil))
-	state.RegisterNoHooks((*ipForwarding)(nil))
-	state.RegisterNoHooks((*routeLocalnetData)(nil))
-	state.RegisterNoHooks((*portRange)(nil))
+	state.RegisterNoHooks((*netnsSysctlFile)(nil))
+	state.RegisterNoHooks((*netnsSysctlFD)(nil))
+	state.RegisterNoHooks((*netnsSysctlData)(nil))
 	state.RegisterNoHooks((*atomicInt32File)(nil))
 	state.RegisterNoHooks((*fileNrData)(nil))
 	state.RegisterNoHooks((*yamaPtraceScope)(nil))

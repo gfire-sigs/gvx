@@ -27,10 +27,10 @@ import (
 
 // The directories /proc/sys/net/ipv4/neigh/default and
 // /proc/sys/net/ipv6/neigh/default hold gc_thresh1, gc_thresh2, and gc_thresh3
-// of the ARP table and the ND table. Each network namespace has its own values.
-// Linux reads and writes a single table for the whole kernel through the
-// same files. Linux accepts the range 0 to 2147483647 (proc_dointvec_minmax
-// with SYSCTL_ZERO and SYSCTL_INT_MAX) and does not compare the three values.
+// of the ARP table and the ND table. Each network namespace has its own values,
+// so CAP_NET_ADMIN in the owning user namespace can change them. Linux has a
+// global table instead and hides these files in child-user namespaces. Linux
+// accepts 0 to INT_MAX and does not compare the three values.
 
 // neighFamily describes the neighbor table of one IP family.
 type neighFamily struct {
