@@ -197,8 +197,8 @@ seam pkg/tcpip/transport/tcp/endpoint.go
 # Content seam: the sender starts the retransmit timer while it has unacked data, whatever the
 # estimate of outstanding packets says. The seam is one condition in postXmit. Loss recovery can
 # leave the estimate at zero, and no timer then runs for the lost tail of a stream.
-# D-SACK, RACK and the scoreboard validate ranges against the cumulative ACK
-# and sent data. RACK walks blocks in the same order as the send queue.
+# D-SACK, RACK and the scoreboard reject empty or out-of-window ranges
+# before updating delivery history. Packet accounting stays upstream.
 seam pkg/tcpip/transport/tcp/snd.go
 # Content seam: TCP restore barriers belong to each stack. A root listener must not wait on a
 # connected child endpoint: the child stack cannot restore until the listener finishes.

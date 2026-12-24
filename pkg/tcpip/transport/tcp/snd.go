@@ -17,6 +17,8 @@ package tcp
 import (
 	"fmt"
 	"math"
+	"slices"
+	"sort"
 	"time"
 
 	"z.gfire.dev/gvx/pkg/buffer"
@@ -447,8 +449,10 @@ func (s *sender) updateMaxPayloadSize(mtu, count int) {
 			nextSeg = seg
 		}
 
-		if s.ep.SACKPermitted && s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0 {
-			s.SackedOut += s.sackedPackets(seg, s.MaxPayloadSize) - s.sackedPackets(seg, oldMSS)
+		if s.ep.SACKPermitted && s.ep.scoreboard.IsSACKED(seg.sackBlock()) {
+			// Update sackedOut for new maximum payload size.
+			s.SackedOut -= s.pCount(seg, oldMSS)
+			s.SackedOut += s.pCount(seg, s.MaxPayloadSize)
 		}
 	}
 
@@ -686,7 +690,6 @@ func (s *sender) retransmitTimerExpired() tcpip.Error {
 	// information as we lack more rigorous checks to validate if the SACK
 	// information is usable after an RTO.
 	s.ep.scoreboard.Reset()
-	s.SackedOut = 0
 	s.updateWriteNext(s.writeList.Front())
 
 	// RFC 1122 4.2.2.17: Start sending zero window probes when we still see a
@@ -1184,6 +1187,7 @@ func (s *sender) enterRecovery() {
 	// We inflate the cwnd by 3 to account for the 3 packets which triggered
 	// the 3 duplicate ACKs and are now not in flight.
 	s.SndCwnd = s.Ssthresh + 3
+	s.SackedOut = 0
 	s.DupAckCount = 0
 	s.FastRecovery.First = s.SndUna
 	s.FastRecovery.Last = s.SndNxt - 1
@@ -1385,36 +1389,6 @@ func validSACKBlock(sb header.SACKBlock, ack, sndNxt seqnum.Value) bool {
 		sb.Start-ack < sb.End-ack && sb.End-ack <= sndNxt-ack
 }
 
-// sackedPackets counts fully covered packets, not bytes or whole GSO buffers.
-// A retransmitted or overlapping block must not credit the same packet twice.
-//
-// +checklocks:s.ep.mu
-func (s *sender) sackedPackets(seg *segment, mss int) int {
-	board := s.ep.scoreboard
-	if board.Empty() {
-		return 0
-	}
-	block := seg.sackBlock()
-	if board.IsSACKED(block) {
-		return s.pCount(seg, mss)
-	}
-	if seg.payloadSize() <= mss {
-		return 0
-	}
-	count := 0
-	for start := block.Start; start.LessThan(block.End); {
-		end := start.Add(seqnum.Size(mss))
-		if block.End.LessThan(end) {
-			end = block.End
-		}
-		if board.IsSACKED(header.SACKBlock{Start: start, End: end}) {
-			count++
-		}
-		start = end
-	}
-	return count
-}
-
 // Iterate the writeList and update RACK for each segment which is newly acked
 // either cumulatively or selectively. Loop through the segments which are
 // sacked, and update the RACK related variables and check for reordering.
@@ -1425,23 +1399,34 @@ func (s *sender) sackedPackets(seg *segment, mss int) int {
 // +checklocks:s.ep.mu
 func (s *sender) walkSACK(rcvdSeg *segment, hasDSACK bool) {
 	s.rc.setDSACKSeen(hasDSACK)
-	if !rcvdSeg.hasNewSACKInfo {
+	sackBlocks := rcvdSeg.parsedOptions.SACKBlocks
+	if hasDSACK {
+		sackBlocks = sackBlocks[1:]
+	}
+	if len(sackBlocks) == 0 {
 		return
 	}
-	// The scoreboard has already merged and validated the wire blocks.
-	// Walk the queue once, in sequence order, up to the last covered byte.
-	end, ok := s.ep.scoreboard.maxEnd()
-	if !ok {
-		return
-	}
-	s.SackedOut = 0
-	for seg := s.writeList.Front(); seg != nil && seg.xmitCount != 0 && seg.sequenceNumber.LessThan(end); seg = seg.Next() {
-		covered := s.sackedPackets(seg, s.MaxPayloadSize)
-		s.SackedOut += covered
-		if !seg.acked && covered == s.pCount(seg, s.MaxPayloadSize) {
-			s.rc.update(seg, rcvdSeg)
-			s.rc.detectReorder(seg)
-			seg.acked = true
+
+	// Sort the SACK blocks. The first block is the most recent unacked
+	// block. The following blocks can be in arbitrary order.
+	sackBlocks = slices.Clone(sackBlocks)
+	sort.Slice(sackBlocks, func(i, j int) bool {
+		return sackBlocks[j].Start.LessThan(sackBlocks[i].Start)
+	})
+
+	seg := s.writeList.Front()
+	for _, sb := range sackBlocks {
+		if !validSACKBlock(sb, rcvdSeg.ackNumber, s.SndNxt) || !s.SndUna.LessThan(sb.Start) {
+			continue
+		}
+		for seg != nil && seg.sequenceNumber.LessThan(sb.End) && seg.xmitCount != 0 {
+			if sb.Start.LessThanEq(seg.sequenceNumber) && !seg.acked {
+				s.rc.update(seg, rcvdSeg)
+				s.rc.detectReorder(seg)
+				seg.acked = true
+				s.SackedOut += s.pCount(seg, s.MaxPayloadSize)
+			}
+			seg = seg.Next()
 		}
 	}
 }
@@ -1571,30 +1556,6 @@ func (s *sender) inRecovery() bool {
 	return false
 }
 
-// updateSACK records duplicate history and feeds only valid outstanding
-// ranges to the scoreboard. RACK consumes that same merged coverage.
-//
-// +checklocks:s.ep.mu
-func (s *sender) updateSACK(rcvdSeg *segment) bool {
-	hasDSACK := checkDSACK(rcvdSeg, s.SndNxt)
-	if hasDSACK {
-		s.peerReportsDSACK = true
-		block := rcvdSeg.parsedOptions.SACKBlocks[0]
-		n := max(1, uint64(block.End-block.Start)/uint64(s.MaxPayloadSize))
-		s.ep.stack.Stats().TCP.SegmentsAckedWithDSACK.IncrementBy(n)
-	}
-	for _, sb := range rcvdSeg.parsedOptions.SACKBlocks {
-		if validSACKBlock(sb, rcvdSeg.ackNumber, s.SndNxt) && s.SndUna.LessThan(sb.Start) && !s.ep.scoreboard.IsSACKED(sb) {
-			s.ep.scoreboard.Insert(sb)
-			rcvdSeg.hasNewSACKInfo = true
-		}
-	}
-	if s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0 {
-		s.walkSACK(rcvdSeg, hasDSACK)
-	}
-	return hasDSACK
-}
-
 // handleRcvdSegment is called when a segment is received; it is responsible for
 // updating the send-related state.
 // +checklocks:s.ep.mu
@@ -1621,7 +1582,49 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 	// Insert SACKBlock information into our scoreboard.
 	hasDSACK := false
 	if s.ep.SACKPermitted {
-		hasDSACK = s.updateSACK(rcvdSeg)
+		hasDSACK = checkDSACK(rcvdSeg, s.SndNxt)
+		if hasDSACK {
+			s.peerReportsDSACK = true
+			block := rcvdSeg.parsedOptions.SACKBlocks[0]
+			// A duplicate smaller than one full segment still counts.
+			n := max(1, uint64(block.End-block.Start)/uint64(s.MaxPayloadSize))
+			s.ep.stack.Stats().TCP.SegmentsAckedWithDSACK.IncrementBy(n)
+		}
+		for _, sb := range rcvdSeg.parsedOptions.SACKBlocks {
+			// Only insert the SACK block if the following holds
+			// true:
+			//  * SACK block acks data after the ack number in the
+			//    current segment.
+			//  * SACK block represents a sequence
+			//    between sndUna and sndNxt (i.e. data that is
+			//    currently unacked and in-flight).
+			//  * SACK block that has not been SACKed already.
+			//
+			// NOTE: This check specifically excludes DSACK blocks
+			// which have start/end before sndUna and are used to
+			// indicate spurious retransmissions.
+			if validSACKBlock(sb, rcvdSeg.ackNumber, s.SndNxt) && s.SndUna.LessThan(sb.Start) && !s.ep.scoreboard.IsSACKED(sb) {
+				s.ep.scoreboard.Insert(sb)
+				rcvdSeg.hasNewSACKInfo = true
+			}
+		}
+
+		// See: https://tools.ietf.org/html/draft-ietf-tcpm-rack-08
+		// section-7.2
+		//	* Step 2: Update RACK stats.
+		//		If the ACK is not ignored as invalid, update the RACK.rtt
+		//		to be the RTT sample calculated using this ACK, and
+		//		continue.  If this ACK or SACK was for the most recently
+		//		sent packet, then record the RACK.xmit_ts timestamp and
+		//		RACK.end_seq sequence implied by this ACK.
+		//	* Step 3: Detect packet reordering.
+		//		If the ACK selectively or cumulatively acknowledges an
+		//		unacknowledged and also never retransmitted sequence below
+		//		RACK.fack, then the corresponding packet has been
+		//		reordered and RACK.reord is set to TRUE.
+		if s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0 {
+			s.walkSACK(rcvdSeg, hasDSACK)
+		}
 		s.SetPipe()
 	}
 
@@ -1719,15 +1722,8 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 			datalen := seg.logicalLen()
 			if datalen > ackLeft {
 				prevCount := s.pCount(seg, s.MaxPayloadSize)
-				rack := s.ep.SACKPermitted && s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0
-				if rack {
-					s.SackedOut -= s.sackedPackets(seg, s.MaxPayloadSize)
-				}
 				seg.TrimFront(ackLeft)
 				seg.sequenceNumber.UpdateForward(ackLeft)
-				if rack {
-					s.SackedOut += s.sackedPackets(seg, s.MaxPayloadSize)
-				}
 				s.Outstanding -= prevCount - s.pCount(seg, s.MaxPayloadSize)
 				break
 			}
@@ -1749,9 +1745,8 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 			// already been accounted for in SetPipe().
 			if !s.ep.SACKPermitted || !s.ep.scoreboard.IsSACKED(seg.sackBlock()) {
 				s.Outstanding -= s.pCount(seg, s.MaxPayloadSize)
-			}
-			if s.ep.SACKPermitted && s.ep.tcpRecovery&tcpip.TCPRACKLossDetection != 0 {
-				s.SackedOut -= s.sackedPackets(seg, s.MaxPayloadSize)
+			} else {
+				s.SackedOut -= s.pCount(seg, s.MaxPayloadSize)
 			}
 			seg.DecRef()
 			ackLeft -= datalen

@@ -36,56 +36,16 @@ func TestRACKIgnoresInvalidRanges(t *testing.T) {
 	out.DecRef()
 	defer pkt.DecRef()
 	first := &segment{pkt: pkt, sequenceNumber: 1000, xmitCount: 1}
-	second := &segment{pkt: pkt, sequenceNumber: 1004, xmitCount: 1}
-	last := &segment{pkt: pkt, sequenceNumber: 1008, xmitCount: 1}
 	s.writeList.PushBack(first)
-	s.writeList.PushBack(second)
-	s.writeList.PushBack(last)
 	ack := &segment{ackNumber: 1000}
-	ack.parsedOptions.SACKBlocks = []header.SACKBlock{{Start: 999, End: 1001}, {Start: 1003, End: 1011}}
-	s.updateSACK(ack)
-	if first.acked || second.acked || last.acked || s.SackedOut != 0 {
-		t.Fatalf("invalid SACK changed RACK state: SackedOut=%d", s.SackedOut)
-	}
-	ack.parsedOptions.SACKBlocks = []header.SACKBlock{{Start: 1008, End: 1009}, {Start: 1004, End: 1005}}
-	s.updateSACK(ack)
-	if first.acked || !second.acked || !last.acked || s.SackedOut != 2 {
-		t.Fatalf("out-of-order valid blocks: SackedOut=%d, want 2", s.SackedOut)
+	for _, block := range []header.SACKBlock{{Start: 999, End: 1001}, {Start: 1000, End: 1001}, {Start: 1001, End: 1011}} {
+		ack.parsedOptions.SACKBlocks = []header.SACKBlock{block}
+		s.walkSACK(ack, checkDSACK(ack, s.SndNxt))
+		if first.acked || s.SackedOut != 0 {
+			t.Fatalf("invalid SACK %v changed RACK state: SackedOut=%d", block, s.SackedOut)
+		}
 	}
 }
-
-func TestRACKPartialGSO(t *testing.T) {
-	s := &sender{ep: &Endpoint{tcpRecovery: tcpip.TCPRACKLossDetection}}
-	s.ep.mu.Lock()
-	defer s.ep.mu.Unlock()
-	s.SndUna, s.SndNxt, s.MaxPayloadSize = 1000, 1020, 4
-	s.ep.scoreboard = NewSACKScoreboard(4, s.SndUna)
-	s.writeList.set = make(map[*segment]struct{})
-	out := stack.NewPacketBuffer(stack.PacketBufferOptions{ReserveHeaderBytes: 16})
-	out.TransportHeader().Push(16)
-	pkt := out.CloneToInbound()
-	out.DecRef()
-	defer pkt.DecRef()
-	seg := &segment{pkt: pkt, sequenceNumber: 1004, xmitCount: 1}
-	s.writeList.PushBack(seg)
-	ack := &segment{ackNumber: 1000}
-	ack.parsedOptions.SACKBlocks = []header.SACKBlock{{Start: 1004, End: 1005}, {Start: 1012, End: 1016}}
-	s.updateSACK(ack)
-	if seg.acked || s.SackedOut != 1 {
-		t.Fatalf("partial first packet: acked=%t SackedOut=%d", seg.acked, s.SackedOut)
-	}
-	ack.parsedOptions.SACKBlocks[0].End = 1008
-	s.updateSACK(ack)
-	if seg.acked || s.SackedOut != 2 {
-		t.Fatalf("disjoint packets: acked=%t SackedOut=%d", seg.acked, s.SackedOut)
-	}
-	ack.parsedOptions.SACKBlocks = []header.SACKBlock{{Start: 1008, End: 1020}}
-	s.updateSACK(ack)
-	if !seg.acked || s.SackedOut != 4 {
-		t.Fatalf("complete GSO: acked=%t SackedOut=%d", seg.acked, s.SackedOut)
-	}
-}
-
 func TestDSACKRequiresDuplicateBytes(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
