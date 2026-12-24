@@ -528,7 +528,9 @@ func TestTrackedWriteStopsAfterConfirmedChunkOnSoftInterrupt(t *testing.T) {
 func TestQuiesceAcquireClientHonorsSoftInterrupt(t *testing.T) {
 	m := newStallMount(t, 0)
 	m.client.unblock()
-	m.fs.quiesceForSave()
+	if err := m.fs.quiesceForSave(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { _ = m.fs.resumeAfterSave() })
 
 	ctx := newTrackerCtx()

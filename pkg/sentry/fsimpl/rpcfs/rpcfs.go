@@ -229,7 +229,7 @@ func waitRPC(ctx context.Context, ch <-chan struct{}) error {
 func doMutatingRPC[T any](ctx context.Context, fs *filesystem, mnt *vfs.Mount, fn func(goContext.Context, Client) (T, error)) (T, error) {
 	tracker, tracked := ctx.(SideEffectTracker)
 	var zero T
-	if tracked && (isAbandoned(tracker) || (!tracker.HasSideEffect() && ctx.Interrupted())) {
+	if tracked && isAbandoned(tracker) {
 		return zero, linuxerr.ERESTARTSYS
 	}
 	c, release, err := fs.acquireClient(ctx, true)
