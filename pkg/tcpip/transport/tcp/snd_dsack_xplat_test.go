@@ -46,6 +46,7 @@ func TestRACKIgnoresInvalidRanges(t *testing.T) {
 		}
 	}
 }
+
 func TestDSACKRequiresDuplicateBytes(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
