@@ -1429,8 +1429,8 @@ func checkDSACK(rcvdSeg *segment) bool {
 	}
 
 	sb := rcvdSeg.parsedOptions.SACKBlocks[0]
-	// Check if SACK block is invalid.
-	if sb.End.LessThan(sb.Start) {
+	// A duplicate must cover at least one byte, including across wraparound.
+	if sb.End.LessThanEq(sb.Start) {
 		return false
 	}
 
@@ -1446,12 +1446,12 @@ func checkDSACK(rcvdSeg *segment) bool {
 	//		SACK block is reporting duplicate data that lies above the
 	//		cumulative ACK.
 	if sb.Start.LessThan(rcvdSeg.ackNumber) {
-		return true
+		return sb.End.LessThanEq(rcvdSeg.ackNumber)
 	}
 
 	if n > 1 {
 		sb1 := rcvdSeg.parsedOptions.SACKBlocks[1]
-		if sb1.End.LessThan(sb1.Start) {
+		if sb1.End.LessThanEq(sb1.Start) {
 			return false
 		}
 
