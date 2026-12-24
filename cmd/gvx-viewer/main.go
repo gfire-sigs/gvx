@@ -29,6 +29,7 @@ import (
 	"github.com/ironpark/ggwd"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/android"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/ctrl"
+	"z.gfire.dev/gvx/cmd/gvx-viewer/drop"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/panel"
 )
 
@@ -77,6 +78,7 @@ func newViewer() viewer {
 type control interface {
 	toucher
 	Exec(ctx context.Context, req ctrl.ExecRequest) (ctrl.ExecResult, error)
+	Import(ctx context.Context, dir, name string, size int64, src io.Reader) error
 }
 
 // run is the function run with the calls of v.
@@ -91,7 +93,11 @@ func (v viewer) run(args []string, stderr io.Writer) int {
 		return 2
 	}
 	a := &app{cfg: cfg, host: v.host, touchLog: touchLog}
-	defer a.finish()
+	defer func() {
+		if line := a.finish(); line != "" {
+			fmt.Fprintf(stderr, "gvx-viewer: %s\n", line)
+		}
+	}()
 	if err := v.open(a, stderr); err != nil {
 		fmt.Fprintf(stderr, "gvx-viewer: %v\n", err)
 		return 1
@@ -129,6 +135,9 @@ func (v viewer) open(a *app, stderr io.Writer) error {
 		a.follow.wait = a.cfg.snapshotAfter // the snapshot has the rotation at its own time
 		if !a.snapshotOn() {
 			a.controls = newControls(v.panel, stderr)
+			a.drops = drop.New(func(capabilities ...string) (drop.Conn, error) {
+				return v.control(a.cfg.control, capabilities...)
+			}, a.wake)
 		}
 		return nil
 	}

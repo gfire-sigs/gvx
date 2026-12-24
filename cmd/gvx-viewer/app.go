@@ -20,6 +20,7 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -29,6 +30,7 @@ import (
 	"github.com/ironpark/ggwd"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/android"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/ctrl"
+	"z.gfire.dev/gvx/cmd/gvx-viewer/drop"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/panel"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/screen"
 )
@@ -125,8 +127,9 @@ type app struct {
 	in       input
 	mouse    *ggwd.MouseMoveEvent // the last position of the mouse on the window, or nil
 	woken    atomic.Bool
-	dead     bool  // the title shows the end of the session
-	err      error // the error of the session when the window closed
+	dead     bool   // the title shows the end of the session
+	notes    []note // the messages of the title; it shows the last one
+	err      error  // the error of the session when the window closed
 	clipMu   sync.Mutex
 	clip     string // last clipboard text that was sent or received
 
@@ -153,6 +156,10 @@ type app struct {
 
 	// The control panel, see controls.go.
 	controls controls
+
+	// The dropped files, see package drop. drops is nil when the viewer takes no files.
+	drops   *drop.Sender
+	dropped int // the number of the last message of drops
 
 	// The snapshot run, see snapshot.go. started is the start of the session.
 	started    time.Time
@@ -201,6 +208,8 @@ func (a *app) HandleEvent(ev ggwd.Event) error {
 		a.onTouch(ev)
 	case ggwd.FocusEvent:
 		a.onFocus(ev)
+	case ggwd.DropEvent:
+		a.onDrop(ev)
 	case ggwd.ClosedEvent:
 		a.onClosed()
 	}
@@ -305,6 +314,7 @@ func (a *app) onWake() {
 		a.applyGuest(a.follow.now())
 		if !a.dead {
 			a.showControls()
+			a.showDrop()
 		}
 	}
 	if a.snapshotOn() {
@@ -315,17 +325,51 @@ func (a *app) onWake() {
 	}
 }
 
-// showMessage shows message after the name of the window. Without a message, it shows the
-// reason of a control panel that failed.
-func (a *app) showMessage(message string) {
-	title := windowTitle(a.cfg, a.s.conn.Name)
-	if message == "" {
-		message = a.controls.reason
+// note is the message of one part of the viewer for the title.
+type note struct {
+	from noteSource
+	text string // safe for a title, see android.CleanText
+}
+
+// noteSource is a part of the viewer that has a message.
+type noteSource int
+
+const (
+	fromGuest noteSource = iota
+	fromPanel
+	fromDrop
+)
+
+// showMessage replaces the message of n.from, and an empty text removes it. The title shows
+// the newest message after the name of the window.
+func (a *app) showMessage(n note) {
+	a.notes = slices.DeleteFunc(a.notes, func(old note) bool { return old.from == n.from })
+	if n.text != "" {
+		a.notes = append(a.notes, n)
 	}
-	if message != "" {
-		title += ": " + android.CleanText(message)
+	title := windowTitle(a.cfg, a.s.conn.Name)
+	if len(a.notes) > 0 {
+		title += ": " + a.notes[len(a.notes)-1].text
 	}
 	a.win.SetTitle(title)
+}
+
+// onDrop sends the dropped files to an Android guest.
+func (a *app) onDrop(ev ggwd.DropEvent) {
+	if a.drops != nil && !a.dead && a.follow.now().state != android.NotAndroid {
+		a.drops.Drop(ev.Files)
+	}
+}
+
+// showDrop shows a new message of the dropped files.
+func (a *app) showDrop() {
+	if a.drops == nil {
+		return
+	}
+	if text, number := a.drops.Message(); number != a.dropped {
+		a.dropped = number
+		a.showMessage(note{fromDrop, text})
+	}
 }
 
 // applyGuest stores what the follower knows about the guest and shows it. The title shows
@@ -335,7 +379,7 @@ func (a *app) applyGuest(g guestState) {
 	old := a.guest
 	a.guest = g
 	if g.message != old.message && !a.dead {
-		a.showMessage(g.message)
+		a.showMessage(note{fromGuest, android.CleanText(g.message)})
 	}
 	if (g.state == android.Ready || g.state == android.NotAndroid) && !a.snapshotOn() && !a.dead {
 		a.startTouch()
@@ -651,13 +695,16 @@ func (a *app) receiveClipboard(text string) {
 }
 
 // onClosed records that the window closed. The loop of ggwd ends after this event, so no
-// later wake calls it. onClosed lifts the touches, stops the follower and the snapshot
-// timers, keeps the error of the session, and then it closes the session. The sender
-// sends the last touch list after ggwd.Run returns.
+// later wake calls it. onClosed lifts the touches, and it stops the follower, the drop, and
+// the snapshot timers. It keeps the error of the session, and then it closes the session.
+// The sender sends the last touch list after ggwd.Run returns.
 func (a *app) onClosed() {
 	a.liftTouches()
 	if a.follow != nil {
 		a.follow.stop()
+	}
+	if a.drops != nil {
+		a.drops.Stop()
 	}
 	a.closing = true
 	a.woken.Store(true)
@@ -715,8 +762,9 @@ func (a *app) startTouch() {
 
 // finish ends the control panel, the follower, and the connections of the app after its
 // window closed. The touch sender sends its last list. Without a sender, the touch
-// connection only closes.
-func (a *app) finish() {
+// connection only closes. A drop that ran at the close removes its temporary file, and
+// finish returns a line about it.
+func (a *app) finish() (line string) {
 	a.woken.Store(true) // the loop of ggwd can also end without a ClosedEvent
 	a.closeControls()
 	if a.follow != nil {
@@ -730,4 +778,8 @@ func (a *app) finish() {
 	if a.s != nil {
 		a.s.close()
 	}
+	if a.drops != nil {
+		line = a.drops.Close()
+	}
+	return line
 }

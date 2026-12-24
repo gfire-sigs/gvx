@@ -75,18 +75,31 @@ func AutomaticRotation() []Command {
 // as a PNG file.
 func ScreenshotCommand() []string { return []string{"screencap", "-p"} }
 
-// The folder and the names of the recordings in the guest.
-const (
-	recordingFolder  = "/data/local/tmp"
-	recordingPrefix  = "gvx-record-"
-	recordingPattern = recordingPrefix + "????????-??????-"
-)
+// tempFolder is the folder of the guest for the temporary files of the viewer.
+const tempFolder = "/data/local/tmp"
+
+// recordingPrefix starts the name of each recording in the guest.
+const recordingPrefix = "gvx-record-"
+
+// idPattern is a pattern of find for each result of newID.
+var idPattern = strings.Repeat("[0-9a-f]", 16)
+
+// newID returns 16 random digits for the name of a temporary file.
+func newID() string {
+	var id [8]byte
+	rand.Read(id[:]) // it never fails
+	return hex.EncodeToString(id[:])
+}
+
+// cleanCommand returns the command that removes the files of folder that have the name
+// pattern and are older than one day.
+func cleanCommand(folder, pattern string) []string {
+	return []string{"find", folder, "-maxdepth", "1", "-type", "f", "-name", pattern, "-mmin", "+1440", "-delete"}
+}
 
 // RecordingFile returns a new file name in the guest for a recording that starts at now.
 func RecordingFile(now time.Time) string {
-	var id [8]byte
-	rand.Read(id[:]) // it never fails
-	return recordingFolder + "/" + recordingPrefix + now.Format("20060102-150405-") + hex.EncodeToString(id[:]) + ".mp4"
+	return tempFolder + "/" + recordingPrefix + now.Format("20060102-150405-") + newID() + ".mp4"
 }
 
 // RecordCommand returns the command that records the screen into file. SIGINT ends the
@@ -104,11 +117,7 @@ func RemoveCommand(file string) []string { return []string{"rm", file} }
 // CleanRecordingsCommand returns the command that removes the recordings of
 // RecordingFile that are older than one day.
 func CleanRecordingsCommand() []string {
-	return []string{
-		"find", recordingFolder, "-maxdepth", "1", "-type", "f",
-		"-name", recordingPattern + strings.Repeat("[0-9a-f]", 16) + ".mp4",
-		"-mmin", "+1440", "-delete",
-	}
+	return cleanCommand(tempFolder, recordingPrefix+"????????-??????-"+idPattern+".mp4")
 }
 
 // Profile is a size and a density of the screen.

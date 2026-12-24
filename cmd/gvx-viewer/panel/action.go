@@ -20,6 +20,7 @@ import (
 
 	"z.gfire.dev/gvx/cmd/gvx-viewer/android"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/ctrl"
+	"z.gfire.dev/gvx/cmd/gvx-viewer/request"
 )
 
 // Key presses a key. The presses run one after the other. At most waitingKeys presses
@@ -57,7 +58,7 @@ func (r *Runner) pressKeys(k android.Key) {
 // Turn turns the screen from its present rotation. name is the text of the button.
 func (r *Runner) Turn(name string, t android.Turn) {
 	r.act(ControlRotation, name, func(c Conn) (string, error) {
-		out, err := command(r.actions, c, android.DisplaysCommand(), AnswerLimit, AnswerBytes)
+		out, err := request.Command(r.actions, c, android.DisplaysCommand(), request.AnswerLimit, request.AnswerBytes)
 		if err != nil {
 			return "", err
 		}
@@ -81,11 +82,11 @@ func (r *Runner) Screenshot() {
 		if err != nil {
 			return "", err
 		}
-		ctx, cancel := context.WithTimeoutCause(r.actions, commandLimit, limitError(commandLimit))
+		ctx, cancel := context.WithTimeoutCause(r.actions, commandLimit, request.LimitError(commandLimit))
 		defer cancel()
-		res, err := run(ctx, c, ctrl.ExecRequest{Argv: android.ScreenshotCommand(), Stdout: out}, screenshotBytes)
+		res, err := request.Run(ctx, c, ctrl.ExecRequest{Argv: android.ScreenshotCommand(), Stdout: out}, screenshotBytes)
 		if err == nil {
-			err = exit(nil, res)
+			err = request.Exit(nil, res)
 		}
 		return out.finish(err)
 	})
@@ -143,14 +144,14 @@ func (r *Runner) setPaused(c Conn, pause bool) error {
 	if r.actions.Err() != nil {
 		return context.Cause(r.actions) // the close came during the dial
 	}
-	ctx, cancel := context.WithTimeoutCause(r.all, commandLimit, limitError(commandLimit))
+	ctx, cancel := context.WithTimeoutCause(r.all, commandLimit, request.LimitError(commandLimit))
 	defer cancel()
 	send := c.Unpause
 	if pause {
 		send = c.Pause
 	}
-	err := request(ctx, send(ctx))
-	refusal, _ := errors.AsType[*requestError](err)
+	err := request.Result(ctx, send(ctx))
+	refusal, _ := errors.AsType[*request.Error](err)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	switch {
@@ -159,9 +160,9 @@ func (r *Runner) setPaused(c Conn, pause bool) error {
 		if pause {
 			r.state = android.Paused
 		}
-	case refusal == nil || refusal.code == "":
+	case refusal == nil || refusal.Code == "":
 		r.mine = true
-	case !pause && refusal.code == codeNotPaused:
+	case !pause && refusal.Code == request.CodeNotPaused:
 		r.mine, err = false, nil
 	}
 	r.lookNow()
@@ -178,11 +179,11 @@ func (r *Runner) continueMine() {
 		return
 	}
 	_, err := r.connect(ctrl.CapPause, func(c Conn) (string, error) {
-		ctx, cancel := context.WithTimeoutCause(r.all, commandLimit, limitError(commandLimit))
+		ctx, cancel := context.WithTimeoutCause(r.all, commandLimit, request.LimitError(commandLimit))
 		defer cancel()
-		return "", request(ctx, c.Unpause(ctx))
+		return "", request.Result(ctx, c.Unpause(ctx))
 	})
-	if e, ok := errors.AsType[*requestError](err); err == nil || ok && e.code == codeNotPaused {
+	if e, ok := errors.AsType[*request.Error](err); err == nil || ok && e.Code == request.CodeNotPaused {
 		return
 	}
 	r.mu.Lock()
@@ -229,7 +230,7 @@ func (r *Runner) act(c Control, name string, f func(c Conn) (string, error)) {
 
 // command runs one short command of an action.
 func (r *Runner) command(c Conn, argv []string) (string, error) {
-	return command(r.actions, c, argv, commandLimit, commandBytes)
+	return request.Command(r.actions, c, argv, commandLimit, commandBytes)
 }
 
 // sequence returns an action that runs the commands of list one after the other until
@@ -238,7 +239,7 @@ func (r *Runner) sequence(list []android.Command) func(c Conn) (string, error) {
 	return func(c Conn) (string, error) {
 		for _, cmd := range list {
 			_, err := r.command(c, cmd.Argv)
-			if _, exited := errors.AsType[exitError](err); err != nil && !(exited && cmd.AnyExit) {
+			if _, exited := errors.AsType[request.ExitError](err); err != nil && !(exited && cmd.AnyExit) {
 				return "", err
 			}
 		}

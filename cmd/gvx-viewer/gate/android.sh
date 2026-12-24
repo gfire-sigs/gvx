@@ -15,8 +15,9 @@
 
 # Runs one stage of the guest tests of gvx-viewer. The stage client starts a small
 # Linux guest and runs execprobe against it. The other stages start Android. The stage
-# panel runs each action of the control panel without a window. The stages rotation and
-# early open viewer windows. They need Windows, because they close a window as the user
+# panel runs each action of the control panel without a window. The stage drop sends files as
+# a drop on the window of the viewer, also without a window. The stages rotation and early
+# open viewer windows. They need Windows, because they close a window as the user
 # does.
 #
 # Run it from the root of the repository: bash cmd/gvx-viewer/gate/android.sh STAGE
@@ -154,13 +155,13 @@ trap 'exit 130' INT TERM
 
 stage=${1:-}
 case "$stage" in
-client | panel) ;;
+client | panel | drop) ;;
 rotation | early)
 	if [ -z "$exe" ]; then
 		fail "the stage $stage needs Windows"
 	fi
 	;;
-*) fail "the stage is '$stage', want client, rotation, early, or panel" ;;
+*) fail "the stage is '$stage', want client, rotation, early, panel, or drop" ;;
 esac
 if [ -z "${GVX_RUNGVX:-}" ]; then
 	fail "GVX_RUNGVX is empty, and it must name the program rungvx"
@@ -784,6 +785,166 @@ panel_stage() {
 	panel_pause
 }
 
+# The folder of the guest for the files of a drop.
+downloads=/sdcard/Download
+
+# has_downloads succeeds when the folder for the files of a drop exists. Android makes it
+# some time after its boot.
+has_downloads() {
+	in_guest /system/bin/sh -c "[ -d $downloads ]"
+}
+
+# send_files sends files as a drop on the window of the viewer. It fails unless send ends
+# with the exit code $1 and the last title of the viewer has the pattern $2. The other
+# arguments are those of send.
+send_files() {
+	local rc=0 code=$1 want=$2 title
+	shift 2
+	limited 400 "$TMP/send$exe" -control "$sock" "$@" >"$TMP/send.log" || rc=$?
+	title=$(tail -n 1 "$TMP/send.log" | tr -d '\r')
+	# shellcheck disable=SC2053 # $want is a pattern.
+	if [ "$rc" -ne "$code" ] || [[ $title != $want ]]; then
+		fail "the drop gave the exit code $rc and the title '$title', want $code and '$want'"
+	fi
+	printf '%s\n' "$title"
+}
+
+# sum prints the SHA-256 of its input.
+sum() {
+	if command -v sha256sum >/dev/null 2>&1; then
+		sha256sum
+	else
+		shasum -a 256
+	fi | cut -c1-64
+}
+
+# same_file fails when the file $2 of Android differs from the file $1 of this computer.
+same_file() {
+	local want got
+	want=$(sum <"$1")
+	got=$(in_guest /system/bin/sha256sum "$2" | tr -d '\r' | cut -c1-64) || fail "Android has no file $2"
+	if [ "$got" != "$want" ]; then
+		fail "the file $2 of Android has the SHA-256 $got, want $want of $1"
+	fi
+}
+
+# drop_apk installs an app of Android from its own APK file. Then it drops a file with
+# another content.
+drop_apk() {
+	local path
+	in_guest /system/bin/cat /system/app/BookmarkProvider/BookmarkProvider.apk >"$TMP/files/Bookmark.APK" || fail "cat failed"
+	send_files 0 "1 of 1 files arrived" "$TMP/files/Bookmark.APK"
+	path=$(in_guest /system/bin/pm path com.android.bookmarkprovider | tr -d '\r' | sed 's/^package://') || fail "pm failed"
+	case "$path" in
+	/data/app/*) ;;
+	*) fail "the app is in '$path', want a path in /data/app" ;;
+	esac
+	same_file "$TMP/files/Bookmark.APK" "$path"
+
+	echo "this is no app" >"$TMP/files/text.apk"
+	send_files 1 "0 of 1 files arrived: text.apk: *INSTALL_PARSE_FAILED_NOT_APK*" "$TMP/files/text.apk"
+}
+
+# drop_names tests the names and the time of the files. Two files have one name, and one
+# file has the name of a folder. One name has characters of the shell.
+drop_names() {
+	local files=$TMP/files name='a $(id) `id` b.txt'
+	mkdir "$files/a" "$files/b"
+	head -c 300000 /dev/urandom >"$files/a/note.txt"
+	head -c 200000 /dev/urandom >"$files/b/note.txt"
+	echo folder >"$files/pictures.d"
+	echo shell >"$files/$name"
+	echo old >"$files/old.txt"
+	touch -t 202001010000 "$files/old.txt"
+	in_guest /system/bin/mkdir "$downloads/pictures.d" || fail "mkdir failed"
+	send_files 0 "5 of 5 files arrived" "$files/a/note.txt" "$files/b/note.txt" "$files/pictures.d" "$files/$name" "$files/old.txt"
+	same_file "$files/a/note.txt" "$downloads/note.txt"
+	same_file "$files/b/note.txt" "$downloads/note-2.txt"
+	same_file "$files/pictures.d" "$downloads/pictures-2.d"
+	same_file "$files/$name" "$downloads/$name"
+	same_file "$files/old.txt" "$downloads/old.txt"
+	gives '/old\.txt$' /system/bin/find "$downloads" -name old.txt -mmin -5 ||
+		fail "the file old.txt of Android does not have a time of the last 5 minutes"
+}
+
+# imports prints the files of Android with the text gvx-import- in their name. The arguments
+# are more conditions of find.
+imports() {
+	in_guest /system/bin/find /data/local/tmp "$downloads" -name '*gvx-import-*' "$@" | tr -d '\r' | sort
+}
+
+# expect_imports fails when the files of imports are not the files after $1.
+expect_imports() {
+	local what=$1 left
+	shift
+	left=$(imports) || fail "find failed"
+	if [ "$left" != "$([ $# -eq 0 ] || printf '%s\n' "$@" | sort)" ]; then
+		fail "$what: Android has the temporary files '$left', want '$*'"
+	fi
+}
+
+# drop_broken ends the connection after the first MiB of an import. No part of the file can
+# stay. The title has the error of the read or of the write that the end stops. Its text
+# can be cut after the path of the socket.
+drop_broken() {
+	head -c 4000000 /dev/urandom >"$TMP/files/broken.bin"
+	send_files 1 "0 of 1 files arrived: broken.bin: ctrl: *: * unix *" -break "$TMP/files/broken.bin"
+	grep -q '^The connection ends after 1048576 bytes of the import' "$TMP/send.log" ||
+		fail "send did not end the connection after the first MiB of the import"
+	expect_imports "after the end of the connection"
+	if gives broken /system/bin/find "$downloads" -name 'broken*'; then
+		fail "Android has a part of the file: $(cat "$TMP/guest.log")"
+	fi
+}
+
+# drop_paused pauses the sandbox during an import for 5 seconds.
+drop_paused() {
+	head -c 67108864 /dev/urandom >"$TMP/files/paused.bin"
+	send_files 0 "1 of 1 files arrived" -pause "$TMP/files/paused.bin"
+	same_file "$TMP/files/paused.bin" "$downloads/paused.bin"
+}
+
+# drop_old_imports tests the removal of the old temporary files. The next drop must remove
+# only the old files with the name of an import.
+drop_old_imports() {
+	local dir=/data/local/tmp id=0123456789abcde
+	local old=("$dir/gvx-import-${id}0" "$downloads/.gvx-import-${id}0")
+	local fresh=("$dir/gvx-import-${id}1" "$downloads/.gvx-import-${id}1")
+	local other=("$downloads/my-gvx-import-a.txt" "$downloads/gvx-import-a.txt")
+	expect_imports "before the test of the removal"
+	in_guest /system/bin/touch "${fresh[@]}" || fail "touch failed"
+	in_guest /system/bin/touch -d "2020-01-01 00:00:00" "${old[@]}" "${other[@]}" || fail "touch failed"
+	if [ "$(imports -mmin +1440)" != "$(printf '%s\n' "${old[@]}" "${other[@]}" | sort)" ]; then
+		fail "touch did not give the files an old time"
+	fi
+	send_files 0 "1 of 1 files arrived" "$TMP/files/old.txt"
+	expect_imports "after the removal" "${fresh[@]}" "${other[@]}"
+	in_guest /system/bin/rm "${fresh[@]}" "${other[@]}" || fail "rm failed"
+}
+
+# drop_full sends a file to a full disk. A file system of 1 MiB takes the place of the folder
+# for the imports. So this step is the last one.
+drop_full() {
+	local dir=/data/local/tmp
+	head -c 4000000 /dev/urandom >"$TMP/files/full.bin"
+	in_guest /system/bin/mount -t tmpfs -o size=1m tmpfs "$dir" || fail "mount failed"
+	send_files 1 "0 of 1 files arrived: full.bin: *no space left on device*" "$TMP/files/full.bin"
+	expect_imports "after the full disk"
+	in_guest /system/bin/umount "$dir" || fail "umount failed"
+}
+
+# drop_stage sends files to Android, and it reads the result with other commands of Android.
+drop_stage() {
+	within 60 has_downloads || fail "Android has no folder $downloads"
+	mkdir "$TMP/files"
+	drop_apk
+	drop_names
+	drop_broken
+	drop_paused
+	drop_old_imports
+	drop_full
+}
+
 case "$stage" in
 client)
 	(cd "$mod" && go build -o "$TMP/execprobe$exe" ./gate/execprobe)
@@ -796,6 +957,12 @@ panel)
 	start_android
 	wait_started
 	panel_stage
+	;;
+drop)
+	(cd "$mod" && go build -o "$TMP/send$exe" ./gate/send)
+	start_android
+	wait_started
+	drop_stage
 	;;
 *)
 	(cd "$mod" && go build -o "$TMP/gvx-viewer$exe" . && go build -o "$TMP/pointer$exe" ./gate/pointer &&

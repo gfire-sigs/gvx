@@ -23,6 +23,7 @@ import (
 
 	"z.gfire.dev/gvx/cmd/gvx-viewer/android"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/ctrl"
+	"z.gfire.dev/gvx/cmd/gvx-viewer/request"
 )
 
 // The limits of a recording.
@@ -118,9 +119,9 @@ func (r *Runner) record(c Conn, stop <-chan struct{}) (string, error) {
 	file := android.RecordingFile(time.Now())
 	var out bytes.Buffer
 	res, err := r.runLong(c, ctrl.ExecRequest{Argv: android.RecordCommand(file), Stdout: &out, Interrupt: stop},
-		commandBytes, budget{limit: recordLimit, last: stopLimit, pause: true})
+		commandBytes, request.Budget{Limit: recordLimit, Last: stopLimit, Paused: r.pausedNow})
 	if err == nil {
-		err = exit(out.Bytes(), res)
+		err = request.Exit(out.Bytes(), res)
 	}
 	if err != nil {
 		return "", err
@@ -138,7 +139,7 @@ func (r *Runner) save(c Conn, file string) (string, error) {
 	r.changed()
 	path, err := r.copyFile(c, file)
 	r.mu.Lock()
-	_, refused := errors.AsType[exitError](err)
+	_, refused := errors.AsType[request.ExitError](err)
 	if err == nil || refused && r.rec.file != "" {
 		r.rec.file = ""
 	} else {
@@ -148,7 +149,7 @@ func (r *Runner) save(c Conn, file string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if _, err := command(r.all, c, android.RemoveCommand(file), commandLimit, commandBytes); err != nil {
+	if _, err := request.Command(r.all, c, android.RemoveCommand(file), commandLimit, commandBytes); err != nil {
 		return "", fmt.Errorf("%s: the file in the guest stays: %w", path, err)
 	}
 	return path, nil
@@ -161,51 +162,19 @@ func (r *Runner) copyFile(c Conn, file string) (string, error) {
 		return "", err
 	}
 	res, err := r.runLong(c, ctrl.ExecRequest{Argv: android.CopyCommand(file), Stdout: out},
-		copyBytes, budget{limit: copyLimit, last: copyLimit, grew: out.grew})
+		copyBytes, request.Budget{Limit: copyLimit, Last: copyLimit, Grew: out.grew})
 	if err == nil {
-		err = exit(nil, res)
+		err = request.Exit(nil, res)
 	}
 	return out.finish(err)
 }
 
-// budget is the time of a command that a close does not end at once.
-type budget struct {
-	limit time.Duration   // the longest time without a signal of grew
-	last  time.Duration   // the longest time after a close of the panel
-	grew  <-chan struct{} // starts limit again; nil for none
-	pause bool            // a pause of the sandbox at the end of limit starts limit again
-}
-
-// runLong runs a command with the time of b. The second close of the panel ends it.
-func (r *Runner) runLong(c Conn, req ctrl.ExecRequest, size int64, b budget) (ctrl.ExecResult, error) {
+// runLong runs a command with the time of b. The first close of the panel starts b.Last,
+// and the second one ends the command.
+func (r *Runner) runLong(c Conn, req ctrl.ExecRequest, size int64, b request.Budget) (ctrl.ExecResult, error) {
 	ctx, cancel := context.WithCancelCause(r.all)
 	defer cancel(nil)
-	go r.watch(ctx, cancel, b)
-	return run(ctx, c, req, size)
-}
-
-// watch calls end at the end of the time of b. It returns at the end of ctx.
-func (r *Runner) watch(ctx context.Context, end context.CancelCauseFunc, b budget) {
-	closing := r.actions.Done()
-	t := time.NewTimer(b.limit)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-b.grew:
-			t.Reset(b.limit)
-		case <-closing:
-			closing = nil
-			b = budget{limit: b.last}
-			t.Reset(b.limit)
-		case <-t.C:
-			if b.pause && r.pausedNow() {
-				t.Reset(b.limit)
-			} else if closing == nil || r.actions.Err() == nil {
-				end(limitError(b.limit))
-				return
-			}
-		}
-	}
+	b.Closing = r.actions.Done()
+	go b.Watch(ctx, cancel)
+	return request.Run(ctx, c, req, size)
 }

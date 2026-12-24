@@ -81,6 +81,34 @@
 // After a crash of the panel, the pause also stays. The command "rungvx unpause" ends it.
 // The next panel removes the recordings in the guest that are older than one day.
 //
+// With -android, the viewer sends the files that the user drops on its window to the
+// guest, one after the other. It installs a file with the suffix .apk, and it puts each
+// other file into the folder Download. When the name of a file exists already, the new
+// file gets a number, such as note-2.txt. Each file has the time of its transfer.
+//
+// A drop has at most 100 files, and the viewer sends no folder. The socket must also allow
+// fs.import. Without it, the title gives the reason, and the viewer sends no file.
+//
+// At the end of a drop, the title shows how many files arrived, and the name and the
+// reason of the first failure. A lost connection ends the drop, and its reason replaces the
+// first failure. A second drop waits until the first one ends, and then the title shows one
+// result for both. The viewer refuses a third drop at that time. The mouse and the keys
+// work during a drop.
+//
+// A paused sandbox starts no install, and it moves no file into the folder Download. The
+// title then shows "Waits for Continue", and the viewer tries again each second.
+//
+// A pause can also come after the start of a request. When a request makes no progress for
+// 5 seconds, the viewer reads the state of the sandbox, and again each 5 seconds. A pause
+// gives the same text, and the end of the pause removes it. The data of another file than an
+// APK file also moves during a pause. While it moves, the title does not show the text.
+//
+// When the window closes during a drop, the viewer sends no other file and removes the
+// temporary file in the guest. It writes one line to standard error, and its exit code
+// does not change. The temporary file can stay, for example in a paused sandbox. The first
+// drop after one day removes it. Android can still complete an install whose data arrived.
+// With -snapshot, the viewer takes no files.
+//
 // The flag -snapshot FILE writes a PNG file and exits. With -android, the file has
 // the direction that the user sees. The viewer asks for it when the delay of
 // -snapshot-after ends. The viewer exits with the code 3 when the guest gives no rotation

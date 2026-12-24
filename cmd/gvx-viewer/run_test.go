@@ -105,9 +105,8 @@ func (d *fakeDesktop) loop(h ggwd.Handler, _ *ggwd.RunOptions) error {
 	}
 }
 
-// start runs the viewer with args and returns its exit code, its stderr text, and the
-// time that it took.
-func (d *fakeDesktop) start(t *testing.T, args ...string) (int, string, time.Duration) {
+// viewer returns the viewer of the desktop.
+func (d *fakeDesktop) viewer(t *testing.T) viewer {
 	d.t = t
 	d.wakes = make(chan struct{}, 1)
 	d.events = make(chan ggwd.Event)
@@ -118,7 +117,13 @@ func (d *fakeDesktop) start(t *testing.T, args ...string) (int, string, time.Dur
 		}
 	}
 	d.g.start = time.Now()
-	v := viewer{connect: d.connect, control: d.g.dial, loop: d.loop, host: &d.host, panel: d.panel}
+	return viewer{connect: d.connect, control: d.g.dial, loop: d.loop, host: &d.host, panel: d.panel}
+}
+
+// start runs the viewer with args and returns its exit code, its stderr text, and the
+// time that it took.
+func (d *fakeDesktop) start(t *testing.T, args ...string) (int, string, time.Duration) {
+	v := d.viewer(t)
 	var stderr bytes.Buffer
 	code := v.run(append([]string{"-connect", testLocal, "-control", "c.sock"}, args...), &stderr)
 	took := time.Since(d.g.start)

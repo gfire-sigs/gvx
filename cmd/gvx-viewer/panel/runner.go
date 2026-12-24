@@ -23,6 +23,7 @@ import (
 
 	"z.gfire.dev/gvx/cmd/gvx-viewer/android"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/ctrl"
+	"z.gfire.dev/gvx/cmd/gvx-viewer/request"
 )
 
 // The limits of the runner.
@@ -69,6 +70,14 @@ type View struct {
 	On      [controls]bool // the controls that the user can use
 	Record  string         // the text of the record button
 	Sandbox string         // the text of the pause button
+}
+
+// Conn is a connection to the control socket of a sandbox. *ctrl.Client satisfies it.
+type Conn interface {
+	request.Execer
+	Pause(ctx context.Context) error
+	Unpause(ctx context.Context) error
+	Close() error
 }
 
 // Runner runs the actions of the control panel, and it knows the state of the guest. It
@@ -187,7 +196,7 @@ func (r *Runner) readState() android.State {
 	state := android.Starting
 	c, pauses, err := r.dialState()
 	if err == nil {
-		state = android.ParseState(Ask(r.actions, c, android.StateCommand()))
+		state = android.ParseState(request.Ask(r.actions, c, android.StateCommand()))
 		c.Close()
 	}
 	r.mu.Lock()
@@ -198,7 +207,7 @@ func (r *Runner) readState() android.State {
 	r.reads++
 	r.state, r.pauses, r.lost = state, pauses, ""
 	if err != nil {
-		r.lost = noConnection(err).text
+		r.lost = request.NoConnection(err).Error()
 	}
 	if state == android.Ready || state == android.NotAndroid {
 		r.mine = false // the sandbox runs
@@ -244,7 +253,7 @@ func (r *Runner) removeOld() {
 func (r *Runner) connect(capability string, f func(c Conn) (string, error)) (string, error) {
 	c, err := r.dial(capability)
 	if err != nil {
-		return "", noConnection(err)
+		return "", request.NoConnection(err)
 	}
 	defer c.Close()
 	return f(c)
@@ -258,11 +267,11 @@ func (r *Runner) report(name, text string, err error) {
 	if errors.Is(err, context.Canceled) {
 		return
 	}
-	if e, ok := errors.AsType[*requestError](err); ok && e.code == codePaused {
+	if e, ok := errors.AsType[*request.Error](err); ok && e.Code == request.CodePaused {
 		r.state = android.Paused
 		r.lookNow()
-	} else if ok && e.code == "" {
-		r.lost = e.text
+	} else if ok && e.Code == "" {
+		r.lost = e.Error()
 		r.lookNow()
 	}
 	switch {

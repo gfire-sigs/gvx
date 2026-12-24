@@ -609,15 +609,17 @@ During restore, `gvx.Restore` validates `IOUring.Enabled` equality across manife
 
 ### 3.16 Guest Screen Viewer (`cmd/gvx-viewer`)
 
-`gvx-viewer` is an optional host program that shows the screen of a guest VNC server. It reads the screen from a published port, and it needs no access to the Sentry. With `-control PATH`, it also connects to the control socket of the sandbox, and it sends the touches of the window through the request `input.touch`. With `-android`, it also turns the picture with the screen of an Android guest, and it opens a control panel beside its window. The module has its own `go.mod`, and it imports no root package.
+`gvx-viewer` is an optional host program that shows the screen of a guest VNC server. It reads the screen from a published port, and it needs no access to the Sentry. With `-control PATH`, it also connects to the control socket of the sandbox, and it sends the touches of the window through the request `input.touch`. With `-android`, it also turns the picture with the screen of an Android guest. It then also opens a control panel beside its window and sends dropped files to the guest. The module has its own `go.mod`, and it imports no root package.
 
 | Package | Responsibility |
 | :--- | :--- |
 | `cmd/gvx-viewer/rfb` | Implements the client side of RFB with the standard library only. It validates every size and rectangle that the server sends. |
 | `cmd/gvx-viewer/screen` | Holds the frame, the damaged regions, the geometry, and the key map. Its type `View` maps a window position to a frame pixel and to the touch screen for each rotation. It opens no window. |
-| `cmd/gvx-viewer/android` | Holds the commands that the viewer and its control panel run in an Android guest. It also parses their output and the text fields. It has no window code and no network code. |
+| `cmd/gvx-viewer/android` | Holds the commands that the viewer, its control panel, and a drop run in an Android guest. It also parses their output and the text fields. It has no window code and no network code. |
 | `cmd/gvx-viewer/ctrl` | Holds its own copy of the `gvx-ctrl/2` frames. It sends touch lists, runs commands, imports files, and pauses the sandbox. It reads the token file, sends `HELLO`, and fails when the server does not list each capability that the caller named. It obeys the frame limit of the server and the credit of each stream, and its own frames have a payload limit of 64 KiB. The handshake and each touch list with its reply have a deadline of 10 s. The caller sets the time limit of each other request. |
 | `cmd/gvx-viewer/panel` | Holds the control panel of an Android guest: its window with `ggui`, its place beside the viewer, and its actions with their time limits. The type `Runner` has no window, so the tests and the gate use it alone. |
+| `cmd/gvx-viewer/drop` | Reads the file system of a drop and sends its files to an Android guest. It has no window code, so the tests and the gate use it alone. |
+| `cmd/gvx-viewer/request` | Holds the rules that the follower of the rotation, the control panel, and a drop share for a request to the guest. It holds the limits of one question (10 s and 4 MiB) and the timer of a limit that can start again. It also gives the reason of a failure. The caller sets each other limit. |
 | `cmd/gvx-viewer` | Owns the window, the connection, the input queue, and the snapshot. It draws with `ggfx` in a `ggwd` window. The package `ggui/wdfx` connects the two. |
 
 The viewer accepts only a loopback address, unless the user sets `-allow-remote`. It shares the clipboard only with `-clipboard`, because the guest is not trusted. It removes control and format characters from each text of the guest. Only then does the text go into the window title or the control panel.
@@ -649,7 +651,23 @@ The panel opens when the viewer window is quiet for 300 ms. When Android is read
 - When this last work fails, the panel exits with the code 1. The title of the viewer gives the reason while the viewer runs. The standard error of the viewer also gives it.
 - A recording whose copy fails stays in the guest, and the user can save it again. The first panel after one day removes it.
 
-Run `cmd/gvx-viewer/gate/run.sh` after a change of the viewer. Run `cmd/gvx-viewer/gate/android.sh client` after a change of `cmd/gvx-viewer/ctrl`. Run the stages `rotation` and `early` of the same script after a change of the rotation, of the geometry, or of the start with `-android`. Run the stage `panel` after a change of `cmd/gvx-viewer/panel` or of its commands. The [README of the gates](../cmd/gvx-viewer/gate/README.md) lists the requirements.
+With `-android`, the viewer also sends the files that the user drops on its window. An APK file goes to the package installer of Android as the input of a command. Each other file first goes to `/data/local/tmp` through `fs.import`. This request needs no process of the guest, so it also runs during a pause. Then a script moves the file into `/sdcard/Download`. A drop obeys these rules:
+
+- The files go one after the other, and each request has its own connection. So the mouse, the keys, and the control panel work during a drop.
+- A second drop waits until the first one ends, and the viewer refuses a third one. The title shows one result for all drops that run directly after each other. A drop has at most 100 files and no folder.
+- When a dropped file is missing, `ggwd` gives no entry for it and for each later entry of its folder. The viewer sends none of them, and the result counts each missing entry. A folder on the way is one entry, so all its files count as one.
+- The name of a file is an argument of the script and never a part of it. It has at most 240 bytes and no control character or backslash.
+- The script replaces no file. Its last step is a rename in one folder, so a file with its final name is always complete.
+- An install and an import each end after 5 minutes without progress. The script can copy the file and shows no progress, so its limit is 5 minutes plus 1 s for each 4 MiB. A pause that is active at the end of a limit starts the limit again.
+- After a close or a time limit, Android can still complete an install whose data arrived.
+- A command that gets `ALREADY_PAUSED` starts again each second. While a request makes no progress, the viewer reads the state of the guest each 5 s. The answer `ALREADY_PAUSED` to one of them gives the text "Waits for Continue" in the title. Another answer or more progress removes the text.
+- After a failure of one file, the other files go on. The title shows the first failure. A lost connection ends the drop, and its reason replaces the first failure.
+- After an error, the viewer removes the temporary file. Each drop first removes the temporary files that are older than one day. A failure of this removal has no effect. After a close or a time limit, a command in the guest can make such a file again. It stays until a drop after that day.
+- When the window closes, the viewer ends the running request and removes its temporary file, for at most 4.5 s. It writes one line to standard error.
+
+The title of the window shows the newest message of the guest, of the control panel, or of a drop. The end of the screen connection replaces each of them.
+
+Run `cmd/gvx-viewer/gate/run.sh` after a change of the viewer. Run `cmd/gvx-viewer/gate/android.sh client` after a change of `cmd/gvx-viewer/ctrl`. Run the stages `rotation` and `early` of the same script after a change of the rotation, of the geometry, or of the start with `-android`. Run the stage `panel` after a change of `cmd/gvx-viewer/panel` or of its commands. Run the stage `drop` and the program `cmd/gvx-viewer/gate/drop` after a change of `cmd/gvx-viewer/drop` or of its commands. The [README of the gates](../cmd/gvx-viewer/gate/README.md) lists the requirements.
 
 ---
 

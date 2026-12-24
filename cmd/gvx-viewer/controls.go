@@ -38,7 +38,6 @@ type controls struct {
 	limit  time.Time                                                          // the end of the wait for the rotation
 	input  io.Closer                                                          // nil for no panel
 	failed chan string                                                        // gets the reason of a failure
-	reason string                                                             // the last value of failed
 }
 
 // rotationWait is the longest time that the panel waits for the rotation of a guest that
@@ -96,8 +95,8 @@ func (a *app) openControls() {
 // showControls shows the reason of a panel that failed.
 func (a *app) showControls() {
 	select {
-	case a.controls.reason = <-a.controls.failed:
-		a.showMessage(a.controls.reason)
+	case reason := <-a.controls.failed:
+		a.showMessage(note{fromPanel, android.CleanText(reason)})
 	default:
 	}
 }

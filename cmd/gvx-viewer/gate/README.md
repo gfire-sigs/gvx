@@ -61,7 +61,7 @@ The script runs these stages in order. A failed stage stops the run and prints t
 
 ## Android guest gate
 
-The script `android.sh` starts one sandbox, runs the programs of one stage against it, and stops it. The stage `client` starts a small Linux guest in place of Android. Run this stage after you change the ctrl package. Run the stages `rotation` and `early` after you change the rotation, the geometry, or the start with `-android`. Run the stage `panel` after you change the panel package or a command of the control panel.
+The script `android.sh` starts one sandbox, runs the programs of one stage against it, and stops it. The stage `client` starts a small Linux guest in place of Android. Run this stage after you change the ctrl package. Run the stages `rotation` and `early` after you change the rotation, the geometry, or the start with `-android`. Run the stage `panel` after you change the panel package or a command of the control panel. Run the stage `drop` after you change the drop package or a command of a drop.
 
 | Stage | Guest | Programs |
 | :--- | :--- | :--- |
@@ -69,6 +69,7 @@ The script `android.sh` starts one sandbox, runs the programs of one stage again
 | `rotation` | Android with its screen server | gvx-viewer, `pointer`, `comparepng`, and the test `TestGuestInputEnd` |
 | `early` | Android with its screen server | gvx-viewer and `pointer` |
 | `panel` | Android with its screen server | `actions` and `comparepng` |
+| `drop` | Android with its screen server | `send` |
 
 The program `execprobe` proves these facts about the ctrl package:
 
@@ -116,7 +117,20 @@ The stage `panel` runs each action of the control panel with the program `action
 
 The program `actions` runs one action for each call, for example `actions -control SOCKET -out FOLDER key Home`. It prints the status line of the panel. The exit code is 0 only when the action is done.
 
-The host needs a Go toolchain, rungvx, and the GPU worker of the same build. The first run also needs a network, because rungvx pulls the image. The stages `client` and `panel` open no window. The stages `rotation` and `early` need a Windows host with a desktop session, because the script closes a window as the user does. Each stage with Android publishes its screen server on a loopback port. rungvx must have the option `-android-devices`.
+The stage `drop` gives files to the program `send`, which uses the code of the viewer for a drop without its window. The stage then reads the result with other commands of Android. It proves these facts:
+
+- Android installs an APK file, and the installed file is equal to the file of the host. A file with the suffix `.apk` and another content gives the text of Android.
+- Each other file is complete in the folder Download. A name that exists already, also as a folder, gives the new file a number.
+- Characters of the shell in a file name have no effect.
+- A file of the year 2020 has the time of its transfer in Android.
+- When the connection ends after the first MiB of an import, no part of the file stays. The title has the error of the connection.
+- A full disk gives the reason of the server in the title, and no part of the file stays. For this step, a file system of 1 MiB covers the folder `/data/local/tmp`.
+- A pause of 5 seconds during an import of 64 MiB gives a complete file.
+- A drop removes only the old temporary files. It keeps the new ones and the old files of the user with a similar name.
+
+The program `send` sends files in one drop, for example `send -control SOCKET note.txt app.apk`. It prints each message that the title of the viewer shows. With `-break`, it also prints a line before it ends the connection. The exit code is 0 only when all files arrived.
+
+The host needs a Go toolchain, rungvx, and the GPU worker of the same build. The first run also needs a network, because rungvx pulls the image. The stages `client`, `panel`, and `drop` open no window. The stages `rotation` and `early` need a Windows host with a desktop session, because the script closes a window as the user does. Each stage with Android publishes its screen server on a loopback port. rungvx must have the option `-android-devices`.
 
 | Variable | Default | Effect |
 | :--- | :--- | :--- |
@@ -138,6 +152,19 @@ The host needs a Go toolchain, rungvx, and the GPU worker of the same build. The
 7. Remove the work directory after you read the log.
 
 The script always stops the sandbox. When the sandbox still runs after 30 seconds, the script kills its process. The script waits about 300 seconds at most for the start of the guest. The socket of the sandbox is in the work directory, and its path can have at most 100 bytes. Set `TMPDIR` to a shorter folder when the script refuses the path.
+
+## Gate for the file system of a drop
+
+The program `drop` proves that the drop package reads the file system that `ggwd` makes for real paths of Windows. It opens a small window for a short time and sends it the message `WM_DROPFILES` three times. The program needs no sandbox. It reads only the names of the files.
+
+The program does not prove that the window receives a drop of the Explorer. Such a drop comes through OLE, and `ggwd` then makes the same file system from its paths.
+
+> [!IMPORTANT]
+> The file of `-second` must be on another volume than the folder of the variable `TMP`.
+
+1. Open a shell in the folder `cmd/gvx-viewer`.
+2. Run `go run ./gate/drop -second FILE`.
+3. Read the last line of the output. The line `DROP-GATE-OK` means success.
 
 ## Known limits of the viewer
 

@@ -24,7 +24,7 @@ import (
 
 	"z.gfire.dev/gvx/cmd/gvx-viewer/android"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/ctrl"
-	"z.gfire.dev/gvx/cmd/gvx-viewer/panel"
+	"z.gfire.dev/gvx/cmd/gvx-viewer/request"
 )
 
 // The limits of the questions to the guest and of the follower.
@@ -35,7 +35,7 @@ const (
 	guestRetry = time.Second
 	// answerLimit is the longest time that a question waits for its answer, and
 	// that a start of logcat waits for its reply.
-	answerLimit = panel.AnswerLimit
+	answerLimit = request.AnswerLimit
 	// lineBytes is the size of the longest line of logcat that the viewer reads.
 	lineBytes = 4 << 10
 	// maxRestarts is the largest number of restarts of logcat in a row.
@@ -54,7 +54,7 @@ type guest struct {
 	dial func() (control, error) // opens a connection that allows commands
 }
 
-// ask runs argv in the guest on a new connection, see panel.Ask. It returns an error
+// ask runs argv in the guest on a new connection, see request.Ask. It returns an error
 // only when the connection does not open.
 func (g guest) ask(ctx context.Context, argv []string) (out, code string, err error) {
 	c, err := g.dial()
@@ -62,7 +62,7 @@ func (g guest) ask(ctx context.Context, argv []string) (out, code string, err er
 		return "", "", err
 	}
 	defer c.Close()
-	out, code = panel.Ask(ctx, c, argv)
+	out, code = request.Ask(ctx, c, argv)
 	return out, code, nil
 }
 

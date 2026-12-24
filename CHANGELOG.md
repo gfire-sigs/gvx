@@ -37,6 +37,14 @@ This file records the observable changes of each `gvx` release. The release work
   - Android ends a recording after 180 s. A recording of a still screen has one frame and the length 0.
   - The module needs four more indirect modules for `ggui`: `github.com/ironpark/keychain`, `github.com/ironpark/svgx`, `golang.org/x/image`, and `golang.org/x/text`.
   - `bash cmd/gvx-viewer/gate/android.sh panel` runs each action against Android and reads its effect with other commands.
+- **Drop of files on the viewer (`cmd/gvx-viewer/drop`, `cmd/gvx-viewer`, `cmd/gvx-viewer/android`)**: With `-android`, a drop of files on the window sends them to the Android guest. The viewer installs a file with the suffix `.apk` and puts each other file into the folder Download. The control socket must list `exec` and `fs.import`.
+  - The viewer overwrites no file. A second `note.txt` becomes `note-2.txt`. Each file has the time of its transfer.
+  - The title shows how many files arrived, and the name and the reason of the first failure or of a lost connection. It shows the newest message of the guest, of the control panel, or of a drop.
+  - A drop has at most 100 files, and a dropped folder gives a message. A second drop waits for the first one, and both give one result. A third one gives a message.
+  - While a request of a drop waits for a paused sandbox, the title shows "Waits for Continue".
+  - A refusal of the control server gives the text of the server as the reason, also in the control panel. An example is `no space left on device`.
+  - A close of the window during a drop ends the transfer, removes the temporary file, and writes one line to standard error. The exit code does not change.
+  - `bash cmd/gvx-viewer/gate/android.sh drop` sends files to Android and reads the result with other commands. `go run ./gate/drop` in `cmd/gvx-viewer` tests the file system that `ggwd` makes for real paths of Windows.
 
 ## [v0.43.10042026122500] - 2026-12-25
 

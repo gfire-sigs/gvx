@@ -33,7 +33,7 @@ import (
 
 	"z.gfire.dev/gvx/cmd/gvx-viewer/android"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/ctrl"
-	"z.gfire.dev/gvx/cmd/gvx-viewer/panel"
+	"z.gfire.dev/gvx/cmd/gvx-viewer/request"
 )
 
 // Two events, as logcat of Android prints them.
@@ -72,7 +72,7 @@ type fakeGuest struct {
 // call is one command and the time of its start.
 type call struct {
 	at   time.Duration
-	name string // getprop, dumpsys, or logcat
+	name string // getprop, dumpsys, logcat, or a request of a drop
 }
 
 // fakeConn is one connection to a fakeGuest.
@@ -147,7 +147,7 @@ func (c *fakeConn) Exec(ctx context.Context, req ctrl.ExecRequest) (ctrl.ExecRes
 		if g.dumpsys != nil {
 			answer = g.dumpsys
 		}
-	default:
+	case !slices.Contains([]string{"find", "sh"}, name):
 		return ctrl.ExecResult{}, fmt.Errorf("the command %q is not known", req.Argv)
 	}
 	type result struct {
@@ -176,6 +176,15 @@ func (c *fakeConn) Exec(ctx context.Context, req ctrl.ExecRequest) (ctrl.ExecRes
 	case <-c.closed:
 		return ctrl.ExecResult{}, errors.New("ctrl: read the reply: use of closed connection")
 	}
+}
+
+// Import reads the file and notes the request.
+func (c *fakeConn) Import(_ context.Context, _, _ string, _ int64, src io.Reader) error {
+	c.g.mu.Lock()
+	c.g.calls = append(c.g.calls, call{time.Since(c.g.start), "import"})
+	c.g.mu.Unlock()
+	_, err := io.Copy(io.Discard, src)
+	return err
 }
 
 // logcat runs the rotation command until g.logcat returns or the input ends.
@@ -589,8 +598,8 @@ func TestGuestAsk(t *testing.T) {
 		{"a refusal", "", errPausedBy, 0, [2]string{"", "ALREADY_PAUSED"}},
 		{"another error", "", errRefused, 0, [2]string{}},
 		{"an exit code", "text\n", nil, 1, [2]string{}},
-		{"the longest answer", strings.Repeat("x", panel.AnswerBytes), nil, 0, [2]string{strings.Repeat("x", panel.AnswerBytes), ""}},
-		{"a longer answer", strings.Repeat("x", panel.AnswerBytes+1), nil, 0, [2]string{}},
+		{"the longest answer", strings.Repeat("x", request.AnswerBytes), nil, 0, [2]string{strings.Repeat("x", request.AnswerBytes), ""}},
+		{"a longer answer", strings.Repeat("x", request.AnswerBytes+1), nil, 0, [2]string{}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			g := &fakeGuest{code: tt.code, dumpsys: func() (string, error) { return tt.out, tt.err }}
