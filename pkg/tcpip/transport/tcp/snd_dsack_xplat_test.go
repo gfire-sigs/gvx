@@ -18,7 +18,39 @@ import (
 	"testing"
 
 	"z.gfire.dev/gvx/pkg/tcpip/header"
+	"z.gfire.dev/gvx/pkg/tcpip/stack"
 )
+
+func TestRACKIgnoresInvalidRanges(t *testing.T) {
+	s := &sender{ep: &Endpoint{}}
+	s.ep.mu.Lock()
+	defer s.ep.mu.Unlock()
+	s.SndUna, s.SndNxt = 1000, 1010
+	s.writeList.set = make(map[*segment]struct{})
+	s.MaxPayloadSize = 1460
+	out := stack.NewPacketBuffer(stack.PacketBufferOptions{ReserveHeaderBytes: 1})
+	out.TransportHeader().Push(1)
+	pkt := out.CloneToInbound()
+	out.DecRef()
+	defer pkt.DecRef()
+	first := &segment{pkt: pkt, sequenceNumber: 1000, xmitCount: 1}
+	second := &segment{pkt: pkt, sequenceNumber: 1004, xmitCount: 1}
+	last := &segment{pkt: pkt, sequenceNumber: 1008, xmitCount: 1}
+	s.writeList.PushBack(first)
+	s.writeList.PushBack(second)
+	s.writeList.PushBack(last)
+	ack := &segment{ackNumber: 1000}
+	ack.parsedOptions.SACKBlocks = []header.SACKBlock{{Start: 999, End: 1001}, {Start: 1003, End: 1011}}
+	s.walkSACK(ack, checkDSACK(ack, s.SndNxt))
+	if first.acked || second.acked || last.acked || s.SackedOut != 0 {
+		t.Fatalf("invalid SACK changed RACK state: SackedOut=%d", s.SackedOut)
+	}
+	ack.parsedOptions.SACKBlocks = []header.SACKBlock{{Start: 1008, End: 1009}, {Start: 1004, End: 1005}}
+	s.walkSACK(ack, checkDSACK(ack, s.SndNxt))
+	if first.acked || !second.acked || !last.acked || s.SackedOut != 2 {
+		t.Fatalf("out-of-order valid blocks: SackedOut=%d, want 2", s.SackedOut)
+	}
+}
 
 func TestDSACKRequiresDuplicateBytes(t *testing.T) {
 	for _, tc := range []struct {
@@ -32,11 +64,14 @@ func TestDSACKRequiresDuplicateBytes(t *testing.T) {
 		{"one byte", []header.SACKBlock{{Start: 4, End: 5}}, true},
 		{"wraparound", []header.SACKBlock{{Start: 0xfffffffe, End: 2}}, true},
 		{"empty within second", []header.SACKBlock{{Start: 8, End: 8}, {Start: 7, End: 10}}, false},
+		{"outer crosses ACK", []header.SACKBlock{{Start: 8, End: 9}, {Start: 4, End: 10}}, false},
+		{"outer starts at ACK", []header.SACKBlock{{Start: 8, End: 9}, {Start: 5, End: 10}}, false},
+		{"outer beyond sent", []header.SACKBlock{{Start: 8, End: 9}, {Start: 7, End: 11}}, false},
 		{"within second", []header.SACKBlock{{Start: 8, End: 9}, {Start: 7, End: 10}}, true},
 	} {
 		seg := segment{ackNumber: 5}
 		seg.parsedOptions.SACKBlocks = tc.blocks
-		if got := checkDSACK(&seg); got != tc.want {
+		if got := checkDSACK(&seg, 10); got != tc.want {
 			t.Errorf("%s: checkDSACK = %t, want %t", tc.name, got, tc.want)
 		}
 	}

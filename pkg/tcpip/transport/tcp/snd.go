@@ -1382,6 +1382,13 @@ func (s *sender) isDupAck(seg *segment) bool {
 		s.SndWnd == seg.window
 }
 
+// validSACKBlock excludes duplicate, empty and unsent ranges from both the
+// scoreboard and RACK. Offsets from ack preserve ordering across wraparound.
+func validSACKBlock(sb header.SACKBlock, ack, sndNxt seqnum.Value) bool {
+	return ack.LessThan(sndNxt) && sb.Start != ack &&
+		sb.Start-ack < sb.End-ack && sb.End-ack <= sndNxt-ack
+}
+
 // Iterate the writeList and update RACK for each segment which is newly acked
 // either cumulatively or selectively. Loop through the segments which are
 // sacked, and update the RACK related variables and check for reordering.
@@ -1402,9 +1409,12 @@ func (s *sender) walkSACK(rcvdSeg *segment, hasDSACK bool) {
 
 	// Sort the SACK blocks. The first block is the most recent unacked
 	// block. The following blocks can be in arbitrary order.
-	sackBlocks = slices.Clone(sackBlocks)
+	sndNxt := s.SndNxt
+	sackBlocks = slices.DeleteFunc(slices.Clone(sackBlocks), func(sb header.SACKBlock) bool {
+		return !validSACKBlock(sb, rcvdSeg.ackNumber, sndNxt)
+	})
 	sort.Slice(sackBlocks, func(i, j int) bool {
-		return sackBlocks[j].Start.LessThan(sackBlocks[i].Start)
+		return sackBlocks[i].Start.LessThan(sackBlocks[j].Start)
 	})
 
 	seg := s.writeList.Front()
@@ -1422,9 +1432,9 @@ func (s *sender) walkSACK(rcvdSeg *segment, hasDSACK bool) {
 }
 
 // checkDSACK checks if a DSACK is reported.
-func checkDSACK(rcvdSeg *segment) bool {
+func checkDSACK(rcvdSeg *segment, sndNxt seqnum.Value) bool {
 	n := len(rcvdSeg.parsedOptions.SACKBlocks)
-	if n == 0 {
+	if n == 0 || sndNxt.LessThan(rcvdSeg.ackNumber) {
 		return false
 	}
 
@@ -1449,20 +1459,11 @@ func checkDSACK(rcvdSeg *segment) bool {
 		return sb.End.LessThanEq(rcvdSeg.ackNumber)
 	}
 
-	if n > 1 {
-		sb1 := rcvdSeg.parsedOptions.SACKBlocks[1]
-		if sb1.End.LessThanEq(sb1.Start) {
-			return false
-		}
-
-		// If the first SACK block is fully covered by second SACK
-		// block, then the first block is a DSACK block.
-		if sb.End.LessThanEq(sb1.End) && sb1.Start.LessThanEq(sb.Start) {
-			return true
-		}
+	if n < 2 {
+		return false
 	}
-
-	return false
+	outer := rcvdSeg.parsedOptions.SACKBlocks[1]
+	return validSACKBlock(outer, rcvdSeg.ackNumber, sndNxt) && outer.Contains(sb)
 }
 
 // +checklocks:s.ep.mu
@@ -1581,7 +1582,7 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 	// Insert SACKBlock information into our scoreboard.
 	hasDSACK := false
 	if s.ep.SACKPermitted {
-		hasDSACK = checkDSACK(rcvdSeg)
+		hasDSACK = checkDSACK(rcvdSeg, s.SndNxt)
 		if hasDSACK {
 			s.peerReportsDSACK = true
 			block := rcvdSeg.parsedOptions.SACKBlocks[0]
@@ -1602,7 +1603,7 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 			// NOTE: This check specifically excludes DSACK blocks
 			// which have start/end before sndUna and are used to
 			// indicate spurious retransmissions.
-			if rcvdSeg.ackNumber.LessThan(sb.Start) && s.SndUna.LessThan(sb.Start) && sb.End.LessThanEq(s.SndNxt) && !s.ep.scoreboard.IsSACKED(sb) {
+			if validSACKBlock(sb, rcvdSeg.ackNumber, s.SndNxt) && s.SndUna.LessThan(sb.Start) && !s.ep.scoreboard.IsSACKED(sb) {
 				s.ep.scoreboard.Insert(sb)
 				rcvdSeg.hasNewSACKInfo = true
 			}
