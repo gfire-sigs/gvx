@@ -437,6 +437,33 @@ func (g mountNamespaceInodes) GetNamespaceInode(ctx gvcontext.Context, ns vfs.Na
 	return nsfs.NewInode(ctx, g.mnt, ns)
 }
 
+func TestSetMountAttrRecursiveRollback(t *testing.T) {
+	e := newPropTestEnv(t)
+	e.mkdirAll("/tree")
+	e.mountTmpfs("/tree")
+	e.mkdirAll("/tree/sub")
+	e.mountTmpfs("/tree/sub")
+	fd, err := e.vfsObj.OpenAt(e.ctx, e.creds, e.pop("/tree/sub/busy"), &vfs.OpenOptions{Flags: linux.O_CREAT | linux.O_WRONLY, Mode: 0600})
+	if err != nil {
+		t.Fatal(err)
+	}
+	share := func() error {
+		return e.vfsObj.SetMountAttrAt(e.ctx, e.creds, e.pop("/tree"), &vfs.MountOptions{ReadOnly: true}, &vfs.MountOptions{}, linux.MS_SHARED, true)
+	}
+	err = share()
+	fd.DecRef(e.ctx)
+	if !linuxerr.Equals(linuxerr.EBUSY, err) || strings.Contains(e.mountInfo(), " shared:") {
+		t.Fatalf("busy subtree: got %v, want EBUSY and no shared mounts: %s", err, e.mountInfo())
+	}
+	e.mkdirAll("/tree/after-rollback")
+	if err := share(); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(e.mountInfo(), " shared:") != 2 {
+		t.Fatalf("expected both mounts to be shared: %s", e.mountInfo())
+	}
+}
+
 func TestSetMountAttrDetachedOwner(t *testing.T) {
 	e := newPropTestEnv(t)
 	child, err := e.creds.NewChildUserNamespace()

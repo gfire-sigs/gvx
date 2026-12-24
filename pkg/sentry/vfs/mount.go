@@ -393,7 +393,7 @@ func (vfs *VirtualFilesystem) attachTreeLocked(ctx context.Context, mnt *Mount, 
 		err      error
 	)
 	if mp.mount.isShared {
-		if err := vfs.allocMountGroupIDs(mnt, true); err != nil {
+		if err := vfs.allocMountGroupIDs(mnt.submountsLocked()); err != nil {
 			return err
 		}
 		propMnts, err = vfs.doPropagation(ctx, mnt, mp)
@@ -1043,7 +1043,7 @@ func (vfs *VirtualFilesystem) SetMountAttrAt(ctx context.Context, creds *auth.Cr
 		mnts = mnt.submountsLocked()
 	}
 	if propFlag == linux.MS_SHARED {
-		if err := vfs.allocMountGroupIDs(mnt, recursive); err != nil {
+		if err := vfs.allocMountGroupIDs(mnts); err != nil {
 			return err
 		}
 	}
@@ -2082,9 +2082,14 @@ func (mnt *Mount) Filesystem() *Filesystem {
 //
 // Precondition: mnt.vfs.mountMu must be held.
 func (mnt *Mount) submountsLocked() []*Mount {
-	mounts := []*Mount{mnt}
+	return mnt.appendSubmountsLocked(nil)
+}
+
+// Keep preorder without copying each subtree once per ancestor.
+func (mnt *Mount) appendSubmountsLocked(mounts []*Mount) []*Mount {
+	mounts = append(mounts, mnt)
 	for m := range mnt.children {
-		mounts = append(mounts, m.submountsLocked()...)
+		mounts = m.appendSubmountsLocked(mounts)
 	}
 	return mounts
 }
