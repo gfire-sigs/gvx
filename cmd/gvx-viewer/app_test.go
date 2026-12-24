@@ -249,6 +249,36 @@ func TestAppSnapshotOnce(t *testing.T) {
 			t.Errorf("snapAction after the snapshot = %d, want snapWait", got)
 		}
 	})
+	t.Run("asked again after a background frame without painted pixels", func(t *testing.T) {
+		h := &fakeHost{}
+		s := liveSession(t, 1)
+		a := &app{
+			cfg:     config{snapshot: "out.png"},
+			s:       s,
+			win:     &fakeWindow{},
+			host:    h,
+			iw:      320,
+			ih:      240,
+			started: time.Now(),
+		}
+		sink := lockedSink{s: s}
+		for want := 1; want <= 2; want++ {
+			if err := sink.SetRow(0, 0, []byte{1, 2, 3, 255}); err != nil {
+				t.Fatal(err)
+			}
+			s.endUpdate()
+			a.onWake()
+			if h.bgFrames != want {
+				t.Errorf("background frames asked %d times, want %d", h.bgFrames, want)
+			}
+			// The server clears the frame before the background frame comes.
+			if err := sink.Resize(320, 240); err != nil {
+				t.Fatal(err)
+			}
+			s.take(320, 240)
+			a.onBackground()
+		}
+	})
 	t.Run("not taken after the session ended", func(t *testing.T) {
 		s := liveSession(t, 1)
 		s.fail(errors.New("rfb: read a message: EOF"))
@@ -274,6 +304,45 @@ func TestAppSnapshotOnce(t *testing.T) {
 }
 
 func TestAppSnapshotTimers(t *testing.T) {
+	t.Run("the end after a resize that comes behind both timers", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			s, win := liveSession(t, 1), &fakeWindow{}
+			wakes := make(chan struct{}, 1)
+			a := &app{
+				cfg:     config{snapshot: "out.png", snapshotAfter: 90 * time.Second},
+				s:       s,
+				win:     win,
+				host:    &fakeHost{onWake: func() { wakes <- struct{}{} }},
+				iw:      320,
+				ih:      240,
+				started: time.Now(),
+			}
+			sink := lockedSink{s: s}
+			if err := sink.SetRow(0, 0, []byte{1, 2, 3, 255}); err != nil {
+				t.Fatal(err)
+			}
+			s.endUpdate()
+			a.startTimers()
+			for range 2 {
+				<-wakes
+				a.onWake()
+			}
+			// The server clears the frame before the background frame, and then it stops.
+			if err := sink.Resize(320, 240); err != nil {
+				t.Fatal(err)
+			}
+			s.take(320, 240)
+			a.onBackground()
+			select {
+			case <-wakes:
+				a.onWake()
+			case <-time.After(time.Hour):
+			}
+			if win.closes != 1 || !a.timedOut {
+				t.Errorf("the window closed %d times, timedOut = %t; want 1 and true", win.closes, a.timedOut)
+			}
+		})
+	})
 	t.Run("wake at the delay and at 60s", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			var mu sync.Mutex
@@ -416,6 +485,7 @@ func TestAppEndStates(t *testing.T) {
 		if err := sink.SetRow(0, 0, []byte{1, 2, 3, 255}); err != nil {
 			t.Fatal(err)
 		}
+		s.endUpdate()
 		w := &fakeWindow{}
 		a := &app{
 			cfg:     config{snapshot: "out.png", snapshotAfter: 90 * time.Second},
@@ -508,6 +578,7 @@ func frameApp(t *testing.T, painted bool) *app {
 		if err := (lockedSink{s: s}).SetRow(0, 0, []byte{1, 2, 3, 255}); err != nil {
 			t.Fatal(err)
 		}
+		s.endUpdate()
 	}
 	return &app{
 		cfg:     config{snapshot: "out.png", snapshotAfter: 5 * time.Second},

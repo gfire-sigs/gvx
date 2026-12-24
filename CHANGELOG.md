@@ -6,7 +6,7 @@ This file records the observable changes of each `gvx` release. The release work
 
 ### Features
 
-- **Guest screen viewer (`cmd/gvx-viewer`)**: Adds an isolated Go module with an RFB viewer for guest screens. The viewer draws with `ggfx` in a `ggwd` window through the renderer `ggui/wdfx`, accepts only a loopback address unless `-allow-remote` is set, and shares the clipboard only with `-clipboard`. `-snapshot` writes a PNG of the screen and exits.
+- **Guest screen viewer (`cmd/gvx-viewer`)**: Adds an isolated Go module with an RFB viewer for guest screens. The viewer draws with `ggfx` in a `ggwd` window through the renderer `ggui/wdfx`, accepts only a loopback address unless `-allow-remote` is set, and shares the clipboard only with `-clipboard`. `-snapshot` writes a PNG of the screen and exits. The snapshot waits for the first complete screen update.
 - **Touch input of the viewer (`cmd/gvx-viewer`, `cmd/gvx-viewer/ctrl`)**: `-control PATH` names the Unix control socket of the sandbox. With the flag, each touch change of the window sends the full list of contacts through the control request `input.touch`. A touch never goes over RFB, and the mouse and the keys still go over RFB. When the window loses the focus or closes, the viewer lifts every contact. Without the flag, the viewer asks for no touch events.
   - `PATH` can start with `unix://` or `unix:`, and the viewer removes that prefix. The viewer reads the token from the socket path plus `.token`, when that file exists.
   - The viewer exits with the code 1 when it cannot connect, or when the socket does not list `input.touch`.

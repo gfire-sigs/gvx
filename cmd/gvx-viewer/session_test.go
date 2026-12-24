@@ -641,56 +641,87 @@ func TestHandshakeDeadline(t *testing.T) {
 	})
 }
 
-// TestSessionPainted verifies the painted flag of the frame. A resize clears it, and a
-// paint sets it. A call that fails changes nothing.
+// TestSnapshotDuringUpdate asks for a snapshot while an update arrives. The image of the
+// app gets the pixels of a rectangle only at its end, so an earlier snapshot is black.
+func TestSnapshotDuringUpdate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, server, _ := connect(t, 2, 2)
+		var ready atomic.Bool // the last wake of the reader found painted pixels
+		s.start(func() { ready.Store(s.paintedNow()) }, nil)
+		expectBytes(t, server, requestBytes(false, 2, 2))
+		s.take(2, 2) // the image has the black pixels of the new frame
+
+		var saves int
+		a := &app{cfg: config{snapshot: "out.png"}, s: s, win: &fakeWindow{}, host: &fakeHost{}, iw: 2, ih: 2}
+		b := update(append(rectHeader(0, 0, 2, 2, 0), bytes.Repeat([]byte{10, 20, 30, 0}, 4)...))
+		writeAll(t, server, b[:len(b)-8]) // the second row stays away
+		synctest.Wait()
+		if s.paintedNow() {
+			t.Error("paintedNow = true before the end of the update, want false")
+		}
+		a.present(nil, func() { saves++ })
+		if saves != 0 {
+			t.Error("the snapshot came before the end of the update")
+		}
+
+		writeAll(t, server, b[len(b)-8:])
+		expectBytes(t, server, requestBytes(true, 2, 2))
+		if !s.paintedNow() {
+			t.Error("paintedNow = false after the update, want true")
+		}
+		if !ready.Load() {
+			t.Error("the wake came before the pixels were painted")
+		}
+		if _, _, parts, painted := s.take(2, 2); len(parts) != 1 || parts[0].rect != image.Rect(0, 0, 2, 2) || !painted {
+			t.Errorf("take after the update = %d parts, painted %t, want the whole frame and true", len(parts), painted)
+		}
+		a.present(nil, func() { saves++ })
+		if saves != 1 {
+			t.Errorf("snapshots after the update = %d, want 1", saves)
+		}
+		s.close()
+		s.wg.Wait()
+	})
+}
+
+// TestSessionPainted verifies the painted flag of the frame. A resize clears it, and the
+// end of an update with drawn pixels sets it. A call that fails changes nothing.
 func TestSessionPainted(t *testing.T) {
 	s, _, _ := connect(t, 320, 240)
 	defer s.close()
 	sink := lockedSink{s: s}
-	painted := func() bool {
-		_, _, _, p := s.take(320, 240)
-		return p
+	verify := func(when string, want bool) {
+		t.Helper()
+		if _, _, _, got := s.take(320, 240); got != want {
+			t.Errorf("%s: painted = %t, want %t", when, got, want)
+		}
+	}
+	draw := func(what string, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		verify("after "+what, false)
+		s.endUpdate()
+		verify("after an update with "+what, true)
+		s.endUpdate()
+		verify("after an update without pixels", true)
+		if err := sink.Resize(160, 120); err != nil {
+			t.Fatal(err)
+		}
+		verify("after Resize", false)
 	}
 
-	if painted() {
-		t.Fatal("the new frame is painted, want black and not painted")
-	}
-	if err := sink.SetRow(0, 0, []byte{1, 2, 3, 255}); err != nil {
-		t.Fatal(err)
-	}
-	if !painted() {
-		t.Error("painted = false after SetRow, want true")
-	}
-	if err := sink.Resize(160, 120); err != nil {
-		t.Fatal(err)
-	}
-	if painted() {
-		t.Error("painted = true after Resize, want false")
-	}
-	if err := sink.Fill(image.Rect(0, 0, 2, 2), [4]byte{9, 9, 9, 255}); err != nil {
-		t.Fatal(err)
-	}
-	if !painted() {
-		t.Error("painted = false after Fill, want true")
-	}
-	if err := sink.Resize(160, 120); err != nil {
-		t.Fatal(err)
-	}
-	if err := sink.Copy(image.Rect(0, 0, 1, 1), image.Pt(1, 1)); err != nil {
-		t.Fatal(err)
-	}
-	if !painted() {
-		t.Error("painted = false after Copy, want true")
-	}
-	if err := sink.Resize(160, 120); err != nil {
-		t.Fatal(err)
-	}
+	s.endUpdate()
+	verify("in the new frame", false)
+	draw("SetRow", sink.SetRow(0, 0, []byte{1, 2, 3, 255}))
+	draw("Fill", sink.Fill(image.Rect(0, 0, 2, 2), [4]byte{9, 9, 9, 255}))
+	draw("Copy", sink.Copy(image.Rect(0, 0, 1, 1), image.Pt(1, 1)))
 	if err := sink.SetRow(-1, 0, []byte{1, 2, 3, 255}); err == nil {
 		t.Fatal("SetRow outside the frame succeeded")
 	}
-	if painted() {
-		t.Error("painted = true after a SetRow that failed, want false")
-	}
+	s.endUpdate()
+	verify("after a SetRow that failed", false)
 }
 
 // TestSessionResizeOutsideLock verifies that Resize validates the size before it takes the

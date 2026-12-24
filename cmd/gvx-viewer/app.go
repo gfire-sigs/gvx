@@ -93,7 +93,7 @@ type app struct {
 	// The snapshot run, see snapshot.go. started is the start of the session.
 	started  time.Time
 	timers   []*time.Timer
-	asked    bool  // a background frame is asked for the snapshot
+	asked    bool  // a background frame for the snapshot is on its way
 	snapped  bool  // the snapshot is claimed; it is taken one time
 	closing  bool  // the window is closing
 	saved    bool  // the snapshot file was written
@@ -249,7 +249,11 @@ func (a *app) onFrame(ev ggwd.FrameEvent) error {
 // onBackground uploads the changed parts of the frame and takes the snapshot when it
 // is due. A background frame runs when the window draws no frame, so it has no screen.
 func (a *app) onBackground() {
+	a.asked = false
 	a.present(nil, a.saveSnapshot)
+	if a.snapshotOn() && !a.snapped {
+		a.wake() // a resize cleared the pixels, and the timers can have ended
+	}
 }
 
 // snapshotter takes the snapshot of the image. present calls it, and a test passes a fake.

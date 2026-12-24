@@ -77,7 +77,8 @@ type session struct {
 	closed  bool
 	err     error
 	resized bool // the frame was resized since the last update was read
-	painted bool // a pixel was painted since the frame was last resized
+	drawn   bool // a pixel was drawn since the frame was last resized
+	painted bool // an update with drawn pixels ended since the frame was last resized
 }
 
 // dial connects to the RFB server at addr and runs the handshake.
@@ -238,7 +239,7 @@ func (s *session) read() {
 		}
 		switch ev {
 		case rfb.EventUpdate:
-			resized := s.takeResized()
+			resized := s.endUpdate()
 			s.wakeApp()
 			if err := s.requestFrame(!resized); err != nil {
 				s.fail(err)
@@ -262,16 +263,19 @@ func (s *session) wakeApp() {
 	}
 }
 
-// takeResized reports whether the frame was resized since the last call, and clears the mark.
-func (s *session) takeResized() bool {
+// endUpdate records the end of an update, which makes its pixels painted. It reports
+// whether the update resized the frame.
+func (s *session) endUpdate() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.painted = s.drawn
 	resized := s.resized
 	s.resized = false
 	return resized
 }
 
-// paintedNow reports whether the frame holds painted pixels at the time of the call.
+// paintedNow reports whether the frame holds painted pixels at the time of the call. The
+// pixels of an update that is not complete do not count.
 func (s *session) paintedNow() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -330,7 +334,7 @@ func (k lockedSink) SetRow(x, y int, rgba []byte) error {
 	if err := k.s.frame.SetRow(x, y, rgba); err != nil {
 		return err
 	}
-	k.s.painted = true
+	k.s.drawn = true
 	return nil
 }
 
@@ -341,7 +345,7 @@ func (k lockedSink) Fill(r image.Rectangle, c [4]byte) error {
 	if err := k.s.frame.Fill(r, c); err != nil {
 		return err
 	}
-	k.s.painted = true
+	k.s.drawn = true
 	return nil
 }
 
@@ -352,7 +356,7 @@ func (k lockedSink) Copy(dst image.Rectangle, src image.Point) error {
 	if err := k.s.frame.Copy(dst, src); err != nil {
 		return err
 	}
-	k.s.painted = true
+	k.s.drawn = true
 	return nil
 }
 
@@ -367,7 +371,7 @@ func (k lockedSink) Resize(w, h int) error {
 	defer k.s.mu.Unlock()
 	k.s.frame = f
 	k.s.resized = true
-	k.s.painted = false
+	k.s.drawn, k.s.painted = false, false
 	return nil
 }
 

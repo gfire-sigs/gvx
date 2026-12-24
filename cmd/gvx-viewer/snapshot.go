@@ -149,8 +149,9 @@ func (a *app) claimSnapshot() bool {
 	return true
 }
 
-// askSnapshot asks ggwd for one background frame. The snapshot is taken in that
-// frame, or in a frame of the window, whichever comes first.
+// askSnapshot asks ggwd for one background frame, unless one is on its way. The snapshot
+// is taken in that frame, or in a frame of the window, whichever comes first. A resize
+// before that frame clears the pixels, and then the next wake asks again.
 func (a *app) askSnapshot() {
 	if a.asked {
 		return
