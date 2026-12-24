@@ -16,12 +16,10 @@ package nftables
 
 import (
 	"encoding/binary"
-	"math"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/sentry/socket/netlink/nlmsg"
 	"z.gfire.dev/gvx/pkg/syserr"
-	"z.gfire.dev/gvx/pkg/tcpip/header"
 	"z.gfire.dev/gvx/pkg/tcpip/stack"
 )
 
@@ -65,20 +63,6 @@ func newMasqOp(sregProtoMin, sregProtoMax int, flags uint32) (*masqOp, *syserr.A
 	return masq, nil
 }
 
-// targetPortRangeForTCPAndUDP returns the default port range for TCP/UDP masquerade.
-// TODO: b/486197011 - Unify this function with
-// the iptables_targets.go:targetPortRangeForTCPAndUDP.
-func targetPortRangeForTCPAndUDP(originalSrcPort uint16) stack.PortOrIdentRange {
-	switch {
-	case originalSrcPort < 512:
-		return stack.PortOrIdentRange{Start: 1, Size: 511}
-	case originalSrcPort < 1024:
-		return stack.PortOrIdentRange{Start: 600, Size: 1023}
-	default:
-		return stack.PortOrIdentRange{Start: 1024, Size: math.MaxUint16 - 1023}
-	}
-}
-
 // evaluate implements operation.evaluate.
 // Ref: net/netfilter/nft_masq.c:nft_masq_eval()
 func (m *masqOp) evaluate(regs *registerSet, evalCtx opEvalCtx) {
@@ -100,18 +84,6 @@ func (m *masqOp) evaluate(regs *registerSet, evalCtx opEvalCtx) {
 			Start: uint16(minProto),
 			Size:  maxProto - minProto + 1,
 		}
-	} else {
-		// Fallback to default port range handling if not specified.
-		switch pkt.TransportProtocolNumber {
-		case header.UDPProtocolNumber:
-			ports = targetPortRangeForTCPAndUDP(header.UDP(pkt.TransportHeader().Slice()).SourcePort())
-		case header.TCPProtocolNumber:
-			ports = targetPortRangeForTCPAndUDP(header.TCP(pkt.TransportHeader().Slice()).SourcePort())
-		case header.ICMPv4ProtocolNumber, header.ICMPv6ProtocolNumber:
-			ports = stack.PortOrIdentRange{Start: 0, Size: math.MaxUint16 + 1}
-		}
-		// We want to change port to the selected range even if not specified in expr.
-		changePort = true
 	}
 
 	// Configure NAT for the packet to change the source address.

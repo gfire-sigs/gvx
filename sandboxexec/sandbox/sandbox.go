@@ -29,6 +29,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -84,6 +85,7 @@ type Options struct {
 	skipDefaultNamespaces bool
 	uidMappings           []specs.LinuxIDMapping
 	gidMappings           []specs.LinuxIDMapping
+	hostRootIDMapping     bool
 
 	// Default-layout opt-outs.
 	skipLinuxSystemMounts bool
@@ -152,6 +154,7 @@ func WithRuntimeDir(runtimeDir string) Option {
 }
 
 // WithID sets a specific sandbox ID. If not set, a unique ID will be generated automatically.
+// New fails if the runtime directory already holds a config.json for this ID.
 func WithID(id string) Option {
 	return func(o *Options) {
 		o.id = id
@@ -264,11 +267,36 @@ func WithNamespaces(namespaces ...specs.LinuxNamespace) Option {
 	}
 }
 
-// WithIDMappings replaces the sandbox's default UID and GID mappings. It is
-// only meaningful alongside a user namespace.
+// WithIDMappings replaces the sandbox's default UID and GID mappings. It
+// requires a new user namespace.
+//
+// When the sandbox is created as root, the mappings must map container UID 0
+// and GID 0. WithHostRootIDMapping can add the missing mappings.
 func WithIDMappings(uidMappings, gidMappings []specs.LinuxIDMapping) Option {
 	return func(o *Options) {
 		o.uidMappings, o.gidMappings = uidMappings, gidMappings
+	}
+}
+
+// WithHostRootIDMapping maps container UID 0 and GID 0 to host UID 0 and
+// GID 0 when the sandbox is created as root with a new user namespace and the
+// mappings do not map them already. Without this option, creating such a
+// sandbox fails. Host ID 0 is ID 0 in the user namespace of the caller.
+//
+// The option requires a new user namespace, which a sandbox created as root
+// gets only from WithNamespaces. It has no other effect when the sandbox is
+// not created as root.
+//
+// Mapping host ID 0 gives the sandbox's host processes the privileges of host
+// root over files owned by host root in every mount. In read-only mounts,
+// this includes reading files that only host root can read. A command in the
+// sandbox can use these privileges when it runs as container UID 0, for
+// example with WithExecUser(0, 0), or when it has CAP_DAC_OVERRIDE or
+// CAP_SETUID. To keep host root out of the sandbox, map container UID 0 and
+// GID 0 to unprivileged host IDs with WithIDMappings, and use WithRootfs.
+func WithHostRootIDMapping() Option {
+	return func(o *Options) {
+		o.hostRootIDMapping = true
 	}
 }
 
@@ -369,6 +397,12 @@ func newOptions(opts ...Option) (*Options, error) {
 	if options.err != nil {
 		return nil, options.err
 	}
+	// Check the ID mappings here, so that invalid mappings fail before any
+	// file exists.
+	cfg := options.toBundleConfig(nil)
+	if _, _, err := cfg.idMappings(cfg.namespaces()); err != nil {
+		return nil, err
+	}
 	if options.id == "" {
 		options.id = newID()
 	}
@@ -396,6 +430,7 @@ func (o *Options) toBundleConfig(annotations map[string]string) bundleConfig {
 		SkipDefaultNamespaces: o.skipDefaultNamespaces,
 		UIDMappings:           o.uidMappings,
 		GIDMappings:           o.gidMappings,
+		HostRootIDMapping:     o.hostRootIDMapping,
 
 		SkipLinuxSystemMounts: o.skipLinuxSystemMounts,
 		SkipHostBinaryMounts:  o.skipHostBinaryMounts,
@@ -452,7 +487,7 @@ func (s *Sandbox) relaySignals(ctx context.Context, pidFile string) func() {
 			return
 		}
 		killArgs := []string{"--root", s.rootState, "kill", "--pid", strconv.Itoa(pid), s.id, strconv.Itoa(int(sig))}
-		if err := exec.CommandContext(ctx, s.runscPath, killArgs...).Run(); err != nil {
+		if err := runscCommand(ctx, s.runscPath, killArgs...).Run(); err != nil {
 			log.Warningf("failed to forward signal %d to sandbox %s: %v", sig, s.id, err)
 		}
 	})
@@ -465,6 +500,15 @@ func readPidFile(path string) (int, error) {
 		return 0, err
 	}
 	return strconv.Atoi(strings.TrimSpace(string(b)))
+}
+
+// runscCommand returns a command that runs `runscPath` with `args` and
+// `GOMAXPROCS=2`.
+func runscCommand(ctx context.Context, runscPath string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, runscPath, args...)
+	env := slices.DeleteFunc(os.Environ(), func(env string) bool { return strings.HasPrefix(env, "GOMAXPROCS=") })
+	cmd.Env = append(env, "GOMAXPROCS=2")
+	return cmd
 }
 
 // New creates a new sandbox.
@@ -484,7 +528,7 @@ func New(ctx context.Context, opts ...Option) (*Sandbox, error) {
 	}
 
 	var stateDir, bundleDir string
-	var ownStateDir, created bool
+	var ownStateDir, madeStateDir, created bool
 	defer func() {
 		if created {
 			return
@@ -492,7 +536,9 @@ func New(ctx context.Context, opts ...Option) (*Sandbox, error) {
 		if bundleDir != "" {
 			os.RemoveAll(bundleDir)
 		}
-		if ownStateDir {
+		// Other sandboxes can share a state directory that already
+		// existed, so only remove one that this call made.
+		if ownStateDir && madeStateDir {
 			specutils.UnmountNullNetNS(stateDir)
 			os.RemoveAll(stateDir)
 		}
@@ -510,11 +556,17 @@ func New(ctx context.Context, opts ...Option) (*Sandbox, error) {
 	if ownStateDir {
 		stateDir = filepath.Join(options.runtimeDir, "state")
 	}
+	if err := os.MkdirAll(filepath.Dir(stateDir), 0700); err != nil {
+		return nil, fmt.Errorf("failed to create sandbox state directory: %v", err)
+	}
+	// Mkdir fails if stateDir already exists. MkdirAll then fails if
+	// stateDir is not a directory.
+	madeStateDir = os.Mkdir(stateDir, 0700) == nil
 	if err := os.MkdirAll(stateDir, 0700); err != nil {
 		return nil, fmt.Errorf("failed to create sandbox state directory: %v", err)
 	}
 	if ownStateDir {
-		// Only check a directory this sandbox created.
+		// Only check the default state directory.
 		fi, err := os.Stat(stateDir)
 		if err != nil {
 			return nil, fmt.Errorf("failed to stat sandbox state directory: %v", err)
@@ -583,6 +635,13 @@ func New(ctx context.Context, opts ...Option) (*Sandbox, error) {
 	options.stateDir = stateDir
 	bundleDir, err = newBundle(options.toBundleConfig(annotations))
 	if err != nil {
+		// An existing bundle entry, such as a stale config.json, means
+		// the runtime directory is shared.
+		// Another sandbox may already use a state directory made by this
+		// call, so leave it in place.
+		if errors.Is(err, os.ErrExist) {
+			madeStateDir = false
+		}
 		return nil, fmt.Errorf("failed to create OCI bundle: %v", err)
 	}
 
@@ -610,7 +669,7 @@ func New(ctx context.Context, opts ...Option) (*Sandbox, error) {
 		args = append(args, runFlags...)
 		args = append(args, "--bundle", sb.bundleDir, "--detach", sb.id)
 	}
-	cmd := exec.CommandContext(ctx, sb.runscPath, args...)
+	cmd := runscCommand(ctx, sb.runscPath, args...)
 	// Capture runsc standard error output for diagnostic errors on launch failure.
 	var errFile *os.File
 	if f, err := os.CreateTemp("", "runsc-stderr-*"); err == nil {
@@ -741,7 +800,7 @@ func (s *Sandbox) Exec(ctx context.Context, argv []string, opts ...ExecOption) (
 		args = append(args, "--new-pidns")
 	}
 	args = append(append(args, s.id), options.args...)
-	cmd := exec.CommandContext(ctx, s.runscPath, args...)
+	cmd := runscCommand(ctx, s.runscPath, args...)
 	cmd.Stdin = options.stdin
 	var stdout, stderr bytes.Buffer
 	if cmd.Stdout = options.stdout; cmd.Stdout == nil {
@@ -779,11 +838,11 @@ func (s *Sandbox) Exec(ctx context.Context, argv []string, opts ...ExecOption) (
 // Close kills the sandbox processes and cleans up after it.
 func (s *Sandbox) Close(ctx context.Context) error {
 	killArgs := []string{"--root", s.rootState, "kill", s.id, "SIGKILL"}
-	_ = exec.CommandContext(ctx, s.runscPath, killArgs...).Run()
+	_ = runscCommand(ctx, s.runscPath, killArgs...).Run()
 
 	var errs []error
 	deleteArgs := []string{"--root", s.rootState, "delete", "--force", s.id}
-	if err := exec.CommandContext(ctx, s.runscPath, deleteArgs...).Run(); err != nil {
+	if err := runscCommand(ctx, s.runscPath, deleteArgs...).Run(); err != nil {
 		errs = append(errs, fmt.Errorf("failed to clean up sandbox state: %v", err))
 	}
 
@@ -893,7 +952,7 @@ func (s *Sandbox) snapshotRootfsTar(ctx context.Context, snapshotID SnapshotID, 
 	tarFile.Close()
 	defer os.Remove(tarPath)
 
-	cmd := exec.CommandContext(ctx, s.runscPath, "--root", s.rootState, "tar", "rootfs-upper", "--file", tarPath, s.id)
+	cmd := runscCommand(ctx, s.runscPath, "--root", s.rootState, "tar", "rootfs-upper", "--file", tarPath, s.id)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {

@@ -39,7 +39,6 @@ func applyNetLinkTestLockdownOpts(opts hostlockdown.Options) (hostlockdown.Statu
 			ProcSelfFD:          math.MaxUint32,
 			CgoEnabled:          cgoBuild,
 			OmitInstrumentation: true,
-			NoMadvFree:          true,
 		}
 		rules, denyRules := config.Rules(opt)
 		rules.Merge(raceRuntimeRules())

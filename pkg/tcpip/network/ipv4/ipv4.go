@@ -596,6 +596,7 @@ func (e *endpoint) WritePacket(r *stack.Route, params stack.NetworkHeaderParams,
 func (e *endpoint) writePacket(r *stack.Route, pkt *stack.PacketBuffer) tcpip.Error {
 	netHeader := header.IPv4(pkt.NetworkHeader().Slice())
 	dstAddr := netHeader.DestinationAddress()
+	mark := pkt.Mark
 	stk := e.protocol.stack
 
 	// iptables filtering. All packets that reach here are locally generated.
@@ -620,8 +621,11 @@ func (e *endpoint) writePacket(r *stack.Route, pkt *stack.PacketBuffer) tcpip.Er
 	// We should do this for every packet, rather than only DNATted packets, but
 	// removing this check short circuits broadcasts before they are sent out to
 	// other hosts.
-	if newDstAddr := netHeader.DestinationAddress(); dstAddr != newDstAddr {
-		if ep := e.protocol.findEndpointWithAddress(newDstAddr); ep != nil {
+	//
+	// A new mark also routes the packet again, as ipt_mangle_out() calls
+	// ip_route_me_harder() for it: a mark rule can select another table.
+	if newDstAddr := netHeader.DestinationAddress(); dstAddr != newDstAddr || pkt.Mark != mark {
+		if ep := e.protocol.findEndpointWithAddress(newDstAddr); dstAddr != newDstAddr && ep != nil {
 			// Since we rewrote the packet but it is being routed back to us, we
 			// can safely assume the checksum is valid.
 			ep.handleLocalPacket(pkt, true /* canSkipRXChecksum */)
@@ -629,9 +633,8 @@ func (e *endpoint) writePacket(r *stack.Route, pkt *stack.PacketBuffer) tcpip.Er
 		}
 
 		// Find a new route for the rewritten destination, like Linux
-		// ip_route_me_harder. As there, the packet's source address does not
-		// restrict the route and is left unchanged.
-		newRoute, err := stk.FindRoute(0 /* nic id */, netip.Addr{} /* localAddr */, newDstAddr, header.IPv4ProtocolNumber, false /* multicastLoop */)
+		// ip_route_me_harder.
+		newRoute, err := stk.FindRouteFlow(stack.RouteFlow{Mark: pkt.Mark, Source: netHeader.SourceAddress()}, 0 /* nic id */, netip.Addr{}, newDstAddr, header.IPv4ProtocolNumber, false /* multicastLoop */)
 		if err != nil {
 			e.stats.ip.OutgoingPacketErrors.Increment()
 			return err // Drop the packet
@@ -702,6 +705,13 @@ func (e *endpoint) writePacketPostRouting(r *stack.Route, pkt *stack.PacketBuffe
 	}
 
 	if packetMustBeFragmented(pkt, networkMTU) {
+		if sent, remain, ok, err := segmentForwardedGROPacket(pkt, networkMTU, int(r.MaxHeaderLength()), func(seg *stack.PacketBuffer) tcpip.Error {
+			return e.nic.WritePacket(r, seg)
+		}); ok {
+			stats.PacketsSent.IncrementBy(uint64(sent))
+			stats.OutgoingPacketErrors.IncrementBy(uint64(remain))
+			return err
+		}
 		h := header.IPv4(pkt.NetworkHeader().Slice())
 		if h.Flags()&header.IPv4FlagDontFragment != 0 && pkt.NetworkPacketInfo.IsForwardedPacket {
 			// TODO(gvisor.dev/issue/5919): Handle error condition in which DontFragment
@@ -1336,6 +1346,10 @@ func (e *endpoint) handleValidatedPacket(h header.IPv4, pkt *stack.PacketBuffer,
 		e.deliverPacketLocally(h, pkt, inNICName, localUDPPortUnreachable)
 	} else if owner := e.protocol.findEndpointWithAddress(dstAddr); owner != nil && owner.Enabled() {
 		e.deliverForOtherNIC(owner, h, pkt, localUDPPortUnreachable)
+	} else if e.protocol.stack.IsLocalRouteDestination(stack.RouteFlow{Mark: pkt.Mark, InputNIC: e.nic.ID(), Source: srcAddr}, dstAddr, ProtocolNumber) {
+		// A local route claims the destination for this host.
+		pkt.NetworkPacketInfo.LocalAddressTemporary = true
+		e.deliverPacketLocally(h, pkt, inNICName, localUDPPortUnreachable)
 	} else if e.Forwarding() {
 		e.handleForwardingError(e.forwardUnicastPacket(pkt))
 	} else {
@@ -1730,6 +1744,13 @@ func (e *endpoint) IsInGroup(addr netip.Addr) bool {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return e.igmp.isInGroup(addr)
+}
+
+// JoinedGroups implements stack.GroupAddressableEndpoint.
+func (e *endpoint) JoinedGroups() map[netip.Addr]uint64 {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.igmp.joinedGroups()
 }
 
 // Stats implements stack.NetworkEndpoint.
@@ -2139,6 +2160,31 @@ func calculateNetworkMTU(linkMTU, networkHeaderSize uint32) (uint32, tcpip.Error
 func packetMustBeFragmented(pkt *stack.PacketBuffer, networkMTU uint32) bool {
 	payload := len(pkt.TransportHeader().Slice()) + pkt.Data().Size()
 	return pkt.GSOOptions.Type == stack.GSONone && uint32(payload) > networkMTU
+}
+
+// segmentForwardedGROPacket segments a forwarded TCP packet that receive
+// offload coalesced, if its segments fit networkMTU. Receive offload, not the
+// sender, made the packet this large, so it is segmented rather than
+// fragmented or dropped, whether or not DF is set.
+//
+// It returns ok false if pkt is not a forwarded, coalesced TCP packet, if pkt
+// is a fragment, or if ip.SegmentCoalescedTCP does.
+func segmentForwardedGROPacket(pkt *stack.PacketBuffer, networkMTU uint32, reserveHeaderBytes int, write func(*stack.PacketBuffer) tcpip.Error) (sent, remain int, ok bool, err tcpip.Error) {
+	if !pkt.NetworkPacketInfo.IsForwardedPacket || pkt.GROSegmentSize == 0 {
+		return 0, 0, false, nil
+	}
+	h := header.IPv4(pkt.NetworkHeader().Slice())
+	if h.TransportProtocol() != header.TCPProtocolNumber || h.More() || h.FragmentOffset() != 0 {
+		return 0, 0, false, nil
+	}
+	id := h.ID()
+	return ip.SegmentCoalescedTCP(pkt, networkMTU, reserveHeaderBytes, func(i int, netHdr []byte, transportLen int) {
+		h := header.IPv4(netHdr)
+		h.SetTotalLength(uint16(len(netHdr) + transportLen))
+		h.SetID(id + uint16(i))
+		h.SetChecksum(0)
+		h.SetChecksum(^h.CalculateChecksum())
+	}, write)
 }
 
 // Options holds options to configure a new protocol.

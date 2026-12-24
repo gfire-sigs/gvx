@@ -24,6 +24,10 @@ type restorableLinkEndpoint interface {
 	Restore()
 }
 
+type nestedLinkEndpoint interface {
+	Child() LinkEndpoint
+}
+
 type pausableClock interface {
 	Pause()
 	Resume()
@@ -59,15 +63,65 @@ func (s *Stack) resumeClock() {
 	}
 }
 
-func (s *Stack) markProtocolsPaused(paused bool) {
-	s.fib.protocolsPaused.Store(paused)
-}
-
 func (s *Stack) resumePausedProtocols() {
 	if s.fib.protocolsPaused.Swap(false) {
 		for _, p := range s.transportProtocols {
 			p.proto.Resume()
 		}
+	}
+}
+
+// PauseLinkEndpoints pauses background workers of link endpoints that
+// implement PausableLinkEndpoint.
+func (s *Stack) PauseLinkEndpoints() {
+	for _, ep := range s.pausableLinkEndpoints() {
+		ep.Pause()
+	}
+}
+
+// PauseProtocolsAndClock pauses clocks and transport protocol background
+// workers. Repeated calls without an intervening Resume are idempotent.
+func (s *Stack) PauseProtocolsAndClock() {
+	s.pauseClock()
+	if !s.fib.protocolsPaused.Swap(true) {
+		for _, p := range s.transportProtocols {
+			p.proto.Pause()
+		}
+	}
+}
+
+// ResumeProtocolsAndClock clears stale neighbor pending packets, resumes
+// endpoints, runs resume hooks, resumes paused transport protocols, and
+// finally resumes clocks, leaving pausable link endpoints paused for Phase 2.
+func (s *Stack) ResumeProtocolsAndClock() {
+	s.mu.Lock()
+	for _, nic := range s.preservedNICs {
+		for _, resolver := range nic.linkAddrResolvers {
+			resolver.neigh.mu.Lock()
+			for _, entry := range resolver.neigh.mu.cache {
+				entry.mu.Lock()
+				entry.mu.pendingPackets = nil
+				entry.mu.Unlock()
+			}
+			resolver.neigh.mu.Unlock()
+		}
+	}
+	eps := s.resumableEndpoints
+	s.resumableEndpoints = nil
+	s.mu.Unlock()
+	for _, e := range eps {
+		e.Resume()
+	}
+	s.runResumeHooks()
+	s.resumePausedProtocols()
+	s.resumeClock()
+}
+
+// ResumeLinkEndpoints resumes background workers of link endpoints that
+// implement PausableLinkEndpoint.
+func (s *Stack) ResumeLinkEndpoints() {
+	for _, ep := range s.pausableLinkEndpoints() {
+		ep.Resume()
 	}
 }
 
@@ -202,6 +256,51 @@ func (s *Stack) SetChildStackCallbacks(pause, resume, restore func()) {
 	s.mu.Unlock()
 }
 
+// SetChildLinkCallbacks registers callbacks invoked to pause or resume child
+// stack link endpoints separately from protocol and clock transitions.
+func (s *Stack) SetChildLinkCallbacks(pauseLinks, resumeLinks func()) {
+	s.mu.Lock()
+	s.fib.childPauseLinks = pauseLinks
+	s.fib.childResumeLinks = resumeLinks
+	s.mu.Unlock()
+}
+
+func (s *Stack) pauseChildLinkEndpoints() {
+	s.mu.RLock()
+	fn := s.fib.childPauseLinks
+	s.mu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func (s *Stack) resumeChildLinkEndpoints() {
+	s.mu.RLock()
+	fn := s.fib.childResumeLinks
+	s.mu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+// AddAsyncLoading registers delta asynchronous transport restore goroutines
+// owned by s.
+func (s *Stack) AddAsyncLoading(delta int) {
+	s.fib.asyncLoading.Add(delta)
+}
+
+// DoneAsyncLoading marks one asynchronous transport restore goroutine owned by
+// s as complete.
+func (s *Stack) DoneAsyncLoading() {
+	s.fib.asyncLoading.Done()
+}
+
+// WaitAsyncLoading waits for every asynchronous transport restore goroutine
+// owned by s to finish.
+func (s *Stack) WaitAsyncLoading() {
+	s.fib.asyncLoading.Wait()
+}
+
 func (s *Stack) pauseChildStacks() {
 	s.mu.RLock()
 	fn := s.fib.childPause
@@ -220,7 +319,7 @@ func (s *Stack) resumeChildStacks() {
 	}
 }
 
-func (s *Stack) restoreChildStacks() {
+func (s *Stack) finishRestoredEndpoints() {
 	ext := s.ensureExtState()
 	ext.mu.Lock()
 	eps := ext.restoredEndpoints
@@ -231,7 +330,9 @@ func (s *Stack) restoreChildStacks() {
 			p.FinishRestore()
 		}
 	}
+}
 
+func (s *Stack) restoreChildStacks() {
 	s.mu.RLock()
 	fn := s.fib.childRestore
 	s.mu.RUnlock()
@@ -307,8 +408,16 @@ func (s *Stack) prepareRestoreLocked() {
 }
 
 func restoreLinkEndpoint(ep NetworkLinkEndpoint) {
-	if r, ok := ep.(restorableLinkEndpoint); ok {
-		r.Restore()
+	for ep != nil {
+		if r, ok := ep.(restorableLinkEndpoint); ok {
+			r.Restore()
+			return
+		}
+		n, ok := ep.(nestedLinkEndpoint)
+		if !ok {
+			return
+		}
+		ep = n.Child()
 	}
 }
 

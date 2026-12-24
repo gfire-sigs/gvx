@@ -198,6 +198,7 @@ func NewMemfd(ctx context.Context, creds *auth.Credentials, mount *vfs.Mount, al
 	}
 	rf := fd.inode().impl.(*regularFile)
 	rf.memfd = true
+	rf.huge = true
 	if allowSeals {
 		rf.seals = 0
 	}
@@ -339,7 +340,7 @@ func (rf *regularFile) Translate(ctx context.Context, required, optional memmap.
 	// Constrain allocation to required, rounded to the nearest
 	// faultAroundAlignment.
 	faultAroundAlignment := uint64(64 << 10) // 64 KB, matches Linux's default fault_around_pages
-	if mayHuge {
+	if mayHuge && !rf.memfd {
 		faultAroundAlignment = uint64(hostarch.HugePageSize)
 	}
 	faultAroundMask := faultAroundAlignment - 1
@@ -370,6 +371,32 @@ func (rf *regularFile) Translate(ctx context.Context, required, optional memmap.
 	}
 	if optional.End > pgend {
 		optional.End = pgend
+	}
+	// Memfds are often small, sparse or mapped in parts. Do not fault around
+	// them beyond optional, except to fill the whole huge page at each end of
+	// required if it lies within optional (and thus within the file) and has
+	// no allocated pages, so that it can be hugepage-backed.
+	if mayHuge && rf.memfd {
+		fillRange = fillRange.Intersect(optional)
+		canFillHuge := func(start uint64) bool {
+			hr := memmap.MappableRange{start, start + uint64(hostarch.HugePageSize)}
+			return optional.IsSupersetOf(hr) && rf.data.IsEmptyRange(hr)
+		}
+		if end, ok := hostarch.HugePageRoundUp(required.End); ok {
+			start := hostarch.HugePageRoundDown(required.Start)
+			if last := end - uint64(hostarch.HugePageSize); last == start {
+				if (start < fillRange.Start || end > fillRange.End) && canFillHuge(start) {
+					fillRange = memmap.MappableRange{start, end}
+				}
+			} else {
+				if start < fillRange.Start && canFillHuge(start) {
+					fillRange.Start = start
+				}
+				if end > fillRange.End && canFillHuge(last) {
+					fillRange.End = end
+				}
+			}
+		}
 	}
 
 	pagesToFill := rf.data.PagesToFill(required, fillRange)
@@ -705,6 +732,22 @@ func (fd *regularFileFD) Seek(ctx context.Context, offset int64, whence int32) (
 		offset += fd.off
 	case linux.SEEK_END:
 		offset += int64(fd.inode().impl.(*regularFile).size.Load())
+	case linux.SEEK_DATA, linux.SEEK_HOLE:
+		rf := fd.inode().impl.(*regularFile)
+		var (
+			newOff int64
+			err    error
+		)
+		if whence == linux.SEEK_DATA {
+			newOff, err = rf.seekData(offset)
+		} else {
+			newOff, err = rf.seekHole(offset)
+		}
+		if err != nil {
+			return 0, err
+		}
+		fd.off = newOff
+		return newOff, nil
 	default:
 		return 0, linuxerr.EINVAL
 	}
@@ -713,6 +756,52 @@ func (fd *regularFileFD) Seek(ctx context.Context, offset int64, whence int32) (
 	}
 	fd.off = offset
 	return offset, nil
+}
+
+func (rf *regularFile) seekData(offset int64) (int64, error) {
+	if offset < 0 {
+		return 0, linuxerr.ENXIO
+	}
+	rf.dataMu.RLock()
+	defer rf.dataMu.RUnlock()
+	size := rf.size.RacyLoad()
+	uoff := uint64(offset)
+	if uoff >= size {
+		return 0, linuxerr.ENXIO
+	}
+	seg := rf.data.LowerBoundSegment(uoff)
+	if !seg.Ok() || seg.Start() >= size {
+		return 0, linuxerr.ENXIO
+	}
+	if seg.Start() > uoff {
+		return int64(seg.Start()), nil
+	}
+	return offset, nil
+}
+
+func (rf *regularFile) seekHole(offset int64) (int64, error) {
+	if offset < 0 {
+		return 0, linuxerr.ENXIO
+	}
+	rf.dataMu.RLock()
+	defer rf.dataMu.RUnlock()
+	size := rf.size.RacyLoad()
+	uoff := uint64(offset)
+	if uoff >= size {
+		return 0, linuxerr.ENXIO
+	}
+	seg, gap := rf.data.Find(uoff)
+	if gap.Ok() {
+		return offset, nil
+	}
+	for seg.Ok() && seg.End() < size {
+		next, nextGap := seg.NextNonEmpty()
+		if nextGap.Ok() {
+			return int64(nextGap.Start()), nil
+		}
+		seg = next
+	}
+	return int64(size), nil
 }
 
 // +checklocks:rf.dataMu

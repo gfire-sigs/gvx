@@ -642,24 +642,28 @@ func putRule(ms *nlmsg.MessageSet, typ uint16, family uint8, r stack.PolicyRule,
 func getRoute(st inet.Stack, routes []inet.Route, msg *nlmsg.Message) (inet.Route, *syserr.Error) {
 	ns, ok := st.(*netstack.Stack)
 	if !ok {
-		family, dst, err := parseForDestination(msg)
+		dst, err := parseForDestination(msg)
 		if err != nil {
 			return inet.Route{}, err
 		}
-		return fillRoute(routes, family, dst)
+		return fillRoute(routes, dst)
 	}
-	var rtMsg linux.RouteMessage
-	attrs, ok := msg.GetData(&rtMsg)
-	if !ok {
+	var family primitive.Uint8
+	if _, ok := msg.GetData(&family); !ok {
 		return inet.Route{}, syserr.ErrInvalidArgument
 	}
 	size := header.IPv4AddressSize
-	switch rtMsg.Family {
+	switch family {
 	case linux.AF_INET:
 	case linux.AF_INET6:
 		size = header.IPv6AddressSize
 	default:
 		return inet.Route{}, syserr.ErrNotSupported
+	}
+	var rtMsg linux.RouteMessage
+	attrs, ok := msg.GetData(&rtMsg)
+	if !ok {
+		return inet.Route{}, syserr.ErrInvalidArgument
 	}
 	flow := netstack.RouteFlow{Family: rtMsg.Family}
 	for !attrs.Empty() {

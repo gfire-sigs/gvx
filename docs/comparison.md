@@ -37,7 +37,7 @@ Choose Docker Desktop, Lima, or OrbStack when your workload requires a full Linu
 
 ## 2. `gvx` vs. Upstream gVisor (`runsc`)
 
-`gvx` derives its Sentry kernel and Netstack from `google/gvisor` (`upstream/go`) and tracks weekly upstream releases. CI enforces a diff ratio below 5.0% against `UPSTREAM_COMMIT` by isolating host bindings in Tier 1 packages and OS-suffixed Tier 2 sibling files ([`architecture.md` Section 2.2](architecture.md#22-three-tier-upstream-isolation-model)).
+`gvx` derives its Sentry kernel and Netstack from `google/gvisor` (`upstream/go`) and tracks weekly upstream releases. CI enforces a ratio of modified upstream code lines below 5.0% against `UPSTREAM_COMMIT`. Host bindings stay isolated in Tier 1 packages and OS-suffixed Tier 2 siblings ([`architecture.md` Section 2.2](architecture.md#22-three-tier-upstream-isolation-model)).
 
 | Property | `gvx` (`rungvx` / `pkg/gvx`) | Upstream gVisor (`runsc`) |
 | :--- | :--- | :--- |

@@ -870,7 +870,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/tcpip/transport/tcp",
 		tier:      Tier2Sibling,
-		allowed:   []string{"pkg/state", "pkg/tcpip/*", "pkg/waiter"},
+		allowed:   []string{"internal/weakmap", "pkg/state", "pkg/sync", "pkg/tcpip/*", "pkg/waiter"},
 		forbidden: lowLevelTier2Bans,
 	},
 	{
@@ -1098,7 +1098,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/sentry/socket/netstack",
 		tier:      Tier2Sibling,
-		allowed:   []string{"pkg/abi/linux", "pkg/abi/linux/errno", "pkg/atomicbitops", "pkg/context", "pkg/errors", "pkg/errors/linuxerr", "pkg/hostarch", "pkg/log", "pkg/marshal/primitive", "pkg/refs", "pkg/sentry/fsimpl/nsfs", "pkg/sentry/inet", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/socket/netlink/nlmsg", "pkg/sentry/socket/unix/transport", "pkg/state", "pkg/sync", "pkg/syserr", "pkg/tcpip/*"},
+		allowed:   []string{"pkg/abi/linux", "pkg/abi/linux/errno", "pkg/atomicbitops", "pkg/context", "pkg/errors", "pkg/errors/linuxerr", "pkg/hostarch", "pkg/log", "pkg/marshal/primitive", "pkg/refs", "pkg/sentry/fsimpl/nsfs", "pkg/sentry/inet", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/socket/netfilter", "pkg/sentry/socket/netlink/nlmsg", "pkg/sentry/socket/unix/transport", "pkg/state", "pkg/sync", "pkg/syserr", "pkg/tcpip/*"},
 		forbidden: append([]string{xSysWindows, "pkg/sentry/platform/*"}, tier2UpperBans...),
 	},
 	{
@@ -1301,6 +1301,8 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/kernel"}, "pkg/usermem", "vsyscall tests write the return address to the stack of a task"},
 	{[]string{"pkg/sentry/kernel"}, "pkg/sentry/usage", "group exit tests give each task and thread group the I/O usage record that the exit path accumulates into"},
 	{[]string{"pkg/sentry/devices/loopdev"}, "pkg/sentry/fsimpl/sys", "loop tests read the loop folder through the sysfs mount"},
+	{[]string{"pkg/sentry/fsimpl/proc", "pkg/sentry/vfs", "pkg/sentry/iouring"}, "pkg/sentry/fsimpl/nsfs", "sysctl, mount and worker identity tests use reference-counted namespace inodes"},
+	{[]string{"pkg/sentry/vfs"}, "pkg/refs", "the mount namespace clone fixture implements NamespaceInodeGetter"},
 	{[]string{"internal/gvxshim"}, "github.com/containerd/containerd/v2/*", "interop tests exercise the pinned containerd lifecycle"},
 	{[]string{"internal/gvxshim"}, "github.com/containerd/typeurl/v2", "interop tests marshal an OCI specification"},
 	{[]string{"internal/gvxshim"}, "github.com/containerd/errdefs", "interop tests assert unsupported-operation errors"},

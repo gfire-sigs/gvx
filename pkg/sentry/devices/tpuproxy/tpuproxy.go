@@ -84,15 +84,18 @@ func RegisterTPUv4Device(ctx context.Context, creds *auth.Credentials, root vfs.
 	return nil
 }
 
-// RegisterTPUv5Device registers the TPUv5 device with the provided device path
-// and minor number.
-func RegisterTPUv5Device(vfsObj *vfs.VirtualFilesystem, devPath string, minorNum uint32) error {
-	deviceNum, err := strconv.ParseInt(path.Base(devPath), 10, 32)
+// RegisterTPUv5Device registers the TPUv5 device for devPath and minorNum, or
+// reuses an already-registered remapped device backed by the same host VFIO
+// group. It returns the guest device path and minor number to create in
+// devtmpfs.
+func RegisterTPUv5Device(vfsObj *vfs.VirtualFilesystem, devPath string, minorNum uint32) (string, uint32, error) {
+	hostGroupNum, err := strconv.ParseUint(path.Base(devPath), 10, 32)
 	if err != nil {
-		return fmt.Errorf("parsing device path number: %w", err)
+		return "", 0, fmt.Errorf("parsing device path number: %w", err)
 	}
-	if err := vfio.RegisterTPUDevice(vfsObj, uint32(minorNum), uint32(deviceNum), true /* useDevGofer */); err != nil {
-		return fmt.Errorf("registering TPU driver: %w", err)
+	guestGroupNum, guestMinor, err := vfio.RegisterTPUDeviceWithGuest(vfsObj, minorNum, uint32(hostGroupNum), true /* useDevGofer */)
+	if err != nil {
+		return "", 0, fmt.Errorf("registering TPU driver: %w", err)
 	}
-	return nil
+	return path.Join("/dev/vfio", strconv.FormatUint(uint64(guestGroupNum), 10)), guestMinor, nil
 }

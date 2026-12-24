@@ -215,6 +215,8 @@ const (
 	CheckpointDeviceMajorKey SharedDynamicCharDevMajorKey = iota
 	// FSCheckpointDeviceMajorKey is used for /proc/gvisor/fscheckpoint.
 	FSCheckpointDeviceMajorKey
+	// TPUVFIODeviceMajorKey is used for TPU VFIO devices (/dev/vfio/[0-9]+).
+	TPUVFIODeviceMajorKey
 )
 
 // GetSharedDynamicCharDevMajor returns the major device number associated with

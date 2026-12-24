@@ -58,10 +58,12 @@ import (
 
 const cgroupParentAnnotation = "dev.gvisor.spec.cgroup-parent"
 
+// idRegex matches valid container and sandbox IDs.
+// See libcontainer/factory_linux.go.
+var idRegex = regexp.MustCompile(`^[\w+\.-]+$`)
+
 // validateID validates the container id.
 func validateID(id string) error {
-	// See libcontainer/factory_linux.go.
-	idRegex := regexp.MustCompile(`^[\w+\.-]+$`)
 	if !idRegex.MatchString(id) {
 		return fmt.Errorf("invalid container id: %v", id)
 	}
@@ -146,8 +148,7 @@ type Container struct {
 	Saver StateFile `json:"saver"`
 
 	// GoferMountConfs contains information about how the gofer mounts have been
-	// overlaid (with tmpfs or overlayfs). The first entry is for rootfs and the
-	// following entries are for bind mounts in Spec.Mounts (in the same order).
+	// configured, in the order that [specutils.MountConfs] takes them.
 	GoferMountConfs specutils.GoferMountConfFlags `json:"goferMountConfs"`
 
 	//
@@ -222,6 +223,11 @@ type Args struct {
 	// neither Process nor Root, and no gofer is started. Only valid when ID is
 	// the sandbox ID.
 	NoRootContainer bool
+
+	// CheckedPasstBinary, if non-zero, is a passt binary whose version was
+	// already verified in this process. It applies only when creating a new
+	// sandbox.
+	CheckedPasstBinary sandbox.CheckedPasstBinary
 }
 
 // New creates the container in a new Sandbox process, unless the metadata
@@ -416,7 +422,9 @@ func (c *Container) createRoot(conf *config.Config, args Args, sandboxID string)
 	}
 	var subCgroup, parentCgroup, containerCgroup cgroup.Cgroup
 	var cpuLimits *sandbox.CPULimits
-	if !conf.IgnoreCgroups {
+	if conf.IgnoreCgroups {
+		log.Warningf("SECURITY: Skipping sandbox cgroup setup, including device rules (--ignore-cgroups)")
+	} else {
 		var err error
 
 		cpuLimits = newCPULimits(conf, args.Spec.Linux.Resources, willRestoreSandbox(args))
@@ -462,7 +470,7 @@ func (c *Container) createRoot(conf *config.Config, args Args, sandboxID string)
 	if err := cgroup.RunInCgroup(containerCgroup, func(cloneIntoCgroupFD *os.File) error {
 		if cgroup.IsOnlyV2() {
 			hostsettings.ReportCgroupNSDelegate(conf, cgroup.HasNSDelegate())
-			if err := allowDevices(conf, containerCgroup, args.Spec); err != nil {
+			if err := allowDevices(conf, conf.DeviceCgroup, containerCgroup, args.Spec); err != nil {
 				return err
 			}
 		}
@@ -512,6 +520,7 @@ func (c *Container) createRoot(conf *config.Config, args Args, sandboxID string)
 			FSRestoreDirect:     args.FSRestoreDirect,
 			NoRootContainer:     args.NoRootContainer,
 			NvidiaDriverVersion: nvidiaDriverVersion,
+			CheckedPasstBinary:  args.CheckedPasstBinary,
 		}
 		sand, err := sandbox.New(conf, sandArgs)
 		if err != nil {
@@ -527,11 +536,14 @@ func (c *Container) createRoot(conf *config.Config, args Args, sandboxID string)
 }
 
 func (c *Container) createSubcontainer(conf *config.Config, spec *specs.Spec) error {
-	subCgroup, err := c.setupCgroupForSubcontainer(conf, spec)
-	if err != nil {
-		return err
+	// Subcontainers get a host cgroup only if their sandbox has one.
+	if c.Sandbox.CgroupJSON.Cgroup != nil {
+		subCgroup, err := c.setupCgroupForSubcontainer(conf, spec)
+		if err != nil {
+			return err
+		}
+		c.CompatCgroup = cgroup.CgroupJSON{Cgroup: subCgroup}
 	}
-	c.CompatCgroup = cgroup.CgroupJSON{Cgroup: subCgroup}
 
 	// If the console control socket file is provided, then create a new
 	// pty master/slave pair and send the TTY to the sandbox process.
@@ -670,7 +682,7 @@ func (c *Container) startLocked(conf *config.Config, action string, startRoot fu
 			cpuLimits = root.Sandbox.CPULimits
 		}
 		err = cgroup.RunInCgroup(c.Sandbox.CgroupJSON.Cgroup, func(cloneIntoCgroupFD *os.File) error {
-			if err := allowDevices(conf, c.Sandbox.CgroupJSON.Cgroup, c.Spec); err != nil {
+			if err := allowDevices(conf, c.Sandbox.DeviceCgroup, c.Sandbox.CgroupJSON.Cgroup, c.Spec); err != nil {
 				return err
 			}
 
@@ -1244,7 +1256,7 @@ func (c *Container) Destroy() error {
 	}
 
 	// Clean up self-backed filestore files created in their respective mounts.
-	c.forEachSelfMount(func(mountSrc string) {
+	err := c.forEachSelfMount(func(mountSrc string) {
 		if sb != nil {
 			if hint := sb.MountHints.FindMount(mountSrc); hint != nil && hint.ShouldShareMount() {
 				// Don't delete filestore file for shared mounts. The sandbox owns a
@@ -1260,6 +1272,11 @@ func (c *Container) Destroy() error {
 			errs = append(errs, err.Error())
 		}
 	})
+	if err != nil {
+		err = fmt.Errorf("finding self-backed mounts: %w", err)
+		log.Warningf("%v", err)
+		errs = append(errs, err.Error())
+	}
 	if sb != nil && sb.IsRootContainer(c.ID) {
 		// When the root container is being destroyed, we can clean up filestores
 		// used by shared mounts.
@@ -1315,24 +1332,24 @@ func (c *Container) sandboxID() string {
 	return c.Saver.ID.SandboxID
 }
 
-func (c *Container) forEachSelfMount(fn func(mountSrc string)) {
+func (c *Container) forEachSelfMount(fn func(mountSrc string)) error {
 	if c.GoferMountConfs == nil {
 		// Container not started? Skip.
-		return
+		return nil
+	}
+	mountConfs, err := specutils.MountConfs(c.Spec.Mounts, c.GoferMountConfs)
+	if err != nil {
+		return err
 	}
 	if c.GoferMountConfs[0].IsSelfBacked() {
 		fn(c.Spec.Root.Path)
 	}
-	goferMntIdx := 1 // First index is for rootfs.
-	for i := range c.Spec.Mounts {
-		if !specutils.HasMountConfig(c.Spec.Mounts[i]) {
-			continue
-		}
-		if c.GoferMountConfs[goferMntIdx].IsSelfBacked() {
+	for i, mc := range mountConfs {
+		if mc != nil && mc.IsSelfBacked() {
 			fn(c.Spec.Mounts[i].Source)
 		}
-		goferMntIdx++
 	}
+	return nil
 }
 
 func createGoferConf(overlayMedium config.OverlayMedium, overlaySize string, mountType string, mountSrc string) (specutils.GoferMountConf, error) {
@@ -1394,7 +1411,7 @@ func (c *Container) initGoferConfs(ovlConf config.Overlay2, mountHints *sentryap
 	if rootfsHint != nil {
 		goferConf.SuppressDirectFS = rootfsHint.SuppressDirectFS
 	}
-	c.GoferMountConfs = append(c.GoferMountConfs, goferConf)
+	confs := []specutils.GoferMountConf{goferConf}
 
 	// Handle sub mounts.
 	for i := range c.Spec.Mounts {
@@ -1429,16 +1446,19 @@ func (c *Container) initGoferConfs(ovlConf config.Overlay2, mountHints *sentryap
 		if hint != nil && hint.SuppressDirectFS {
 			goferConf.SuppressDirectFS = true
 		}
-		c.GoferMountConfs = append(c.GoferMountConfs, goferConf)
+		confs = append(confs, goferConf)
 	}
+	c.GoferMountConfs = confs
 	return nil
 }
 
 // createGoferFilestores creates the regular files that will back the
-// tmpfs/overlayfs mounts that will overlay some gofer mounts.
+// tmpfs/overlayfs mounts that will overlay some gofer mounts. mountConfs holds
+// the gofer mount config of each mount in c.Spec.Mounts, as returned by
+// specutils.MountConfs.
 //
 // Precondition: gofer process must be running.
-func (c *Container) createGoferFilestores(ovlConf config.Overlay2, mountHints *sentryapi.PodMountHints) ([]*os.File, error) {
+func (c *Container) createGoferFilestores(ovlConf config.Overlay2, mountHints *sentryapi.PodMountHints, mountConfs []*specutils.GoferMountConf) ([]*os.File, error) {
 	var goferFilestores []*os.File
 	// NOTE(gvisor.dev/issue/9834): Create the filestores in the gofer mount
 	// namespace, so that they don't prevent the host mount points from being
@@ -1456,15 +1476,12 @@ func (c *Container) createGoferFilestores(ovlConf config.Overlay2, mountHints *s
 		goferFilestores = append(goferFilestores, filestore)
 	}
 
-	// Then handle all the bind mounts.
-	mountIdx := 1 // first one is the root
-	for _, m := range c.Spec.Mounts {
-		if !specutils.HasMountConfig(m) {
+	// Then handle the mounts that have a gofer mount config.
+	for i, m := range c.Spec.Mounts {
+		if mountConfs[i] == nil {
 			continue
 		}
-		mountConf := c.GoferMountConfs[mountIdx]
-		mountIdx++
-		filestore, err := c.createGoferFilestore(goferRootfs, ovlConf, mountConf, m.Source, mountHints)
+		filestore, err := c.createGoferFilestore(goferRootfs, ovlConf, *mountConfs[i], m.Source, mountHints)
 		if err != nil {
 			return nil, err
 		}
@@ -1850,6 +1867,10 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 	if err := c.initGoferConfs(conf.GetOverlay2(), mountHints, rootfsHint); err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("error initializing gofer confs: %w", err)
 	}
+	mountConfs, err := specutils.MountConfs(c.Spec.Mounts, c.GoferMountConfs)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
 	configureGPU := specutils.GPUFunctionalityRequestedViaHook(c.Spec, conf)
 	if !c.GoferMountConfs[0].ShouldUseLisafs() && configureGPU {
 		// nvidia-container-runtime-hook attempts to populate the container
@@ -1872,19 +1893,15 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 			}
 		})
 		defer cu.Clean()
-		cfgIdx := 1
-		for _, m := range c.Spec.Mounts {
-			if !specutils.HasMountConfig(m) {
+		for i, m := range c.Spec.Mounts {
+			if mc := mountConfs[i]; mc == nil || !mc.ShouldUseErofs() {
 				continue
 			}
-			if c.GoferMountConfs[cfgIdx].ShouldUseErofs() {
-				f, err := specutils.OpenRegularFile(m.Source)
-				if err != nil {
-					return nil, nil, nil, nil, fmt.Errorf("opening EROFS image %q: %v", m.Source, err)
-				}
-				ioFiles = append(ioFiles, f)
+			f, err := specutils.OpenRegularFile(m.Source)
+			if err != nil {
+				return nil, nil, nil, nil, fmt.Errorf("opening EROFS image %q: %v", m.Source, err)
 			}
-			cfgIdx++
+			ioFiles = append(ioFiles, f)
 		}
 		cu.Release()
 		return ioFiles, nil, nil, nil, nil
@@ -1921,7 +1938,7 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 	}
 
 	if specutils.IsDebugCommand(conf, "gofer") {
-		if err := donations.DonateDebugLogFile("debug-log-fd", conf.DebugLog, lfOpts); err != nil {
+		if _, err := donations.DonateDebugLogFile("debug-log-fd", conf.DebugLog, lfOpts); err != nil {
 			return nil, nil, nil, nil, err
 		}
 	}
@@ -2032,26 +2049,25 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 	}
 
 	// Handle sub mounts
-	cfgIdx := 1
-	for _, m := range c.Spec.Mounts {
-		if !specutils.HasMountConfig(m) {
+	for i, m := range c.Spec.Mounts {
+		mc := mountConfs[i]
+		if mc == nil {
 			continue
 		}
 
 		switch {
-		case c.GoferMountConfs[cfgIdx].ShouldUseLisafs():
+		case mc.ShouldUseLisafs():
 			if err := createLisafsSocketPair(&sandEnds, &donations); err != nil {
 				return nil, nil, nil, nil, err
 			}
 
-		case c.GoferMountConfs[cfgIdx].ShouldUseErofs():
+		case mc.ShouldUseErofs():
 			f, err := specutils.OpenRegularFile(m.Source)
 			if err != nil {
 				return nil, nil, nil, nil, fmt.Errorf("opening EROFS image %q: %v", m.Source, err)
 			}
 			sandEnds = append(sandEnds, f)
 		}
-		cfgIdx++
 	}
 	if shouldCreateDeviceGofer(c.Spec, conf) {
 		fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
@@ -2198,7 +2214,7 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 			return nil, nil, nil, nil, fmt.Errorf("setting up nvproxy for gofer: %w", err)
 		}
 	}
-	goferFilestores, err = c.createGoferFilestores(conf.GetOverlay2(), mountHints)
+	goferFilestores, err = c.createGoferFilestores(conf.GetOverlay2(), mountHints, mountConfs)
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("creating gofer filestore files: %w", err)
 	}
@@ -2378,6 +2394,12 @@ func (c *Container) adjustGoferOOMScoreAdj() error {
 // created at the same time and end up setting the wrong oom_score_adj to the
 // sandbox. Use rpc client to synchronize.
 func adjustSandboxOOMScoreAdj(s *sandbox.Sandbox, spec *specs.Spec, rootDir string, destroy bool) error {
+	// A container without an OOM score cannot change the lowest score when it
+	// starts or stops, so avoid scanning all state files in the runsc root.
+	if spec.Process == nil || spec.Process.OOMScoreAdj == nil {
+		return nil
+	}
+
 	// Adjustment can be skipped if the root container is exiting, because it
 	// brings down the entire sandbox.
 	if specutils.IsRootContainer(spec) && destroy {
@@ -2630,16 +2652,14 @@ func (c *Container) setupCgroupForRoot(conf *config.Config, spec *specs.Spec, cp
 	if cpuLimits != nil {
 		res = cpuLimits.CreationResources(res)
 	}
-	var err error
-	parentCgroup, err = cgroupInstall(conf, parentCgroup, res)
-	if parentCgroup == nil || err != nil {
-		return nil, nil, err
+	if err := parentCgroup.Install(res); err != nil {
+		return nil, nil, cgroupInstallError("cgroup", err)
 	}
 	if !cgroup.IsOnlyV2() {
 		// A cgroup v1 devices controller cannot stop allowing all devices once
 		// it has children, so confine the sandbox cgroup before the root
 		// container's cgroup is created under it.
-		if err := allowDevices(conf, parentCgroup, spec); err != nil {
+		if err := allowDevices(conf, conf.DeviceCgroup, parentCgroup, spec); err != nil {
 			_ = parentCgroup.Uninstall()
 			return nil, nil, err
 		}
@@ -2658,6 +2678,9 @@ func (c *Container) setupCgroupForRoot(conf *config.Config, spec *specs.Spec, cp
 // host have no effect on them. However, some tools (e.g. cAdvisor) uses cgroups
 // paths to discover new containers and report stats for them.
 func (c *Container) setupCgroupForSubcontainer(conf *config.Config, spec *specs.Spec) (cgroup.Cgroup, error) {
+	if conf.IgnoreCgroups {
+		return nil, nil
+	}
 	if specutils.IsRootContainer(spec) {
 		if _, ok := spec.Annotations[cgroupParentAnnotation]; !ok {
 			return nil, nil
@@ -2679,33 +2702,18 @@ func (c *Container) setupCgroupForSubcontainer(conf *config.Config, spec *specs.
 	// does not create the directory) while keeping the existing cgroupfs
 	// behavior for v1 / non-systemd v2.
 	if err := cgroup.InstallSubcontainerCompatDir(cg, spec.Linux.Resources); err != nil {
-		return nil, handleCgroupInstallErr(conf, "subcontainer cgroup", err)
+		return nil, cgroupInstallError("subcontainer cgroup", err)
 	}
 	return cg, nil
 }
 
-// handleCgroupInstallErr maps an error from a cgroup install operation. In
-// rootless mode, permission errors and EROFS mean we lack permission to
-// configure cgroups, which is non-fatal: it logs and returns nil so the caller
-// proceeds without a cgroup. All other errors are wrapped with what.
-func handleCgroupInstallErr(conf *config.Config, what string, err error) error {
-	if (errors.Is(err, os.ErrPermission) || errors.Is(err, unix.EROFS)) && conf.Rootless {
-		log.Warningf("Skipping %s configuration in rootless mode: %v", what, err)
-		return nil
+// cgroupInstallError wraps err from configuring the cgroup that what names. If
+// runsc lacks permission to configure it, the error names --ignore-cgroups.
+func cgroupInstallError(what string, err error) error {
+	if errors.Is(err, os.ErrPermission) || errors.Is(err, unix.EROFS) {
+		return fmt.Errorf("configuring %s: %w (--ignore-cgroups skips cgroup setup)", what, err)
 	}
-	return fmt.Errorf("configuring %s: %v", what, err)
-}
-
-// cgroupInstall creates cgroups dir structure and sets their respective
-// resources. In case of success, returns the cgroups instance and nil error.
-// For rootless, it's possible that cgroups operations fail, in this case the
-// error is suppressed and a nil cgroups instance is returned to indicate that
-// no cgroups was configured.
-func cgroupInstall(conf *config.Config, cg cgroup.Cgroup, res *specs.LinuxResources) (cgroup.Cgroup, error) {
-	if err := cg.Install(res); err != nil {
-		return nil, handleCgroupInstallErr(conf, "cgroup", err)
-	}
-	return cg, nil
+	return fmt.Errorf("configuring %s: %w", what, err)
 }
 
 func modifySpecForDirectfs(conf *config.Config, spec *specs.Spec) error {

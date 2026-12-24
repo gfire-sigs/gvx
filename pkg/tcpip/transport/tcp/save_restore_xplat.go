@@ -14,7 +14,12 @@
 
 package tcp
 
-import "z.gfire.dev/gvx/pkg/tcpip"
+import (
+	"z.gfire.dev/gvx/internal/weakmap"
+	"z.gfire.dev/gvx/pkg/sync"
+	"z.gfire.dev/gvx/pkg/tcpip"
+	"z.gfire.dev/gvx/pkg/tcpip/stack"
+)
 
 // FreezeSave stops incoming segment queueing before any endpoint resets
 // connections during checkpoint.
@@ -22,6 +27,34 @@ import "z.gfire.dev/gvx/pkg/tcpip"
 // +checklocksexclude:e.segmentQueue.mu
 func (e *Endpoint) FreezeSave() {
 	e.segmentQueue.freeze()
+}
+
+// restoreLoading holds the TCP restore barriers for one stack. The root
+// stack waits for its endpoints before restoring child stacks. With shared
+// barriers, a root listener could wait on a connected child endpoint that
+// cannot call Done until the root wait returns.
+type restoreLoading struct {
+	connected  sync.WaitGroup
+	listen     sync.WaitGroup
+	connecting sync.WaitGroup
+}
+
+// restoreLoadings maps stacks to their restore barriers. Unlike a one-shot
+// rungvx restore, an embedded host using DisableHostLockdown can restore and
+// destroy stacks repeatedly in one process.
+//
+// The map uses weak keys, and the barriers do not reference their stacks.
+// GC removes entries for unreachable stacks. An explicit Delete could race
+// a late Done that looks up the same barrier.
+var restoreLoadings weakmap.Map[stack.Stack, *restoreLoading]
+
+// loadingGroups returns the restore barriers owned by st, creating them on
+// first use. st must be a restored endpoint's non-nil owning stack.
+func loadingGroups(st *stack.Stack) *restoreLoading {
+	g, _ := restoreLoadings.LoadOrStore(st, func() *restoreLoading {
+		return &restoreLoading{}
+	})
+	return g
 }
 
 // PrepareSave terminates connected endpoints whose route does not support

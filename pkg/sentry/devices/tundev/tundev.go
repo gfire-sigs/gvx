@@ -16,7 +16,6 @@
 package tundev
 
 import (
-	"io"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -147,20 +146,7 @@ func (fd *tunFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64
 
 // Read implements vfs.FileDescriptionImpl.Read.
 func (fd *tunFD) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.ReadOptions) (int64, error) {
-	data, err := fd.device.ReadWithLimit(dst.NumBytes())
-	if err != nil {
-		return 0, err
-	}
-	defer data.Release()
-	if data.Size() == 0 {
-		return 0, nil
-	}
-
-	n, err := data.ReadToWriter(dst.Writer(ctx), dst.NumBytes())
-	if err != nil {
-		return 0, err
-	}
-	return n, nil
+	return fd.device.Read(dst.Writer(ctx), dst.NumBytes())
 }
 
 // PWrite implements vfs.FileDescriptionImpl.PWrite.
@@ -170,22 +156,22 @@ func (fd *tunFD) PWrite(ctx context.Context, src usermem.IOSequence, offset int6
 
 // Write implements vfs.FileDescriptionImpl.Write.
 func (fd *tunFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs.WriteOptions) (int64, error) {
-	mtu, err := fd.device.MTU()
+	maxSize, err := fd.device.MaxWriteSize()
 	if err != nil {
 		return 0, err
 	}
 	if src.NumBytes() == 0 {
 		return 0, linuxerr.EINVAL
 	}
-	if fd.device.MaxWriteSize(mtu) < src.NumBytes() {
+	if maxSize < src.NumBytes() {
 		return 0, linuxerr.EMSGSIZE
 	}
-	view := buffer.NewView(int(src.NumBytes()))
-	if _, err := io.CopyN(view, src.Reader(ctx), src.NumBytes()); err != nil {
-		view.Release()
+	var data buffer.Buffer
+	if _, err := data.WriteFromReader(src.Reader(ctx), src.NumBytes()); err != nil {
+		data.Release()
 		return 0, err
 	}
-	return fd.device.Write(buffer.MakeWithView(view))
+	return fd.device.Write(data)
 }
 
 // Readiness implements watier.Waitable.Readiness.

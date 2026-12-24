@@ -112,7 +112,6 @@ func TestRaceSeccompFilterEnforcesOmitInstrumentation(t *testing.T) {
 		ProcSelfFD:          math.MaxUint32,
 		CgoEnabled:          cgoBuild,
 		OmitInstrumentation: true,
-		NoMadvFree:          true,
 	}
 	rules, denyRules := config.Rules(opt)
 	rules.Merge(raceRuntimeRules())

@@ -54,6 +54,10 @@ The lifecycle has three phases: open every host handle, execute the guest, and r
 8. `createInitialGuestProcess` resolves the executable, the user, stdio, `/dev/console`, and limits, then calls `kernel.Kernel.CreateProcess` (`pkg/gvx/kernel_runner.go`, `pkg/gvx/boot_vfs.go`, `pkg/gvx/identity.go`, `pkg/gvx/user.go`, `pkg/gvx/boot_stdio.go`, `pkg/gvx/console.go`).
 9. `executeActiveKernel` starts the kernel, the watchdog, and the memory guard (`pkg/gvx/kernel_runner.go`, `pkg/gvx/resources.go`). It waits for the guest and then collects the exit status.
 
+On Windows, step 9 also starts `startImagePageRelease` (`pkg/gvx/image_pages_windows.go`). The Sentry maps each EROFS layer, and Windows counts every page that the guest read as memory of the process. The loop looks at these pages once in each `memory.image.release_interval` and removes them from the working set. The pages stay in the Windows file cache as available memory. A later read needs no disk access until another program uses that memory.
+
+A page that comes back costs a `whpx` guest a page fault of about 14 us. After the first release, the loop waits at least 100 times the cost of the pages that the next release removes. A guest that uses its image all the time then loses at most 1% of its time. One look at the pages takes about 50 ms of processor time for each GiB of image. The loop does nothing below 16 MiB, and it skips a round while a checkpoint holds `ckptMu`. On `systrap`, the pages that the guest maps also belong to the stub process, and the loop does not remove them there.
+
 ### 2.3 Teardown Order: `Close`
 
 `Sandbox.Close` in `pkg/gvx/sandbox.go` releases the resource groups below in dependency order. The platform closes before the memory files and the mounts, because a live platform still references their pages.
@@ -120,6 +124,7 @@ This table maps each file in `pkg/gvx` to its role.
 | `config.go` | `Config` and its normalization, `PlatformType`, `NetworkMode`, the parsers for port and Unix forwards. |
 | `command.go` | Guest `argv` from image `Entrypoint` and `Cmd`, environment merge, default `PATH`, `HOME`, and `HOSTNAME`. |
 | `resources.go` | `ParseMemory`, `ParseCPUs`, `guestCPUs`, and `memoryGuard`, which polls guest memory use and kills the guest above the limit. |
+| `image_pages_windows.go`, `image_pages_other.go` | `startImagePageRelease`, which removes the EROFS layer pages from the Windows working set, and its empty form for other hosts. |
 | `hostmem.go`, `hostmem_darwin.go`, `hostmem_linux.go`, `hostmem_windows.go`, `hugepages.go` | Host RAM size, reported memory total, effective memory limit, restore file limit, and Linux transparent huge page policy. |
 | `boot_vfs.go` | Filesystem registration, the root mount namespace of the kernel, guest root overlay, `/proc`, `/sys`, `/dev`, and configured mounts. |
 | `boot_net.go` | Root network namespace, default `/etc` files, NAT and WireGuard stacks, port forwarder pre-binding, and `--auto-publish`. |

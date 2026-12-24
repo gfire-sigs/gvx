@@ -42,7 +42,7 @@ func (e *Endpoint) failConnecting(err tcpip.Error) {
 			lEP.stats.FailedConnectionAttempts.Increment()
 		}
 		e.stack.Stats().TCP.FailedConnectionAttempts.Increment()
-		e.cleanupLocked()
+		e.cleanupFailedOpenLocked()
 		e.hardError = err
 		e.setEndpointState(StateError)
 		e.mu.Unlock()

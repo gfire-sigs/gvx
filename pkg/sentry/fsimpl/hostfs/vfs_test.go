@@ -275,6 +275,227 @@ func wantErrno(t *testing.T, what string, err error, want *gverrors.Error) {
 	}
 }
 
+func (e *env) setMountReadOnly(ro bool) error {
+	set, clr := &vfs.MountOptions{ReadOnly: ro}, &vfs.MountOptions{ReadOnly: !ro}
+	return e.vfsObj.SetMountAttrAt(e.ctx, e.creds, e.pop("/"), set, clr, 0, false)
+}
+
+func (e *env) raceMountReadOnly(t *testing.T, mutate func() (*vfs.FileDescription, error)) bool {
+	t.Helper()
+	start := make(chan struct{})
+	remount := make(chan error, 1)
+	go func() {
+		<-start
+		remount <- e.setMountReadOnly(true)
+	}()
+	close(start)
+	fd, err := mutate()
+	roErr := <-remount
+	// Keep writable descriptions open until the competing remount returns.
+	if fd != nil {
+		writable := fd.IsWritable()
+		fd.DecRef(e.ctx)
+		if writable && roErr == nil {
+			t.Fatal("read-only remount succeeded while a writable description was open")
+		}
+	}
+	if roErr != nil {
+		wantErrno(t, "racing read-only remount", roErr, linuxerr.EBUSY)
+	}
+	if err != nil {
+		wantErrno(t, "racing mutation", err, linuxerr.EROFS)
+		if roErr != nil {
+			t.Fatalf("mutation returned EROFS, but remount failed: %v", roErr)
+		}
+	}
+	return err == nil
+}
+
+func (e *env) checkMountRaceTarget(t *testing.T, path string, want linux.Statx) {
+	t.Helper()
+	if want.Mode == 0 {
+		_, err := e.stat(path)
+		wantErrno(t, "stat after mutation", err, linuxerr.ENOENT)
+		// In particular, a failed open must not leave a new file on the
+		// host, even if the guest lookup still has a negative entry.
+		if _, err := os.Lstat(e.host(path)); !os.IsNotExist(err) {
+			t.Fatalf("host target exists or could not be checked: %v", err)
+		}
+		return
+	}
+	got := e.mustStat(path)
+	if got.Mode != want.Mode || (want.Mode&linux.S_IFMT == linux.S_IFREG && got.Size != want.Size) {
+		t.Fatalf("target mode=%#o size=%d, want mode=%#o size=%d", got.Mode, got.Size, want.Mode, want.Size)
+	}
+}
+
+const mountRaceTarget = "target"
+
+type mountRaceCase struct {
+	name          string
+	flags         uint32
+	mutate        func(*env) error
+	before, after linux.Statx
+}
+
+func TestMountSetattrReadOnlyRace(t *testing.T) {
+	const path = mountRaceTarget
+	empty := linux.Statx{Mode: linux.S_IFREG | 0o644}
+	original := linux.Statx{Mode: linux.S_IFREG | 0o644, Size: 4}
+	tests := []mountRaceCase{
+		{name: "MkdirAt", mutate: func(e *env) error { return e.mkdir(path) }, after: linux.Statx{Mode: linux.S_IFDIR | 0o755}},
+		{name: "OpenAt(O_CREAT|O_WRONLY)", flags: linux.O_CREAT | linux.O_WRONLY, after: empty},
+		{name: "OpenAt(O_CREAT|O_RDONLY)", flags: linux.O_CREAT | linux.O_RDONLY, after: empty},
+		{name: "OpenAt(O_RDONLY|O_TRUNC)", flags: linux.O_RDONLY | linux.O_TRUNC, before: original, after: empty},
+		{name: "OpenAt(O_WRONLY|O_TRUNC)", flags: linux.O_WRONLY | linux.O_TRUNC, before: original, after: empty},
+		{name: "SetStatAt", before: original, after: linux.Statx{Mode: linux.S_IFREG | 0o600, Size: 4}, mutate: func(e *env) error {
+			return e.vfsObj.SetStatAt(e.ctx, e.creds, e.fpop(path), &vfs.SetStatOptions{Stat: linux.Statx{Mask: linux.STATX_MODE, Mode: 0o600}})
+		}},
+		{name: "UnlinkAt", mutate: func(e *env) error { return e.unlink(path) }, before: original},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			newEnv(t).checkMountRaceCase(t, tc)
+		})
+	}
+}
+
+func (e *env) checkMountRaceCase(t *testing.T, tc mountRaceCase) {
+	t.Helper()
+	mutate := func() (*vfs.FileDescription, error) {
+		if tc.mutate != nil {
+			return nil, tc.mutate(e)
+		}
+		return e.open(mountRaceTarget, tc.flags, 0o644)
+	}
+	for i := range 26 {
+		if tc.before.Mode != 0 {
+			e.writeFile(mountRaceTarget, []byte("data"))
+		}
+		want := tc.before
+		if e.tryMountMutation(t, i, mutate) {
+			want = tc.after
+		}
+		e.checkMountRaceTarget(t, mountRaceTarget, want)
+		if err := e.setMountReadOnly(false); err != nil {
+			t.Fatal(err)
+		}
+		e.removeMountRaceTarget(t, mountRaceTarget, want.Mode)
+	}
+}
+
+func (e *env) tryMountMutation(t *testing.T, iteration int, mutate func() (*vfs.FileDescription, error)) bool {
+	t.Helper()
+	// Check both ordered outcomes before racing the two operations.
+	applied := iteration != 0
+	if iteration < 2 {
+		if err := e.setMountReadOnly(!applied); err != nil {
+			t.Fatal(err)
+		}
+		fd, err := mutate()
+		if fd != nil {
+			fd.DecRef(e.ctx)
+		}
+		if applied {
+			if err != nil {
+				t.Fatalf("mutation before read-only remount: %v", err)
+			}
+		} else {
+			wantErrno(t, "mutation after read-only remount", err, linuxerr.EROFS)
+		}
+	} else {
+		applied = e.raceMountReadOnly(t, mutate)
+	}
+	if err := e.setMountReadOnly(true); err != nil {
+		t.Fatalf("read-only remount after closing all descriptions: %v", err)
+	}
+	return applied
+}
+
+func (e *env) removeMountRaceTarget(t *testing.T, path string, mode uint16) {
+	t.Helper()
+	var err error
+	switch mode & linux.S_IFMT {
+	case linux.S_IFDIR:
+		err = e.vfsObj.RmdirAt(e.ctx, e.creds, e.pop(path))
+	case linux.S_IFREG:
+		err = e.unlink(path)
+	}
+	if err != nil {
+		t.Fatalf("remove race target: %v", err)
+	}
+}
+
+// pauseMountRaceRelease stops a create after fs.mu is released but before
+// finishCreate initializes the file description.
+type pauseMountRaceRelease struct {
+	*vfs.Mount
+	unlocked, resume chan struct{}
+}
+
+func (p pauseMountRaceRelease) DecRef(ctx gvcontext.Context) {
+	close(p.unlocked)
+	<-p.resume
+	p.Mount.DecRef(ctx)
+}
+
+func TestMountSetattrDuringCreateFDInit(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		flags uint32
+	}{
+		{"lookup-first", linux.O_CREAT | linux.O_WRONLY},
+		{"lookup-first-readonly", linux.O_CREAT | linux.O_RDONLY},
+		{"create-first", linux.O_CREAT | linux.O_EXCL | linux.O_WRONLY},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			if tc.flags&linux.O_EXCL != 0 && !e.ws.plainNames() {
+				t.Skip("workspace requires lookup before create")
+			}
+			e.checkCreateWriterHandoff(t, tc.flags)
+		})
+	}
+}
+
+func (e *env) checkCreateWriterHandoff(t *testing.T, flags uint32) {
+	t.Helper()
+	const path = "target"
+	fs := e.root.Mount().Filesystem().Impl().(*filesystem)
+	pause := pauseMountRaceRelease{e.root.Mount(), make(chan struct{}), make(chan struct{})}
+	pause.IncRef()
+	fs.mu.Lock()
+	fs.pending = append(fs.pending, pause)
+	// Leave the reference for the OpenAt unlock to drop.
+	fs.mu.Unlock()
+
+	done := make(chan error, 1)
+	go func() {
+		fd, err := e.open(path, flags, 0o644)
+		if fd != nil {
+			fd.DecRef(e.ctx)
+		}
+		done <- err
+	}()
+	select {
+	case <-pause.unlocked:
+	case err := <-done:
+		close(pause.resume)
+		t.Fatalf("open completed before the create handoff: %v", err)
+	}
+	roErr := e.setMountReadOnly(true)
+	close(pause.resume)
+	openErr := <-done
+	wantErrno(t, "remount before file description init", roErr, linuxerr.EBUSY)
+	if openErr != nil {
+		t.Fatalf("open after create handoff: %v", openErr)
+	}
+	if err := e.setMountReadOnly(true); err != nil {
+		t.Fatalf("read-only remount after create closes: %v", err)
+	}
+	e.checkMountRaceTarget(t, path, linux.Statx{Mode: linux.S_IFREG | 0o644})
+}
+
 func TestEnvSmoke(t *testing.T) {
 	e := newEnv(t)
 	e.mustMkdir("sub")
@@ -288,5 +509,40 @@ func TestEnvSmoke(t *testing.T) {
 	}
 	if got := e.readdir("sub"); len(got) != 1 || got[0] != "a.txt" {
 		t.Fatalf("readdir = %v", got)
+	}
+}
+
+func TestGetDentryAtCheckReadable(t *testing.T) {
+	e := newEnv(t)
+	e.writeFile("secret", []byte("top-secret"))
+	if err := e.vfsObj.SetStatAt(e.ctx, e.creds, e.fpop("secret"), &vfs.SetStatOptions{
+		Stat: linux.Statx{Mask: linux.STATX_MODE | linux.STATX_UID | linux.STATX_GID, Mode: 0o600, UID: 0, GID: 0},
+	}); err != nil {
+		t.Fatalf("SetStatAt(secret): %v", err)
+	}
+	e.writeFile("public", []byte("hello"))
+	if err := e.vfsObj.SetStatAt(e.ctx, e.creds, e.fpop("public"), &vfs.SetStatOptions{
+		Stat: linux.Statx{Mask: linux.STATX_MODE | linux.STATX_UID | linux.STATX_GID, Mode: 0o644, UID: 0, GID: 0},
+	}); err != nil {
+		t.Fatalf("SetStatAt(public): %v", err)
+	}
+
+	unpriv := auth.NewUserCredentials(1000, 1000, nil, nil, e.creds.UserNamespace)
+
+	if vd, err := e.vfsObj.GetDentryAt(e.ctx, unpriv, e.fpop("secret"), &vfs.GetDentryOptions{CheckReadable: true}); !linuxerr.Equals(linuxerr.EACCES, err) {
+		if err == nil {
+			vd.DecRef(e.ctx)
+		}
+		t.Fatalf("GetDentryAt(secret, CheckReadable=true) = %v, want EACCES", err)
+	}
+	if vd, err := e.vfsObj.GetDentryAt(e.ctx, unpriv, e.fpop("secret"), &vfs.GetDentryOptions{}); err != nil {
+		t.Fatalf("GetDentryAt(secret, CheckReadable=false) = %v, want nil", err)
+	} else {
+		vd.DecRef(e.ctx)
+	}
+	if vd, err := e.vfsObj.GetDentryAt(e.ctx, unpriv, e.fpop("public"), &vfs.GetDentryOptions{CheckReadable: true}); err != nil {
+		t.Fatalf("GetDentryAt(public, CheckReadable=true) = %v, want nil", err)
+	} else {
+		vd.DecRef(e.ctx)
 	}
 }
