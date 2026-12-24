@@ -2,7 +2,7 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
-## [Unreleased]
+## [v0.43.10032026122400] - 2026-12-24
 
 - Updated gVisor to `release-20261224.0` (`06fa0e486e`). Checkpoints from earlier `v0.43.x` releases won't load because the saved state of procfs, mounts, and TCP connections changed.
 - Added `mount_setattr(2)` on `amd64` and `arm64`. Switching a mount to read-only now returns `EBUSY` during active mutations in `rpcfs`, `hostfs`, and `ext4lite`.
