@@ -1236,7 +1236,6 @@ var boundaryExceptions = []importException{
 	{[]string{"pkg/sentry/kernel"}, "pkg/hostarch", "addrhole_xplat.go returns platform address holes as hostarch.AddrRange"},
 	{[]string{"pkg/sentry/kernel"}, "pkg/errors/linuxerr", "kmsg_xplat.go returns EINVAL for /dev/kmsg writes above 1024 bytes"},
 	{[]string{"pkg/sentry/kernel"}, "pkg/waiter", "kmsg_xplat.go wakes /dev/kmsg and syslog readers via waiter.Queue"},
-	{[]string{"pkg/sentry/kernel"}, "pkg/marshal", "seccomp_vsyscall_xplat.go keeps the return address of a vsyscall as marshal.Marshallable"},
 	{[]string{"pkg/sentry/kernel"}, "pkg/metric", "seccomp_vsyscall_xplat.go counts each vsyscall in the weirdness metric"},
 	{[]string{"pkg/cpuid"}, "pkg/log", "arm64 feature discovery logs unrecognized CPU register fields"},
 	{[]string{"pkg/cpuid"}, "pkg/sentry/platform/hvcommon", "windows arm64 reads guest MIDR_EL1 and ID register definitions from hvcommon"},
