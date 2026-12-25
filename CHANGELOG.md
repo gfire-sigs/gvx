@@ -13,6 +13,11 @@ This change adds the binder driver and the ashmem device for Android guests. Bot
   - The unmodified `servicemanager` and `service` programs of `redroid/redroid:16.0.0_64only-latest` run over binder (`GVX_E2E_ANDROID=1`).
   - Known differences from Linux remain, such as the lack of priority inheritance. See `docs/android-guest.md` for the list.
 
+## [v0.43.10042026122500] - 2026-12-25
+
+- Updated gVisor to `release-20261225.0` (`b1507870c4`). Only unlinked `runsc/cmd` files changed, so checkpoints from `v0.43.10032026122400` stay load-compatible.
+- Added upstream release resolution (`-mode=resolve`) and reachability triage (`-mode=triage`) in `tools/upstream`, along with the scheduled `.github/workflows/upstream-sync.yml` workflow.
+
 ## [v0.43.10032026122400] - 2026-12-24
 
 - Updated gVisor to `release-20261224.0` (`06fa0e486e`). Checkpoints from earlier `v0.43.x` releases won't load because the saved state of procfs, mounts, and TCP connections changed.
