@@ -15,7 +15,9 @@
 package iouring
 
 import (
+	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/context"
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 )
 
@@ -33,6 +35,40 @@ type partner struct {
 	// pending counts the targets that have not published yet, plus one
 	// while the issuer of req still holds it (the collection bias).
 	pending int32
+	// lost counts the targets that a FUTEX_WAKE had taken before the cancel
+	// claimed them (W-2). applyLost removes them from res.
+	lost int32
+}
+
+// applyLost corrects the cancel result of p for its lost targets. ALL and ANY
+// return the number of cancelled requests. A cancel of one target gives
+// -ENOENT, as Linux v6.18 io_uring/cancel.c:io_cancel_remove does when
+// __io_futex_cancel fails, and LINK_TIMEOUT posts the same result.
+//
+// Precondition: the caller owns p.req, and no target is pending.
+func (p *partner) applyLost() {
+	if p.lost == 0 {
+		return
+	}
+	args, ok := p.req.args.(*cancelArgs)
+	if ok && args.Flags&(linux.IORING_ASYNC_CANCEL_ALL|linux.IORING_ASYNC_CANCEL_ANY) != 0 {
+		p.res.Res -= p.lost
+	} else {
+		p.res = Result{Err: linuxerr.ENOENT}
+	}
+	p.lost = 0
+}
+
+// loseCancel records that a FUTEX_WAKE had taken req before the cancel that
+// claimed it. The futex watcher of req calls it before it publishes req.
+//
+// +checklocksexclude:r.mu
+func (r *Ring) loseCancel(req *Request) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if p := req.partner; p != nil {
+		p.lost++
+	}
 }
 
 // claim moves p.req to reqCompleting. A parked partner waits in
@@ -82,6 +118,7 @@ func (r *Ring) postPartnersLocked(req *Request) (done []*partner, wroteToCQ bool
 		if p.pending > 0 || !p.claim() {
 			break
 		}
+		p.applyLost()
 		pr := p.req
 		cqe := resultToCQE(pr.SQE.UserData, p.res)
 		wrote, rel, f := r.postResultLocked(pr, p.res, cqe, shouldSkipCQE(pr, p.res, cqe))
@@ -162,6 +199,7 @@ func (req *Request) releaseParked(t *kernel.Task, res Result) (Result, bool) {
 	defer r.mu.Unlock()
 	p.pending--
 	if p.pending == 0 {
+		p.applyLost()
 		return p.res, true
 	}
 	if !req.state.CompareAndSwap(reqIssuing, reqWaiting) {

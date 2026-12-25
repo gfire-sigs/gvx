@@ -400,6 +400,12 @@ func RegisterSendMsgRing(t *kernel.Task, arg hostarch.Addr, nrArgs uint32) (int,
 // continuation in cont, and closes stopCh. The watcher runs fm.WaitComplete
 // and then cont, so a contended futex bucket delays only the watcher.
 //
+// Invariant W-2: a request with a waiter that FUTEX_WAKE removed and counted
+// completes as woken, whoever claimed it, and the cancel that claimed it
+// reports that it did not find it. Only the watcher knows this, after
+// fm.WaitComplete, so it decides both results. Linux v6.18
+// io_uring/futex.c:__io_futex_cancel decides under the hash bucket lock.
+//
 // Invariant R-1: at most one live watcher exists for a Request. A paused or
 // rolled-back request re-arms only after its watcher has detached.
 type futexWatchState struct {
@@ -413,6 +419,12 @@ type futexWatchState struct {
 	// watcher after stopCh closes. woken and idx report a wake that the
 	// watcher received.
 	cont func(ctx context.Context, woken bool, idx int)
+
+	// published, if not nil, closes after req published its CQE. lostCancel
+	// then reports that a wake took req before the cancel (W-2). The cancel
+	// that claimed req stores published before stopCh closes.
+	published  chan struct{}
+	lostCancel bool
 }
 
 // settle stores cont and wakes the watcher without waiting for it. The
@@ -457,8 +469,8 @@ func (req *Request) ParkFutexWait(ctx context.Context, fromSQPoll bool, fm *fute
 		return Result{Err: linuxerr.EINVAL}
 	}
 	if req.cancelled.Load() != 0 {
-		res := Result{Err: linuxerr.ECANCELED}
-		return req.unwindFutexWait(ctx, fm, target, waiters, &res)
+		// A FUTEX_WAKE may have taken a waiter already (W-2).
+		return req.UnwindFutexWaitv(ctx, fm, target, waiters, Result{Err: linuxerr.ECANCELED})
 	}
 
 	ws := &futexWatchState{
@@ -483,8 +495,13 @@ func (req *Request) ParkFutexWait(ctx context.Context, fromSQPoll bool, fm *fute
 	if !req.tryWaitFromIssuing() {
 		r.setFutexWatch(req, nil, false)
 		reg.releaseFutexWatcher()
-		req.unwindFutexWait(ctx, fm, target, waiters, nil)
-		return Result{Parked: true}
+		// req has another owner, which publishes it.
+		return req.runFutexUnwind(ctx, false, func() Result {
+			for _, w := range waiters {
+				fm.WaitComplete(w, target)
+			}
+			return Result{Parked: true}
+		})
 	}
 	// Invariant Q-3: a watcher that parks while a checkpoint quiesce lasts
 	// pauses itself, as armTimeout and armLinkTimeout pause their timers.
@@ -529,9 +546,9 @@ func (req *Request) ParkFutexWait(ctx context.Context, fromSQPoll bool, fm *fute
 				}
 			}
 		}
-		if woken && req.tryEnterIssuingFromWaiting() {
+		if woken && req.tryWinCompletionFromWaiting() {
 			r.setFutexWatch(req, nil, false)
-			req.finishFromIssuing(sctx, futexWokenResult(waitv, wokenIdx), true)
+			req.finalizeCollect(sctx, futexWokenResult(waitv, wokenIdx), true, false, nil)
 			return
 		}
 		// A claimer owns req. It stores its continuation before it closes
@@ -543,11 +560,8 @@ func (req *Request) ParkFutexWait(ctx context.Context, fromSQPoll bool, fm *fute
 	})
 
 	if req.cancelled.Load() != 0 {
-		if fromSQPoll {
-			req.cancelOffload(ctx)
-		} else {
-			req.cancel(ctx)
-		}
+		// The issuer must not wait for the watcher, as tryCancel can.
+		req.tryCancelFor(ctx, fromSQPoll, nil, nil)
 	}
 	return Result{Parked: true}
 }
@@ -560,25 +574,10 @@ func futexWokenResult(waitv bool, idx int) Result {
 	return Result{}
 }
 
-// unwindFutexWait unqueues prepared waiters of req and returns *res before
-// req parks. A nil res publishes nothing, for a caller that no longer owns
-// req.
-func (req *Request) unwindFutexWait(ctx context.Context, fm *futex.Manager, target futex.Target, waiters []*futex.Waiter, res *Result) Result {
-	return req.runFutexUnwind(ctx, res != nil, func() Result {
-		for _, w := range waiters {
-			fm.WaitComplete(w, target)
-		}
-		if res == nil {
-			return Result{Parked: true}
-		}
-		return *res
-	})
-}
-
-// UnwindFutexWaitv unqueues the waiters that a FUTEX_WAITV prepared before
-// one entry failed with fail. If a waiter was woken first, req completes with
-// its index instead, as Linux kernel/futex/waitwake.c:futex_unqueue_multiple
-// does.
+// UnwindFutexWaitv unqueues the waiters that a futex wait prepared before it
+// failed with fail, for example because a later FUTEX_WAITV entry failed. If a
+// waiter was woken first, req completes with its index instead, as Linux
+// kernel/futex/waitwake.c:futex_unqueue_multiple does.
 //
 // Precondition: caller owns req in reqIssuing state and every waiter in
 // waiters has been prepared via fm.WaitPrepare with target.

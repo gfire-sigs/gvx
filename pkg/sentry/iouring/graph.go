@@ -21,7 +21,7 @@ package iouring
 // Ring.mu. Every write of these fields after publication therefore holds
 // Ring.mu, through the helpers below or inside an existing Ring.mu section.
 // Only the goroutine that owns req's state (the issuer, the claim winner, or
-// the futex watcher after tryEnterIssuingFromWaiting) writes them, so that
+// the futex watcher after tryWinCompletionFromWaiting) writes them, so that
 // goroutine may read them without Ring.mu.
 
 // takeLinkTimeout detaches and returns req's LINK_TIMEOUT. The caller owns

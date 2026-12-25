@@ -359,10 +359,11 @@ func runningCountsForAll(cand *Request, crit *cancelCriteria) bool {
 // cancelFoundRunning reports whether a cancel that did not win cand found it
 // running, which ASYNC_CANCEL reports as -EALREADY (Linux
 // IO_WQ_CANCEL_RUNNING). A target this cancel interrupted was running when
-// found, even if its worker has since completed it. A completed target that
-// the cancel did not interrupt is not found (-ENOENT).
+// found, even if its worker has since completed it. A completing or completed
+// target that the cancel did not interrupt is not found (-ENOENT).
 func cancelFoundRunning(cand *Request, interrupted bool) bool {
-	return interrupted || cand.state.Load() != reqDone
+	st := cand.state.Load()
+	return interrupted || (st != reqCompleting && st != reqDone)
 }
 
 // registerSyncCancel implements IORING_REGISTER_SYNC_CANCEL.
