@@ -591,7 +591,7 @@ func TestIOUringFutexCancelTimeoutExitAndClose(t *testing.T) {
 	})
 
 	// 3. Task exit cancels parked FUTEX_WAIT submitted by that task.
-	peer := spawnPeerTaskWithCreds(t, h, h.task.Credentials(), h.task.FDTable())
+	peer := spawnPeerTaskWithFDTable(t, h, h.task.Credentials(), h.task.FDTable())
 	peer.run(t, func(task *kernel.Task) error {
 		peerFutex := peer.scratch + 512
 		if err := putUserU32(task, peerFutex, 7); err != nil {

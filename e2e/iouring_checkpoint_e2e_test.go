@@ -24,14 +24,14 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"os/exec"
+
 	"z.gfire.dev/gvx/internal/acceptprog"
 	"z.gfire.dev/gvx/pkg/gvx"
-
-	"os/exec"
-	"sync"
 )
 
 func readBundleManifestVersion(t *testing.T, dir string) (int, bool) {
@@ -109,7 +109,7 @@ func runIOUringCheckpointRestoreScenario(t *testing.T, b gateBackend, bin string
 		_ = sb.Close()
 	}()
 
-	stdout1.waitForSubstring(t, readyMarker+"\n", 30*time.Second)
+	stdout1.waitForSubstring(t, readyMarker+"\n", 30*time.Second, stderr1)
 
 	if sc.alsoCheckLeaveRunning {
 		if err := sb.Checkpoint(ctx, gvx.CheckpointOptions{LeaveRunning: true}); err != nil {
@@ -191,21 +191,6 @@ func runIOUringCheckpointRestoreScenario(t *testing.T, b gateBackend, bin string
 	}
 }
 
-func TestE2EIOUringCheckpointRestoreArmedAllClasses(t *testing.T) {
-	bin := acceptprog.BuildIOUringProbe(t, runtime.GOARCH)
-	for _, b := range fixedAddressBackends() {
-		t.Run(b.name, func(t *testing.T) {
-			requireFixedAddressBackend(t, b)
-			runIOUringCheckpointRestoreScenario(t, b, bin, ioUringCheckpointScenario{
-				mode:                  "checkpoint-armed",
-				readyMarker:           "READY:armed",
-				verifyMarker:          "VERIFIED:armed",
-				alsoCheckLeaveRunning: true,
-			})
-		})
-	}
-}
-
 func TestE2EIOUringCheckpointDeferTaskrunPendingLocalWork(t *testing.T) {
 	bin := acceptprog.BuildIOUringProbe(t, runtime.GOARCH)
 	for _, b := range fixedAddressBackends() {
@@ -229,44 +214,6 @@ func TestE2EIOUringCheckpointDeadSQPoll(t *testing.T) {
 				mode:         "checkpoint-dead-sqpoll",
 				readyMarker:  "READY:dead-sqpoll",
 				verifyMarker: "VERIFIED:dead-sqpoll",
-			})
-		})
-	}
-}
-
-func TestE2EIOUringCheckpointFIFOWorkerRequeue(t *testing.T) {
-	bin := acceptprog.BuildIOUringProbe(t, runtime.GOARCH)
-	for _, b := range fixedAddressBackends() {
-		t.Run(b.name, func(t *testing.T) {
-			requireFixedAddressBackend(t, b)
-			runIOUringCheckpointRestoreScenario(t, b, bin, ioUringCheckpointScenario{
-				mode:                  "checkpoint-fifo-worker",
-				readyMarker:           "READY:fifo-worker",
-				verifyMarker:          "VERIFIED:fifo-worker",
-				alsoCheckLeaveRunning: true,
-			})
-		})
-	}
-}
-
-// TestE2EIOUringCheckpointFIFOCreateWorker verifies that a guest
-// OPENAT(O_WRONLY|O_CREAT|O_TRUNC) blocked on a FIFO without a reader no longer
-// vetoes checkpoint: both the LeaveRunning and the final checkpoint succeed.
-// READY proves only the submission, so after restore the guest opens a reader
-// and accepts one CQE with EINTR or a descriptor. No other file is truncated,
-// and no writer is left on the FIFO. The rename and name reuse case requires
-// EINTR and runs in pkg/gvx, where the test waits for the FIFO wait
-// (TestIOUringCheckpointFIFOCreateOpenCompletesEINTR).
-func TestE2EIOUringCheckpointFIFOCreateWorker(t *testing.T) {
-	bin := acceptprog.BuildIOUringProbe(t, runtime.GOARCH)
-	for _, b := range fixedAddressBackends() {
-		t.Run(b.name, func(t *testing.T) {
-			requireFixedAddressBackend(t, b)
-			runIOUringCheckpointRestoreScenario(t, b, bin, ioUringCheckpointScenario{
-				mode:                  "checkpoint-fifo-create-worker",
-				readyMarker:           "READY:fifo-create-worker",
-				verifyMarker:          "VERIFIED:fifo-create-worker",
-				alsoCheckLeaveRunning: true,
 			})
 		})
 	}
@@ -414,6 +361,66 @@ func runIOUringFreshRestoreHelper(t *testing.T) {
 	_, _ = os.Stdout.WriteString("FRESH_RESTORE_OK\n")
 }
 
+const (
+	ioUringFreshRestoreHelperEnv = "GVX_E2E_IOURING_FRESH_RESTORE_HELPER"
+	ioUringFreshRestoreDirEnv    = "GVX_E2E_IOURING_FRESH_RESTORE_DIR"
+	ioUringFreshRestoreCacheEnv  = "GVX_E2E_IOURING_FRESH_RESTORE_CACHE"
+	ioUringFreshRestorePlatEnv   = "GVX_E2E_IOURING_FRESH_RESTORE_PLAT"
+)
+
+func TestE2EIOUringCheckpointRestoreArmedAllClasses(t *testing.T) {
+	bin := acceptprog.BuildIOUringProbe(t, runtime.GOARCH)
+	for _, b := range fixedAddressBackends() {
+		t.Run(b.name, func(t *testing.T) {
+			requireFixedAddressBackend(t, b)
+			runIOUringCheckpointRestoreScenario(t, b, bin, ioUringCheckpointScenario{
+				mode:                  "checkpoint-armed",
+				readyMarker:           "READY:armed",
+				verifyMarker:          "VERIFIED:armed",
+				alsoCheckLeaveRunning: true,
+			})
+		})
+	}
+}
+
+func TestE2EIOUringCheckpointFIFOWorkerRequeue(t *testing.T) {
+	bin := acceptprog.BuildIOUringProbe(t, runtime.GOARCH)
+	for _, b := range fixedAddressBackends() {
+		t.Run(b.name, func(t *testing.T) {
+			requireFixedAddressBackend(t, b)
+			runIOUringCheckpointRestoreScenario(t, b, bin, ioUringCheckpointScenario{
+				mode:                  "checkpoint-fifo-worker",
+				readyMarker:           "READY:fifo-worker",
+				verifyMarker:          "VERIFIED:fifo-worker",
+				alsoCheckLeaveRunning: true,
+			})
+		})
+	}
+}
+
+// TestE2EIOUringCheckpointFIFOCreateWorker verifies that a guest
+// OPENAT(O_WRONLY|O_CREAT|O_TRUNC) blocked on a FIFO without a reader no longer
+// vetoes checkpoint: both the LeaveRunning and the final checkpoint succeed.
+// READY proves only the submission, so after restore the guest opens a reader
+// and accepts one CQE with EINTR or a descriptor. No other file is truncated,
+// and no writer is left on the FIFO. The rename and name reuse case requires
+// EINTR and runs in pkg/gvx, where the test waits for the FIFO wait
+// (TestIOUringCheckpointFIFOCreateOpenCompletesEINTR).
+func TestE2EIOUringCheckpointFIFOCreateWorker(t *testing.T) {
+	bin := acceptprog.BuildIOUringProbe(t, runtime.GOARCH)
+	for _, b := range fixedAddressBackends() {
+		t.Run(b.name, func(t *testing.T) {
+			requireFixedAddressBackend(t, b)
+			runIOUringCheckpointRestoreScenario(t, b, bin, ioUringCheckpointScenario{
+				mode:                  "checkpoint-fifo-create-worker",
+				readyMarker:           "READY:fifo-create-worker",
+				verifyMarker:          "VERIFIED:fifo-create-worker",
+				alsoCheckLeaveRunning: true,
+			})
+		})
+	}
+}
+
 // TestE2EIOUringCheckpointConcurrentSandboxes covers Required Test 10: two
 // sandboxes in one host process where one checkpoints and restores while the
 // other runs continuous io_uring load without cross-sandbox interference.
@@ -471,10 +478,3 @@ type concurrentLoadError struct {
 func (e *concurrentLoadError) Error() string {
 	return "concurrent sandbox " + e.area + " failed:\n" + e.out
 }
-
-const (
-	ioUringFreshRestoreHelperEnv = "GVX_E2E_IOURING_FRESH_RESTORE_HELPER"
-	ioUringFreshRestoreDirEnv    = "GVX_E2E_IOURING_FRESH_RESTORE_DIR"
-	ioUringFreshRestoreCacheEnv  = "GVX_E2E_IOURING_FRESH_RESTORE_CACHE"
-	ioUringFreshRestorePlatEnv   = "GVX_E2E_IOURING_FRESH_RESTORE_PLAT"
-)

@@ -87,7 +87,7 @@ func submitRawOne(task *kernel.Task, ringFD int32, params linux.IOUringParams, r
 	if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), *sqTail); err != nil {
 		return linux.IOUringCqe{}, err
 	}
-	if _, err := ioUringEnterBounded(task, ringFD, 1, 1, 0, defaultTestEnterTimeout); err != nil {
+	if _, err := ioUringEnterBounded(task, ringFD, 1, 1, 0); err != nil {
 		return linux.IOUringCqe{}, err
 	}
 	cqe, err := readTaskCQE(task, ringsAddr, params, *cqHead)
@@ -116,7 +116,7 @@ func popOneCQE(task *kernel.Task, ringFD int32, params linux.IOUringParams, ring
 		return linux.IOUringCqe{}, err
 	}
 	if cqTail == *cqHead {
-		if _, err := ioUringEnterBounded(task, ringFD, 0, 1, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 0, 1, 0); err != nil {
 			return linux.IOUringCqe{}, err
 		}
 	}
@@ -163,7 +163,7 @@ func TestIOUringNetSocketBindListenConnectAcceptShutdown(t *testing.T) {
 		if _, err := task.CopyOutBytes(regAddr, regRaw[:]); err != nil {
 			return err
 		}
-		if _, err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_FILES2, regAddr, uint32(reg.SizeBytes())); err != nil {
+		if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_FILES2, regAddr, uint32(reg.SizeBytes())); err != nil {
 			return fmt.Errorf("REGISTER_FILES2 sparse: %w", err)
 		}
 
@@ -278,7 +278,7 @@ func TestIOUringNetSocketBindListenConnectAcceptShutdown(t *testing.T) {
 			}); err != nil {
 				return err
 			}
-			if _, err := ioUringEnterBounded(task, ringFD, 1, 2, 0, defaultTestEnterTimeout); err != nil {
+			if _, err := ioUringEnterBounded(task, ringFD, 1, 2, 0); err != nil {
 				return fmt.Errorf("enter connect %d: %w", i, err)
 			}
 
@@ -317,7 +317,7 @@ func TestIOUringNetSocketBindListenConnectAcceptShutdown(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if _, err := ioUringEnterBounded(task, ringFD, 1, 2, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 1, 2, 0); err != nil {
 			return fmt.Errorf("cancel multishot accept: %w", err)
 		}
 		var sawCancelOK, sawAcceptCanceled bool
@@ -471,7 +471,7 @@ func TestIOUringNetSendZCRecvMultishotAndWaitall(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if _, err := ioUringEnterBounded(task, ringFD, 2, 3, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 2, 3, 0); err != nil {
 			return fmt.Errorf("enter SEND_ZC link: %w", err)
 		}
 		c1, err := popOneCQE(task, ringFD, params, ringsAddr, &cqHead)
@@ -588,7 +588,7 @@ func TestIOUringNetSendZCRecvMultishotAndWaitall(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if _, err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_PBUF_RING, regAddr, 1); err != nil {
+		if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_PBUF_RING, regAddr, 1); err != nil {
 			return fmt.Errorf("REGISTER_PBUF_RING: %w", err)
 		}
 		pbufRingAddr, _, err := mmapTaskPbufRing(task, ringFD, bgid, 4)
@@ -635,7 +635,7 @@ func TestIOUringNetSendZCRecvMultishotAndWaitall(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if _, err := ioUringEnterBounded(task, ringFD, 1, 3, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 1, 3, 0); err != nil {
 			return fmt.Errorf("enter RECV multishot: %w", err)
 		}
 
@@ -758,7 +758,7 @@ func TestIOUringNetRecvMsgMultishotHeaderAndSCMRights(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if _, err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_PBUF_RING, regAddr, 1); err != nil {
+		if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_PBUF_RING, regAddr, 1); err != nil {
 			return fmt.Errorf("REGISTER_PBUF_RING: %w", err)
 		}
 		pbufRingAddr, _, err := mmapTaskPbufRing(task, ringFD, bgid, 4)
@@ -796,7 +796,7 @@ func TestIOUringNetRecvMsgMultishotHeaderAndSCMRights(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if _, err := ioUringEnterBounded(task, ringFD, 1, 1, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 1, 1, 0); err != nil {
 			return fmt.Errorf("enter RECVMSG multishot: %w", err)
 		}
 		cqe, err = popOneCQE(task, ringFD, params, ringsAddr, &cqHead)
@@ -1244,7 +1244,7 @@ func TestIOUringMultishotRecvDrainsExactBufferGroupWithENOBUFS(t *testing.T) {
 				}); err != nil {
 					return err
 				}
-				if _, err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_PBUF_RING, regAddr, 1); err != nil {
+				if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_PBUF_RING, regAddr, 1); err != nil {
 					return fmt.Errorf("REGISTER_PBUF_RING: %w", err)
 				}
 				pbufRingAddr, _, err := mmapTaskPbufRing(task, ringFD, bgid, uint32(nBufs))
@@ -1289,7 +1289,7 @@ func TestIOUringMultishotRecvDrainsExactBufferGroupWithENOBUFS(t *testing.T) {
 					return err
 				}
 				wantCQEs := uint32(nBufs) + 1
-				if _, err := ioUringEnterBounded(task, ringFD, 1, wantCQEs, 0, defaultTestEnterTimeout); err != nil {
+				if _, err := ioUringEnterBounded(task, ringFD, 1, wantCQEs, 0); err != nil {
 					return fmt.Errorf("enter RECV multishot (want %d CQEs): %w", wantCQEs, err)
 				}
 				for i := range nBufs {

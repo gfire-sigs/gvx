@@ -85,7 +85,7 @@ func registerFixedFilesWithTags(task *kernel.Task, ringFD int32, scratch hostarc
 	if _, err := task.CopyOutBytes(regAddr, buf); err != nil {
 		return err
 	}
-	_, err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_FILES2, regAddr, uint32(reg.SizeBytes()))
+	err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_FILES2, regAddr, uint32(reg.SizeBytes()))
 	return err
 }
 
@@ -100,7 +100,7 @@ func registerSparseFixedFiles(task *kernel.Task, ringFD int32, scratch hostarch.
 	if _, err := task.CopyOutBytes(regAddr, buf); err != nil {
 		return err
 	}
-	_, err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_FILES2, regAddr, uint32(reg.SizeBytes()))
+	err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_FILES2, regAddr, uint32(reg.SizeBytes()))
 	return err
 }
 
@@ -111,11 +111,11 @@ func TestIOUringIntegrationCancelFixedFD(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		r1, w1, err := makeFileOpsPipeFDs(task, h.scratch+2048, 0)
+		r1, w1, err := makeFileOpsPipeFDs(task, h.scratch+2048)
 		if err != nil {
 			return err
 		}
-		r2, w2, err := makeFileOpsPipeFDs(task, h.scratch+2080, 0)
+		r2, w2, err := makeFileOpsPipeFDs(task, h.scratch+2080)
 		if err != nil {
 			return err
 		}
@@ -183,7 +183,7 @@ func TestIOUringIntegrationCancelFixedFD(t *testing.T) {
 		if _, err := task.CopyOutBytes(regAddr, regBuf); err != nil {
 			return err
 		}
-		if _, err := registerIOUringOp(task, ring.ringFD, linux.IORING_REGISTER_SYNC_CANCEL, regAddr, 1); err != nil {
+		if err := registerIOUringOp(task, ring.ringFD, linux.IORING_REGISTER_SYNC_CANCEL, regAddr, 1); err != nil {
 			return fmt.Errorf("SYNC_CANCEL FD_FIXED slot 1: %w", err)
 		}
 		cqe, err = ring.waitOne()
@@ -364,15 +364,15 @@ func TestIOUringIntegrationSpliceTeeFixedAndPipeDirect(t *testing.T) {
 
 		// Verify resource tag CQE for SPLICE_F_FD_IN_FIXED fires ONLY after an
 		// armed splice finishes (Invariant B2).
-		rFD, wFD, err := makeFileOpsPipeFDs(task, h.scratch+2240, 0)
+		rFD, wFD, err := makeFileOpsPipeFDs(task, h.scratch+2240)
 		if err != nil {
 			return err
 		}
-		_, outWFD, err := makeFileOpsPipeFDs(task, h.scratch+2260, 0)
+		_, outWFD, err := makeFileOpsPipeFDs(task, h.scratch+2260)
 		if err != nil {
 			return err
 		}
-		if _, err := registerIOUringOp(task, ring.ringFD, linux.IORING_UNREGISTER_FILES, 0, 0); err != nil {
+		if err := registerIOUringOp(task, ring.ringFD, linux.IORING_UNREGISTER_FILES, 0, 0); err != nil {
 			return err
 		}
 		const inTag = uint64(0x55aa)
@@ -436,7 +436,7 @@ func TestIOUringIntegrationFixedFilePollEpollFileOpsAndDeferredFDTable(t *testin
 		if err != nil {
 			return err
 		}
-		rPipe, wPipe, err := makeFileOpsPipeFDs(task, h.scratch+2048, 0)
+		rPipe, wPipe, err := makeFileOpsPipeFDs(task, h.scratch+2048)
 		if err != nil {
 			return err
 		}
@@ -555,11 +555,11 @@ func TestIOUringIntegrationLinkTimeoutOnSpliceAndCancelKinds(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		r1, _, err := makeFileOpsPipeFDs(task, h.scratch+2048, 0)
+		r1, _, err := makeFileOpsPipeFDs(task, h.scratch+2048)
 		if err != nil {
 			return err
 		}
-		_, w2, err := makeFileOpsPipeFDs(task, h.scratch+2080, 0)
+		_, w2, err := makeFileOpsPipeFDs(task, h.scratch+2080)
 		if err != nil {
 			return err
 		}
@@ -672,11 +672,11 @@ func TestIOUringIntegrationConcurrentFixedSpliceCancelRace(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		r1FD, w1FD, err := makeFileOpsPipeFDs(task, h.scratch+2048, 0)
+		r1FD, w1FD, err := makeFileOpsPipeFDs(task, h.scratch+2048)
 		if err != nil {
 			return err
 		}
-		_, w2FD, err := makeFileOpsPipeFDs(task, h.scratch+2080, 0)
+		_, w2FD, err := makeFileOpsPipeFDs(task, h.scratch+2080)
 		if err != nil {
 			return err
 		}

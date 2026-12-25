@@ -151,7 +151,7 @@ func runSQPollInlineRevokeCase(t *testing.T, name string, fixed bool, event stri
 				Len:              1,
 				OffOrAddrOrCmdOp: ^uint64(0),
 				UserData:         0x7b01,
-			}, 0, 0); err != nil {
+			}, 0); err != nil {
 				return err
 			}
 			if err := ckptPutU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {

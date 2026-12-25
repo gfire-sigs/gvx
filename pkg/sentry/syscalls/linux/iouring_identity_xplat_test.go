@@ -46,7 +46,14 @@ func getUserCQEByMask(task *kernel.Task, ringsAddr hostarch.Addr, params linux.I
 	return cqe, nil
 }
 
-func spawnPeerTaskWithCreds(t *testing.T, h *ioUringTaskHarness, creds *auth.Credentials, sharedFDTable *kernel.FDTable) *ioUringTaskHarness {
+func spawnPeerTaskWithCreds(t *testing.T, h *ioUringTaskHarness, creds *auth.Credentials) *ioUringTaskHarness {
+	t.Helper()
+	return spawnPeerTaskWithFDTable(t, h, creds, nil)
+}
+
+// spawnPeerTaskWithFDTable is spawnPeerTaskWithCreds with the FD table
+// sharedFDTable, or a new one if it is nil.
+func spawnPeerTaskWithFDTable(t *testing.T, h *ioUringTaskHarness, creds *auth.Credentials, sharedFDTable *kernel.FDTable) *ioUringTaskHarness {
 	t.Helper()
 	k := h.k
 	sctx := k.SupervisorContext()
@@ -160,7 +167,7 @@ func TestIOUringPersonalityCredentialsAndIsolation(t *testing.T) {
 	dmesgFile := openCredCheckedFileForTest(t, hRoot.k)
 
 	unprivCreds := auth.NewUserCredentials(1000, 1000, nil, &auth.TaskCapabilities{}, hRoot.k.RootUserNamespace())
-	hUser := spawnPeerTaskWithCreds(t, hRoot, unprivCreds, nil)
+	hUser := spawnPeerTaskWithCreds(t, hRoot, unprivCreds)
 
 	var (
 		ring1File *vfs.FileDescription
@@ -308,7 +315,7 @@ func TestIOUringPersonalityCredentialsAndIsolation(t *testing.T) {
 			if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), seq+1); err != nil {
 				return linux.IOUringCqe{}, err
 			}
-			if _, err := ioUringEnterBounded(task, fd, 1, 1, 0, defaultTestEnterTimeout); err != nil {
+			if _, err := ioUringEnterBounded(task, fd, 1, 1, 0); err != nil {
 				return linux.IOUringCqe{}, err
 			}
 			cqe, err := getUserCQEByMask(task, ringsAddr, params, seq)
@@ -526,7 +533,7 @@ func TestIOUringPersonalityCredentialsAndIsolation(t *testing.T) {
 		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), seq+1); err != nil {
 			return err
 		}
-		if _, err := ioUringEnterBounded(task, r1FD, 1, 1, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, r1FD, 1, 1, 0); err != nil {
 			return err
 		}
 		cqe, err := getUserCQEByMask(task, ringsAddr, params, seq)
@@ -545,7 +552,7 @@ func TestIOUringRegisteredRingFDReleasedOnTaskExit(t *testing.T) {
 	if err := iouring.SetLimits(hMain.k, iouring.Limits{MaxRings: 1}); err != nil {
 		t.Fatalf("SetLimits: %v", err)
 	}
-	hChild := spawnPeerTaskWithCreds(t, hMain, auth.NewRootCredentials(hMain.k.RootUserNamespace()), nil)
+	hChild := spawnPeerTaskWithCreds(t, hMain, auth.NewRootCredentials(hMain.k.RootUserNamespace()))
 
 	// Child creates the sole allowed ring, registers it in its own task table,
 	// and closes the regular FD so only the registered slot retains the ring.
@@ -876,7 +883,7 @@ func checkRestrictedSubmissions(task *kernel.Task, r restrictedRing) error {
 			fdArg = int32(r.regIdx)
 			flags |= linux.IORING_ENTER_REGISTERED_RING
 		}
-		if _, err := ioUringEnterBounded(task, fdArg, uint32(len(sqes)), uint32(len(sqes)), flags, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, fdArg, uint32(len(sqes)), uint32(len(sqes)), flags); err != nil {
 			return err
 		}
 		for i, want := range wantRes {
@@ -935,7 +942,7 @@ func TestIOUringRegisteredRingFDsIsolationAndLifecycle(t *testing.T) {
 		t.Fatalf("SetLimits: %v", err)
 	}
 	peerCreds := auth.NewRootCredentials(h1.k.RootUserNamespace())
-	h2 := spawnPeerTaskWithCreds(t, h1, peerCreds, nil)
+	h2 := spawnPeerTaskWithCreds(t, h1, peerCreds)
 
 	var (
 		regIdx    uint32
@@ -1131,7 +1138,7 @@ func checkEnterViaRegisteredRing(task *kernel.Task, regIdx uint32, params linux.
 	if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
 		return err
 	}
-	if n, err := ioUringEnterBounded(task, int32(regIdx), 1, 1, linux.IORING_ENTER_REGISTERED_RING, defaultTestEnterTimeout); err != nil || n != 1 {
+	if n, err := ioUringEnterBounded(task, int32(regIdx), 1, 1, linux.IORING_ENTER_REGISTERED_RING); err != nil || n != 1 {
 		return fmt.Errorf("enter via registered ring = (%d, %w), want (1, nil)", n, err)
 	}
 	cqe, err := getUserCQEByMask(task, ringsAddr, params, 0)
@@ -1252,7 +1259,7 @@ func checkIOWQMaxWorkers(task *kernel.Task, ringFD int32, mwAddr hostarch.Addr) 
 
 func TestIOUringSingleIssuerDisabledWithRestrictions(t *testing.T) {
 	h1 := bootIOUringTestTask(t, "iouring-si-disabled-restrict")
-	h2 := spawnPeerTaskWithCreds(t, h1, auth.NewRootCredentials(h1.k.RootUserNamespace()), nil)
+	h2 := spawnPeerTaskWithCreds(t, h1, auth.NewRootCredentials(h1.k.RootUserNamespace()))
 
 	var ringFile *vfs.FileDescription
 	h1.run(t, func(task *kernel.Task) error {
@@ -1310,7 +1317,7 @@ func TestIOUringSingleIssuerDisabledWithRestrictions(t *testing.T) {
 
 func TestIOUringIdentityConcurrentAccess(t *testing.T) {
 	h1 := bootIOUringTestTask(t, "iouring-id-conc")
-	h2 := spawnPeerTaskWithCreds(t, h1, auth.NewRootCredentials(h1.k.RootUserNamespace()), nil)
+	h2 := spawnPeerTaskWithCreds(t, h1, auth.NewRootCredentials(h1.k.RootUserNamespace()))
 
 	var ringFile *vfs.FileDescription
 	h1.run(t, func(task *kernel.Task) error {

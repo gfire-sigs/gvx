@@ -110,7 +110,7 @@ func setupContendedFutexRing(t *testing.T, name string, ringFlags uint32, linkTi
 				AddrOrSpliceOff: uint64(c.owner.scratch),
 				Len:             1,
 				UserData:        0x8802,
-			}, 0, 0); err != nil {
+			}, 0); err != nil {
 				return err
 			}
 			n = 2
@@ -304,7 +304,7 @@ func TestIOUringSQPollAndLinkedAsyncCancelContendedFutexOrdersCQEsWithoutBlockin
 						AddrOrSpliceOff: uint64(c.owner.scratch),
 						Len:             1,
 						UserData:        0x8806,
-					}, linux.IORING_TIMEOUT_ETIME_SUCCESS, 0); err != nil {
+					}, linux.IORING_TIMEOUT_ETIME_SUCCESS); err != nil {
 						return err
 					}
 					n++
@@ -314,12 +314,12 @@ func TestIOUringSQPollAndLinkedAsyncCancelContendedFutexOrdersCQEsWithoutBlockin
 						Opcode:   linux.IORING_OP_NOP,
 						Flags:    linux.IOSQE_IO_LINK,
 						UserData: 0x8804,
-					}, 0, 0); err != nil {
+					}, 0); err != nil {
 						return err
 					}
 					n++
 				}
-				if err := ckptPutSQE(task, c.sqesAddr, c.slot(n), cancel, 0, 0); err != nil {
+				if err := ckptPutSQE(task, c.sqesAddr, c.slot(n), cancel, 0); err != nil {
 					return err
 				}
 				return c.submit(task, n+1)
@@ -345,7 +345,7 @@ func TestIOUringSQPollAndLinkedAsyncCancelContendedFutexOrdersCQEsWithoutBlockin
 				if err := ckptPutSQE(task, c.sqesAddr, c.slot(0), linux.IOUringSqe{
 					Opcode:   linux.IORING_OP_NOP,
 					UserData: 0x8805,
-				}, 0, 0); err != nil {
+				}, 0); err != nil {
 					return err
 				}
 				return c.submit(task, 1)
@@ -390,13 +390,13 @@ func TestIOUringSQPollLinkTimeoutUpdateContendedFutexOrdersCQEsWithoutBlockingPa
 			AddrOrSpliceOff:  0x8802,
 			OffOrAddrOrCmdOp: uint64(c.owner.scratch),
 			UserData:         0x8803,
-		}, linux.IORING_TIMEOUT_UPDATE|linux.IORING_LINK_TIMEOUT_UPDATE, 0); err != nil {
+		}, linux.IORING_TIMEOUT_UPDATE|linux.IORING_LINK_TIMEOUT_UPDATE); err != nil {
 			return err
 		}
 		if err := ckptPutSQE(task, c.sqesAddr, c.slot(1), linux.IOUringSqe{
 			Opcode:   linux.IORING_OP_NOP,
 			UserData: 0x8805,
-		}, 0, 0); err != nil {
+		}, 0); err != nil {
 			return err
 		}
 		// The fired LINK_TIMEOUT has left the list (Linux
@@ -406,7 +406,7 @@ func TestIOUringSQPollLinkTimeoutUpdateContendedFutexOrdersCQEsWithoutBlockingPa
 			AddrOrSpliceOff:  0x8802,
 			OffOrAddrOrCmdOp: uint64(c.owner.scratch),
 			UserData:         0x8807,
-		}, linux.IORING_TIMEOUT_UPDATE|linux.IORING_LINK_TIMEOUT_UPDATE, 0); err != nil {
+		}, linux.IORING_TIMEOUT_UPDATE|linux.IORING_LINK_TIMEOUT_UPDATE); err != nil {
 			return err
 		}
 		return c.submit(task, 3)

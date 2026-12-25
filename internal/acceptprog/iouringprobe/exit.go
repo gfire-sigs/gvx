@@ -98,7 +98,7 @@ func testExitCancelsArmedRead() error {
 			UserData: 4001,
 		})
 		if n, errno := r.enter(1, 0, 0, nil, 0); errno != 0 || n != 1 {
-			return fmt.Errorf("exiting thread submit = (%d, %v), want (1, 0)", n, errno)
+			return fmt.Errorf("exiting thread submit = (%d, %w), want (1, 0)", n, errno)
 		}
 		return nil
 	}); err != nil {
@@ -106,11 +106,27 @@ func testExitCancelsArmedRead() error {
 	}
 
 	if errno := waitCQETimeout(r, 1, 3*time.Second); errno != 0 {
-		return fmt.Errorf("wait for ECANCELED after thread exit: %v", errno)
+		return fmt.Errorf("wait for ECANCELED after thread exit: %w", errno)
 	}
 	cqe := r.readCQE(0)
 	if cqe.UserData != 4001 || cqe.Res != -int32(unix.ECANCELED) {
 		return fmt.Errorf("cqe = %+v, want UserData=4001 Res=-ECANCELED (%d)", cqe, -int32(unix.ECANCELED))
+	}
+	return nil
+}
+
+// submitPipeRead submits one READ of buf from fd on r. who names the
+// submitting thread in the error.
+func submitPipeRead(r *probeRing, fd int, buf []byte, userData uint64, who string) error {
+	r.pushSQE(ioUringSQE{
+		Opcode:   ioRingOpRead,
+		FD:       int32(fd),
+		Addr:     uint64(uintptr(unsafe.Pointer(&buf[0]))),
+		Len:      uint32(len(buf)),
+		UserData: userData,
+	})
+	if n, errno := r.enter(1, 0, 0, nil, 0); errno != 0 || n != 1 {
+		return fmt.Errorf("%s submit = (%d, %w), want (1, 0)", who, n, errno)
 	}
 	return nil
 }
@@ -138,37 +154,20 @@ func testExitKeepsOtherOwner() error {
 	defer r.Close()
 
 	surviveBuf := make([]byte, 16)
-	r.pushSQE(ioUringSQE{
-		Opcode:   ioRingOpRead,
-		FD:       int32(pSurvive[0]),
-		Addr:     uint64(uintptr(unsafe.Pointer(&surviveBuf[0]))),
-		Len:      uint32(len(surviveBuf)),
-		UserData: 4010,
-	})
-	if n, errno := r.enter(1, 0, 0, nil, 0); errno != 0 || n != 1 {
-		return fmt.Errorf("surviving thread submit = (%d, %v), want (1, 0)", n, errno)
+	if err := submitPipeRead(r, pSurvive[0], surviveBuf, 4010, "surviving thread"); err != nil {
+		return err
 	}
 
 	exitBuf := make([]byte, 16)
 	if err := runOnExitingOSThread(func() error {
-		r.pushSQE(ioUringSQE{
-			Opcode:   ioRingOpRead,
-			FD:       int32(pExit[0]),
-			Addr:     uint64(uintptr(unsafe.Pointer(&exitBuf[0]))),
-			Len:      uint32(len(exitBuf)),
-			UserData: 4011,
-		})
-		if n, errno := r.enter(1, 0, 0, nil, 0); errno != 0 || n != 1 {
-			return fmt.Errorf("exiting thread submit = (%d, %v), want (1, 0)", n, errno)
-		}
-		return nil
+		return submitPipeRead(r, pExit[0], exitBuf, 4011, "exiting thread")
 	}); err != nil {
 		return err
 	}
 
 	// Exiting thread's request cancels; surviving thread's request remains armed.
 	if errno := waitCQETimeout(r, 1, 3*time.Second); errno != 0 {
-		return fmt.Errorf("wait for exiting thread ECANCELED: %v", errno)
+		return fmt.Errorf("wait for exiting thread ECANCELED: %w", errno)
 	}
 	cqe0 := r.readCQE(0)
 	if cqe0.UserData != 4011 || cqe0.Res != -int32(unix.ECANCELED) {
@@ -184,7 +183,7 @@ func testExitKeepsOtherOwner() error {
 		return err
 	}
 	if errno := waitCQETimeout(r, 1, 3*time.Second); errno != 0 {
-		return fmt.Errorf("wait for surviving thread read: %v", errno)
+		return fmt.Errorf("wait for surviving thread read: %w", errno)
 	}
 	cqe1 := r.readCQE(1)
 	if cqe1.UserData != 4010 || cqe1.Res != 8 || string(surviveBuf[:8]) != "alive-ok" {
@@ -231,12 +230,12 @@ func testExitProcessInheritedRing() error {
 	cmd.ExtraFiles = []*os.File{ringFile, pipeFile}
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("exit-child failed: %v\n%s", err, string(out))
+		return fmt.Errorf("exit-child failed: %w\n%s", err, string(out))
 	}
 
 	// Child armed a read on the inherited ring and exited; parent receives ECANCELED.
 	if errno := waitCQETimeout(r, 1, 3*time.Second); errno != 0 {
-		return fmt.Errorf("parent wait after child exit: %v", errno)
+		return fmt.Errorf("parent wait after child exit: %w", errno)
 	}
 	cqe := r.readCQE(0)
 	if cqe.UserData != 4020 || cqe.Res != -int32(unix.ECANCELED) {
@@ -253,7 +252,7 @@ func runExitChild(args []string) error {
 	if err != nil {
 		return err
 	}
-	pipeRFD, err := strconv.Atoi(args[1])
+	pipeRFD, err := strconv.ParseInt(args[1], 10, 32)
 	if err != nil {
 		return err
 	}
@@ -290,7 +289,7 @@ func runExitChild(args []string) error {
 	tailPtr := (*uint32)(unsafe.Pointer(&ringMap[sqTailOff]))
 	atomic.AddUint32(tailPtr, 1)
 	if n, errno := rawEnter(ringFD, 1, 0, 0, nil, 0); errno != 0 || n != 1 {
-		return fmt.Errorf("child enter = (%d, %v), want (1, 0)", n, errno)
+		return fmt.Errorf("child enter = (%d, %w), want (1, 0)", n, errno)
 	}
 	return nil
 }
@@ -299,7 +298,7 @@ func testExecCancelsArmedRead() error {
 	cmd := exec.Command("/proc/self/exe", "exec-stage1")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return fmt.Errorf("exec-stage1 failed: %v\n%s", err, string(out))
+		return fmt.Errorf("exec-stage1 failed: %w\n%s", err, string(out))
 	}
 	return nil
 }
@@ -330,7 +329,7 @@ func runExecStage1() error {
 		UserData: 4030,
 	})
 	if n, errno := r.enter(1, 0, 0, nil, 0); errno != 0 || n != 1 {
-		return fmt.Errorf("stage1 arm read = (%d, %v), want (1, 0)", n, errno)
+		return fmt.Errorf("stage1 arm read = (%d, %w), want (1, 0)", n, errno)
 	}
 
 	// Replace this task's MemoryManager via real execve while ringFD and the
@@ -375,7 +374,7 @@ func runExecStage2(args []string) error {
 	ts := kernelTimespec{Sec: 3}
 	arg := ioUringGeteventsArg{Ts: uint64(uintptr(unsafe.Pointer(&ts)))}
 	if _, errno := rawEnter(ringFD, 0, 1, ioRingEnterGetEvents|ioRingEnterExtArg, unsafe.Pointer(&arg), unsafe.Sizeof(arg)); errno != 0 {
-		return fmt.Errorf("stage2 wait without pipe wake: %v", errno)
+		return fmt.Errorf("stage2 wait without pipe wake: %w", errno)
 	}
 	cqe := *(*ioUringCQE)(unsafe.Pointer(&ringMap[cqesOff]))
 	if cqe.UserData != 4030 || cqe.Res != -int32(unix.ECANCELED) {

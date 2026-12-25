@@ -98,7 +98,7 @@ func (s *Stack) setLinkAdminState(ctx context.Context, id tcpip.NICID, up bool) 
 		return err
 	}
 	if handled && wasRunning != up {
-		s.sendChangeEvent(ctx, id)
+		s.sendChangeEvent(ctx, id, linux.IFF_UP)
 	}
 	return nil
 }

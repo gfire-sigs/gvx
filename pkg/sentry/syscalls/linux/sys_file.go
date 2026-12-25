@@ -120,8 +120,7 @@ func Openat2(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr
 	//
 	// In gVisor, RESOLVE_CACHED is accepted but ignored.
 
-	// openat2(2), unlike openat(2), performs the following validation of the
-	// flags and mode:
+	// openat2(2) validates flags and mode more strictly than openat(2).
 	if resolveFlags&^(linux.RESOLVE_BENEATH|linux.RESOLVE_IN_ROOT|linux.RESOLVE_CACHED|linux.RESOLVE_NO_MAGICLINKS|linux.RESOLVE_NO_SYMLINKS|linux.RESOLVE_NO_XDEV) != 0 {
 		// reject unsupported resolution flags.
 		return 0, nil, linuxerr.EINVAL
@@ -136,7 +135,7 @@ func Openat2(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr
 		return 0, nil, linuxerr.EINVAL
 	}
 	if flags&(linux.O_DIRECTORY|linux.O_CREAT) == (linux.O_DIRECTORY | linux.O_CREAT) {
-		// reject O_DIRECTORY | O_CREAT.
+		// Reject this combination before RESOLVE_CACHED can return EAGAIN.
 		return 0, nil, linuxerr.EINVAL
 	}
 	if (flags&linux.O_PATH == linux.O_PATH) && (flags&^linux.ValidOPathFlags != 0) {
@@ -200,6 +199,10 @@ func Creat(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 }
 
 func openat(t *kernel.Task, dirfd int32, pathAddr hostarch.Addr, flags uint32, mode uint, resolveFlags uint64) (uintptr, *kernel.SyscallControl, error) {
+	// open(2) and openat(2) ignore O_CREAT when O_PATH is set.
+	if flags&(linux.O_DIRECTORY|linux.O_CREAT|linux.O_PATH) == linux.O_DIRECTORY|linux.O_CREAT {
+		return 0, nil, linuxerr.EINVAL
+	}
 	path, err := copyInPath(t, pathAddr)
 	if err != nil {
 		return 0, nil, err
@@ -1344,10 +1347,15 @@ func Ftruncate(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintp
 	}
 	defer file.DecRef(t)
 
+	if file.StatusFlags()&linux.O_PATH != 0 {
+		return 0, nil, linuxerr.EBADF
+	}
 	if !file.IsWritable() {
 		return 0, nil, linuxerr.EINVAL
 	}
 
+	// file.SetStat enforces the open-time Landlock truncate right after the
+	// EINVAL checks above and before RLIMIT_FSIZE (EFBIG).
 	err := file.SetStat(t, vfs.SetStatOptions{
 		Stat: linux.Statx{
 			Mask: linux.STATX_SIZE,

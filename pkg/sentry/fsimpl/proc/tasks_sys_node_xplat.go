@@ -26,6 +26,7 @@ import (
 	"unicode"
 	"weak"
 
+	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
@@ -45,7 +46,7 @@ import (
 // The sysctl files of the node agent (kubelet, containerd, runc, and k3s) store
 // their values. A file belongs to one of three scopes. A node file has one
 // value for the kernel. A network file has one value for each network
-// namespace, and the namespace of the reader selects it. An IPC file has one
+// namespace, and the namespace of the opener selects it. An IPC file has one
 // value for each IPC namespace. A write checks the range of Linux and returns
 // EINVAL for a value outside it. A few network files also set a knob of the
 // network stack of the namespace.
@@ -242,29 +243,135 @@ func (s ipcStore) SetSysctlValue(key, value string) {
 	s.ns.SetShmRmidForced(int32(v))
 }
 
-// sysctlNamespace returns the network namespace of the caller. A context
-// without a task gets the root network namespace.
-func sysctlNamespace(ctx context.Context) *inet.Namespace {
-	if t := kernel.TaskFromContext(ctx); t != nil {
-		return t.NetworkNamespace()
-	}
-	if k := kernel.KernelFromContext(ctx); k != nil {
-		return k.RootNetworkNamespace()
-	}
-	return nil
+// netnsBoundContext makes the FD's network namespace take precedence over the
+// caller's. Its owner must hold a reference to netns for the context's lifetime.
+type netnsBoundContext struct {
+	context.Context
+	netns *inet.Namespace
 }
 
-// sysctlStack returns the network stack of the network namespace of the
-// caller. It returns fallback or the context stack when the context names no
-// namespace with a stack.
-func sysctlStack(ctx context.Context, fallback inet.Stack) inet.Stack {
-	if ns := sysctlNamespace(ctx); ns != nil && ns.Stack() != nil {
-		return ns.Stack()
+func (c *netnsBoundContext) Value(key any) any {
+	if key == inet.CtxNamespace {
+		if c.netns != nil {
+			c.netns.IncRef()
+		}
+		return c.netns
 	}
+	return c.Context.Value(key)
+}
+
+// sysctlNamespaceRef returns a referenced network namespace. A bound context
+// or a task that has lost its namespace must not fall back to the root.
+func sysctlNamespaceRef(ctx context.Context) (ns *inet.Namespace, bound bool) {
+	if ns, bound := inet.NamespaceFromContext(ctx); bound {
+		return ns, true
+	}
+	if t := kernel.TaskFromContext(ctx); t != nil {
+		return t.GetNetworkNamespace(), true
+	}
+	if k := kernel.KernelFromContext(ctx); k != nil {
+		if ns := k.RootNetworkNamespace(); ns != nil {
+			ns.IncRef()
+			return ns, false
+		}
+	}
+	return nil, false
+}
+
+// withSysctlStack holds the namespace reference until the stack operation
+// completes, even if a task switches namespaces or exits in the meantime.
+func withSysctlStack[S any](ctx context.Context, fallback inet.Stack, fn func(S) error) error {
+	ns, bound := sysctlNamespaceRef(ctx)
+	var stack inet.Stack
+	switch {
+	case ns != nil:
+		defer ns.DecRef(ctx)
+		stack = ns.Stack()
+	case bound:
+		return linuxerr.ENOENT
+	default:
+		stack = fallbackSysctlStack(ctx, fallback)
+	}
+	s, ok := stack.(S)
+	if !ok {
+		return linuxerr.ENOENT
+	}
+	return fn(s)
+}
+
+// fallbackSysctlStack is only for direct sources without a namespace in their
+// context. An explicitly bound namespace never falls back.
+func fallbackSysctlStack(ctx context.Context, fallback inet.Stack) inet.Stack {
 	if fallback != nil {
 		return fallback
 	}
 	return inet.StackFromContext(ctx)
+}
+
+// openInNamespace transfers the reference from namespace lookup to the FD.
+func (f *netnsSysctlFile) openInNamespace(ctx context.Context, rp *vfs.ResolvingPath, d *kernfs.Dentry, opts vfs.OpenOptions, source func(*inet.Namespace) vfs.DynamicBytesSource) (*vfs.FileDescription, error) {
+	netns, _ := sysctlNamespaceRef(ctx)
+	if netns == nil {
+		return nil, linuxerr.ENOENT
+	}
+	if netns.Stack() == nil {
+		netns.DecRef(ctx)
+		return nil, linuxerr.ENOENT
+	}
+	fd := &netnsSysctlFD{netns: netns}
+	if err := fd.InitWithImpl(fd, rp.Mount(), d, source(netns), f.Locks(), opts.Flags, rp.Credentials()); err != nil {
+		netns.DecRef(ctx)
+		return nil, err
+	}
+	return fd.VFSFileDescription(), nil
+}
+
+// xplatNetnsSysctlFile binds a gvx sysctl to the opener's network namespace.
+// The embedded inode provides attributes and access checks; its sysctl
+// selector is unused.
+//
+// +stateify savable
+type xplatNetnsSysctlFile struct {
+	netnsSysctlFile
+	inner vfs.DynamicBytesSource
+}
+
+var _ dynamicInode = (*xplatNetnsSysctlFile)(nil)
+
+func (fs *filesystem) newNetnsSysctlInode(ctx context.Context, root *auth.Credentials, perm linux.FileMode, inner vfs.DynamicBytesSource) kernfs.Inode {
+	return fs.newInode(ctx, root, perm, &xplatNetnsSysctlFile{inner: inner})
+}
+
+// Open implements kernfs.Inode.Open.
+func (f *xplatNetnsSysctlFile) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernfs.Dentry, opts vfs.OpenOptions) (*vfs.FileDescription, error) {
+	return f.openInNamespace(ctx, rp, d, opts, func(netns *inet.Namespace) vfs.DynamicBytesSource {
+		return &xplatNetnsSysctlData{netns: netns, file: f}
+	})
+}
+
+// +stateify savable
+type xplatNetnsSysctlData struct {
+	netns *inet.Namespace
+	file  *xplatNetnsSysctlFile
+}
+
+var _ vfs.WritableDynamicBytesSource = (*xplatNetnsSysctlData)(nil)
+
+// Generate implements vfs.DynamicBytesSource.Generate.
+func (d *xplatNetnsSysctlData) Generate(ctx context.Context, buf *bytes.Buffer) error {
+	return d.file.inner.Generate(&netnsBoundContext{ctx, d.netns}, buf)
+}
+
+// Write implements vfs.WritableDynamicBytesSource.Write.
+func (d *xplatNetnsSysctlData) Write(ctx context.Context, fd *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
+	if err := d.file.checkPermissions(ctx, auth.CredentialsFromContext(ctx), d.netns, vfs.MayWrite); err != nil {
+		return 0, linuxerr.EPERM
+	}
+	w, ok := d.file.inner.(vfs.WritableDynamicBytesSource)
+	if !ok {
+		return 0, linuxerr.EACCES
+	}
+	return w.Write(&netnsBoundContext{ctx, d.netns}, fd, src, offset)
 }
 
 // withStore runs f with the store that holds the value of the spec for the
@@ -273,12 +380,13 @@ func sysctlStack(ctx context.Context, fallback inet.Stack) inet.Stack {
 func (s *sysctlSpec) withStore(ctx context.Context, nodeValues *valueStore, f func(st sysctlStore, stack inet.Stack) error) error {
 	switch s.scope {
 	case scopeNet:
-		stack := sysctlStack(ctx, nil)
-		st, ok := stack.(sysctlStore)
-		if !ok {
-			return linuxerr.ENOENT
-		}
-		return f(st, stack)
+		return withSysctlStack(ctx, nil, func(stack inet.Stack) error {
+			st, ok := stack.(sysctlStore)
+			if !ok {
+				return linuxerr.ENOENT
+			}
+			return f(st, stack)
+		})
 	case scopeIPC:
 		ns := kernel.IPCNamespaceFromContext(ctx)
 		if ns == nil {
@@ -573,11 +681,17 @@ func applyFinTimeout(stack inet.Stack, st sysctlStore) error {
 // conf/default/forwarding has a value of its own.
 func (fs *filesystem) addNodeSysctlFiles(ctx context.Context, root *auth.Credentials, k *kernel.Kernel, stack inet.Stack, path string, files map[string]kernfs.Inode) {
 	for _, spec := range nodeSysctlSpecs[path] {
-		var nv *valueStore
-		if spec.scope == scopeNode && k != nil {
-			nv = nodeStore(k)
+		f := &sysctlFile{id: spec.id}
+		switch spec.scope {
+		case scopeNet:
+			files[spec.name] = fs.newNetnsSysctlInode(ctx, root, 0644, f)
+			continue
+		case scopeNode:
+			if k != nil {
+				f.nodeValues = nodeStore(k)
+			}
 		}
-		files[spec.name] = fs.newInode(ctx, root, 0644, &sysctlFile{id: spec.id, nodeValues: nv})
+		files[spec.name] = fs.newInode(ctx, root, 0644, f)
 	}
 	fs.addConntrackFiles(ctx, root, stack, path, files)
 	switch path {
@@ -586,17 +700,17 @@ func (fs *filesystem) addNodeSysctlFiles(ctx context.Context, root *auth.Credent
 			files[name] = inode
 		}
 	case "net/ipv4":
-		files["ip_forward"] = fs.newInode(ctx, root, 0644, &nsForwarding{stack: stack, protocol: ipv4.ProtocolNumber})
+		files["ip_forward"] = fs.newNetnsSysctlInode(ctx, root, 0644, &nsForwarding{protocol: ipv4.ProtocolNumber})
 	case "net/ipv4/conf/all":
-		files["forwarding"] = fs.newInode(ctx, root, 0644, &nsForwarding{stack: stack, protocol: ipv4.ProtocolNumber})
-		files["rp_filter"] = fs.newInode(ctx, root, 0644, &nsRPFilter{stack: stack})
+		files["forwarding"] = fs.newNetnsSysctlInode(ctx, root, 0644, &nsForwarding{protocol: ipv4.ProtocolNumber})
+		files["rp_filter"] = fs.newNetnsSysctlInode(ctx, root, 0644, &nsRPFilter{})
 	case "net/ipv4/conf/default":
-		files["forwarding"] = fs.newInode(ctx, root, 0644, &nsForwarding{stack: stack, protocol: ipv4.ProtocolNumber, isDefault: true})
-		files["rp_filter"] = fs.newInode(ctx, root, 0644, &nsRPFilter{stack: stack, isDefault: true})
+		files["forwarding"] = fs.newNetnsSysctlInode(ctx, root, 0644, &nsForwarding{protocol: ipv4.ProtocolNumber, isDefault: true})
+		files["rp_filter"] = fs.newNetnsSysctlInode(ctx, root, 0644, &nsRPFilter{isDefault: true})
 	case "net/ipv6/conf/all":
-		files["forwarding"] = fs.newInode(ctx, root, 0644, &nsForwarding{stack: stack, protocol: ipv6.ProtocolNumber})
+		files["forwarding"] = fs.newNetnsSysctlInode(ctx, root, 0644, &nsForwarding{protocol: ipv6.ProtocolNumber})
 	case "net/ipv6/conf/default":
-		files["forwarding"] = fs.newInode(ctx, root, 0644, &nsForwarding{stack: stack, protocol: ipv6.ProtocolNumber, isDefault: true})
+		files["forwarding"] = fs.newNetnsSysctlInode(ctx, root, 0644, &nsForwarding{protocol: ipv6.ProtocolNumber, isDefault: true})
 	}
 }
 
@@ -609,17 +723,14 @@ type forwardingStack interface {
 
 // nsForwarding implements vfs.WritableDynamicBytesSource for ip_forward and the
 // forwarding files of the conf directories. It does what ipForwarding does, but
-// the values belong to the network namespace of the caller. ip_forward and
+// the values belong to the network namespace of the opener. ip_forward and
 // conf/all/forwarding are one switch. A write to it sets conf/default/forwarding
 // and every link, as on Linux. A write to conf/default/forwarding changes only
 // the links that the guest creates later.
 //
 // +stateify savable
 type nsForwarding struct {
-	kernfs.DynamicBytesFile
-
-	// stack is the stack of the root network namespace. It serves a caller that
-	// has no network namespace of its own.
+	// stack is the fallback for direct calls without a namespace.
 	stack    inet.Stack
 	protocol tcpip.NetworkProtocolNumber
 	// isDefault selects conf/default/forwarding.
@@ -628,25 +739,13 @@ type nsForwarding struct {
 
 var _ vfs.WritableDynamicBytesSource = (*nsForwarding)(nil)
 
-// switches returns the forwarding switches of the network namespace of the caller.
-func (f *nsForwarding) switches(ctx context.Context) (forwardingStack, error) {
-	s, ok := sysctlStack(ctx, f.stack).(forwardingStack)
-	if !ok {
-		return nil, linuxerr.ENOENT
-	}
-	return s, nil
-}
-
 // Generate implements vfs.DynamicBytesSource.Generate.
 func (f *nsForwarding) Generate(ctx context.Context, buf *bytes.Buffer) error {
-	s, err := f.switches(ctx)
-	if err != nil {
-		return err
-	}
-	// Linux preserves the written integer; this file reports a boolean, so a
-	// nonzero value such as "2" is read back as "1".
-	fmt.Fprintf(buf, "%d\n", boolToInt32(s.ForwardingSwitch(f.protocol, f.isDefault)))
-	return nil
+	return withSysctlStack(ctx, f.stack, func(s forwardingStack) error {
+		// Unlike Linux, this reports a boolean: a write of "2" reads as "1".
+		fmt.Fprintf(buf, "%d\n", boolToInt32(s.ForwardingSwitch(f.protocol, f.isDefault)))
+		return nil
+	})
 }
 
 // Write implements vfs.WritableDynamicBytesSource.Write.
@@ -660,13 +759,11 @@ func (f *nsForwarding) Write(ctx context.Context, _ *vfs.FileDescription, src us
 	if err != nil || n == 0 {
 		return 0, err
 	}
-	s, err := f.switches(ctx)
-	if err != nil {
-		return 0, err
-	}
-	sysctlWriteMu.Lock()
-	defer sysctlWriteMu.Unlock()
-	if err := s.SetForwardingSwitch(f.protocol, f.isDefault, buf[0] != 0); err != nil {
+	if err := withSysctlStack(ctx, f.stack, func(s forwardingStack) error {
+		sysctlWriteMu.Lock()
+		defer sysctlWriteMu.Unlock()
+		return s.SetForwardingSwitch(f.protocol, f.isDefault, buf[0] != 0)
+	}); err != nil {
 		return 0, err
 	}
 	return n, nil

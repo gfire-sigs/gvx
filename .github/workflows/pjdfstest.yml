@@ -45,6 +45,9 @@ env:
   GOFLAGS: -mod=readonly
 
 jobs:
+  platforms:
+    uses: ./.github/workflows/platforms.yml
+
   select:
     name: select pjdfstest drivers
     runs-on: ubuntu-24.04
@@ -130,8 +133,8 @@ jobs:
 
   linux:
     name: test pjdfstest ${{ matrix.fs }} linux/${{ matrix.arch }}
-    needs: [select, bundle]
-    if: needs.select.outputs.fs != '[]' && (github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'linux')
+    needs: [select, bundle, platforms]
+    if: contains(needs.platforms.outputs.targets, 'linux') && needs.select.outputs.fs != '[]' && (github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'linux')
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
@@ -181,8 +184,8 @@ jobs:
 
   windows:
     name: test pjdfstest ${{ matrix.fs }} windows/${{ matrix.arch }}
-    needs: [select, bundle]
-    if: needs.select.outputs.fs != '[]' && (github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'windows')
+    needs: [select, bundle, platforms]
+    if: contains(needs.platforms.outputs.targets, 'windows') && needs.select.outputs.fs != '[]' && (github.event_name != 'workflow_dispatch' || inputs.only == 'all' || inputs.only == 'windows')
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:

@@ -153,7 +153,7 @@ func testIOUringCheckpointRequeueVariant(t *testing.T, v requeueVariant) {
 		}
 		sqes := v.sqes(pathAddr, tsAddr)
 		for i, sqe := range sqes {
-			if err := ckptPutSQE(task, sqesAddr, uint32(i), sqe, linux.O_RDONLY, 0); err != nil {
+			if err := ckptPutSQE(task, sqesAddr, uint32(i), sqe, linux.O_RDONLY); err != nil {
 				return err
 			}
 		}

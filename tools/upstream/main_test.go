@@ -47,13 +47,15 @@ func TestRunAuditPrintsPerTierNumbers(t *testing.T) {
 		t.Fatalf("run audit: %v\nstderr: %s", err, stderr)
 	}
 	for _, want := range []string{
-		"baseline=48",
+		"baseline=48 go/asm files, 53 lines",
 		"tier1 (additive):",
 		"tier2 (siblings):",
 		"tier2 (xplat):     files=2 loc=4 shared-pkgs=2",
 		"tier3 (upstream):",
 		"linux fences=1",
-		"budget: touched=0/48",
+		"budget: modified=0/53 lines",
+		"+0/-0); strict with fences=2/53",
+		"touched files: 0/48",
 		"audit passed",
 	} {
 		if !strings.Contains(stdout, want) {
@@ -259,5 +261,39 @@ func TestSyncModeFallbackPreservesSeamsAndRemovesDeletedFiles(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(fork, "pkg/obsolete/old.go")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("deleted upstream file remained in fork: %v", err)
+	}
+}
+
+func TestPrintReportBudgetHeadroomWarning(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name     string
+		ratio    float64
+		maxRatio float64
+		wantWarn bool
+	}{
+		{name: "below 80 percent", ratio: 0.039, maxRatio: 0.05, wantWarn: false},
+		{name: "exact 80 percent", ratio: 0.04, maxRatio: 0.05, wantWarn: true},
+		{name: "95 percent of limit", ratio: 0.0475, maxRatio: 0.05, wantWarn: true},
+		{name: "at limit fails normally without duplicate warning", ratio: 0.05, maxRatio: 0.05, wantWarn: false},
+		{name: "above limit fails normally without duplicate warning", ratio: 0.06, maxRatio: 0.05, wantWarn: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var buf bytes.Buffer
+			printReport(&buf, AuditReport{
+				UpstreamCommit:        testSHA,
+				UpstreamBaseline:      100,
+				UpstreamBaselineLines: 1000,
+				BudgetedRatio:         tc.ratio,
+			}, tc.maxRatio)
+			gotWarn := strings.Contains(buf.String(), "budget warning:")
+			if gotWarn != tc.wantWarn {
+				t.Fatalf("printReport warning=%v, want %v:\n%s", gotWarn, tc.wantWarn, buf.String())
+			}
+		})
 	}
 }

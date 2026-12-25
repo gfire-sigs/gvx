@@ -132,7 +132,7 @@ func setupSQPollAdmissionRing(t *testing.T, h *ckptTaskHarness) *sqPollAdmission
 			Opcode:   linux.IORING_OP_FSYNC,
 			Fd:       fileFD,
 			UserData: 0x7401,
-		}, 0, 0); err != nil {
+		}, 0); err != nil {
 			return err
 		}
 		if err := ckptPutU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
@@ -261,7 +261,7 @@ func setupHardLinkedWriteRing(t *testing.T, h *ckptTaskHarness) *hardLinkedWrite
 			Flags:    linux.IOSQE_IO_HARDLINK,
 			Fd:       syncFD,
 			UserData: 0x7501,
-		}, 0, 0); err != nil {
+		}, 0); err != nil {
 			return err
 		}
 		if err := ckptPutSQE(task, sqesAddr, 1, linux.IOUringSqe{
@@ -271,7 +271,7 @@ func setupHardLinkedWriteRing(t *testing.T, h *ckptTaskHarness) *hardLinkedWrite
 			Len:              1,
 			OffOrAddrOrCmdOp: ^uint64(0),
 			UserData:         0x7502,
-		}, 0, 0); err != nil {
+		}, 0); err != nil {
 			return err
 		}
 		if err := ckptPutU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 2); err != nil {

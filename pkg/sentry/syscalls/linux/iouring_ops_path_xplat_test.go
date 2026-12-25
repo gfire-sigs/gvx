@@ -66,7 +66,7 @@ func submitBatchAndWait(r *taskRingHelper, sqes []rawIOUringSQE, wantCQEs int) (
 	if err := putUserU32(r.task, r.ringsAddr+hostarch.Addr(r.params.SqOff.Tail), r.sqTail); err != nil {
 		return nil, err
 	}
-	n, err := ioUringEnterBounded(r.task, r.ringFD, uint32(len(sqes)), uint32(wantCQEs), 0, defaultTestEnterTimeout)
+	n, err := ioUringEnterBounded(r.task, r.ringFD, uint32(len(sqes)), uint32(wantCQEs), 0)
 	if err != nil {
 		return nil, fmt.Errorf("io_uring_enter(%d,%d): %w", len(sqes), wantCQEs, err)
 	}
@@ -98,7 +98,7 @@ func registerSparseFiles(task *kernel.Task, ringFD int32, scratch hostarch.Addr,
 	if _, err := task.CopyOutBytes(scratch, buf[:]); err != nil {
 		return err
 	}
-	_, err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_FILES2, scratch, uint32(len(buf)))
+	err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_FILES2, scratch, uint32(len(buf)))
 	return err
 }
 
@@ -349,7 +349,7 @@ func TestIOUringPathOpenatOpenat2AndDirectDescriptors(t *testing.T) {
 		if _, err := task.CopyOutBytes(h.scratch+1024, rngBuf[:]); err != nil {
 			return err
 		}
-		if _, err := registerIOUringOp(task, ring.ringFD, linux.IORING_REGISTER_FILE_ALLOC_RANGE, h.scratch+1024, 0); err != nil {
+		if err := registerIOUringOp(task, ring.ringFD, linux.IORING_REGISTER_FILE_ALLOC_RANGE, h.scratch+1024, 0); err != nil {
 			return fmt.Errorf("REGISTER_FILE_ALLOC_RANGE: %w", err)
 		}
 
@@ -1015,7 +1015,7 @@ func TestIOUringPathLinkedDirectOpenReadCloseAndCQESkip(t *testing.T) {
 
 func TestIOUringPathForkedSharerDifferentCwdAndRoot(t *testing.T) {
 	hA := bootIOUringTestTask(t, "iouring-path-sharer")
-	hB := spawnPeerTaskWithCreds(t, hA, auth.NewRootCredentials(hA.k.RootUserNamespace()), nil)
+	hB := spawnPeerTaskWithCreds(t, hA, auth.NewRootCredentials(hA.k.RootUserNamespace()))
 
 	var (
 		ringFile *vfs.FileDescription
@@ -1165,7 +1165,7 @@ func TestIOUringPathForkedSharerDifferentCwdAndRoot(t *testing.T) {
 func TestIOUringPathPersonalityCredentials(t *testing.T) {
 	hRoot := bootIOUringTestTask(t, "iouring-path-pers")
 	unprivCreds := auth.NewUserCredentials(65534, 65534, nil, &auth.TaskCapabilities{}, hRoot.k.RootUserNamespace())
-	hUnpriv := spawnPeerTaskWithCreds(t, hRoot, unprivCreds, nil)
+	hUnpriv := spawnPeerTaskWithCreds(t, hRoot, unprivCreds)
 
 	var (
 		ringFile *vfs.FileDescription
@@ -1201,7 +1201,7 @@ func TestIOUringPathPersonalityCredentials(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		id, err := registerIOUringOp(task, fd, linux.IORING_REGISTER_PERSONALITY, 0, 0)
+		id, err := registerIOUringOpN(task, fd, linux.IORING_REGISTER_PERSONALITY, 0, 0)
 		if err != nil {
 			return err
 		}
@@ -1413,7 +1413,7 @@ func TestIOUringPathBlockedWorkerCancelRingCloseAndTaskExit(t *testing.T) {
 
 	t.Run("task_exit_interrupts_blocked_fifo_open", func(t *testing.T) {
 		hParent := bootIOUringTestTask(t, "iouring-path-exit")
-		hChild := spawnPeerTaskWithCreds(t, hParent, auth.NewRootCredentials(hParent.k.RootUserNamespace()), nil)
+		hChild := spawnPeerTaskWithCreds(t, hParent, auth.NewRootCredentials(hParent.k.RootUserNamespace()))
 
 		var (
 			ringFile *vfs.FileDescription
@@ -1545,7 +1545,7 @@ func TestIOUringPathSQPoll(t *testing.T) {
 		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), uint32(len(sqes))); err != nil {
 			return err
 		}
-		if _, err := ioUringEnterBounded(task, ringFD, 0, uint32(len(sqes)), linux.IORING_ENTER_SQ_WAKEUP, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 0, uint32(len(sqes)), linux.IORING_ENTER_SQ_WAKEUP); err != nil {
 			return fmt.Errorf("SQPOLL enter: %w", err)
 		}
 

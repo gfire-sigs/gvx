@@ -531,7 +531,7 @@ func testFutexSQPoll() error {
 		Addr3:    futexBitsetMatchAny,
 		UserData: 302,
 	})
-	if err := waitCQTailSpin(r, 2, 5*time.Second); err != nil {
+	if err := waitSQPollCQTail(r, 2, 5*time.Second); err != nil {
 		return fmt.Errorf("SQPOLL futex wait/wake: %w", err)
 	}
 	var sawWait, sawWake bool
@@ -882,7 +882,7 @@ func testWaitidSQPoll() error {
 	})
 	_ = pw.Close()
 
-	if err := waitCQTailSpin(r, 1, 5*time.Second); err != nil {
+	if err := waitSQPollCQTail(r, 1, 5*time.Second); err != nil {
 		_, _ = cmd.Process.Wait()
 		return fmt.Errorf("SQPOLL WAITID: %w", err)
 	}

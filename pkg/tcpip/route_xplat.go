@@ -32,6 +32,10 @@ type RouteType uint8
 const (
 	// RouteTypeUnicast is a route to a gateway or a link.
 	RouteTypeUnicast RouteType = 1
+	// RouteTypeLocal delivers a packet to this host, whatever its destination
+	// address. Istio ambient routes marked replies to non-local addresses
+	// back to its transparent sockets with one, in a table of its own.
+	RouteTypeLocal RouteType = 2
 	// RouteTypeBlackhole drops a packet without a reply. A local sender gets
 	// EINVAL.
 	RouteTypeBlackhole RouteType = 6

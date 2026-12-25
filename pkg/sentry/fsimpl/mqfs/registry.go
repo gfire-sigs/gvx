@@ -154,7 +154,8 @@ func (r *RegistryImpl) newFD(ctx context.Context, q *mq.Queue, inode *queueInode
 	// since r.mount has no parent. Rules can name these files only through a
 	// mount of the filesystem at a path.
 	root := vfs.MakeVirtualDentry(r.mount, r.root.VFSDentry())
-	if err := vfs.LandlockDomainOf(creds).CheckParentlessFileAccessFS(ctx, dentry.VFSDentry(), root, landlockAccessFS(access), nil /* deferred */); err != nil {
+	truncateDenied, err := vfs.LandlockDomainOf(creds).CheckParentlessFileOpen(ctx, dentry.VFSDentry(), root, landlockAccessFS(access), access != mq.ReadOnly, nil /* deferred */)
+	if err != nil {
 		return nil, err
 	}
 
@@ -167,6 +168,9 @@ func (r *RegistryImpl) newFD(ctx context.Context, q *mq.Queue, inode *queueInode
 	err = fd.Init(r.mount, &dentry, inode.queue, inode.Locks(), flags, creds)
 	if err != nil {
 		return nil, err
+	}
+	if truncateDenied {
+		fd.vfsfd.SetLandlockDeniedAccess(linux.LANDLOCK_ACCESS_FS_TRUNCATE)
 	}
 	return &fd.vfsfd, nil
 }

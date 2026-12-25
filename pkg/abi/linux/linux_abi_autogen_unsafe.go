@@ -124,6 +124,7 @@ var _ marshal.Marshallable = (*KernelIPTGetEntries)(nil)
 var _ marshal.Marshallable = (*KernelTermios)(nil)
 var _ marshal.Marshallable = (*LandlockPathBeneathAttr)(nil)
 var _ marshal.Marshallable = (*Linger)(nil)
+var _ marshal.Marshallable = (*MountAttr)(nil)
 var _ marshal.Marshallable = (*MqAttr)(nil)
 var _ marshal.Marshallable = (*MsgBuf)(nil)
 var _ marshal.Marshallable = (*MsgInfo)(nil)
@@ -2857,6 +2858,101 @@ func (m *FileMode) CopyIn(cc marshal.CopyContext, addr hostarch.Addr) (int, erro
 
 // WriteTo implements io.WriterTo.WriteTo.
 func (m *FileMode) WriteTo(writer io.Writer) (int64, error) {
+	buf := unsafe.Slice((*byte)(gohacks.Noescape(unsafe.Pointer(m))), m.SizeBytes())
+
+	length, err := writer.Write(buf)
+	// Since we bypassed the compiler's escape analysis, indicate that m
+	// must live until the use above.
+	runtime.KeepAlive(m) // escapes: replaced by intrinsic.
+	return int64(length), err
+}
+
+// SizeBytes implements marshal.Marshallable.SizeBytes.
+func (m *MountAttr) SizeBytes() int {
+	return 32
+}
+
+// MarshalBytes implements marshal.Marshallable.MarshalBytes.
+func (m *MountAttr) MarshalBytes(dst []byte) []byte {
+	hostarch.ByteOrder.PutUint64(dst[:8], uint64(m.AttrSet))
+	dst = dst[8:]
+	hostarch.ByteOrder.PutUint64(dst[:8], uint64(m.AttrClr))
+	dst = dst[8:]
+	hostarch.ByteOrder.PutUint64(dst[:8], uint64(m.Propagation))
+	dst = dst[8:]
+	hostarch.ByteOrder.PutUint64(dst[:8], uint64(m.UsernsFD))
+	dst = dst[8:]
+	return dst
+}
+
+// UnmarshalBytes implements marshal.Marshallable.UnmarshalBytes.
+func (m *MountAttr) UnmarshalBytes(src []byte) []byte {
+	m.AttrSet = uint64(hostarch.ByteOrder.Uint64(src[:8]))
+	src = src[8:]
+	m.AttrClr = uint64(hostarch.ByteOrder.Uint64(src[:8]))
+	src = src[8:]
+	m.Propagation = uint64(hostarch.ByteOrder.Uint64(src[:8]))
+	src = src[8:]
+	m.UsernsFD = uint64(hostarch.ByteOrder.Uint64(src[:8]))
+	src = src[8:]
+	return src
+}
+
+// Packed implements marshal.Marshallable.Packed.
+//
+//go:nosplit
+func (m *MountAttr) Packed() bool {
+	return true
+}
+
+// MarshalUnsafe implements marshal.Marshallable.MarshalUnsafe.
+func (m *MountAttr) MarshalUnsafe(dst []byte) []byte {
+	size := m.SizeBytes()
+	gohacks.Memmove(unsafe.Pointer(&dst[0]), unsafe.Pointer(m), uintptr(size))
+	return dst[size:]
+}
+
+// UnmarshalUnsafe implements marshal.Marshallable.UnmarshalUnsafe.
+func (m *MountAttr) UnmarshalUnsafe(src []byte) []byte {
+	size := m.SizeBytes()
+	gohacks.Memmove(unsafe.Pointer(m), unsafe.Pointer(&src[0]), uintptr(size))
+	return src[size:]
+}
+
+// CopyOutN implements marshal.Marshallable.CopyOutN.
+func (m *MountAttr) CopyOutN(cc marshal.CopyContext, addr hostarch.Addr, limit int) (int, error) {
+	buf := unsafe.Slice((*byte)(gohacks.Noescape(unsafe.Pointer(m))), m.SizeBytes())
+
+	length, err := cc.CopyOutBytes(addr, buf[:limit]) // escapes: okay.
+	// Since we bypassed the compiler's escape analysis, indicate that m
+	// must live until the use above.
+	runtime.KeepAlive(m) // escapes: replaced by intrinsic.
+	return length, err
+}
+
+// CopyOut implements marshal.Marshallable.CopyOut.
+func (m *MountAttr) CopyOut(cc marshal.CopyContext, addr hostarch.Addr) (int, error) {
+	return m.CopyOutN(cc, addr, m.SizeBytes())
+}
+
+// CopyInN implements marshal.Marshallable.CopyInN.
+func (m *MountAttr) CopyInN(cc marshal.CopyContext, addr hostarch.Addr, limit int) (int, error) {
+	buf := unsafe.Slice((*byte)(gohacks.Noescape(unsafe.Pointer(m))), m.SizeBytes())
+
+	length, err := cc.CopyInBytes(addr, buf[:limit]) // escapes: okay.
+	// Since we bypassed the compiler's escape analysis, indicate that m
+	// must live until the use above.
+	runtime.KeepAlive(m) // escapes: replaced by intrinsic.
+	return length, err
+}
+
+// CopyIn implements marshal.Marshallable.CopyIn.
+func (m *MountAttr) CopyIn(cc marshal.CopyContext, addr hostarch.Addr) (int, error) {
+	return m.CopyInN(cc, addr, m.SizeBytes())
+}
+
+// WriteTo implements io.WriterTo.WriteTo.
+func (m *MountAttr) WriteTo(writer io.Writer) (int64, error) {
 	buf := unsafe.Slice((*byte)(gohacks.Noescape(unsafe.Pointer(m))), m.SizeBytes())
 
 	length, err := writer.Write(buf)

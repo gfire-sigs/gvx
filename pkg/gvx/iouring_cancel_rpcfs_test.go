@@ -109,7 +109,7 @@ func testIOUringCancelStalledRPCFSWorker(t *testing.T, opcode uint8, openFlags u
 		if _, err := task.CopyOutBytes(bufAddr, []byte(payload)); err != nil {
 			return err
 		}
-		return q2SubmitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, linux.IOUringSqe{
+		return newQ2RawRing(ringFD, params, ringsAddr, sqesAddr, &sqTail).submit(task, linux.IOUringSqe{
 			Opcode:           opcode,
 			Fd:               fileFD,
 			OffOrAddrOrCmdOp: 0,
@@ -126,7 +126,7 @@ func testIOUringCancelStalledRPCFSWorker(t *testing.T, opcode uint8, openFlags u
 	}
 
 	h.run(t, func(task *kernel.Task) error {
-		if err := q2SubmitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, linux.IOUringSqe{
+		if err := newQ2RawRing(ringFD, params, ringsAddr, sqesAddr, &sqTail).submit(task, linux.IOUringSqe{
 			Opcode:          linux.IORING_OP_ASYNC_CANCEL,
 			Fd:              -1,
 			AddrOrSpliceOff: udTarget,

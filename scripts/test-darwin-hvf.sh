@@ -2,8 +2,7 @@
 # Runs the darwin/arm64 tests on hvf, in the root module and in the nested ext/
 # module that builds the darwin/arm64-ext release archive. A hosted macOS runner
 # cannot create a nested VM, so CI skips every test that needs
-# Hypervisor.framework. Run this script on a physical Apple Silicon Mac before
-# each release (AGENTS.md 5.3).
+# Hypervisor.framework. This optional check runs separately from hosted CI.
 # It clears every exported GVX_* variable and sets GOFLAGS, so no setting in the
 # caller's shell can skip, narrow, or replace what runs. A hypervisor that does
 # not start, or a registry or download that fails, then fails the run.

@@ -245,7 +245,7 @@ func TestIOUringSQPollOpenatOutlivingExecNeverInstallsInPostExecTable(t *testing
 					AddrOrSpliceOff: uint64(pathAddr),
 					UserData:        0x5101,
 				}
-				if err := ckptPutSQE(task, sqesAddr, 0, sqe, linux.O_RDONLY, 0); err != nil {
+				if err := ckptPutSQE(task, sqesAddr, 0, sqe, linux.O_RDONLY); err != nil {
 					return err
 				}
 				if err := ckptPutU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
@@ -342,7 +342,7 @@ func TestIOUringWorkerOpenatAcrossExecNeverInstallsInPostExecTable(t *testing.T)
 			AddrOrSpliceOff: uint64(pathAddr),
 			UserData:        0x5201,
 		}
-		return q2SubmitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, sqe, linux.O_RDONLY)
+		return newQ2RawRing(ringFD, params, ringsAddr, sqesAddr, &sqTail).submit(task, sqe, linux.O_RDONLY)
 	})
 
 	h.run(t, func(task *kernel.Task) error {
@@ -459,7 +459,7 @@ func TestIOUringWorkerOpenatMidExecWindowNeverInstallsInPostExecTable(t *testing
 			AddrOrSpliceOff: uint64(pathAddr),
 			UserData:        0x5301,
 		}
-		return q2SubmitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, sqe, linux.O_RDONLY|linux.O_CLOEXEC)
+		return newQ2RawRing(ringFD, params, ringsAddr, sqesAddr, &sqTail).submit(task, sqe, linux.O_RDONLY|linux.O_CLOEXEC)
 	})
 
 	h.run(t, func(task *kernel.Task) error {
@@ -560,7 +560,7 @@ func TestIOUringHardLinkedSocketAfterExecNeverInstallsInPostExecTable(t *testing
 			Fd:              linux.AT_FDCWD,
 			AddrOrSpliceOff: uint64(pathAddr),
 			UserData:        0x5401,
-		}, linux.O_RDONLY, 0); err != nil {
+		}, linux.O_RDONLY); err != nil {
 			return err
 		}
 		if err := ckptPutSQE(task, sqesAddr, 1, linux.IOUringSqe{
@@ -568,7 +568,7 @@ func TestIOUringHardLinkedSocketAfterExecNeverInstallsInPostExecTable(t *testing
 			Fd:               linux.AF_UNIX,
 			OffOrAddrOrCmdOp: uint64(linux.SOCK_STREAM),
 			UserData:         0x5402,
-		}, 0, 0); err != nil {
+		}, 0); err != nil {
 			return err
 		}
 		if err := ckptPutU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 2); err != nil {
@@ -700,7 +700,7 @@ func TestIOUringHardLinkedFixedFDInstallAfterExecNeverInstallsInPostExecTable(t 
 			Fd:              linux.AT_FDCWD,
 			AddrOrSpliceOff: uint64(pathAddr),
 			UserData:        0x5411,
-		}, linux.O_RDONLY, 0); err != nil {
+		}, linux.O_RDONLY); err != nil {
 			return err
 		}
 		if err := ckptPutSQE(task, sqesAddr, 1, linux.IOUringSqe{
@@ -709,7 +709,7 @@ func TestIOUringHardLinkedFixedFDInstallAfterExecNeverInstallsInPostExecTable(t 
 			Fd:               linux.AF_UNIX,
 			OffOrAddrOrCmdOp: uint64(linux.SOCK_STREAM),
 			UserData:         0x5412,
-		}, 0, 0); err != nil {
+		}, 0); err != nil {
 			return err
 		}
 		if err := ckptPutSQE(task, sqesAddr, 2, linux.IOUringSqe{
@@ -717,7 +717,7 @@ func TestIOUringHardLinkedFixedFDInstallAfterExecNeverInstallsInPostExecTable(t 
 			Flags:    linux.IOSQE_FIXED_FILE,
 			Fd:       0,
 			UserData: 0x5413,
-		}, 0, 0); err != nil {
+		}, 0); err != nil {
 			return err
 		}
 		if err := ckptPutU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 3); err != nil {
@@ -879,7 +879,7 @@ func TestIOUringSQPollOpenatAfterUnshareInstallsInSharedCreatorTable(t *testing.
 			AddrOrSpliceOff: uint64(pathAddr),
 			UserData:        0x5601,
 		}
-		if err := ckptPutSQE(task, sqesAddr, 0, sqe, linux.O_RDONLY, 0); err != nil {
+		if err := ckptPutSQE(task, sqesAddr, 0, sqe, linux.O_RDONLY); err != nil {
 			return err
 		}
 		if err := ckptPutU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {

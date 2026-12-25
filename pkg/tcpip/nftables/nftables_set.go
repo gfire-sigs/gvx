@@ -564,9 +564,17 @@ func (s *nftSet) parseElemDataAttr(tab *Table, dataAttrs nlmsg.BytesView) (*data
 	var dataValue []byte
 	var verdict Verdict
 	dataType := linux.NFT_DATA_VALUE
+	isVerdict := s.dataType == linux.NFT_DATA_VERDICT
 	if b, err := parseDataAttrs(dataValueAttr); err == nil {
+		if isVerdict {
+			return nil, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "element data type does not match verdict set")
+		}
 		dataValue = b
-	} else if v, err := parseVerdictAttrs(tab, dataValueAttr); err == nil {
+	} else if isVerdict {
+		v, err := parseVerdictAttrs(tab, dataValueAttr)
+		if err != nil {
+			return nil, err
+		}
 		verdict = v
 		dataType = linux.NFT_DATA_VERDICT
 	} else {
@@ -585,10 +593,11 @@ func (s *nftSet) parseElemDataAttr(tab *Table, dataAttrs nlmsg.BytesView) (*data
 			}
 		}
 	case linux.NFT_DATA_VERDICT:
-		// TODO: b/505409691 - Support validation for verdict lookups.
-		// For verdict data, it should check that the jump/gotos
-		// are not illegal or out of bounds.
-		log.Warningf("Unimplemented: verdict data verification is not supported yet; assuming it is valid.")
+		if verdict.Chain != nil && verdict.Chain.IsAnonymousChain() {
+			verdict.Chain.DecrementChainUse()
+			return nil, syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "anonymous chain cannot be a set element jump target")
+		}
+		// Reachable jump/goto targets are checked in CanCommitTables.
 	}
 
 	dv.data = dataValue
@@ -623,9 +632,16 @@ func (e *nftSetElem) destroy() {
 // addCatchallElement adds a catchall element to the set.
 // Ref: net/netfilter/nf_tables_api.c:nft_add_set_elem
 func (s *nftSet) addCatchAllElement(elem *nftSetElem, msgFlags uint16) *syserr.AnnotatedError {
+	stored := false
+	defer func() {
+		if !stored {
+			elem.destroy()
+		}
+	}()
 	catchAllElem := s.catchAllElem
 	if catchAllElem == nil {
 		s.catchAllElem = elem
+		stored = true
 		return nil
 	}
 	if msgFlags&linux.NLM_F_EXCL != 0 {
@@ -634,11 +650,17 @@ func (s *nftSet) addCatchAllElement(elem *nftSetElem, msgFlags uint16) *syserr.A
 	if !catchAllElem.conflicts(elem) {
 		return nil
 	}
-	return syserr.NewAnnotatedError(syserr.ErrInvalidArgument, "catchall element already exists and is not the same")
+	return syserr.NewAnnotatedError(syserr.ErrExists, "catchall element already exists and is not the same")
 }
 
 // commitElement adds a set element to the set backend.
 func (s *nftSet) commitElement(elem *nftSetElem, msgFlags uint16) *syserr.AnnotatedError {
+	stored := false
+	defer func() {
+		if !stored {
+			elem.destroy()
+		}
+	}()
 	sb := s.backend
 	newIdx := len(s.elements)
 	existingIdx, err := sb.Add(elem, newIdx)
@@ -648,11 +670,12 @@ func (s *nftSet) commitElement(elem *nftSetElem, msgFlags uint16) *syserr.Annota
 	// Element was added successfully and no duplicate was found.
 	if existingIdx == newIdx {
 		s.elements = append(s.elements, *elem)
+		stored = true
 		return nil
 	}
 	// Handle existing element.
 	if msgFlags&linux.NLM_F_EXCL != 0 {
-		return err
+		return syserr.NewAnnotatedError(syserr.ErrExists, "set element already exists")
 	}
 	// if NLM_F_EXCL is not set, element should not conflict.
 	existingElem := &s.elements[existingIdx]
@@ -888,9 +911,20 @@ func (s *nftSet) addElemToSet(tab *Table, elemAttrs map[uint16]nlmsg.BytesView, 
 	}
 
 	if flag&linux.NFT_SET_ELEM_CATCHALL != 0 {
-		return s.addCatchAllElement(&newSetElem, msgFlags)
+		err = s.addCatchAllElement(&newSetElem, msgFlags)
+	} else {
+		err = s.commitElement(&newSetElem, msgFlags)
 	}
-	return s.commitElement(&newSetElem, msgFlags)
+	if err != nil {
+		return err
+	}
+	// Recheck bound maps on new jumps; unbound maps trigger when a rule binds.
+	if len(s.bindings) > 0 && s.flags&linux.NFT_SET_MAP != 0 && dv.isVerdict {
+		if isJump, _ := isJumpOrGotoVerdict(dv.verdict); isJump {
+			tab.dirty = true
+		}
+	}
+	return nil
 }
 
 // parseAttrAndAddElements adds a list of elements to a set.

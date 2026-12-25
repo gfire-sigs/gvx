@@ -9,17 +9,26 @@ name: release
 # Each release carries a SLSA v1 build provenance attestation for every archive.
 # It then pushes the runtime image of scripts/runtime-image/Dockerfile to
 # ghcr.io for linux/amd64 and linux/arm64, with its own attestation.
-# A pull request that changes this file, and a manual run, execute every step
-# except the publication.
+# Dispatch on main to prepare the release. Explicitly dispatch the tag run:
+# pushes made with GITHUB_TOKEN do not trigger another push workflow.
 on:
   push:
     tags: ["v*"]
   pull_request:
-    paths: [.github/workflows/release.yml, scripts/runtime-image/Dockerfile, tools/upstream/versioncheck.go, tools/upstream/versioncheck_test.go]
+    paths: [.github/workflows/release.yml, scripts/prepare-release.sh, scripts/runtime-image/Dockerfile, tools/upstream/versioncheck.go, tools/upstream/versioncheck_test.go]
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Version (optional v prefix). Leave blank for the next patch."
+        type: string
+        required: false
+      dry_run:
+        description: "Check the candidate without pushing refs or publishing"
+        type: boolean
+        default: false
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.ref_type == 'tag' && 'publish' || github.ref }}
   cancel-in-progress: false
 
 permissions:
@@ -29,7 +38,68 @@ env:
   GOFLAGS: -mod=readonly
 
 jobs:
+  prepare:
+    name: prepare release from main
+    if: github.event_name == 'workflow_dispatch' && github.ref_type == 'branch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - name: Require main
+        run: test "$GITHUB_REF" = refs/heads/main
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Validate candidate and changelog
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          version=$(bash scripts/prepare-release.sh "$VERSION")
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "Release candidate: $version ($GITHUB_SHA)" >> "$GITHUB_STEP_SUMMARY"
+          git diff -- CHANGELOG.md
+          go run -trimpath -buildvcs=false -ldflags=-buildid= ./tools/upstream -mode=doccheck
+      - name: Check main CI before creating tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for workflow in docs ci ext; do
+            result=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow.yml/runs?branch=main&head_sha=$GITHUB_SHA&event=push&per_page=1" --jq 'if .total_count == 0 then "missing" else .workflow_runs[0].conclusion // "pending" end')
+            # A notes-only push must not hide a failure on the last code change.
+            if [ "$result" = missing ] && [ "$workflow" != docs ]; then
+              result=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow.yml/runs?branch=main&event=push&per_page=1" --jq '.workflow_runs[0].conclusion // "missing or pending"')
+            fi
+            if [ "$result" != success ]; then
+              echo "::error::$workflow on $GITHUB_SHA: $result"
+              exit 1
+            fi
+          done
+      - name: Push changelog and paired annotated tags atomically
+        if: ${{ !inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "docs(changelog): release $VERSION" -- CHANGELOG.md
+          git tag -a "ext/$VERSION" -m "ext/$VERSION"
+          git tag -a "$VERSION" -m "$VERSION"
+          git push --atomic origin HEAD:refs/heads/main "refs/tags/ext/$VERSION" "refs/tags/$VERSION"
+      - name: Start gated publication at the release tag
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run release.yml --ref "$VERSION" -f version="$VERSION"
+          echo "Follow the release run for $VERSION in Actions." >> "$GITHUB_STEP_SUMMARY"
+
   validate:
+    if: github.event_name == 'pull_request' || github.ref_type == 'tag'
     name: validate release tag
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -44,9 +114,16 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Validate release version rule
+        env:
+          VERSION: ${{ inputs.version }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           if [ "$GITHUB_REF_TYPE" = tag ]; then
-            go run ./tools/upstream -mode=versioncheck -tag "$GITHUB_REF_NAME"
+            if [ "$DRY_RUN" = true ] || { [ -n "$VERSION" ] && [ "${VERSION#v}" != "${GITHUB_REF_NAME#v}" ]; }; then
+              echo "Dispatch dry runs from main and use only the matching version on a tag." >&2
+              exit 1
+            fi
+            go run -trimpath -buildvcs=false -ldflags=-buildid= ./tools/upstream -mode=versioncheck -tag "$GITHUB_REF_NAME"
             head_sha=$(git rev-parse HEAD)
             ext_sha=$(git rev-parse --verify "refs/tags/ext/${GITHUB_REF_NAME}^{commit}") || {
               echo "error: missing ext/${GITHUB_REF_NAME} tag; push ext/${GITHUB_REF_NAME} before ${GITHUB_REF_NAME}" >&2
@@ -67,13 +144,42 @@ jobs:
               exit 1
             fi
           else
-            go run ./tools/upstream -mode=versioncheck
+            go run -trimpath -buildvcs=false -ldflags=-buildid= ./tools/upstream -mode=versioncheck
             go test -race -count=1 ./tools/upstream/... -run 'TestValidateRelease|TestVersionCheck'
           fi
 
+  core:
+    if: github.ref_type == 'tag'
+    needs: validate
+    uses: ./.github/workflows/ci.yml
+    with:
+      only: all
+
+  extensions:
+    if: github.ref_type == 'tag'
+    needs: validate
+    uses: ./.github/workflows/ext.yml
+
+  documentation:
+    if: github.ref_type == 'tag'
+    needs: validate
+    uses: ./.github/workflows/docs.yml
+
+  gate:
+    name: release gate
+    needs: [validate, core, extensions, documentation]
+    if: >-
+      !cancelled() && needs.validate.result == 'success' &&
+      (github.event_name == 'pull_request' ||
+       (needs.core.result == 'success' && needs.extensions.result == 'success' &&
+        needs.documentation.result == 'success'))
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo "Validated $GITHUB_SHA for packaging" >> "$GITHUB_STEP_SUMMARY"
+
   build:
     name: build ${{ matrix.goos }}/${{ matrix.goarch }}${{ matrix.arch_suffix }}
-    needs: [validate]
+    needs: gate
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     strategy:
@@ -169,7 +275,7 @@ jobs:
   # signature from this run.
   android:
     name: build android/arm64
-    needs: [validate]
+    needs: gate
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -223,7 +329,7 @@ jobs:
   # repository variable GVX_CI_METAL is 1 (see diagnose.yml).
   gpu-renderer:
     name: build gpu-renderer darwin/arm64
-    needs: [validate]
+    needs: gate
     runs-on: macos-26
     timeout-minutes: 90
     steps:
@@ -285,7 +391,19 @@ jobs:
       - name: Write checksums
         run: |
           cd dist
-          sha256sum -- * > SHA256SUMS
+          version=dryrun
+          [ "$GITHUB_REF_TYPE" != tag ] || version=$GITHUB_REF_NAME
+          for target in linux-amd64 linux-arm64 linux-arm64v8.2 darwin-arm64 darwin-arm64-ext android-arm64; do
+            test -s "rungvx-$version-$target.tar.gz"
+          done
+          for arch in amd64 arm64; do
+            test -s "rungvx-$version-windows-$arch.zip"
+          done
+          test -s "gvx-gpu-renderer-$version-darwin-arm64.tar.gz"
+          files=(*)
+          test "${#files[@]}" = 9
+          sha256sum -- "${files[@]}" > SHA256SUMS
+          sha256sum --check SHA256SUMS
           cat SHA256SUMS
       # The heading of the section starts with "## [TAG]". A dry run reads
       # the first section, so that it verifies the same parser. A

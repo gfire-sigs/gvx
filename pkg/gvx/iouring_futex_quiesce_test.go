@@ -21,14 +21,14 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"z.gfire.dev/gvx/pkg/abi/linux"
-	gvcontext "z.gfire.dev/gvx/pkg/context"
-	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
 	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
+
+	"z.gfire.dev/gvx/pkg/abi/linux"
+	gvcontext "z.gfire.dev/gvx/pkg/context"
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
 
@@ -128,7 +128,7 @@ func TestIOUringQuiesceDoesNotJoinWakeOwnedFutexWatcher(t *testing.T) {
 			Opcode:   linux.IORING_OP_FSYNC,
 			Fd:       fileFD,
 			UserData: 0x7402,
-		}, 0, 0); err != nil {
+		}, 0); err != nil {
 			return err
 		}
 		if err := ckptPutU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 2); err != nil {

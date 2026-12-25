@@ -197,6 +197,11 @@ func TestTmpfileNeedsAWritableVolume(t *testing.T) {
 	ro := openEnv(t, e.path, VolumeOptions{ReadOnly: true}, vfs.MountOptions{})
 	_, err := ro.openTmpfile(".", linux.O_RDWR, 0o600)
 	wantErrno(t, "O_TMPFILE on a read-only volume", err, linuxerr.EROFS)
+	_, err = ro.open("missing", linux.O_CREAT|linux.O_WRONLY, 0o600)
+	wantErrno(t, "O_CREAT on a read-only volume", err, linuxerr.EROFS)
+	if err := ro.setMountReadOnly(true); err != nil {
+		t.Fatalf("read-only remount after failed tmpfile and create: %v", err)
+	}
 }
 
 // TestCrashLeavesNoTmpfileBehind clones the image while an unnamed file is

@@ -87,6 +87,11 @@ func (s *Stack) SupportsIPv6() bool {
 	return true
 }
 
+// MulticastGroups implements inet.Stack.MulticastGroups.
+func (*Stack) MulticastGroups(int) map[int32][]inet.MulticastGroup {
+	return nil
+}
+
 // Destroy implements inet.Stack.Destroy.
 func (*Stack) Destroy() {
 }
@@ -94,6 +99,65 @@ func (*Stack) Destroy() {
 // Forwarding implements inet.Stack.Forwarding.
 func (*Stack) Forwarding(tcpip.NetworkProtocolNumber) bool {
 	return false
+}
+
+// The plugin stack does not support changing its settings through
+// /proc/sys/net. As in hostinet, the following methods reject the writes with
+// EACCES, rather than calling the nil embedded inet.Stack.
+
+// SetForwarding implements inet.Stack.SetForwarding.
+func (*Stack) SetForwarding(tcpip.NetworkProtocolNumber, bool) error {
+	return linuxerr.EACCES
+}
+
+// SetIPv6KeepAddrOnDown implements inet.Stack.SetIPv6KeepAddrOnDown.
+func (*Stack) SetIPv6KeepAddrOnDown(bool) error {
+	return linuxerr.EACCES
+}
+
+// TCPReceiveBufferSize implements inet.Stack.TCPReceiveBufferSize.
+//
+// A write of tcp_rmem reads the sizes before it changes them.
+func (*Stack) TCPReceiveBufferSize() (inet.TCPBufferSize, error) {
+	return inet.TCPBufferSize{}, linuxerr.EACCES
+}
+
+// SetTCPReceiveBufferSize implements inet.Stack.SetTCPReceiveBufferSize.
+func (*Stack) SetTCPReceiveBufferSize(inet.TCPBufferSize) error {
+	return linuxerr.EACCES
+}
+
+// TCPSendBufferSize implements inet.Stack.TCPSendBufferSize.
+//
+// A write of tcp_wmem reads the sizes before it changes them.
+func (*Stack) TCPSendBufferSize() (inet.TCPBufferSize, error) {
+	return inet.TCPBufferSize{}, linuxerr.EACCES
+}
+
+// SetTCPSendBufferSize implements inet.Stack.SetTCPSendBufferSize.
+func (*Stack) SetTCPSendBufferSize(inet.TCPBufferSize) error {
+	return linuxerr.EACCES
+}
+
+// SetTCPSACKEnabled implements inet.Stack.SetTCPSACKEnabled.
+func (*Stack) SetTCPSACKEnabled(bool) error {
+	return linuxerr.EACCES
+}
+
+// SetTCPRecovery implements inet.Stack.SetTCPRecovery.
+func (*Stack) SetTCPRecovery(inet.TCPLossRecovery) error {
+	return linuxerr.EACCES
+}
+
+// SetAllowExternalLoopbackTraffic implements
+// inet.Stack.SetAllowExternalLoopbackTraffic.
+func (*Stack) SetAllowExternalLoopbackTraffic(tcpip.NetworkProtocolNumber, bool) error {
+	return linuxerr.EACCES
+}
+
+// SetPortRange implements inet.Stack.SetPortRange.
+func (*Stack) SetPortRange(uint16, uint16) error {
+	return linuxerr.EACCES
 }
 
 // EnableSaveRestore implements inet.Stack.EnableSaveRestore.

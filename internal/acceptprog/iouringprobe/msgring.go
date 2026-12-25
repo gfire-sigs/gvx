@@ -741,7 +741,7 @@ func testMsgRingSQPoll() error {
 		Len:      66,
 		UserData: 1,
 	})
-	if err := waitCQTailSpin(a, 1, 5*time.Second); err != nil {
+	if err := waitSQPollCQTail(a, 1, 5*time.Second); err != nil {
 		return fmt.Errorf("SQPOLL A cqe: %w", err)
 	}
 	if c := a.readCQE(0); c.Res != 0 {

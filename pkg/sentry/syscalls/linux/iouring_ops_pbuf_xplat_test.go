@@ -95,7 +95,7 @@ func submitAndWaitOne(task *kernel.Task, ringFD int32, params linux.IOUringParam
 	if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), *sqTail); err != nil {
 		return linux.IOUringCqe{}, err
 	}
-	if _, err := ioUringEnterBounded(task, ringFD, 1, 1, 0, defaultTestEnterTimeout); err != nil {
+	if _, err := ioUringEnterBounded(task, ringFD, 1, 1, 0); err != nil {
 		return linux.IOUringCqe{}, err
 	}
 	cqe, err := readTaskCQE(task, ringsAddr, params, *cqHead)
@@ -188,7 +188,7 @@ func TestIOUringProvideRemoveAndReadSelect(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if _, err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_PBUF_RING, regAddr, 1); !linuxerr.Equals(linuxerr.EEXIST, err) {
+		if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_PBUF_RING, regAddr, 1); !linuxerr.Equals(linuxerr.EEXIST, err) {
 			return fmt.Errorf("REGISTER_PBUF_RING(legacy bgid) err = %v, want EEXIST", err)
 		}
 
@@ -197,7 +197,7 @@ func TestIOUringProvideRemoveAndReadSelect(t *testing.T) {
 		if err := putUserBufStatus(task, stAddr, linux.IOUringBufStatus{BufGroup: 5}); err != nil {
 			return err
 		}
-		if _, err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_PBUF_STATUS, stAddr, 1); !linuxerr.Equals(linuxerr.EINVAL, err) {
+		if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_PBUF_STATUS, stAddr, 1); !linuxerr.Equals(linuxerr.EINVAL, err) {
 			return fmt.Errorf("PBUF_STATUS(legacy bgid) err = %v, want EINVAL", err)
 		}
 
@@ -292,7 +292,7 @@ func TestIOUringProvideRemoveAndReadSelect(t *testing.T) {
 		}
 
 		// Linux allows registering a buffer ring over an emptied legacy group.
-		if _, err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_PBUF_RING, regAddr, 1); err != nil {
+		if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_PBUF_RING, regAddr, 1); err != nil {
 			return fmt.Errorf("REGISTER_PBUF_RING(drained legacy bgid) err = %v, want nil", err)
 		}
 
@@ -356,7 +356,7 @@ func TestIOUringPbufRingUserMmapStatusAndMultishot(t *testing.T) {
 			if err := putUserBufReg(task, regAddr, r); err != nil {
 				return err
 			}
-			if _, err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_PBUF_RING, regAddr, 1); !linuxerr.Equals(linuxerr.EINVAL, err) {
+			if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_PBUF_RING, regAddr, 1); !linuxerr.Equals(linuxerr.EINVAL, err) {
 				return fmt.Errorf("invalid reg[%d] err = %v, want EINVAL", i, err)
 			}
 		}
@@ -377,11 +377,11 @@ func TestIOUringPbufRingUserMmapStatusAndMultishot(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if _, err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_PBUF_RING, regAddr, 1); err != nil {
+		if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_PBUF_RING, regAddr, 1); err != nil {
 			return fmt.Errorf("REGISTER_PBUF_RING(user): %w", err)
 		}
 		// Duplicate registration returns EEXIST.
-		if _, err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_PBUF_RING, regAddr, 1); !linuxerr.Equals(linuxerr.EEXIST, err) {
+		if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_PBUF_RING, regAddr, 1); !linuxerr.Equals(linuxerr.EEXIST, err) {
 			return fmt.Errorf("duplicate REGISTER_PBUF_RING err = %v, want EEXIST", err)
 		}
 		// REMOVE_BUFFERS on a ring group returns EINVAL.
@@ -436,7 +436,7 @@ func TestIOUringPbufRingUserMmapStatusAndMultishot(t *testing.T) {
 		if err := putUserBufStatus(task, stAddr, linux.IOUringBufStatus{BufGroup: 1}); err != nil {
 			return err
 		}
-		if _, err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_PBUF_STATUS, stAddr, 1); err != nil {
+		if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_PBUF_STATUS, stAddr, 1); err != nil {
 			return err
 		}
 		st, err := getUserBufStatus(task, stAddr)
@@ -456,7 +456,7 @@ func TestIOUringPbufRingUserMmapStatusAndMultishot(t *testing.T) {
 		if _, err := wFile.Write(task, writeBytesIOSeq("hello-pbuf"), vfsWriteOpts()); err != nil {
 			return err
 		}
-		if _, err := ioUringEnterBounded(task, ringFD, 0, 1, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 0, 1, 0); err != nil {
 			return err
 		}
 		cqe, err = readTaskCQE(task, ringsAddr, params, cqHead)
@@ -481,7 +481,7 @@ func TestIOUringPbufRingUserMmapStatusAndMultishot(t *testing.T) {
 		if err := putUserBufStatus(task, stAddr, linux.IOUringBufStatus{BufGroup: 1}); err != nil {
 			return err
 		}
-		if _, err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_PBUF_STATUS, stAddr, 1); err != nil {
+		if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_PBUF_STATUS, stAddr, 1); err != nil {
 			return err
 		}
 		st, err = getUserBufStatus(task, stAddr)
@@ -500,7 +500,7 @@ func TestIOUringPbufRingUserMmapStatusAndMultishot(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if _, err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_PBUF_RING, regAddr, 1); err != nil {
+		if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_PBUF_RING, regAddr, 1); err != nil {
 			return fmt.Errorf("REGISTER_PBUF_RING(mmap): %w", err)
 		}
 		mmapRingAddr, _, err := mmapTaskPbufRing(task, ringFD, 2, 4)
@@ -563,7 +563,7 @@ func TestIOUringPbufRingUserMmapStatusAndMultishot(t *testing.T) {
 		if _, err := wFile.Write(task, writeBytesIOSeq("0123456789abcdefghij"), vfsWriteOpts()); err != nil {
 			return err
 		}
-		if _, err := ioUringEnterBounded(task, ringFD, 0, 3, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 0, 3, 0); err != nil {
 			return err
 		}
 		var combined bytes.Buffer
@@ -596,7 +596,7 @@ func TestIOUringPbufRingUserMmapStatusAndMultishot(t *testing.T) {
 		if _, err := wFile.Write(task, writeBytesIOSeq("more"), vfsWriteOpts()); err != nil {
 			return err
 		}
-		if _, err := ioUringEnterBounded(task, ringFD, 0, 1, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 0, 1, 0); err != nil {
 			return err
 		}
 		cqe, err = readTaskCQE(task, ringsAddr, params, cqHead)
@@ -628,10 +628,10 @@ func TestIOUringPbufRingUserMmapStatusAndMultishot(t *testing.T) {
 			if err := putUserBufReg(task, regAddr, linux.IOUringBufReg{Bgid: bgid}); err != nil {
 				return err
 			}
-			if _, err := registerIOUringOp(task, ringFD, linux.IORING_UNREGISTER_PBUF_RING, regAddr, 1); err != nil {
+			if err := registerIOUringOp(task, ringFD, linux.IORING_UNREGISTER_PBUF_RING, regAddr, 1); err != nil {
 				return fmt.Errorf("UNREGISTER_PBUF_RING(%d): %w", bgid, err)
 			}
-			if _, err := registerIOUringOp(task, ringFD, linux.IORING_UNREGISTER_PBUF_RING, regAddr, 1); !linuxerr.Equals(linuxerr.ENOENT, err) {
+			if err := registerIOUringOp(task, ringFD, linux.IORING_UNREGISTER_PBUF_RING, regAddr, 1); !linuxerr.Equals(linuxerr.ENOENT, err) {
 				return fmt.Errorf("second UNREGISTER_PBUF_RING(%d) err = %v, want ENOENT", bgid, err)
 			}
 		}
@@ -656,7 +656,7 @@ func TestIOUringReadMultishotStopsOnCQFullAndCancelRace(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if _, err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_PBUF_RING, regAddr, 1); err != nil {
+		if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_PBUF_RING, regAddr, 1); err != nil {
 			return err
 		}
 		ringAddr, _, err := mmapTaskPbufRing(task, ringFD, 3, 8)
@@ -718,7 +718,7 @@ func TestIOUringReadMultishotStopsOnCQFullAndCancelRace(t *testing.T) {
 			return err
 		}
 		// Trigger task work through enter(GETEVENTS).
-		if _, err := ioUringEnterBounded(task, ringFD, 0, 4, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 0, 4, 0); err != nil {
 			return err
 		}
 
@@ -829,7 +829,7 @@ func TestIOUringReadMultishotStopsOnCQFullAndCancelRace(t *testing.T) {
 			if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), sqTail); err != nil {
 				return err
 			}
-			if _, err := ioUringEnterBounded(task, ringFD, 1, 2, 0, defaultTestEnterTimeout); err != nil && !linuxerr.Equals(linuxerr.ERESTART_RESTARTBLOCK, err) {
+			if _, err := ioUringEnterBounded(task, ringFD, 1, 2, 0); err != nil && !linuxerr.Equals(linuxerr.ERESTART_RESTARTBLOCK, err) {
 				wg.Wait()
 				return err
 			}
@@ -844,7 +844,7 @@ func TestIOUringReadMultishotStopsOnCQFullAndCancelRace(t *testing.T) {
 					return err
 				}
 				if cqHead == tail {
-					if _, err := ioUringEnterBounded(task, ringFD, 0, 1, 0, defaultTestEnterTimeout); err != nil && !linuxerr.Equals(linuxerr.ERESTART_RESTARTBLOCK, err) {
+					if _, err := ioUringEnterBounded(task, ringFD, 0, 1, 0); err != nil && !linuxerr.Equals(linuxerr.ERESTART_RESTARTBLOCK, err) {
 						return err
 					}
 					continue
@@ -894,7 +894,7 @@ func TestIOUringPbufLinuxFidelityAndForkedSharerSelect(t *testing.T) {
 
 	// Spawn a forked-like peer with a separate MM and FDTable first so we know
 	// a valid mapped buffer address inside the peer's MM.
-	peer := spawnPeerTaskWithCreds(t, h, h.task.Credentials(), nil)
+	peer := spawnPeerTaskWithCreds(t, h, h.task.Credentials())
 	peer.run(t, func(task *kernel.Task) error {
 		var err error
 		peerData, err = mmapTaskAnonPages(task, 1)
@@ -931,7 +931,7 @@ func TestIOUringPbufLinuxFidelityAndForkedSharerSelect(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if _, err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_PBUF_RING, regAddr, 1); err != nil {
+		if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_PBUF_RING, regAddr, 1); err != nil {
 			return fmt.Errorf("REGISTER_PBUF_RING(bgid=1): %w", err)
 		}
 		cqe, err := submitAndWaitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, &cqHead, linux.IOUringSqe{
@@ -948,7 +948,7 @@ func TestIOUringPbufLinuxFidelityAndForkedSharerSelect(t *testing.T) {
 
 		// 2. UNREGISTER_PBUF_RING succeeds even when RingAddr and RingEntries
 		// are left populated from registration (Linux validates only resv and flags).
-		if _, err := registerIOUringOp(task, ringFD, linux.IORING_UNREGISTER_PBUF_RING, regAddr, 1); err != nil {
+		if err := registerIOUringOp(task, ringFD, linux.IORING_UNREGISTER_PBUF_RING, regAddr, 1); err != nil {
 			return fmt.Errorf("UNREGISTER_PBUF_RING(nonzero addr/entries): %w", err)
 		}
 
@@ -981,7 +981,7 @@ func TestIOUringPbufLinuxFidelityAndForkedSharerSelect(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if _, err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_PBUF_RING, regAddr, 1); err != nil {
+		if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_PBUF_RING, regAddr, 1); err != nil {
 			return fmt.Errorf("REGISTER_PBUF_RING over emptied legacy bgid=2: %w", err)
 		}
 
@@ -1025,7 +1025,7 @@ func TestIOUringPbufLinuxFidelityAndForkedSharerSelect(t *testing.T) {
 		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), sqTail); err != nil {
 			return err
 		}
-		if _, err := ioUringEnterBounded(task, ringFD, 1, 3, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 1, 3, 0); err != nil {
 			return fmt.Errorf("enter(READ_MULTISHOT classic): %w", err)
 		}
 		var gotBytes []byte

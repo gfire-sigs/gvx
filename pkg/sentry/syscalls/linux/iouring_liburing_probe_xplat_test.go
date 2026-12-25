@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"testing"
 	"time"
-
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
@@ -30,10 +29,6 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/usermem"
 )
-
-// The helpers below mirror liburing's src/include/liburing.h inline prep
-// functions field by field so SQE validation stays compatible with real
-// liburing callers.
 
 // liburingPrepRW mirrors liburing.h:io_uring_prep_rw.
 func liburingPrepRW(op uint8, fd int32, addr uint64, length uint32, offset uint64) rawIOUringSQE {
@@ -44,6 +39,11 @@ func liburingPrepRW(op uint8, fd int32, addr uint64, length uint32, offset uint6
 		addr:   addr,
 		length: length,
 	}
+}
+
+// liburingPrepRead mirrors liburing.h:io_uring_prep_read.
+func liburingPrepRead(fd int32, buf hostarch.Addr, nbytes uint32, offset uint64) rawIOUringSQE {
+	return liburingPrepRW(linux.IORING_OP_READ, fd, uint64(buf), nbytes, offset)
 }
 
 // liburingPrepNOP mirrors liburing.h:io_uring_prep_nop.
@@ -203,11 +203,6 @@ func liburingPrepStatx(dfd int32, path hostarch.Addr, flags, mask uint32, statxb
 	sqe := liburingPrepRW(linux.IORING_OP_STATX, dfd, uint64(path), mask, uint64(statxbuf))
 	sqe.opFlags = flags
 	return sqe
-}
-
-// liburingPrepRead mirrors liburing.h:io_uring_prep_read.
-func liburingPrepRead(fd int32, buf hostarch.Addr, nbytes uint32, offset uint64) rawIOUringSQE {
-	return liburingPrepRW(linux.IORING_OP_READ, fd, uint64(buf), nbytes, offset)
 }
 
 // liburingPrepWrite mirrors liburing.h:io_uring_prep_write.

@@ -636,7 +636,7 @@ func TestIOUringPollRingFDCloseNotifiesHUp(t *testing.T) {
 		if err := putUserU32(task, ringsB+hostarch.Addr(paramsB.SqOff.Tail), 1); err != nil {
 			return err
 		}
-		if n, err := ioUringEnterBounded(task, ringBFD, 1, 1, 0, defaultTestEnterTimeout); err != nil || n != 1 {
+		if n, err := ioUringEnterBounded(task, ringBFD, 1, 1, 0); err != nil || n != 1 {
 			return fmt.Errorf("ringB NOP = (%d, %w)", n, err)
 		}
 		return nil

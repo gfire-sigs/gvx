@@ -204,7 +204,7 @@ func (c *offTaskCell) destructivePath() hostarch.Addr {
 // helperPipe returns a pipe whose read end holds data. The batch closes both
 // ends.
 func (c *offTaskCell) helperPipe() (rfd, wfd int32, err error) {
-	rfd, wfd, err = makeFileOpsPipeFDs(c.task, c.env.argPage, 0)
+	rfd, wfd, err = makeFileOpsPipeFDs(c.task, c.env.argPage)
 	if err != nil {
 		return -1, -1, err
 	}
@@ -643,14 +643,14 @@ func (e *offTaskEnv) registerResources(task *kernel.Task) error {
 	if _, err := task.CopyOutBytes(e.argPage, iov[:]); err != nil {
 		return err
 	}
-	if _, err := registerIOUringOp(task, e.ringFD, linux.IORING_REGISTER_BUFFERS, e.argPage, 1); err != nil {
+	if err := registerIOUringOp(task, e.ringFD, linux.IORING_REGISTER_BUFFERS, e.argPage, 1); err != nil {
 		return fmt.Errorf("REGISTER_BUFFERS: %w", err)
 	}
 	if err := registerSparseFiles(task, e.ringFD, e.argPage, offTaskFixedFiles); err != nil {
 		return fmt.Errorf("REGISTER_FILES2: %w", err)
 	}
 	if e.mode.personality {
-		id, err := registerIOUringOp(task, e.ringFD, linux.IORING_REGISTER_PERSONALITY, 0, 0)
+		id, err := registerIOUringOpN(task, e.ringFD, linux.IORING_REGISTER_PERSONALITY, 0, 0)
 		if err != nil {
 			return fmt.Errorf("REGISTER_PERSONALITY: %w", err)
 		}
@@ -676,7 +676,7 @@ func (e *offTaskEnv) updateFixedFiles(task *kernel.Task, slot uint32, fds []int3
 	if _, err := task.CopyOutBytes(e.argPage, buf); err != nil {
 		return err
 	}
-	n, err := registerIOUringOp(task, e.ringFD, linux.IORING_REGISTER_FILES_UPDATE, e.argPage, uint32(len(fds)))
+	n, err := registerIOUringOpN(task, e.ringFD, linux.IORING_REGISTER_FILES_UPDATE, e.argPage, uint32(len(fds)))
 	if err == nil && int(n) != len(fds) {
 		err = fmt.Errorf("FILES_UPDATE updated %d of %d slots", n, len(fds))
 	}
@@ -720,7 +720,7 @@ func probeRegisteredOps(task *kernel.Task, ringFD int32, scratch hostarch.Addr) 
 	if err != nil {
 		return nil, err
 	}
-	if _, err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_PROBE, addr, uint32(n)); err != nil {
+	if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_PROBE, addr, uint32(n)); err != nil {
 		return nil, fmt.Errorf("REGISTER_PROBE: %w", err)
 	}
 	buf := make([]byte, size)
@@ -968,7 +968,7 @@ func (e *offTaskEnv) push(task *kernel.Task, sqes []rawIOUringSQE) error {
 
 // reap waits up to d for at least one CQE and returns all available CQEs.
 func (e *offTaskEnv) reap(task *kernel.Task, d time.Duration) ([]linux.IOUringCqe, error) {
-	if _, err := ioUringEnterBounded(task, e.ringFD, 0, 1, 0, d); err != nil &&
+	if _, err := ioUringEnterWithin(task, e.ringFD, 0, 1, 0, d); err != nil &&
 		!errors.Is(err, linuxerr.ETIME) && !errors.Is(err, linuxerr.EINTR) && !linuxerr.IsRestartError(err) {
 		return nil, err
 	}

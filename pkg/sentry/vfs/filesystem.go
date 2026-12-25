@@ -57,8 +57,12 @@ type Filesystem struct {
 	// landlockDetached is protected by landlockMu.
 	landlockDetached bool
 
+	// landlockCheckedOps caches impl.LandlockCheckedOps() if impl implements
+	// LandlockCheckingFilesystemImpl, or 0 otherwise. It is immutable.
+	landlockCheckedOps LandlockOps `state:"nosave"`
+
 	// impl is the FilesystemImpl associated with this Filesystem. impl is
-	// immutable. This should be the last field in Dentry.
+	// immutable. This should be the last field in Filesystem.
 	impl FilesystemImpl
 }
 
@@ -68,9 +72,16 @@ func (fs *Filesystem) Init(vfsObj *VirtualFilesystem, fsType FilesystemType, imp
 	fs.vfs = vfsObj
 	fs.fsType = fsType
 	fs.impl = impl
+	fs.initLandlockCheckedOps()
 	vfsObj.filesystemsMu.Lock()
 	vfsObj.filesystems[fs] = struct{}{}
 	vfsObj.filesystemsMu.Unlock()
+}
+
+func (fs *Filesystem) initLandlockCheckedOps() {
+	if c, ok := fs.impl.(LandlockCheckingFilesystemImpl); ok {
+		fs.landlockCheckedOps = c.LandlockCheckedOps()
+	}
 }
 
 // FilesystemType returns the FilesystemType for this Filesystem.

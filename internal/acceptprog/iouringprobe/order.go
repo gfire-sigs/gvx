@@ -18,6 +18,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
 	"time"
@@ -66,7 +67,7 @@ func readCQEsWithTimeout(r *probeRing, want int, d time.Duration) ([]ioUringCQE,
 		}
 		errno := waitCQETimeout(r, uint32(want-len(out)), rem)
 		if errno != 0 && errno != unix.ETIME && errno != unix.EINTR {
-			return out, fmt.Errorf("waitCQETimeout: %v", errno)
+			return out, fmt.Errorf("waitCQETimeout: %w", errno)
 		}
 	}
 	return out, nil
@@ -112,7 +113,7 @@ func testLinkOrder() error {
 		UserData: 3,
 	})
 	if n, errno := r.enter(3, 3, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 3 {
-		return fmt.Errorf("enter = (%d, %v), want (3, 0)", n, errno)
+		return fmt.Errorf("enter = (%d, %w), want (3, 0)", n, errno)
 	}
 	cqes, err := readCQEsWithTimeout(r, 3, 2*time.Second)
 	if err != nil {
@@ -136,7 +137,18 @@ func testLinkBreak() error {
 	}
 	defer r.Close()
 
-	// 1. Failed head (EBADF) cancels trailing linked NOP.
+	if err := linkBreakBadFD(r); err != nil {
+		return err
+	}
+	if err := linkBreakShortRead(r); err != nil {
+		return err
+	}
+	return linkBreakPrepFail(r)
+}
+
+// linkBreakBadFD requires that a failed head (EBADF) cancels its trailing
+// linked NOP.
+func linkBreakBadFD(r *probeRing) error {
 	buf := make([]byte, 8)
 	r.pushSQE(ioUringSQE{
 		Opcode:   ioRingOpRead,
@@ -151,7 +163,7 @@ func testLinkBreak() error {
 		UserData: 11,
 	})
 	if n, errno := r.enter(2, 2, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 2 {
-		return fmt.Errorf("enter EBADF link = (%d, %v)", n, errno)
+		return fmt.Errorf("enter EBADF link = (%d, %w)", n, errno)
 	}
 	cqes, err := readCQEsWithTimeout(r, 2, 2*time.Second)
 	if err != nil {
@@ -163,14 +175,18 @@ func testLinkBreak() error {
 	if cqes[1].UserData != 11 || cqes[1].Res != -int32(unix.ECANCELED) {
 		return fmt.Errorf("ebadf linked cqe = %+v, want -ECANCELED", cqes[1])
 	}
+	return nil
+}
 
-	// 2. Short READ (asks 16 bytes from 4-byte file) breaks IOSQE_IO_LINK.
+// linkBreakShortRead requires that a short READ (16 bytes asked from a 4-byte
+// file) breaks IOSQE_IO_LINK.
+func linkBreakShortRead(r *probeRing) (err error) {
 	f, err := os.CreateTemp("", "iouring-short-*")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(f.Name())
-	defer f.Close()
+	defer func() { err = errors.Join(err, f.Close()) }()
 	if _, err := f.Write([]byte("abcd")); err != nil {
 		return err
 	}
@@ -189,9 +205,9 @@ func testLinkBreak() error {
 		UserData: 21,
 	})
 	if n, errno := r.enter(2, 2, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 2 {
-		return fmt.Errorf("enter short link = (%d, %v)", n, errno)
+		return fmt.Errorf("enter short link = (%d, %w)", n, errno)
 	}
-	cqes, err = readCQEsWithTimeout(r, 2, 2*time.Second)
+	cqes, err := readCQEsWithTimeout(r, 2, 2*time.Second)
 	if err != nil {
 		return err
 	}
@@ -201,15 +217,19 @@ func testLinkBreak() error {
 	if cqes[1].UserData != 21 || cqes[1].Res != -int32(unix.ECANCELED) {
 		return fmt.Errorf("short-link successor cqe = %+v, want -ECANCELED", cqes[1])
 	}
+	return nil
+}
 
-	// 3. Prep failure in the middle of a chain cancels both earlier and later SQEs.
+// linkBreakPrepFail requires that a prep failure in the middle of a chain
+// cancels both earlier and later SQEs.
+func linkBreakPrepFail(r *probeRing) error {
 	r.pushSQE(ioUringSQE{Opcode: ioRingOpNOP, Flags: ioSQEIOLink, UserData: 30})
 	r.pushSQE(ioUringSQE{Opcode: 255, Flags: ioSQEIOLink, UserData: 31})
 	r.pushSQE(ioUringSQE{Opcode: ioRingOpNOP, UserData: 32})
 	if n, errno := r.enter(3, 3, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 3 {
-		return fmt.Errorf("enter prep-fail chain = (%d, %v)", n, errno)
+		return fmt.Errorf("enter prep-fail chain = (%d, %w)", n, errno)
 	}
-	cqes, err = readCQEsWithTimeout(r, 3, 2*time.Second)
+	cqes, err := readCQEsWithTimeout(r, 3, 2*time.Second)
 	if err != nil {
 		return err
 	}
@@ -242,7 +262,7 @@ func testHardlink() error {
 		UserData: 41,
 	})
 	if n, errno := r.enter(2, 2, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 2 {
-		return fmt.Errorf("enter hardlink = (%d, %v)", n, errno)
+		return fmt.Errorf("enter hardlink = (%d, %w)", n, errno)
 	}
 	cqes, err := readCQEsWithTimeout(r, 2, 2*time.Second)
 	if err != nil {
@@ -292,7 +312,7 @@ func testDrain() error {
 		UserData: 52,
 	})
 	if n, errno := r.enter(3, 0, 0, nil, 0); errno != 0 || n != 3 {
-		return fmt.Errorf("enter drain batch = (%d, %v)", n, errno)
+		return fmt.Errorf("enter drain batch = (%d, %w)", n, errno)
 	}
 	if r.cqTail() != r.cqHead() {
 		return fmt.Errorf("drain or trailing NOP completed before armed read")
@@ -340,34 +360,31 @@ func testTimeoutCount() error {
 		UserData: 61,
 	})
 	if n, errno := r.enter(2, 0, 0, nil, 0); errno != 0 || n != 2 {
-		return fmt.Errorf("submit count timeouts = (%d, %v)", n, errno)
+		return fmt.Errorf("submit count timeouts = (%d, %w)", n, errno)
 	}
 
-	r.pushSQE(ioUringSQE{Opcode: ioRingOpNOP, UserData: 100})
+	if err := nopFiresCountTimeout(r, 1, 100, 61, "1st"); err != nil {
+		return err
+	}
+	if r.cqTail() != r.cqHead() {
+		return fmt.Errorf("count=2 fired prematurely")
+	}
+	return nopFiresCountTimeout(r, 2, 101, 62, "2nd")
+}
+
+// nopFiresCountTimeout submits NOP number idx with nopUD and requires that it
+// completes together with the count timeout timeoutUD.
+func nopFiresCountTimeout(r *probeRing, idx int, nopUD, timeoutUD uint64, ord string) error {
+	r.pushSQE(ioUringSQE{Opcode: ioRingOpNOP, UserData: nopUD})
 	if n, errno := r.enter(1, 2, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 1 {
-		return fmt.Errorf("enter NOP 1 = (%d, %v)", n, errno)
+		return fmt.Errorf("enter NOP %d = (%d, %w)", idx, n, errno)
 	}
 	cqes, err := readCQEsWithTimeout(r, 2, 2*time.Second)
 	if err != nil {
 		return err
 	}
-	if cqes[0].UserData != 100 || cqes[1].UserData != 61 || cqes[1].Res != 0 {
-		return fmt.Errorf("after 1st NOP: %+v", cqes)
-	}
-	if r.cqTail() != r.cqHead() {
-		return fmt.Errorf("count=2 fired prematurely")
-	}
-
-	r.pushSQE(ioUringSQE{Opcode: ioRingOpNOP, UserData: 101})
-	if n, errno := r.enter(1, 2, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 1 {
-		return fmt.Errorf("enter NOP 2 = (%d, %v)", n, errno)
-	}
-	cqes, err = readCQEsWithTimeout(r, 2, 2*time.Second)
-	if err != nil {
-		return err
-	}
-	if cqes[0].UserData != 101 || cqes[1].UserData != 62 || cqes[1].Res != 0 {
-		return fmt.Errorf("after 2nd NOP: %+v", cqes)
+	if cqes[0].UserData != nopUD || cqes[1].UserData != timeoutUD || cqes[1].Res != 0 {
+		return fmt.Errorf("after %s NOP: %+v", ord, cqes)
 	}
 	return nil
 }
@@ -395,7 +412,7 @@ func testTimeoutAbs() error {
 		UserData: 70,
 	})
 	if n, errno := r.enter(1, 1, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 1 {
-		return fmt.Errorf("enter abs mono = (%d, %v)", n, errno)
+		return fmt.Errorf("enter abs mono = (%d, %w)", n, errno)
 	}
 	cqes, err := readCQEsWithTimeout(r, 1, 2*time.Second)
 	if err != nil {
@@ -429,7 +446,7 @@ func testTimeoutAbs() error {
 		UserData: 72,
 	})
 	if n, errno := r.enter(2, 2, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 2 {
-		return fmt.Errorf("enter abs real = (%d, %v)", n, errno)
+		return fmt.Errorf("enter abs real = (%d, %w)", n, errno)
 	}
 	cqes, err = readCQEsWithTimeout(r, 2, 2*time.Second)
 	if err != nil {
@@ -452,51 +469,76 @@ func testTimeoutUpdate() error {
 	}
 	defer r.Close()
 
-	// 1. Arm 30s timeout, then update it to 15ms via IORING_TIMEOUT_UPDATE.
 	longTS := kernelTimespec{Sec: 30, Nsec: 0}
 	shortTS := kernelTimespec{Sec: 0, Nsec: int64(15 * time.Millisecond)}
-	r.pushSQE(ioUringSQE{
-		Opcode:   ioRingOpTimeout,
-		FD:       -1,
-		Addr:     uint64(uintptr(unsafe.Pointer(&longTS))),
-		Len:      1,
-		UserData: 80,
-	})
-	if n, errno := r.enter(1, 0, 0, nil, 0); errno != 0 || n != 1 {
-		return fmt.Errorf("arm 30s timeout = (%d, %v)", n, errno)
-	}
-	r.pushSQE(ioUringSQE{
-		Opcode:   ioRingOpTimeoutRemove,
-		Addr:     80,
-		Off:      uint64(uintptr(unsafe.Pointer(&shortTS))),
-		OpFlags:  ioRingTimeoutUpdate,
-		UserData: 81,
-	})
-	if n, errno := r.enter(1, 2, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 1 {
-		return fmt.Errorf("update timeout = (%d, %v)", n, errno)
-	}
-	cqes, err := readCQEsWithTimeout(r, 2, 2*time.Second)
-	if err != nil {
+	if err := timeoutUpdateShortens(r, &longTS, &shortTS); err != nil {
 		return err
+	}
+	if err := timeoutRemoveCancels(r, &longTS); err != nil {
+		return err
+	}
+	return linkTimeoutUpdateShortens(r, &longTS, &shortTS)
+}
+
+// readResultsByUserData reads want CQEs from r and maps each user_data to its
+// result.
+func readResultsByUserData(r *probeRing, want int) (map[uint64]int32, error) {
+	cqes, err := readCQEsWithTimeout(r, want, 2*time.Second)
+	if err != nil {
+		return nil, err
 	}
 	seen := map[uint64]int32{}
 	for _, c := range cqes {
 		seen[c.UserData] = c.Res
 	}
-	if seen[81] != 0 || seen[80] != -int32(unix.ETIME) {
-		return fmt.Errorf("timeout update results = %+v, want 81:0 80:-ETIME", seen)
-	}
+	return seen, nil
+}
 
-	// 2. Arm 30s timeout, then remove it via IORING_OP_TIMEOUT_REMOVE.
+// timeoutUpdateShortens arms a longTS timeout, then updates it to shortTS via
+// IORING_TIMEOUT_UPDATE.
+func timeoutUpdateShortens(r *probeRing, longTS, shortTS *kernelTimespec) error {
 	r.pushSQE(ioUringSQE{
 		Opcode:   ioRingOpTimeout,
 		FD:       -1,
-		Addr:     uint64(uintptr(unsafe.Pointer(&longTS))),
+		Addr:     uint64(uintptr(unsafe.Pointer(longTS))),
+		Len:      1,
+		UserData: 80,
+	})
+	if n, errno := r.enter(1, 0, 0, nil, 0); errno != 0 || n != 1 {
+		return fmt.Errorf("arm 30s timeout = (%d, %w)", n, errno)
+	}
+	r.pushSQE(ioUringSQE{
+		Opcode:   ioRingOpTimeoutRemove,
+		Addr:     80,
+		Off:      uint64(uintptr(unsafe.Pointer(shortTS))),
+		OpFlags:  ioRingTimeoutUpdate,
+		UserData: 81,
+	})
+	if n, errno := r.enter(1, 2, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 1 {
+		return fmt.Errorf("update timeout = (%d, %w)", n, errno)
+	}
+	seen, err := readResultsByUserData(r, 2)
+	if err != nil {
+		return err
+	}
+	if seen[81] != 0 || seen[80] != -int32(unix.ETIME) {
+		return fmt.Errorf("timeout update results = %+v, want 81:0 80:-ETIME", seen)
+	}
+	return nil
+}
+
+// timeoutRemoveCancels arms a longTS timeout, then removes it via
+// IORING_OP_TIMEOUT_REMOVE.
+func timeoutRemoveCancels(r *probeRing, longTS *kernelTimespec) error {
+	r.pushSQE(ioUringSQE{
+		Opcode:   ioRingOpTimeout,
+		FD:       -1,
+		Addr:     uint64(uintptr(unsafe.Pointer(longTS))),
 		Len:      1,
 		UserData: 82,
 	})
 	if n, errno := r.enter(1, 0, 0, nil, 0); errno != 0 || n != 1 {
-		return fmt.Errorf("arm removable timeout = (%d, %v)", n, errno)
+		return fmt.Errorf("arm removable timeout = (%d, %w)", n, errno)
 	}
 	r.pushSQE(ioUringSQE{
 		Opcode:   ioRingOpTimeoutRemove,
@@ -504,22 +546,22 @@ func testTimeoutUpdate() error {
 		UserData: 83,
 	})
 	if n, errno := r.enter(1, 2, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 1 {
-		return fmt.Errorf("remove timeout = (%d, %v)", n, errno)
+		return fmt.Errorf("remove timeout = (%d, %w)", n, errno)
 	}
-	cqes, err = readCQEsWithTimeout(r, 2, 2*time.Second)
+	seen, err := readResultsByUserData(r, 2)
 	if err != nil {
 		return err
-	}
-	seen = map[uint64]int32{}
-	for _, c := range cqes {
-		seen[c.UserData] = c.Res
 	}
 	if seen[83] != 0 || seen[82] != -int32(unix.ECANCELED) {
 		return fmt.Errorf("timeout remove results = %+v, want 83:0 82:-ECANCELED", seen)
 	}
+	return nil
+}
 
-	// 3. Arm pipe READ + 30s LINK_TIMEOUT, then shorten link timeout to 15ms
-	// with both update flags, as liburing io_uring_prep_timeout_update sends.
+// linkTimeoutUpdateShortens arms a pipe READ with a longTS LINK_TIMEOUT, then
+// shortens the link timeout to shortTS with both update flags, as liburing
+// io_uring_prep_timeout_update sends.
+func linkTimeoutUpdateShortens(r *probeRing, longTS, shortTS *kernelTimespec) error {
 	var fds [2]int
 	if err := unix.Pipe2(fds[:], unix.O_CLOEXEC); err != nil {
 		return err
@@ -537,30 +579,26 @@ func testTimeoutUpdate() error {
 	})
 	r.pushSQE(ioUringSQE{
 		Opcode:   ioRingOpLinkTimeout,
-		Addr:     uint64(uintptr(unsafe.Pointer(&longTS))),
+		Addr:     uint64(uintptr(unsafe.Pointer(longTS))),
 		Len:      1,
 		UserData: 85,
 	})
 	if n, errno := r.enter(2, 0, 0, nil, 0); errno != 0 || n != 2 {
-		return fmt.Errorf("arm link timeout = (%d, %v)", n, errno)
+		return fmt.Errorf("arm link timeout = (%d, %w)", n, errno)
 	}
 	r.pushSQE(ioUringSQE{
 		Opcode:   ioRingOpTimeoutRemove,
 		Addr:     85,
-		Off:      uint64(uintptr(unsafe.Pointer(&shortTS))),
+		Off:      uint64(uintptr(unsafe.Pointer(shortTS))),
 		OpFlags:  ioRingTimeoutUpdate | ioRingLinkTimeoutUpdate,
 		UserData: 86,
 	})
 	if n, errno := r.enter(1, 3, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 1 {
-		return fmt.Errorf("update link timeout = (%d, %v)", n, errno)
+		return fmt.Errorf("update link timeout = (%d, %w)", n, errno)
 	}
-	cqes, err = readCQEsWithTimeout(r, 3, 2*time.Second)
+	seen, err := readResultsByUserData(r, 3)
 	if err != nil {
 		return err
-	}
-	seen = map[uint64]int32{}
-	for _, c := range cqes {
-		seen[c.UserData] = c.Res
 	}
 	if seen[86] != 0 || seen[85] != -int32(unix.ETIME) || seen[84] != -int32(unix.ECANCELED) {
 		return fmt.Errorf("link timeout update results = %+v, want 86:0 85:-ETIME 84:-ECANCELED", seen)
@@ -575,19 +613,27 @@ func testTimeoutMultishot() error {
 	}
 	defer r.Close()
 
-	// 1. Bounded multishot (off=3, 10ms period): first 2 have F_MORE, 3rd does not.
 	ts := kernelTimespec{Sec: 0, Nsec: int64(10 * time.Millisecond)}
+	if err := boundedMultishotTimeout(r, &ts); err != nil {
+		return err
+	}
+	return infiniteMultishotTimeoutRemove(r, &ts)
+}
+
+// boundedMultishotTimeout arms a bounded multishot timeout (off=3, period ts)
+// and requires F_MORE on the first two completions but not the third.
+func boundedMultishotTimeout(r *probeRing, ts *kernelTimespec) error {
 	r.pushSQE(ioUringSQE{
 		Opcode:   ioRingOpTimeout,
 		FD:       -1,
 		Off:      3,
-		Addr:     uint64(uintptr(unsafe.Pointer(&ts))),
+		Addr:     uint64(uintptr(unsafe.Pointer(ts))),
 		Len:      1,
 		OpFlags:  ioRingTimeoutMultishot,
 		UserData: 90,
 	})
 	if n, errno := r.enter(1, 3, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 1 {
-		return fmt.Errorf("enter bounded multishot = (%d, %v)", n, errno)
+		return fmt.Errorf("enter bounded multishot = (%d, %w)", n, errno)
 	}
 	cqes, err := readCQEsWithTimeout(r, 3, 2*time.Second)
 	if err != nil {
@@ -603,21 +649,25 @@ func testTimeoutMultishot() error {
 			return fmt.Errorf("multishot cqe[%d] F_MORE = %v, want %v", i, hasMore, wantMore)
 		}
 	}
+	return nil
+}
 
-	// 2. Infinite multishot (off=0) stopped by TIMEOUT_REMOVE.
+// infiniteMultishotTimeoutRemove arms an infinite multishot timeout (off=0)
+// and stops it with TIMEOUT_REMOVE.
+func infiniteMultishotTimeoutRemove(r *probeRing, ts *kernelTimespec) error {
 	r.pushSQE(ioUringSQE{
 		Opcode:   ioRingOpTimeout,
 		FD:       -1,
 		Off:      0,
-		Addr:     uint64(uintptr(unsafe.Pointer(&ts))),
+		Addr:     uint64(uintptr(unsafe.Pointer(ts))),
 		Len:      1,
 		OpFlags:  ioRingTimeoutMultishot,
 		UserData: 91,
 	})
 	if n, errno := r.enter(1, 2, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 1 {
-		return fmt.Errorf("enter infinite multishot = (%d, %v)", n, errno)
+		return fmt.Errorf("enter infinite multishot = (%d, %w)", n, errno)
 	}
-	cqes, err = readCQEsWithTimeout(r, 2, 2*time.Second)
+	cqes, err := readCQEsWithTimeout(r, 2, 2*time.Second)
 	if err != nil {
 		return err
 	}
@@ -630,9 +680,15 @@ func testTimeoutMultishot() error {
 		UserData: 92,
 	})
 	if n, errno := r.enter(1, 2, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 1 {
-		return fmt.Errorf("remove infinite multishot = (%d, %v)", n, errno)
+		return fmt.Errorf("remove infinite multishot = (%d, %w)", n, errno)
 	}
 	// Drain until we observe both 92(0) and 91(-ECANCELED).
+	return drainUntilMultishotRemoved(r)
+}
+
+// drainUntilMultishotRemoved reads CQEs from r until it sees both the
+// TIMEOUT_REMOVE result 92(0) and the final 91(-ECANCELED) without F_MORE.
+func drainUntilMultishotRemoved(r *probeRing) error {
 	deadline := time.Now().Add(2 * time.Second)
 	gotRemove := false
 	gotCancel := false
@@ -649,477 +705,6 @@ func testTimeoutMultishot() error {
 				gotCancel = true
 			}
 		}
-	}
-	return nil
-}
-
-func testLinkTimeoutFires() error {
-	r, err := openRing(16, ioRingSetupNoSQArray, 0)
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-
-	var fds [2]int
-	if err := unix.Pipe2(fds[:], unix.O_CLOEXEC); err != nil {
-		return err
-	}
-	defer unix.Close(fds[0])
-	defer unix.Close(fds[1])
-
-	buf := make([]byte, 8)
-	ts := kernelTimespec{Sec: 0, Nsec: int64(20 * time.Millisecond)}
-	r.pushSQE(ioUringSQE{
-		Opcode:   ioRingOpRead,
-		Flags:    ioSQEIOLink,
-		FD:       int32(fds[0]),
-		Addr:     uint64(uintptr(unsafe.Pointer(&buf[0]))),
-		Len:      uint32(len(buf)),
-		UserData: 110,
-	})
-	r.pushSQE(ioUringSQE{
-		Opcode:   ioRingOpLinkTimeout,
-		Flags:    ioSQEIOLink,
-		Addr:     uint64(uintptr(unsafe.Pointer(&ts))),
-		Len:      1,
-		UserData: 111,
-	})
-	r.pushSQE(ioUringSQE{
-		Opcode:   ioRingOpNOP,
-		UserData: 112,
-	})
-	if n, errno := r.enter(3, 3, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 3 {
-		return fmt.Errorf("enter link-timeout-fires = (%d, %v)", n, errno)
-	}
-	cqes, err := readCQEsWithTimeout(r, 3, 2*time.Second)
-	if err != nil {
-		return err
-	}
-	seen := map[uint64]int32{}
-	for _, c := range cqes {
-		seen[c.UserData] = c.Res
-	}
-	if seen[110] != -int32(unix.ECANCELED) || seen[111] != -int32(unix.ETIME) || seen[112] != -int32(unix.ECANCELED) {
-		return fmt.Errorf("link-timeout-fires = %+v, want 110:-ECANCELED 111:-ETIME 112:-ECANCELED", seen)
-	}
-	return nil
-}
-
-func testLinkTimeoutCancelled() error {
-	r, err := openRing(16, ioRingSetupNoSQArray, 0)
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-
-	var fds [2]int
-	if err := unix.Pipe2(fds[:], unix.O_CLOEXEC); err != nil {
-		return err
-	}
-	defer unix.Close(fds[0])
-	defer unix.Close(fds[1])
-
-	buf := make([]byte, 4)
-	ts := kernelTimespec{Sec: 10, Nsec: 0}
-	r.pushSQE(ioUringSQE{
-		Opcode:   ioRingOpRead,
-		Flags:    ioSQEIOLink,
-		FD:       int32(fds[0]),
-		Addr:     uint64(uintptr(unsafe.Pointer(&buf[0]))),
-		Len:      uint32(len(buf)),
-		UserData: 120,
-	})
-	r.pushSQE(ioUringSQE{
-		Opcode:   ioRingOpLinkTimeout,
-		Flags:    ioSQEIOLink,
-		Addr:     uint64(uintptr(unsafe.Pointer(&ts))),
-		Len:      1,
-		UserData: 121,
-	})
-	r.pushSQE(ioUringSQE{
-		Opcode:   ioRingOpNOP,
-		UserData: 122,
-	})
-	if n, errno := r.enter(3, 0, 0, nil, 0); errno != 0 || n != 3 {
-		return fmt.Errorf("enter link-timeout-cancelled = (%d, %v)", n, errno)
-	}
-	if _, err := unix.Write(fds[1], []byte("fast")); err != nil {
-		return err
-	}
-	cqes, err := readCQEsWithTimeout(r, 3, 2*time.Second)
-	if err != nil {
-		return err
-	}
-	seen := map[uint64]int32{}
-	for _, c := range cqes {
-		seen[c.UserData] = c.Res
-	}
-	if seen[120] != 4 || seen[121] != -int32(unix.ECANCELED) || seen[122] != 0 {
-		return fmt.Errorf("link-timeout-cancelled = %+v, want 120:4 121:-ECANCELED 122:0", seen)
-	}
-	return nil
-}
-
-func testCancelUserdata() error {
-	r, err := openRing(16, ioRingSetupNoSQArray, 0)
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-
-	var fds [2]int
-	if err := unix.Pipe2(fds[:], unix.O_CLOEXEC); err != nil {
-		return err
-	}
-	defer unix.Close(fds[0])
-	defer unix.Close(fds[1])
-
-	buf := make([]byte, 8)
-	r.pushSQE(ioUringSQE{
-		Opcode:   ioRingOpRead,
-		FD:       int32(fds[0]),
-		Addr:     uint64(uintptr(unsafe.Pointer(&buf[0]))),
-		Len:      uint32(len(buf)),
-		UserData: 200,
-	})
-	if n, errno := r.enter(1, 0, 0, nil, 0); errno != 0 || n != 1 {
-		return fmt.Errorf("arm read = (%d, %v)", n, errno)
-	}
-	r.pushSQE(ioUringSQE{
-		Opcode:   ioRingOpAsyncCancel,
-		Addr:     200,
-		UserData: 201,
-	})
-	r.pushSQE(ioUringSQE{
-		Opcode:   ioRingOpAsyncCancel,
-		Addr:     99999,
-		UserData: 202,
-	})
-	if n, errno := r.enter(2, 3, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 2 {
-		return fmt.Errorf("enter cancel = (%d, %v)", n, errno)
-	}
-	cqes, err := readCQEsWithTimeout(r, 3, 2*time.Second)
-	if err != nil {
-		return err
-	}
-	seen := map[uint64]int32{}
-	for _, c := range cqes {
-		seen[c.UserData] = c.Res
-	}
-	if seen[200] != -int32(unix.ECANCELED) || seen[201] != 0 || seen[202] != -int32(unix.ENOENT) {
-		return fmt.Errorf("cancel-userdata = %+v", seen)
-	}
-	return nil
-}
-
-func testCancelFD() error {
-	r, err := openRing(16, ioRingSetupNoSQArray, 0)
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-
-	var pipeA, pipeB [2]int
-	if err := unix.Pipe2(pipeA[:], unix.O_CLOEXEC); err != nil {
-		return err
-	}
-	defer unix.Close(pipeA[0])
-	defer unix.Close(pipeA[1])
-	if err := unix.Pipe2(pipeB[:], unix.O_CLOEXEC); err != nil {
-		return err
-	}
-	defer unix.Close(pipeB[0])
-	defer unix.Close(pipeB[1])
-
-	buf := make([]byte, 8)
-	r.pushSQE(ioUringSQE{Opcode: ioRingOpRead, FD: int32(pipeA[0]), Addr: uint64(uintptr(unsafe.Pointer(&buf[0]))), Len: 8, UserData: 210})
-	r.pushSQE(ioUringSQE{Opcode: ioRingOpRead, FD: int32(pipeA[0]), Addr: uint64(uintptr(unsafe.Pointer(&buf[0]))), Len: 8, UserData: 211})
-	r.pushSQE(ioUringSQE{Opcode: ioRingOpRead, FD: int32(pipeB[0]), Addr: uint64(uintptr(unsafe.Pointer(&buf[0]))), Len: 8, UserData: 212})
-	if n, errno := r.enter(3, 0, 0, nil, 0); errno != 0 || n != 3 {
-		return fmt.Errorf("arm pipe reads = (%d, %v)", n, errno)
-	}
-
-	// Cancel all reads on pipeA[0]; pipeB[0] must stay armed.
-	r.pushSQE(ioUringSQE{
-		Opcode:   ioRingOpAsyncCancel,
-		FD:       int32(pipeA[0]),
-		OpFlags:  ioRingAsyncCancelFD | ioRingAsyncCancelAll,
-		UserData: 213,
-	})
-	if n, errno := r.enter(1, 3, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 1 {
-		return fmt.Errorf("cancel fd = (%d, %v)", n, errno)
-	}
-	cqes, err := readCQEsWithTimeout(r, 3, 2*time.Second)
-	if err != nil {
-		return err
-	}
-	seen := map[uint64]int32{}
-	for _, c := range cqes {
-		seen[c.UserData] = c.Res
-	}
-	if seen[213] != 2 || seen[210] != -int32(unix.ECANCELED) || seen[211] != -int32(unix.ECANCELED) {
-		return fmt.Errorf("cancel-fd results = %+v", seen)
-	}
-	if _, err := unix.Write(pipeB[1], []byte("ok")); err != nil {
-		return err
-	}
-	cqes, err = readCQEsWithTimeout(r, 1, 2*time.Second)
-	if err != nil {
-		return err
-	}
-	if cqes[0].UserData != 212 || cqes[0].Res != 2 {
-		return fmt.Errorf("pipeB read after pipeA cancel = %+v, want {212 2}", cqes[0])
-	}
-	return nil
-}
-
-func testCancelOp() error {
-	r, err := openRing(16, ioRingSetupNoSQArray, 0)
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-
-	var fds [2]int
-	if err := unix.Pipe2(fds[:], unix.O_CLOEXEC); err != nil {
-		return err
-	}
-	defer unix.Close(fds[0])
-	defer unix.Close(fds[1])
-
-	buf := make([]byte, 8)
-	ts := kernelTimespec{Sec: 30, Nsec: 0}
-	r.pushSQE(ioUringSQE{Opcode: ioRingOpRead, FD: int32(fds[0]), Addr: uint64(uintptr(unsafe.Pointer(&buf[0]))), Len: 8, UserData: 220})
-	r.pushSQE(ioUringSQE{Opcode: ioRingOpTimeout, FD: -1, Addr: uint64(uintptr(unsafe.Pointer(&ts))), Len: 1, UserData: 221})
-	if n, errno := r.enter(2, 0, 0, nil, 0); errno != 0 || n != 2 {
-		return fmt.Errorf("arm read+timeout = (%d, %v)", n, errno)
-	}
-
-	// Cancel only TIMEOUT by opcode; pipe READ must remain armed.
-	r.pushSQE(ioUringSQE{
-		Opcode:   ioRingOpAsyncCancel,
-		Len:      ioRingOpTimeout,
-		OpFlags:  ioRingAsyncCancelOp | ioRingAsyncCancelAll,
-		UserData: 222,
-	})
-	if n, errno := r.enter(1, 2, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 1 {
-		return fmt.Errorf("cancel op = (%d, %v)", n, errno)
-	}
-	cqes, err := readCQEsWithTimeout(r, 2, 2*time.Second)
-	if err != nil {
-		return err
-	}
-	seen := map[uint64]int32{}
-	for _, c := range cqes {
-		seen[c.UserData] = c.Res
-	}
-	if seen[222] != 1 || seen[221] != -int32(unix.ECANCELED) {
-		return fmt.Errorf("cancel-op results = %+v", seen)
-	}
-	if _, err := unix.Write(fds[1], []byte("hi")); err != nil {
-		return err
-	}
-	cqes, err = readCQEsWithTimeout(r, 1, 2*time.Second)
-	if err != nil {
-		return err
-	}
-	if cqes[0].UserData != 220 || cqes[0].Res != 2 {
-		return fmt.Errorf("surviving read = %+v, want {220 2}", cqes[0])
-	}
-	return nil
-}
-
-func testCancelAny() error {
-	r, err := openRing(16, ioRingSetupNoSQArray, 0)
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-
-	var fds [2]int
-	if err := unix.Pipe2(fds[:], unix.O_CLOEXEC); err != nil {
-		return err
-	}
-	defer unix.Close(fds[0])
-	defer unix.Close(fds[1])
-
-	buf := make([]byte, 8)
-	ts := kernelTimespec{Sec: 30, Nsec: 0}
-	r.pushSQE(ioUringSQE{Opcode: ioRingOpRead, FD: int32(fds[0]), Addr: uint64(uintptr(unsafe.Pointer(&buf[0]))), Len: 8, UserData: 230})
-	r.pushSQE(ioUringSQE{Opcode: ioRingOpTimeout, FD: -1, Addr: uint64(uintptr(unsafe.Pointer(&ts))), Len: 1, UserData: 231})
-	if n, errno := r.enter(2, 0, 0, nil, 0); errno != 0 || n != 2 {
-		return fmt.Errorf("arm 2 = (%d, %v)", n, errno)
-	}
-
-	r.pushSQE(ioUringSQE{
-		Opcode:   ioRingOpAsyncCancel,
-		OpFlags:  ioRingAsyncCancelAny,
-		UserData: 232,
-	})
-	if n, errno := r.enter(1, 3, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 1 {
-		return fmt.Errorf("cancel any = (%d, %v)", n, errno)
-	}
-	cqes, err := readCQEsWithTimeout(r, 3, 2*time.Second)
-	if err != nil {
-		return err
-	}
-	seen := map[uint64]int32{}
-	for _, c := range cqes {
-		seen[c.UserData] = c.Res
-	}
-	if seen[232] != 2 || seen[230] != -int32(unix.ECANCELED) || seen[231] != -int32(unix.ECANCELED) {
-		return fmt.Errorf("cancel-any = %+v", seen)
-	}
-	return nil
-}
-
-func testCQESkip() error {
-	r, err := openRing(16, ioRingSetupNoSQArray, 0)
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-
-	if r.params.Features&ioRingFeatCQESkip == 0 {
-		return fmt.Errorf("IORING_FEAT_CQE_SKIP not advertised: %#x", r.params.Features)
-	}
-
-	// Linked NOP(CQE_SKIP_SUCCESS|LINK) then NOP: only the second NOP posts a CQE.
-	r.pushSQE(ioUringSQE{
-		Opcode:   ioRingOpNOP,
-		Flags:    ioSQEIOLink | ioSQECQESkipSuccess,
-		UserData: 240,
-	})
-	r.pushSQE(ioUringSQE{
-		Opcode:   ioRingOpNOP,
-		UserData: 241,
-	})
-	// Failed READ(bad fd) with CQE_SKIP_SUCCESS MUST still post its error CQE.
-	buf := make([]byte, 8)
-	r.pushSQE(ioUringSQE{
-		Opcode:   ioRingOpRead,
-		Flags:    ioSQECQESkipSuccess,
-		FD:       9999,
-		Addr:     uint64(uintptr(unsafe.Pointer(&buf[0]))),
-		Len:      8,
-		UserData: 242,
-	})
-	if n, errno := r.enter(3, 2, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 3 {
-		return fmt.Errorf("enter cqe-skip = (%d, %v)", n, errno)
-	}
-	cqes, err := readCQEsWithTimeout(r, 2, 2*time.Second)
-	if err != nil {
-		return err
-	}
-	if r.cqTail() != r.cqHead() {
-		return fmt.Errorf("unexpected extra CQE posted when CQE_SKIP_SUCCESS set")
-	}
-	if cqes[0].UserData != 241 || cqes[0].Res != 0 {
-		return fmt.Errorf("cqe[0] = %+v, want {241 0}", cqes[0])
-	}
-	if cqes[1].UserData != 242 || cqes[1].Res != -int32(unix.EBADF) {
-		return fmt.Errorf("cqe[1] = %+v, want {242 -EBADF}", cqes[1])
-	}
-	return nil
-}
-
-func testSyncCancel() error {
-	r, err := openRing(16, ioRingSetupNoSQArray, 0)
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-
-	var fds [2]int
-	if err := unix.Pipe2(fds[:], unix.O_CLOEXEC); err != nil {
-		return err
-	}
-	defer unix.Close(fds[0])
-	defer unix.Close(fds[1])
-
-	buf := make([]byte, 8)
-	r.pushSQE(ioUringSQE{Opcode: ioRingOpRead, FD: int32(fds[0]), Addr: uint64(uintptr(unsafe.Pointer(&buf[0]))), Len: 8, UserData: 250})
-	r.pushSQE(ioUringSQE{Opcode: ioRingOpRead, FD: int32(fds[0]), Addr: uint64(uintptr(unsafe.Pointer(&buf[0]))), Len: 8, UserData: 251})
-	if n, errno := r.enter(2, 0, 0, nil, 0); errno != 0 || n != 2 {
-		return fmt.Errorf("arm 2 reads = (%d, %v)", n, errno)
-	}
-
-	// Bad nr_args returns EINVAL.
-	reg := ioUringSyncCancelReg{
-		FD:      int32(fds[0]),
-		Flags:   ioRingAsyncCancelFD | ioRingAsyncCancelAll,
-		Timeout: kernelTimespec{Sec: -1, Nsec: -1},
-	}
-	if _, errno := r.register(ioRingRegisterSyncCancel, unsafe.Pointer(&reg), 2); errno != unix.EINVAL {
-		return fmt.Errorf("SYNC_CANCEL nrArgs=2 errno = %v, want EINVAL", errno)
-	}
-
-	// Cancel both reads synchronously.
-	ret, errno := r.register(ioRingRegisterSyncCancel, unsafe.Pointer(&reg), 1)
-	if errno != 0 || ret != 2 {
-		return fmt.Errorf("SYNC_CANCEL = (%d, %v), want (2, 0)", ret, errno)
-	}
-	cqes, err := readCQEsWithTimeout(r, 2, 2*time.Second)
-	if err != nil {
-		return err
-	}
-	if cqes[0].Res != -int32(unix.ECANCELED) || cqes[1].Res != -int32(unix.ECANCELED) {
-		return fmt.Errorf("sync-cancel cqes = %+v", cqes)
-	}
-
-	// Repeating returns ENOENT.
-	if _, errno := r.register(ioRingRegisterSyncCancel, unsafe.Pointer(&reg), 1); errno != unix.ENOENT {
-		return fmt.Errorf("second SYNC_CANCEL errno = %v, want ENOENT", errno)
-	}
-	return nil
-}
-
-func testRegisterClock() error {
-	r, err := openRing(8, ioRingSetupNoSQArray, 0)
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-
-	// Switch to CLOCK_BOOTTIME.
-	clk := ioUringClockRegister{ClockID: unix.CLOCK_BOOTTIME}
-	if _, errno := r.register(ioRingRegisterClock, unsafe.Pointer(&clk), 1); errno != unix.EINVAL {
-		return fmt.Errorf("REGISTER_CLOCK nrArgs=1 errno = %v, want EINVAL", errno)
-	}
-	if _, errno := r.register(ioRingRegisterClock, unsafe.Pointer(&clk), 0); errno != 0 {
-		return fmt.Errorf("REGISTER_CLOCK(CLOCK_BOOTTIME) errno = %v", errno)
-	}
-
-	// Reject CLOCK_REALTIME.
-	bad := ioUringClockRegister{ClockID: unix.CLOCK_REALTIME}
-	if _, errno := r.register(ioRingRegisterClock, unsafe.Pointer(&bad), 0); errno != unix.EINVAL {
-		return fmt.Errorf("REGISTER_CLOCK(CLOCK_REALTIME) errno = %v, want EINVAL", errno)
-	}
-
-	// Relative timeout and enter wait work under CLOCK_BOOTTIME.
-	ts := kernelTimespec{Sec: 0, Nsec: int64(15 * time.Millisecond)}
-	r.pushSQE(ioUringSQE{
-		Opcode:   ioRingOpTimeout,
-		FD:       -1,
-		Addr:     uint64(uintptr(unsafe.Pointer(&ts))),
-		Len:      1,
-		UserData: 260,
-	})
-	if n, errno := r.enter(1, 1, ioRingEnterGetEvents, nil, 0); errno != 0 || n != 1 {
-		return fmt.Errorf("timeout under CLOCK_BOOTTIME = (%d, %v)", n, errno)
-	}
-	cqes, err := readCQEsWithTimeout(r, 1, 2*time.Second)
-	if err != nil {
-		return err
-	}
-	if cqes[0].UserData != 260 || cqes[0].Res != -int32(unix.ETIME) {
-		return fmt.Errorf("boottime timeout cqe = %+v", cqes[0])
-	}
-
-	// Switch back to CLOCK_MONOTONIC.
-	clk.ClockID = unix.CLOCK_MONOTONIC
-	if _, errno := r.register(ioRingRegisterClock, unsafe.Pointer(&clk), 0); errno != 0 {
-		return fmt.Errorf("REGISTER_CLOCK(CLOCK_MONOTONIC) errno = %v", errno)
 	}
 	return nil
 }

@@ -57,9 +57,20 @@ func openRingWithParams(entries uint32, params ioUringParams) (*probeRing, error
 	return mapRing(fd, params)
 }
 
-func waitCQTailSpin(r *probeRing, want uint32, timeout time.Duration) error {
+// waitSQPollCQTail waits for an SQPOLL ring to reach cq.tail >= want. It
+// issues IORING_ENTER_SQ_WAKEUP whenever IORING_SQ_NEED_WAKEUP is set so an
+// already idle poller wakes up on slow hosts.
+func waitSQPollCQTail(r *probeRing, want uint32, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for {
+		if r.cqTail() >= want {
+			return nil
+		}
+		if r.sqFlags()&ioRingSQNeedWakeup != 0 {
+			if _, errno := r.enter(1, 0, ioRingEnterSQWakeup, nil, 0); errno != 0 && errno != unix.EINTR {
+				return fmt.Errorf("SQPOLL wakeup: %w", errno)
+			}
+		}
 		if r.cqTail() >= want {
 			return nil
 		}
@@ -102,7 +113,7 @@ func testSQPollSubmitWithoutEnter() error {
 	for i := uint64(1); i <= 4; i++ {
 		r.pushSQE(ioUringSQE{Opcode: ioRingOpNOP, UserData: 1000 + i})
 	}
-	if err := waitCQTailSpin(r, 4, 3*time.Second); err != nil {
+	if err := waitSQPollCQTail(r, 4, 3*time.Second); err != nil {
 		return err
 	}
 	for i := range uint32(4) {
@@ -140,7 +151,7 @@ func testSQPollNeedWakeup() error {
 	if n, errno := r.enter(1, 0, ioRingEnterSQWakeup, nil, 0); errno != 0 || n != 1 {
 		return fmt.Errorf("enter(SQ_WAKEUP) = (%d, %v), want (1, 0)", n, errno)
 	}
-	if err := waitCQTailSpin(r, 1, 3*time.Second); err != nil {
+	if err := waitSQPollCQTail(r, 1, 3*time.Second); err != nil {
 		return err
 	}
 	cqe := r.readCQE(0)
@@ -186,7 +197,7 @@ func testSQPollSQWait() error {
 	if pending := r.sqTail() - r.sqHead(); pending >= r.params.SQEntries {
 		return fmt.Errorf("SQ still full after SQ_WAIT: pending=%d entries=%d", pending, r.params.SQEntries)
 	}
-	if err := waitCQTailSpin(r, 2, 3*time.Second); err != nil {
+	if err := waitSQPollCQTail(r, 2, 3*time.Second); err != nil {
 		return err
 	}
 	return nil
@@ -218,7 +229,7 @@ func testSQPollNonFixedFile() error {
 		Len:      uint32(len(payload)),
 		UserData: 4001,
 	})
-	if err := waitCQTailSpin(r, 1, 3*time.Second); err != nil {
+	if err := waitSQPollCQTail(r, 1, 3*time.Second); err != nil {
 		return err
 	}
 	cqe0 := r.readCQE(0)
@@ -241,7 +252,7 @@ func testSQPollNonFixedFile() error {
 		Len:      2,
 		UserData: 4002,
 	})
-	if err := waitCQTailSpin(r, 2, 3*time.Second); err != nil {
+	if err := waitSQPollCQTail(r, 2, 3*time.Second); err != nil {
 		return err
 	}
 	cqe1 := r.readCQE(1)
@@ -258,7 +269,7 @@ func testSQPollNonFixedFile() error {
 		FD:       int32(f.Fd()),
 		UserData: 4003,
 	})
-	if err := waitCQTailSpin(r, 3, 3*time.Second); err != nil {
+	if err := waitSQPollCQTail(r, 3, 3*time.Second); err != nil {
 		return err
 	}
 	cqe2 := r.readCQE(2)
@@ -482,10 +493,10 @@ func testSQPollAttachWQ() error {
 
 	r1.pushSQE(ioUringSQE{Opcode: ioRingOpNOP, UserData: 6001})
 	r2.pushSQE(ioUringSQE{Opcode: ioRingOpNOP, UserData: 6002})
-	if err := waitCQTailSpin(r1, 1, 3*time.Second); err != nil {
+	if err := waitSQPollCQTail(r1, 1, 3*time.Second); err != nil {
 		return err
 	}
-	if err := waitCQTailSpin(r2, 1, 3*time.Second); err != nil {
+	if err := waitSQPollCQTail(r2, 1, 3*time.Second); err != nil {
 		return err
 	}
 	if cqe := r2.readCQE(0); cqe.UserData != 6002 || cqe.Res != 0 {
@@ -505,7 +516,7 @@ func testSQPollSQAFF() error {
 		return fmt.Errorf("SQ_AFF cpu=0: %w", err)
 	}
 	r.pushSQE(ioUringSQE{Opcode: ioRingOpNOP, UserData: 7001})
-	if err := waitCQTailSpin(r, 1, 3*time.Second); err != nil {
+	if err := waitSQPollCQTail(r, 1, 3*time.Second); err != nil {
 		r.Close()
 		return err
 	}
@@ -586,7 +597,7 @@ func testSQPollCloseStopsPoller() error {
 		r.Close()
 		return fmt.Errorf("ENABLE_RINGS errno = %v, want 0", errno)
 	}
-	if err := waitCQTailSpin(r, 1, 3*time.Second); err != nil {
+	if err := waitSQPollCQTail(r, 1, 3*time.Second); err != nil {
 		r.Close()
 		return err
 	}
@@ -642,7 +653,7 @@ func runSQPollExitChild() error {
 		return err
 	}
 	r.pushSQE(ioUringSQE{Opcode: ioRingOpNOP, UserData: 8101})
-	if err := waitCQTailSpin(r, 1, 3*time.Second); err != nil {
+	if err := waitSQPollCQTail(r, 1, 3*time.Second); err != nil {
 		r.Close()
 		return err
 	}
@@ -790,7 +801,7 @@ func runSQPollExecStage1() error {
 		return err
 	}
 	r.pushSQE(ioUringSQE{Opcode: ioRingOpNOP, UserData: 8201})
-	if err := waitCQTailSpin(r, 1, 3*time.Second); err != nil {
+	if err := waitSQPollCQTail(r, 1, 3*time.Second); err != nil {
 		return err
 	}
 	return syscall.Exec("/proc/self/exe", []string{
@@ -840,7 +851,7 @@ func testSQPollIdleTransitionStress() error {
 				return fmt.Errorf("iter %d: SQ_WAKEUP errno = %v", i, errno)
 			}
 		}
-		if err := waitCQTailSpin(r, tail, 2*time.Second); err != nil {
+		if err := waitSQPollCQTail(r, tail, 2*time.Second); err != nil {
 			return fmt.Errorf("iter %d: %w", i, err)
 		}
 		cqe := r.readCQE(tail - 1)
@@ -882,7 +893,7 @@ func testSQPollSetupFlagCombinations() error {
 	}
 	defer r.Close()
 	r.pushSQE(ioUringSQE{Opcode: ioRingOpNOP, UserData: 9501})
-	return waitCQTailSpin(r, 1, 3*time.Second)
+	return waitSQPollCQTail(r, 1, 3*time.Second)
 }
 
 func runMaxSQPoll(expect string) bool {
@@ -937,7 +948,7 @@ func runSQPollHold(mode string) error {
 
 	switch mode {
 	case "idle":
-		if err := waitNeedWakeup(r, 3*time.Second); err != nil {
+		if err := waitNeedWakeup(r, 5*time.Second); err != nil {
 			return err
 		}
 		fmt.Println("READY:sqpoll-idle")

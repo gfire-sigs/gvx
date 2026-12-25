@@ -108,7 +108,7 @@ func TestIOUringSQPollDirectCloseOfLingeringFileDoesNotBlockPoller(t *testing.T)
 		if _, err := ckptInvokeSyscall(task, ckptSysClose, arch.SyscallArguments{{Value: uintptr(fd)}}); err != nil {
 			return fmt.Errorf("close(fd): %w", err)
 		}
-		if err := ckptPutSQE(task, sqesAddr, 0, linux.IOUringSqe{Opcode: linux.IORING_OP_CLOSE, UserData: closeUD}, 0, 1); err != nil {
+		if err := ckptPutSQEOpt(task, sqesAddr, 0, linux.IOUringSqe{Opcode: linux.IORING_OP_CLOSE, UserData: closeUD}, 0, 1); err != nil {
 			return err
 		}
 		return enter(task, 1)
@@ -116,7 +116,7 @@ func TestIOUringSQPollDirectCloseOfLingeringFileDoesNotBlockPoller(t *testing.T)
 	lc.waitStarted(t, "IORING_OP_CLOSE of the fixed file")
 
 	h.run(t, func(task *kernel.Task) error {
-		if err := ckptPutSQE(task, sqesAddr, 1, linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: nopUD}, 0, 0); err != nil {
+		if err := ckptPutSQE(task, sqesAddr, 1, linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: nopUD}, 0); err != nil {
 			return err
 		}
 		if err := enter(task, 2); err != nil {

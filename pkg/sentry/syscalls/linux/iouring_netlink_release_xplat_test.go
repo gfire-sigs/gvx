@@ -103,7 +103,7 @@ func TestIOUringNetlinkLastRefDropsOffTask(t *testing.T) {
 func TestIOUringNetlinkLastRefDropsOnTaskExit(t *testing.T) {
 	hMain := bootIOUringTestTask(t, "iouring-netlink-exit-main")
 	creds := auth.NewRootCredentials(hMain.k.RootUserNamespace())
-	hChild := spawnPeerTaskWithCreds(t, hMain, creds, nil)
+	hChild := spawnPeerTaskWithCreds(t, hMain, creds)
 
 	hChild.run(t, func(task *kernel.Task) error {
 		fd, err := openNetlinkRouteSocket(task)

@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.zx2c4.com/wireguard/device"
@@ -122,18 +123,21 @@ type WireGuardEndpoint struct {
 	dnsOptions   []string
 	dnsSem       chan struct{}
 
-	mu        sync.Mutex
-	udpConn   net.PacketConn
-	stack     *stack.Stack
-	channelEP *channel.Endpoint
-	dev       *device.Device
-	dnsStack  *stack.Stack
-	dnsLink   *wgDNSLinkEndpoint
-	dnsCancel context.CancelFunc
-	dnsUDP    *gonet.UDPConn
-	dnsTCP    *gonet.TCPListener
-	dnsWG     sync.WaitGroup
-	closed    bool
+	mu          sync.Mutex
+	udpConn     net.PacketConn
+	stack       *stack.Stack
+	channelEP   *channel.Endpoint
+	dev         *device.Device
+	dnsStack    *stack.Stack
+	dnsLink     *wgDNSLinkEndpoint
+	dnsCancel   context.CancelFunc
+	dnsUDP      *gonet.UDPConn
+	dnsTCP      *gonet.TCPListener
+	dnsWG       sync.WaitGroup
+	dnsPaused   atomic.Bool
+	dnsGate     atomic.Pointer[gatedPausableLink]
+	stackDialer GuestTCPDialer
+	closed      bool
 }
 
 // NewWireGuardEndpoint validates cfg and resolves the peer endpoint. It opens
@@ -388,7 +392,8 @@ func (w *WireGuardEndpoint) startDNSRelayLocked(_ *stack.Stack) error {
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol},
 	})
 	dnsStack.SetSkipDanglingEndpoints(true)
-	if err := dnsStack.CreateNIC(Eth0NICID, w.dnsLink); err != nil {
+	dnsGate := &gatedPausableLink{LinkEndpoint: w.dnsLink, paused: &w.dnsPaused}
+	if err := dnsStack.CreateNIC(Eth0NICID, dnsGate); err != nil {
 		dnsStack.Close()
 		return fmt.Errorf("netbackend: create WireGuard virtual DNS NIC: %s", err)
 	}
@@ -422,6 +427,9 @@ func (w *WireGuardEndpoint) startDNSRelayLocked(_ *stack.Stack) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	if w.dnsSem == nil {
 		w.dnsSem = make(chan struct{}, maxConcurrentDNS)
+	}
+	if old := w.dnsGate.Swap(dnsGate); old != nil {
+		old.close()
 	}
 	w.dnsStack = dnsStack
 	w.dnsCancel = cancel
@@ -511,8 +519,9 @@ func (e *wgDNSLinkEndpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpi
 // newStackLocked builds the Netstack with lo and the WireGuard eth0 NIC.
 type wgLinkEndpoint struct {
 	*channel.Endpoint
-	dnsAddr tcpip.Address
-	dnsLink *wgDNSLinkEndpoint
+	dnsAddr   netip.Addr
+	dnsLink   *wgDNSLinkEndpoint
+	dnsPaused *atomic.Bool
 	// tun is the device that reads the packets of the endpoint. SetMTU tells
 	// it about a new MTU.
 	tun *channelTUN
@@ -540,11 +549,13 @@ func (e *wgLinkEndpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.E
 			if len(netHdr) >= header.IPv4MinimumSize {
 				ipHdr := header.IPv4(netHdr)
 				if ipHdr.DestinationAddress() == e.dnsAddr {
-					newPkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
-						Payload: pkt.ToBuffer(),
-					})
-					e.dnsLink.InjectInbound(pkt.NetworkProtocolNumber, newPkt)
-					newPkt.DecRef()
+					if e.dnsPaused == nil || !e.dnsPaused.Load() {
+						newPkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+							Payload: pkt.ToBuffer(),
+						})
+						e.dnsLink.InjectInbound(pkt.NetworkProtocolNumber, newPkt)
+						newPkt.DecRef()
+					}
 					looped++
 					continue
 				}
@@ -581,9 +592,9 @@ func (w *WireGuardEndpoint) configureEth0Locked(s *stack.Stack) (*channelTUN, er
 		return nil, err
 	}
 	dnsAddr := netip.MustParseAddr(HostDNSIPv4)
-	linkEP := &wgLinkEndpoint{Endpoint: chEP, tun: tn}
+	linkEP := &wgLinkEndpoint{Endpoint: chEP, tun: tn, dnsPaused: &w.dnsPaused}
 	if w.cfg.GuestIPv4.Addr() != dnsAddr {
-		linkEP.dnsAddr = tcpip.AddrFrom4(dnsAddr.As4())
+		linkEP.dnsAddr = dnsAddr
 		linkEP.dnsLink = &wgDNSLinkEndpoint{guestEP: chEP, mtu: w.cfg.MTU}
 		w.dnsLink = linkEP.dnsLink
 	} else {
@@ -599,10 +610,7 @@ func (w *WireGuardEndpoint) configureEth0Locked(s *stack.Stack) (*channelTUN, er
 	if err := s.AddProtocolAddress(Eth0NICID, v4, stack.AddressProperties{}); err != nil {
 		return fail(fmt.Errorf("netbackend: add WireGuard guest IPv4 address: %s", err))
 	}
-	routes := []tcpip.Route{
-		{Destination: header.IPv4LoopbackSubnet, NIC: LoopbackNICID},
-		{Destination: header.IPv4EmptySubnet, NIC: Eth0NICID},
-	}
+	routes := withLoopbackRoutes(s, tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: Eth0NICID})
 	if w.cfg.GuestIPv6.IsValid() {
 		v6 := tcpip.ProtocolAddress{
 			Protocol:          ipv6.ProtocolNumber,
@@ -637,6 +645,11 @@ func (w *WireGuardEndpoint) AttachRestoredStack(restored *stack.Stack) error {
 	w.dnsCancel, w.dnsUDP, w.dnsTCP, w.dnsStack, w.dnsLink = nil, nil, nil, nil, nil
 	w.dev, w.stack, w.channelEP = nil, nil, nil
 	w.mu.Unlock()
+	w.dnsPaused.Store(true)
+	if oldGate := w.dnsGate.Swap(nil); oldGate != nil {
+		oldGate.close()
+	}
+	_ = w.stackDialer.Drain(context.Background())
 
 	if dnsCancel != nil {
 		dnsCancel()
@@ -695,6 +708,8 @@ func (w *WireGuardEndpoint) AttachRestoredStack(restored *stack.Stack) error {
 		chEP.Close()
 		return fmt.Errorf("netbackend: bring up WireGuard device: %w", err)
 	}
+	w.stackDialer.Resume()
+	w.dnsPaused.Store(false)
 	if err := w.startDNSRelayLocked(restored); err != nil {
 		dev.Close()
 		chEP.Close()
@@ -712,10 +727,15 @@ func (w *WireGuardEndpoint) RebindRestore(restored *stack.Stack) error {
 	return w.AttachRestoredStack(restored)
 }
 
-// QuiesceForSave brings the in-memory WireGuard device down before a
-// checkpoint save so no background tunnel goroutine mutates the guest stack
-// while it is serialized.
+// QuiesceForSave brings down the WireGuard device and drains the virtual DNS
+// relay link and guest stack dials so no background goroutine mutates the
+// guest stack during checkpoint save.
 func (w *WireGuardEndpoint) QuiesceForSave() {
+	w.dnsPaused.Store(true)
+	_ = w.stackDialer.Drain(context.Background())
+	if gate := w.dnsGate.Load(); gate != nil {
+		gate.drain()
+	}
 	w.mu.Lock()
 	dev := w.dev
 	w.mu.Unlock()
@@ -724,11 +744,17 @@ func (w *WireGuardEndpoint) QuiesceForSave() {
 	}
 }
 
-// ResumeAfterSave brings the in-memory WireGuard device back up when a
-// sandbox resumes execution after a checkpoint save.
+// ResumeAfterSave restarts the WireGuard device and virtual DNS relay link
+// after a checkpoint save finishes.
 func (w *WireGuardEndpoint) ResumeAfterSave() error {
 	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return nil
+	}
 	dev := w.dev
+	w.stackDialer.Resume()
+	w.dnsPaused.Store(false)
 	w.mu.Unlock()
 	if dev == nil {
 		return nil
@@ -798,6 +824,11 @@ func (w *WireGuardEndpoint) Close() error {
 	dev, s, chEP, sock := w.dev, w.stack, w.channelEP, w.udpConn
 	w.dnsCancel, w.dnsUDP, w.dnsTCP, w.dnsStack, w.dnsLink = nil, nil, nil, nil, nil
 	w.mu.Unlock()
+	w.dnsPaused.Store(true)
+	_ = w.stackDialer.Drain(context.Background())
+	if gate := w.dnsGate.Swap(nil); gate != nil {
+		gate.close()
+	}
 
 	if dnsCancel != nil {
 		dnsCancel()

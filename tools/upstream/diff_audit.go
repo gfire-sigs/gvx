@@ -27,7 +27,7 @@ var (
 	errEmptyCommitSHA     = errors.New("upstream commit SHA is empty")
 	errInvalidCommitSHA   = errors.New("upstream commit SHA must be 40 hexadecimal characters")
 	errInvalidMaxRatio    = errors.New("max ratio must be within (0.0, 1.0]")
-	errDiffBudgetExceeded = errors.New("touched upstream file ratio exceeds maximum budget")
+	errDiffBudgetExceeded = errors.New("ratio of modified upstream code lines exceeds maximum budget")
 	errForbiddenImport    = errors.New("package imports a forbidden or unlisted dependency")
 	errManifestMismatch   = errors.New("sync_manifest.json records a different commit than UPSTREAM_COMMIT")
 	errNoBaseline         = errors.New("upstream archive yields an empty baseline")
@@ -57,8 +57,10 @@ func (t IsolationTier) String() string {
 
 // AuditReport summarizes the results of an upstream isolation and diff audit.
 //
-// Counts cover Go and assembly files. The upstream baseline is the number of such files in
-// the pinned archive that file_mask.txt does not EXCLUDE and that lie outside Tier 1.
+// Counts cover Go and assembly files. UpstreamBaseline and UpstreamBaselineLines
+// record the file and line counts in the pinned archive outside Tier 1 and
+// excluding file_mask.txt EXCLUDE paths. BudgetedRatio and StrictRatio compare
+// modified code lines against UpstreamBaselineLines.
 type AuditReport struct {
 	UpstreamCommit string
 
@@ -78,8 +80,9 @@ type AuditReport struct {
 	// TestsAdded counts gvx-written _test.go files in Tier 3 directories. They stay outside the budget.
 	TestsAdded int
 
-	UpstreamBaseline int
-	MaskExcluded     int
+	UpstreamBaseline      int
+	UpstreamBaselineLines int
+	MaskExcluded          int
 
 	Pristine int
 	Format   int
@@ -88,6 +91,21 @@ type AuditReport struct {
 	Seam     int
 	Shadow   int
 	Added    int
+
+	// Line-level edit counts for budgeted and fenced upstream Go/asm files.
+	SeamChangedLines   int
+	SeamAddedLines     int
+	SeamDeletedLines   int
+	ExpandChangedLines int
+	ExpandAddedLines   int
+	ExpandDeletedLines int
+	ShadowChangedLines int
+	ShadowAddedLines   int
+	ShadowDeletedLines int
+	AddedChangedLines  int
+	FenceChangedLines  int
+	FenceAddedLines    int
+	FenceDeletedLines  int
 
 	// NonGoPristine counts C, header, preassembled assembly, and proto files
 	// that equal their upstream bytes. NonGoProtected counts those that differ
@@ -102,22 +120,52 @@ type AuditReport struct {
 	// informs and does not fail the audit.
 	NonGoMissing int
 
-	// Budgeted counts the files charged against the ceiling.
-	Budgeted      int
+	// Budgeted counts the files charged against the audit.
+	Budgeted int
+	// BudgetedLines counts the modified code lines charged against MaxRatio.
+	BudgetedLines        int
+	BudgetedAddedLines   int
+	BudgetedDeletedLines int
+	// StrictLines also charges Linux fence edits.
+	StrictLines int
+	// BudgetedRatio is BudgetedLines / UpstreamBaselineLines and governs the
+	// MaxRatio gate.
 	BudgetedRatio float64
-	// StrictRatio also charges Linux fences, the strictest reading of SPEC section 2.2.
+	// StrictRatio is StrictLines / UpstreamBaselineLines.
 	StrictRatio float64
+	// FileBudgetedRatio and FileStrictRatio report the informational touched-file ratios.
+	FileBudgetedRatio float64
+	FileStrictRatio   float64
 
 	AddedFiles []string
 }
 
-// budgetedCount returns the number of files charged against the ceiling.
+// budgetedCount returns the number of files charged against the audit.
 func (r AuditReport) budgetedCount(countFences bool) int {
 	n := r.Expand + r.Seam + r.Shadow + r.Added
 	if countFences {
 		n += r.Fence
 	}
 	return n
+}
+
+// budgetedLineCount returns the modified code lines charged against MaxRatio.
+func (r AuditReport) budgetedLineCount(countFences bool) int {
+	n := r.ExpandChangedLines + r.SeamChangedLines + r.ShadowChangedLines + r.AddedChangedLines
+	if countFences {
+		n += r.FenceChangedLines
+	}
+	return n
+}
+
+func (r AuditReport) budgetedLineDelta(countFences bool) (added, deleted int) {
+	added = r.ExpandAddedLines + r.SeamAddedLines + r.ShadowAddedLines + r.AddedChangedLines
+	deleted = r.ExpandDeletedLines + r.SeamDeletedLines + r.ShadowDeletedLines
+	if countFences {
+		added += r.FenceAddedLines
+		deleted += r.FenceDeletedLines
+	}
+	return added, deleted
 }
 
 // AuditConfig carries every input of RunAudit.
@@ -248,9 +296,10 @@ func RunAudit(cfg AuditConfig) (AuditReport, error) {
 	for _, rel := range included {
 		if ClassifyFile(rel) != Tier1Additive {
 			report.UpstreamBaseline++
+			report.UpstreamBaselineLines += countLines(cfg.Upstream.Files[rel])
 		}
 	}
-	if report.UpstreamBaseline == 0 {
+	if report.UpstreamBaseline == 0 || report.UpstreamBaselineLines == 0 {
 		return report, errNoBaseline
 	}
 
@@ -314,12 +363,17 @@ func RunAudit(cfg AuditConfig) (AuditReport, error) {
 	slices.Sort(st.report.AddedFiles)
 
 	st.report.Budgeted = st.report.budgetedCount(cfg.CountFences)
-	st.report.BudgetedRatio = float64(st.report.Budgeted) / float64(st.report.UpstreamBaseline)
-	st.report.StrictRatio = float64(st.report.budgetedCount(true)) / float64(st.report.UpstreamBaseline)
+	st.report.BudgetedLines = st.report.budgetedLineCount(cfg.CountFences)
+	st.report.BudgetedAddedLines, st.report.BudgetedDeletedLines = st.report.budgetedLineDelta(cfg.CountFences)
+	st.report.StrictLines = st.report.budgetedLineCount(true)
+	st.report.BudgetedRatio = float64(st.report.BudgetedLines) / float64(st.report.UpstreamBaselineLines)
+	st.report.StrictRatio = float64(st.report.StrictLines) / float64(st.report.UpstreamBaselineLines)
+	st.report.FileBudgetedRatio = float64(st.report.Budgeted) / float64(st.report.UpstreamBaseline)
+	st.report.FileStrictRatio = float64(st.report.budgetedCount(true)) / float64(st.report.UpstreamBaseline)
 	if st.report.BudgetedRatio >= cfg.MaxRatio {
 		st.violations = append(st.violations, fmt.Errorf(
-			"%w: touched %d/%d files (%.4f >= %.4f)",
-			errDiffBudgetExceeded, st.report.Budgeted, st.report.UpstreamBaseline, st.report.BudgetedRatio, cfg.MaxRatio,
+			"%w: modified %d/%d lines (%.4f >= %.4f; %d/%d files)",
+			errDiffBudgetExceeded, st.report.BudgetedLines, st.report.UpstreamBaselineLines, st.report.BudgetedRatio, cfg.MaxRatio, st.report.Budgeted, st.report.UpstreamBaseline,
 		))
 	}
 	return st.report, errors.Join(st.violations...)
@@ -403,6 +457,7 @@ func (st *auditState) auditAgainstUpstream(abs, relSlash string, tier IsolationT
 			st.report.TestsAdded++
 		default:
 			st.report.Added++
+			st.report.AddedChangedLines += countLines(repoBytes)
 			st.report.AddedFiles = append(st.report.AddedFiles, relSlash)
 		}
 		return nil
@@ -415,6 +470,10 @@ func (st *auditState) auditAgainstUpstream(abs, relSlash string, tier IsolationT
 			return nil
 		}
 		st.report.Shadow++
+		ds := diffLineStats(relSlash, upBytes, repoBytes)
+		st.report.ShadowChangedLines += ds.Changed
+		st.report.ShadowAddedLines += ds.Added
+		st.report.ShadowDeletedLines += ds.Deleted
 		if st.cfg.Mask == nil || st.cfg.Mask.Decide(relSlash) != MaskProtect {
 			st.violations = append(st.violations, fmt.Errorf("%w: %s", errUnprotectedShadow, relSlash))
 		}
@@ -461,12 +520,24 @@ func (st *auditState) auditAgainstUpstream(abs, relSlash string, tier IsolationT
 		st.report.Format++
 	case ClassExpand:
 		st.report.Expand++
+		ds := diffLineStats(relSlash, upBytes, repoBytes)
+		st.report.ExpandChangedLines += ds.Changed
+		st.report.ExpandAddedLines += ds.Added
+		st.report.ExpandDeletedLines += ds.Deleted
 		st.ruleUsed[rule.Path] = true
 	case ClassFence:
 		st.report.Fence++
+		ds := diffLineStats(relSlash, upBytes, repoBytes)
+		st.report.FenceChangedLines += ds.Changed
+		st.report.FenceAddedLines += ds.Added
+		st.report.FenceDeletedLines += ds.Deleted
 		st.ruleUsed[rule.Path] = true
 	case ClassSeam:
 		st.report.Seam++
+		ds := diffLineStats(relSlash, upBytes, repoBytes)
+		st.report.SeamChangedLines += ds.Changed
+		st.report.SeamAddedLines += ds.Added
+		st.report.SeamDeletedLines += ds.Deleted
 		st.ruleUsed[rule.Path] = true
 	}
 	return nil

@@ -98,7 +98,7 @@ func setupSQPollStalledLinkRing(t *testing.T, h *ckptTaskHarness) *sqPollStalled
 			Flags:    linux.IOSQE_IO_HARDLINK,
 			Fd:       fileFD,
 			UserData: 0x7a01,
-		}, 0, 0); err != nil {
+		}, 0); err != nil {
 			return err
 		}
 		if err := ckptPutSQE(task, sqesAddr, 1, linux.IOUringSqe{
@@ -108,7 +108,7 @@ func setupSQPollStalledLinkRing(t *testing.T, h *ckptTaskHarness) *sqPollStalled
 			Len:              1,
 			OffOrAddrOrCmdOp: ^uint64(0),
 			UserData:         0x7a02,
-		}, 0, 0); err != nil {
+		}, 0); err != nil {
 			return err
 		}
 		if err := ckptPutU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 2); err != nil {

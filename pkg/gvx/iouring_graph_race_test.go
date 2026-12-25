@@ -37,7 +37,7 @@ type graphRaceRing struct {
 
 // put queues sqe with op flags opFlags without entering the kernel.
 func (g *graphRaceRing) put(task *kernel.Task, sqe linux.IOUringSqe, opFlags uint32) error {
-	if err := ckptPutSQE(task, g.sqesAddr, g.sqTail&(g.params.SqEntries-1), sqe, opFlags, 0); err != nil {
+	if err := ckptPutSQE(task, g.sqesAddr, g.sqTail&(g.params.SqEntries-1), sqe, opFlags); err != nil {
 		return err
 	}
 	g.sqTail++

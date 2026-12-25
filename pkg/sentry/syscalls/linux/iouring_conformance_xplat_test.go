@@ -20,16 +20,117 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
-	"z.gfire.dev/gvx/pkg/hostarch"
-	"z.gfire.dev/gvx/pkg/sentry/arch"
 	"z.gfire.dev/gvx/pkg/sentry/iouring"
-	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/usermem"
+
+	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/hostarch"
+	"z.gfire.dev/gvx/pkg/sentry/arch"
+	"z.gfire.dev/gvx/pkg/sentry/kernel"
 )
+
+// TestIOUringCancelFDConcurrentWithDeferredHardlinkChains exercises
+// IORING_ASYNC_CANCEL_FD concurrently with timer-fired hard-linked WRITE chains
+// to verify there is no data race on unresolved deferred requests' FDTable.
+func TestIOUringCancelFDConcurrentWithDeferredHardlinkChains(t *testing.T) {
+	const chains = 128
+	for i := range 3 {
+		h := bootIOUringTestTask(t, fmt.Sprintf("iouring-cancelfd-race-%d", i))
+		h.run(t, func(task *kernel.Task) error {
+			ringFD, params, ringsAddr, sqesAddr, err := setupRingForTask(task, h.scratch, 1024, linux.IORING_SETUP_NO_SQARRAY, 4096)
+			if err != nil {
+				return err
+			}
+			_, wFD, rFile, wFile, err := makePipeFDs(task, h.scratch+512)
+			if err != nil {
+				return err
+			}
+			defer rFile.DecRef(task)
+			defer wFile.DecRef(task)
+
+			tsAddr := h.scratch + 600
+			var ts [16]byte
+			hostarch.ByteOrder.PutUint64(ts[8:], 150000) // 150 us
+			if _, err := task.CopyOutBytes(tsAddr, ts[:]); err != nil {
+				return err
+			}
+			r := &taskRingCursor{ringFD: ringFD, params: params, ringsAddr: ringsAddr, sqesAddr: sqesAddr}
+			if err := submitHardlinkWriteChains(task, r, wFD, tsAddr, h.scratch+640, chains); err != nil {
+				return err
+			}
+			for range 500 {
+				if err := cancelFDAndDrain(task, r, wFD); err != nil {
+					return err
+				}
+			}
+			if f := task.FDTable().Remove(task, ringFD); f != nil {
+				f.DecRef(task)
+			}
+			return nil
+		})
+	}
+}
+
+// submitHardlinkWriteChains submits chains pairs of a TIMEOUT at tsAddr
+// hard-linked to a one-byte WRITE of bufAddr to wFD.
+func submitHardlinkWriteChains(task *kernel.Task, r *taskRingCursor, wFD int32, tsAddr, bufAddr hostarch.Addr, chains uint32) error {
+	for range chains {
+		if err := r.queue(task, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_TIMEOUT,
+			Flags:           linux.IOSQE_IO_HARDLINK,
+			AddrOrSpliceOff: uint64(tsAddr),
+			Len:             1,
+			UserData:        1,
+		}, 0); err != nil {
+			return err
+		}
+		if err := r.queue(task, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_WRITE,
+			Fd:              wFD,
+			AddrOrSpliceOff: uint64(bufAddr),
+			Len:             1,
+			UserData:        2,
+		}, 0); err != nil {
+			return err
+		}
+	}
+	if err := r.publish(task); err != nil {
+		return err
+	}
+	if rval, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+		{Value: uintptr(r.ringFD)}, {Value: uintptr(2 * chains)}, {Value: 0}, {Value: 0},
+	}); err != nil || rval != uintptr(2*chains) {
+		return fmt.Errorf("enter(chains) = (%d, %w)", rval, err)
+	}
+	return nil
+}
+
+// cancelFDAndDrain submits one ASYNC_CANCEL with IORING_ASYNC_CANCEL_FD for
+// wFD, then marks every posted CQE as consumed.
+func cancelFDAndDrain(task *kernel.Task, r *taskRingCursor, wFD int32) error {
+	if err := r.queue(task, linux.IOUringSqe{
+		Opcode:   linux.IORING_OP_ASYNC_CANCEL,
+		Fd:       wFD,
+		UserData: 3,
+	}, linux.IORING_ASYNC_CANCEL_FD); err != nil {
+		return err
+	}
+	if err := r.publish(task); err != nil {
+		return err
+	}
+	if rval, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+		{Value: uintptr(r.ringFD)}, {Value: 1}, {Value: 0}, {Value: 0},
+	}); err != nil || rval != 1 {
+		return fmt.Errorf("enter(cancel) = (%d, %w)", rval, err)
+	}
+	cqTail, err := sqPollGetUserU32(task, r.ringsAddr+hostarch.Addr(r.params.CqOff.Tail))
+	if err != nil {
+		return err
+	}
+	return putUserU32(task, r.ringsAddr+hostarch.Addr(r.params.CqOff.Head), cqTail)
+}
 
 func reapCQEsBounded(task *kernel.Task, ringFD int32, params linux.IOUringParams, ringsAddr hostarch.Addr, cqHead *uint32, want int) ([]linux.IOUringCqe, error) {
 	out := make([]linux.IOUringCqe, 0, want)
@@ -53,7 +154,7 @@ func reapCQEsBounded(task *kernel.Task, ringFD int32, params linux.IOUringParams
 		if len(out) >= want {
 			break
 		}
-		if _, err := ioUringEnterBounded(task, ringFD, 0, uint32(want-len(out)), 0, rem); err != nil {
+		if _, err := ioUringEnterWithin(task, ringFD, 0, uint32(want-len(out)), 0, rem); err != nil {
 			if linuxerr.Equals(linuxerr.EINTR, err) || linuxerr.Equals(linuxerr.ErrInterrupted, err) || linuxerr.Equals(linuxerr.ERESTART_RESTARTBLOCK, err) {
 				runtime.Gosched()
 				continue
@@ -152,7 +253,7 @@ func TestIOUringNetworkShortIOLinkBehavior(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if _, err := ioUringEnterBounded(task, ringFD, 2, 2, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 2, 2, 0); err != nil {
 			return err
 		}
 		c1, _ := popUserCQE(task, params, ringsAddr, &cqHead)
@@ -190,7 +291,7 @@ func TestIOUringNetworkShortIOLinkBehavior(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if _, err := ioUringEnterBounded(task, ringFD, 2, 2, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 2, 2, 0); err != nil {
 			return err
 		}
 		c3, _ := popUserCQE(task, params, ringsAddr, &cqHead)
@@ -223,7 +324,7 @@ func TestIOUringNetworkShortIOLinkBehavior(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if _, err := ioUringEnterBounded(task, ringFD, 2, 2, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 2, 2, 0); err != nil {
 			return err
 		}
 		c5, _ := popUserCQE(task, params, ringsAddr, &cqHead)
@@ -249,7 +350,7 @@ func TestIOUringNetworkShortIOLinkBehavior(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if _, err := ioUringEnterBounded(task, ringFD, 2, 2, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 2, 2, 0); err != nil {
 			return err
 		}
 		c7, _ := popUserCQE(task, params, ringsAddr, &cqHead)
@@ -292,7 +393,7 @@ func TestIOUringNetworkShortIOLinkBehavior(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if _, err := ioUringEnterBounded(task, ringFD, 2, 2, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 2, 2, 0); err != nil {
 			return err
 		}
 		c9, _ := popUserCQE(task, params, ringsAddr, &cqHead)
@@ -319,7 +420,7 @@ func TestIOUringNetworkShortIOLinkBehavior(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if _, err := ioUringEnterBounded(task, ringFD, 2, 2, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 2, 2, 0); err != nil {
 			return err
 		}
 		c11, _ := popUserCQE(task, params, ringsAddr, &cqHead)
@@ -416,7 +517,7 @@ func TestIOUringSendMsgControlCopiedAtIssueAndPrepCopyLimits(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if _, err := ioUringEnterBounded(task, ringFD, 1, 1, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 1, 1, 0); err != nil {
 			return err
 		}
 		cqe, _ := popUserCQE(task, params, ringsAddr, &cqHead)
@@ -480,7 +581,7 @@ func TestIOUringSendMsgControlCopiedAtIssueAndPrepCopyLimits(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if _, err := ioUringEnterBounded(task, ringFD, 1, 1, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 1, 1, 0); err != nil {
 			return err
 		}
 		cqe, _ = popUserCQE(task, params, ringsAddr, &cqHead)
@@ -540,7 +641,7 @@ func TestIOUringSendMsgControlCopiedAtIssueAndPrepCopyLimits(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if _, err := ioUringEnterBounded(task, ringFD, 1, 1, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 1, 1, 0); err != nil {
 			return err
 		}
 		cqe, _ = popUserCQE(task, params, ringsAddr, &cqHead)
@@ -629,7 +730,7 @@ func TestIOUringWaitAllPreservesPartialProgressOnCancelAndTimeout(t *testing.T) 
 		}); err != nil {
 			return err
 		}
-		if _, err := ioUringEnterBounded(task, ringFD, 1, 3, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 1, 3, 0); err != nil {
 			return err
 		}
 		got := make(map[uint64]linux.IOUringCqe)
@@ -658,7 +759,7 @@ func TestIOUringWaitAllPreservesPartialProgressOnCancelAndTimeout(t *testing.T) 
 		}); err != nil {
 			return err
 		}
-		if _, err := ioUringEnterBounded(task, ringFD, 1, 1, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 1, 1, 0); err != nil {
 			return err
 		}
 		_, _ = popUserCQE(task, params, ringsAddr, &cqHead)
@@ -691,7 +792,7 @@ func TestIOUringWaitAllPreservesPartialProgressOnCancelAndTimeout(t *testing.T) 
 		}); err != nil {
 			return err
 		}
-		if _, err := ioUringEnterBounded(task, ringFD, 2, 2, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 2, 2, 0); err != nil {
 			return err
 		}
 		got = make(map[uint64]linux.IOUringCqe)
@@ -744,7 +845,7 @@ func TestIOUringWaitAllPreservesPartialProgressOnCancelAndTimeout(t *testing.T) 
 		}); err != nil {
 			return err
 		}
-		if _, err := ioUringEnterBounded(task, ringFD, 1, 2, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 1, 2, 0); err != nil {
 			return err
 		}
 		got = make(map[uint64]linux.IOUringCqe)
@@ -802,7 +903,7 @@ func TestIOUringWaitAllPreservesPartialProgressOnCancelAndTimeout(t *testing.T) 
 		}); err != nil {
 			return err
 		}
-		if _, err := ioUringEnterBounded(task, ringFD, 1, 3, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 1, 3, 0); err != nil {
 			return err
 		}
 		var zcData, zcNotif, zcCancel linux.IOUringCqe
@@ -891,7 +992,7 @@ func TestIOUringMultishotRecvAndRecvMsgWithLegacyProvidedBuffers(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if _, err := ioUringEnterBounded(task, ringFD, 1, 1, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 1, 1, 0); err != nil {
 			return err
 		}
 		if c, _ := popUserCQE(task, params, ringsAddr, &cqHead); c.Res != 0 {
@@ -915,7 +1016,7 @@ func TestIOUringMultishotRecvAndRecvMsgWithLegacyProvidedBuffers(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if _, err := ioUringEnterBounded(task, ringFD, 1, 3, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 1, 3, 0); err != nil {
 			return err
 		}
 		c1, _ := popUserCQE(task, params, ringsAddr, &cqHead)
@@ -944,7 +1045,7 @@ func TestIOUringMultishotRecvAndRecvMsgWithLegacyProvidedBuffers(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if _, err := ioUringEnterBounded(task, ringFD, 1, 1, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 1, 1, 0); err != nil {
 			return err
 		}
 		_, _ = popUserCQE(task, params, ringsAddr, &cqHead)
@@ -974,7 +1075,7 @@ func TestIOUringMultishotRecvAndRecvMsgWithLegacyProvidedBuffers(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if _, err := ioUringEnterBounded(task, ringFD, 1, 3, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 1, 3, 0); err != nil {
 			return err
 		}
 		m1, _ := popUserCQE(task, params, ringsAddr, &cqHead)
@@ -992,96 +1093,6 @@ func TestIOUringMultishotRecvAndRecvMsgWithLegacyProvidedBuffers(t *testing.T) {
 		}
 		return nil
 	})
-}
-
-// TestIOUringCancelFDConcurrentWithDeferredHardlinkChains exercises
-// IORING_ASYNC_CANCEL_FD concurrently with timer-fired hardlinked WRITE chains
-// to verify there is no data race on unresolved deferred requests' FDTable.
-func TestIOUringCancelFDConcurrentWithDeferredHardlinkChains(t *testing.T) {
-	const chains = 128
-	for i := range 3 {
-		h := bootIOUringTestTask(t, fmt.Sprintf("iouring-cancelfd-race-%d", i))
-		h.run(t, func(task *kernel.Task) error {
-			ringFD, params, ringsAddr, sqesAddr, err := setupRingForTask(task, h.scratch, 1024, linux.IORING_SETUP_NO_SQARRAY, 4096)
-			if err != nil {
-				return err
-			}
-			_, wFD, rFile, wFile, err := makePipeFDs(task, h.scratch+512)
-			if err != nil {
-				return err
-			}
-			defer rFile.DecRef(task)
-			defer wFile.DecRef(task)
-
-			tsAddr := h.scratch + 600
-			var ts [16]byte
-			hostarch.ByteOrder.PutUint64(ts[8:], 150000) // 150 us
-			if _, err := task.CopyOutBytes(tsAddr, ts[:]); err != nil {
-				return err
-			}
-			bufAddr := h.scratch + 640
-			var tail uint32
-			for range chains {
-				if err := putUserSQE(task, sqesAddr, tail&(params.SqEntries-1), linux.IOUringSqe{
-					Opcode:          linux.IORING_OP_TIMEOUT,
-					Flags:           linux.IOSQE_IO_HARDLINK,
-					AddrOrSpliceOff: uint64(tsAddr),
-					Len:             1,
-					UserData:        1,
-				}); err != nil {
-					return err
-				}
-				tail++
-				if err := putUserSQE(task, sqesAddr, tail&(params.SqEntries-1), linux.IOUringSqe{
-					Opcode:          linux.IORING_OP_WRITE,
-					Fd:              wFD,
-					AddrOrSpliceOff: uint64(bufAddr),
-					Len:             1,
-					UserData:        2,
-				}); err != nil {
-					return err
-				}
-				tail++
-			}
-			if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), tail); err != nil {
-				return err
-			}
-			if rval, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-				{Value: uintptr(ringFD)}, {Value: uintptr(2 * chains)}, {Value: 0}, {Value: 0},
-			}); err != nil || rval != 2*chains {
-				return fmt.Errorf("enter(chains) = (%d, %v)", rval, err)
-			}
-			for range 500 {
-				if err := putUserSQEWithOpFlags(task, sqesAddr, tail&(params.SqEntries-1), linux.IOUringSqe{
-					Opcode:   linux.IORING_OP_ASYNC_CANCEL,
-					Fd:       wFD,
-					UserData: 3,
-				}, linux.IORING_ASYNC_CANCEL_FD); err != nil {
-					return err
-				}
-				tail++
-				if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), tail); err != nil {
-					return err
-				}
-				if rval, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-					{Value: uintptr(ringFD)}, {Value: 1}, {Value: 0}, {Value: 0},
-				}); err != nil || rval != 1 {
-					return fmt.Errorf("enter(cancel) = (%d, %v)", rval, err)
-				}
-				cqTail, err := sqPollGetUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Tail))
-				if err != nil {
-					return err
-				}
-				if err := putUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Head), cqTail); err != nil {
-					return err
-				}
-			}
-			if f := task.FDTable().Remove(task, ringFD); f != nil {
-				f.DecRef(task)
-			}
-			return nil
-		})
-	}
 }
 
 // TestIOUringMsgRingCrossSQPollLastRef exercises two SQPOLL rings messaging
@@ -1314,7 +1325,7 @@ func TestIOUringMsgRingSendFDAllocOverflowKeepsInstalledSlot(t *testing.T) {
 		if err := putUserU32(task, ringsA+hostarch.Addr(paramsA.SqOff.Tail), sqA); err != nil {
 			return err
 		}
-		if _, err := ioUringEnterBounded(task, ringA, 1, 1, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringA, 1, 1, 0); err != nil {
 			return err
 		}
 		_, _ = popUserCQE(task, paramsA, ringsA, &cqA)
@@ -1332,7 +1343,7 @@ func TestIOUringMsgRingSendFDAllocOverflowKeepsInstalledSlot(t *testing.T) {
 		if err := putUserU32(task, ringsA+hostarch.Addr(paramsA.SqOff.Tail), sqA); err != nil {
 			return err
 		}
-		if _, err := ioUringEnterBounded(task, ringA, 1, 1, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringA, 1, 1, 0); err != nil {
 			return err
 		}
 		cqe, err := popUserCQE(task, paramsA, ringsA, &cqA)
@@ -1346,7 +1357,7 @@ func TestIOUringMsgRingSendFDAllocOverflowKeepsInstalledSlot(t *testing.T) {
 		// Drain ringB's deferred MSG_DATA to free inflight slots, then read
 		// slot 0 on ringB to prove the installed file was kept.
 		var cqB uint32
-		if _, err := ioUringEnterBounded(task, ringB, 0, 1, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringB, 0, 1, 0); err != nil {
 			return err
 		}
 		_, _ = popUserCQE(task, paramsB, ringsB, &cqB)
@@ -1363,7 +1374,7 @@ func TestIOUringMsgRingSendFDAllocOverflowKeepsInstalledSlot(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if _, err := ioUringEnterBounded(task, ringB, 1, 1, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringB, 1, 1, 0); err != nil {
 			return err
 		}
 		rcqe, err := popUserCQE(task, paramsB, ringsB, &cqB)
@@ -1715,7 +1726,7 @@ func TestIOUringMultishotAcceptCopiesPeerAddressAndSetsSockNonEmpty(t *testing.T
 		}); err != nil {
 			return err
 		}
-		if _, err := ioUringEnterBounded(task, ringFD, 1, 1, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 1, 1, 0); err != nil {
 			return err
 		}
 		c1, _ := popUserCQE(task, params, ringsAddr, &cqHead)
@@ -1741,7 +1752,7 @@ func TestIOUringMultishotAcceptCopiesPeerAddressAndSetsSockNonEmpty(t *testing.T
 		}); err != nil {
 			return err
 		}
-		if _, err := ioUringEnterBounded(task, ringFD, 1, 2, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 1, 2, 0); err != nil {
 			return err
 		}
 		c2, _ := popUserCQE(task, params, ringsAddr, &cqHead)
@@ -1827,7 +1838,7 @@ func TestIOUringFutexWakeAboveIntMaxWakesSingleWaiter(t *testing.T) {
 		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), sq); err != nil {
 			return err
 		}
-		if _, err := ioUringEnterBounded(task, ringFD, 1, 2, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 1, 2, 0); err != nil {
 			return err
 		}
 		got := make(map[uint64]int32)
@@ -1856,7 +1867,7 @@ func TestIOUringFutexWakeAboveIntMaxWakesSingleWaiter(t *testing.T) {
 		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), sq); err != nil {
 			return err
 		}
-		if _, err := ioUringEnterBounded(task, ringFD, 1, 3, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 1, 3, 0); err != nil {
 			return err
 		}
 		var wakeAllRes int32 = -1

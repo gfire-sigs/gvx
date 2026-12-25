@@ -141,7 +141,7 @@ func TestIOUringSQPollFutexWaitvPrepareFailureDoesNotUnwindOnPoller(t *testing.T
 			AddrOrSpliceOff: uint64(waitvAddr),
 			Len:             uint32(len(entries)),
 			UserData:        waitvUD,
-		}, 0, 0); err != nil {
+		}, 0); err != nil {
 			return err
 		}
 		if err := ckptPutU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
@@ -188,7 +188,7 @@ func TestIOUringSQPollFutexWaitvPrepareFailureDoesNotUnwindOnPoller(t *testing.T
 
 	// The owner's poller must still serve a NOP while the bucket stays held.
 	owner.run(t, func(task *kernel.Task) error {
-		if err := ckptPutSQE(task, sqesAddr, 1, linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: nopUD}, 0, 0); err != nil {
+		if err := ckptPutSQE(task, sqesAddr, 1, linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: nopUD}, 0); err != nil {
 			return err
 		}
 		if err := ckptPutU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 2); err != nil {

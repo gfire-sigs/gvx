@@ -240,21 +240,23 @@ type syntheticMountpointWriter interface {
 // created in parent, or returns the existing child dentry if name already
 // exists. forSyntheticMountpoint permits creating a mountpoint even if the
 // filesystem does not create negative dentries or the directory is immutable.
-// The caller still needs write permission on the directory.
+// It does not check write permission on parent; callers that create a file must
+// check write permission before creating it.
 //
 // When name does not exist and may be created, it returns (nil, nil).
-// When name exists, it returns (child, nil) without checking write permission
-// on parent. Otherwise it returns (nil, err).
+// When name exists, it returns (child, nil). Otherwise it returns (nil, err).
+//
+// The helper may temporarily release and reacquire parent.dirMu.
 //
 // Preconditions:
 //   - Filesystem.mu must be locked for writing.
-//   - parent.dirMu must be locked; it may be temporarily released and reacquired.
 //   - parent.isDir().
 //
 // Postcondition: Caller must call fs.processDeferredDecRefs*.
+//
+// +checklocks:parent.dirMu
 func checkCreateOrFindExistingLocked(ctx context.Context, creds *auth.Credentials, name string, parent *Dentry, forSyntheticMountpoint bool) (*Dentry, error) {
-	// Order of checks is important. First check if parent directory can be
-	// executed, then check for existence, and lastly check if mount is writable.
+	// Check search permission on parent before checking whether name exists.
 	if err := parent.inode.CheckPermissions(ctx, creds, vfs.MayExec); err != nil {
 		return nil, err
 	}
@@ -293,14 +295,7 @@ func checkCreateOrFindExistingLocked(ctx context.Context, creds *auth.Credential
 	if parent.VFSDentry().IsDead() {
 		return nil, linuxerr.ENOENT
 	}
-	if forSyntheticMountpoint {
-		// An immutable directory may allow a synthetic mountpoint if
-		// creds would otherwise have write access.
-		if inode, ok := parent.inode.(syntheticMountpointWriter); ok {
-			return nil, inode.CheckSyntheticMountpointWrite(ctx, creds)
-		}
-	}
-	return nil, parent.inode.CheckPermissions(ctx, creds, vfs.MayWrite)
+	return nil, nil
 }
 
 // checkCreateLocked checks that a file named name may be created in parent.
@@ -308,12 +303,15 @@ func checkCreateOrFindExistingLocked(ctx context.Context, creds *auth.Credential
 // does not create negative dentries or the directory is immutable. The caller
 // still needs write permission on the directory.
 //
+// The helper may temporarily release and reacquire parent.dirMu.
+//
 // Preconditions:
 //   - Filesystem.mu must be locked for writing.
-//   - parent.dirMu must be locked; it may be temporarily released and reacquired.
 //   - parent.isDir().
 //
 // Postcondition: Caller must call fs.processDeferredDecRefs*.
+//
+// +checklocks:parent.dirMu
 func checkCreateLocked(ctx context.Context, creds *auth.Credentials, name string, parent *Dentry, forSyntheticMountpoint bool) error {
 	existing, err := checkCreateOrFindExistingLocked(ctx, creds, name, parent, forSyntheticMountpoint)
 	if err != nil {
@@ -322,7 +320,12 @@ func checkCreateLocked(ctx context.Context, creds *auth.Credentials, name string
 	if existing != nil {
 		return linuxerr.EEXIST
 	}
-	return nil
+	if forSyntheticMountpoint {
+		if inode, ok := parent.inode.(syntheticMountpointWriter); ok {
+			return inode.CheckSyntheticMountpointWrite(ctx, creds)
+		}
+	}
+	return parent.inode.CheckPermissions(ctx, creds, vfs.MayWrite)
 }
 
 // checkDeleteLocked checks that the file represented by d may be deleted. It
@@ -512,6 +515,11 @@ func (fs *Filesystem) GetDentryAt(ctx context.Context, rp *vfs.ResolvingPath, op
 			return nil, err
 		}
 	}
+	if opts.CheckReadable {
+		if err := d.inode.CheckPermissions(ctx, rp.Credentials(), vfs.MayRead); err != nil {
+			return nil, err
+		}
+	}
 	vfsd := d.VFSDentry()
 	vfsd.IncRef() // Ownership transferred to caller.
 	return vfsd, nil
@@ -544,25 +552,23 @@ func (fs *Filesystem) LinkAt(ctx context.Context, rp *vfs.ResolvingPath, vd vfs.
 	}
 
 	if fs.NoNegativeDentries {
-		// Linux's do_linkat looks up the destination before checking the
-		// mounts or source inode. Here no lookup can leave a negative dentry.
+		// Linux looks up the destination before checking the mounts or source
+		// inode. Here no lookup can leave a negative dentry.
 		parent.dirMu.Lock()
 		defer parent.dirMu.Unlock()
 		return checkCreateLocked(ctx, rp.Credentials(), rp.Component(), parent, false)
 	}
-	if rp.Mount() != vd.Mount() {
-		return linuxerr.EXDEV
-	}
-	d := vd.Dentry().Impl().(*Dentry)
-	inode := d.Inode()
-	if err := vfs.MayLink(rp.Credentials(), inode.Mode(), nil, inode.UID(), inode.GID()); err != nil {
-		return err
-	}
 	parent.dirMu.Lock()
 	defer parent.dirMu.Unlock()
 	pc := rp.Component()
-	if err := checkCreateLocked(ctx, rp.Credentials(), pc, parent, false); err != nil {
+	// Write permission on parent is checked after the Landlock check, as on
+	// Linux.
+	existing, err := checkCreateOrFindExistingLocked(ctx, rp.Credentials(), pc, parent, false /* forSyntheticMountpoint */)
+	if err != nil {
 		return err
+	}
+	if existing != nil {
+		return linuxerr.EEXIST
 	}
 	if rp.MustBeDir() {
 		return linuxerr.ENOENT
@@ -571,7 +577,18 @@ func (fs *Filesystem) LinkAt(ctx context.Context, rp *vfs.ResolvingPath, vd vfs.
 		return err
 	}
 	defer rp.Mount().EndWrite()
-	if err := rp.CheckLandlockLink(ctx, parent.VFSDentry(), landlockFileType(inode), d.parent.Load() == parent); err != nil {
+	if rp.Mount() != vd.Mount() {
+		return linuxerr.EXDEV
+	}
+	d := vd.Dentry().Impl().(*Dentry)
+	inode := d.Inode()
+	if err := vfs.MayLink(rp.Credentials(), inode.Mode(), nil, inode.UID(), inode.GID()); err != nil {
+		return err
+	}
+	if err := rp.CheckLandlockLink(ctx, parent.VFSDentry(), d.VFSDentry(), landlockFileType(inode)); err != nil {
+		return err
+	}
+	if err := parent.inode.CheckPermissions(ctx, rp.Credentials(), vfs.MayWrite); err != nil {
 		return err
 	}
 	if inode.Mode().IsDir() {
@@ -815,14 +832,41 @@ afterTrailingSymlink:
 		if err := mnt.CheckBeginWrite(); err != nil {
 			return nil, err
 		}
-		defer mnt.EndWrite()
 		if err := rp.CheckLandlockCreateOpen(ctx, parent.VFSDentry(), &opts); err != nil {
+			mnt.EndWrite()
 			return nil, err
 		}
+		// Under a Landlock domain, on a mount that Landlock checks (not an
+		// internal mount), create the child only if it does not exist yet,
+		// and without O_TRUNC: a file of the same name can appear after the
+		// lookup above (for example, on a FUSE server), and it needs the
+		// checks of an existing file, not those of a new file.
+		createOpts := opts
+		exclusive := vfs.LandlockDomainOf(rp.Credentials()) != nil && !mnt.IsInternal()
+		if exclusive {
+			createOpts.Flags = (createOpts.Flags &^ linux.O_TRUNC) | linux.O_EXCL
+		}
 		// Create and open the child.
-		childI, err := parent.inode.NewFile(ctx, pc, opts)
-		if err != nil {
-			return nil, err
+		childI, createErr := parent.inode.NewFile(ctx, pc, createOpts)
+		if createErr != nil {
+			mnt.EndWrite()
+			if exclusive && !mustCreate && linuxerr.Equals(linuxerr.EEXIST, createErr) {
+				// Open the file that exists now, with the checks of an
+				// existing file.
+				child, followedSymlink, err = fs.stepExistingLocked(ctx, rp, parent)
+				if followedSymlink {
+					if err != nil {
+						return nil, err
+					}
+					start = parent
+					goto afterTrailingSymlink
+				}
+				if err != nil {
+					return nil, err
+				}
+				goto openExisting
+			}
+			return nil, createErr
 		}
 		var child Dentry
 		child.Init(fs, childI)
@@ -831,7 +875,12 @@ afterTrailingSymlink:
 		// its destruction while fs.mu is unlocked.
 		child.IncRef()
 		unlock()
+		if exclusive {
+			// The new file is empty, so Open does not need to truncate it.
+			opts.Flags &^= linux.O_TRUNC
+		}
 		fd, err := child.inode.Open(ctx, rp, &child, opts)
+		mnt.EndWrite()
 		child.DecRef(ctx)
 		if err != nil {
 			return nil, err
@@ -843,6 +892,7 @@ afterTrailingSymlink:
 	if err != nil {
 		return nil, err
 	}
+openExisting:
 	// Open existing file or follow symlink.
 	if mustCreate {
 		return nil, linuxerr.EEXIST
@@ -920,26 +970,21 @@ func (fs *Filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		return err
 	}
 	defer mnt.EndWrite()
-	oldParentDir := oldParentVD.Dentry().Impl().(*Dentry).Inode()
-	if fs.NoNegativeDentries {
-		// As in Linux's do_renameat2, look up both names before checking
-		// whether either directory can be modified.
-		// checkCreateOrFindExistingLocked will check search permission on
-		// dstDir when it looks up the destination.
-		if err := oldParentDir.CheckPermissions(ctx, rp.Credentials(), vfs.MayExec); err != nil {
-			return err
-		}
-	} else {
-		if err := oldParentDir.CheckPermissions(ctx, rp.Credentials(), vfs.MayWrite|vfs.MayExec); err != nil {
-			return err
-		}
-		if err := dstDir.inode.CheckPermissions(ctx, rp.Credentials(), vfs.MayWrite|vfs.MayExec); err != nil {
+	srcDirVFSD := oldParentVD.Dentry()
+	srcDir := srcDirVFSD.Impl().(*Dentry)
+	// Look up both names, and make the Landlock check, before checking whether
+	// either directory can be modified, as on Linux.
+	if err := srcDir.inode.CheckPermissions(ctx, rp.Credentials(), vfs.MayExec); err != nil {
+		return err
+	}
+	// If NoNegativeDentries is true, checkCreateOrFindExistingLocked checks
+	// search permission on dstDir when it looks up the destination.
+	if !fs.NoNegativeDentries && srcDir != dstDir {
+		if err := dstDir.inode.CheckPermissions(ctx, rp.Credentials(), vfs.MayExec); err != nil {
 			return err
 		}
 	}
 
-	srcDirVFSD := oldParentVD.Dentry()
-	srcDir := srcDirVFSD.Impl().(*Dentry)
 	src, err := fs.revalidateChildLocked(ctx, rp.VirtualFilesystem(), srcDir, oldName)
 	if err != nil {
 		return err
@@ -975,12 +1020,15 @@ func (fs *Filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	}
 
 	dstDir.dirMu.Lock()
-	dst, err := checkCreateOrFindExistingLocked(ctx, rp.Credentials(), newName, dstDir, false)
+	dst, err := checkCreateOrFindExistingLocked(ctx, rp.Credentials(), newName, dstDir, false /* forSyntheticMountpoint */)
 	dstDir.dirMu.Unlock()
 	if err != nil {
 		return err
 	}
-	var dstType linux.FileMode
+	var (
+		dstVFSD *vfs.Dentry
+		dstType linux.FileMode
+	)
 	if dst == nil {
 		// Ok, continue with rename to a new name.
 		if exchange {
@@ -1011,23 +1059,19 @@ func (fs *Filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 				return linuxerr.ENOTDIR
 			}
 		}
+		dstVFSD = dst.VFSDentry()
 		dstType = landlockFileType(dst.inode)
 	}
-	if err := rp.CheckLandlockRename(ctx, srcDirVFSD, dstDir.VFSDentry(), landlockFileType(src.inode), dstType, opts.Flags); err != nil {
+	if err := rp.CheckLandlockRename(ctx, srcDirVFSD, dstDir.VFSDentry(), src.VFSDentry(), dstVFSD, landlockFileType(src.inode), dstType, opts.Flags); err != nil {
 		return err
 	}
-	if opts.Flags&(linux.RENAME_EXCHANGE|linux.RENAME_WHITEOUT) != 0 {
-		// Only RENAME_NOREPLACE is supported.
-		return linuxerr.EINVAL
+	// Renaming a file over itself or over another hard link to the same file
+	// does nothing. This succeeds without write permission on either parent
+	// directory.
+	if (srcDir == dstDir && oldName == newName) || (dst != nil && src.inode == dst.inode) {
+		return nil
 	}
-
 	if fs.NoNegativeDentries {
-		// checkCreateOrFindExistingLocked found dst, since it returns the
-		// existing dentry or the lookup's error. vfs_rename succeeds for the
-		// same inode before may_delete.
-		if src.inode == dst.inode {
-			return nil
-		}
 		if err := checkDeletableLocked(src); err != nil {
 			return err
 		}
@@ -1035,12 +1079,18 @@ func (fs *Filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	if err := checkDeletePermissionsLocked(ctx, rp.Credentials(), src); err != nil {
 		return err
 	}
-	if dst != nil {
-		if fs.NoNegativeDentries {
-			if err := dstDir.inode.CheckPermissions(ctx, rp.Credentials(), vfs.MayWrite); err != nil {
-				return err
-			}
+	if src.isDir() && srcDir != dstDir {
+		// Writability is needed to change src's "..".
+		if err := src.inode.CheckPermissions(ctx, rp.Credentials(), vfs.MayWrite); err != nil {
+			return err
 		}
+	}
+	if srcDir != dstDir {
+		if err := dstDir.inode.CheckPermissions(ctx, rp.Credentials(), vfs.MayWrite); err != nil {
+			return err
+		}
+	}
+	if dst != nil {
 		if err := vfs.CheckDeleteSticky(
 			rp.Credentials(),
 			linux.FileMode(dstDir.inode.Mode()),
@@ -1050,15 +1100,22 @@ func (fs *Filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 		); err != nil {
 			return err
 		}
-	}
-
-	if srcDir == dstDir && oldName == newName {
-		return nil
-	}
-
-	var dstVFSD *vfs.Dentry
-	if dst != nil {
-		dstVFSD = dst.VFSDentry()
+		if exchange {
+			if srcDir != dstDir && dst.isDir() {
+				// Writability is needed to change dst's "..".
+				if err := dst.inode.CheckPermissions(ctx, rp.Credentials(), vfs.MayWrite); err != nil {
+					return err
+				}
+			}
+		} else if dst.isDir() {
+			if !src.isDir() {
+				return linuxerr.EISDIR
+			}
+		} else {
+			if rp.MustBeDir() || src.isDir() {
+				return linuxerr.ENOTDIR
+			}
+		}
 	}
 
 	mntns := vfs.MountNamespaceFromContext(ctx)
@@ -1078,6 +1135,13 @@ func (fs *Filesystem) RenameAt(ctx context.Context, rp *vfs.ResolvingPath, oldPa
 	handle, err := virtfs.PrepareRenameDentry(mntns, srcVFSD, dstVFSD)
 	if err != nil {
 		return err
+	}
+	// As on Linux, an unsupported flag is reported after permission, target
+	// type, same-file and mount point checks, and before ENOTEMPTY.
+	if opts.Flags&(linux.RENAME_EXCHANGE|linux.RENAME_WHITEOUT) != 0 {
+		// Only RENAME_NOREPLACE is supported.
+		virtfs.AbortRenameDentry(&handle, srcVFSD, dstVFSD)
+		return linuxerr.EINVAL
 	}
 	err = srcDir.inode.Rename(ctx, oldName, newName, src.inode, dstDir.inode)
 	if err != nil {
@@ -1193,7 +1257,42 @@ func (fs *Filesystem) SetStatAt(ctx context.Context, rp *vfs.ResolvingPath, opts
 		fs.mu.RUnlock()
 		return nil
 	}
+	var mnt *vfs.Mount
+	if opts.Stat.Mask&linux.STATX_SIZE != 0 {
+		if d.isDir() {
+			fs.mu.RUnlock()
+			return linuxerr.EISDIR
+		}
+		if !d.isRegular() {
+			fs.mu.RUnlock()
+			return linuxerr.EINVAL
+		}
+		// truncate(2) checks write permission on the file (EACCES, or EPERM
+		// for an immutable file), then that the mount is writable (EROFS),
+		// then Landlock, and then the inode's own checks. The write
+		// permission check uses cached attributes, so that it does not ask a
+		// FUSE server.
+		if opts.NeedWritePerm {
+			if err := checkCachedPermissions(ctx, d.inode, rp.Credentials(), vfs.MayWrite); err != nil {
+				fs.mu.RUnlock()
+				return err
+			}
+		}
+		mnt = rp.Mount()
+		if err := mnt.CheckBeginWrite(); err != nil {
+			fs.mu.RUnlock()
+			return err
+		}
+		if err := rp.CheckLandlockSetStat(ctx, d.VFSDentry(), linux.ModeRegular, &opts); err != nil {
+			mnt.EndWrite()
+			fs.mu.RUnlock()
+			return err
+		}
+	}
 	err = d.inode.SetStat(ctx, fs.VFSFilesystem(), rp.Credentials(), opts)
+	if mnt != nil {
+		mnt.EndWrite()
+	}
 	fs.mu.RUnlock()
 	if err != nil {
 		return err
@@ -1519,7 +1618,8 @@ func (fs *Filesystem) IsDescendant(vfsroot, vd vfs.VirtualDentry) bool {
 // LandlockCheckedOps implements vfs.LandlockCheckingFilesystemImpl.LandlockCheckedOps.
 func (*Filesystem) LandlockCheckedOps() vfs.LandlockOps {
 	return vfs.LandlockOpOpen | vfs.LandlockOpMkdir | vfs.LandlockOpMknod | vfs.LandlockOpSymlink |
-		vfs.LandlockOpUnlink | vfs.LandlockOpRmdir | vfs.LandlockOpLink | vfs.LandlockOpRename
+		vfs.LandlockOpUnlink | vfs.LandlockOpRmdir | vfs.LandlockOpLink | vfs.LandlockOpRename |
+		vfs.LandlockOpTruncate
 }
 
 // WalkAncestors implements vfs.FilesystemImpl.WalkAncestors.

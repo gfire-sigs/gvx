@@ -19,21 +19,21 @@ import (
 	"fmt"
 	"testing"
 
-	"z.gfire.dev/gvx/pkg/abi/linux"
-	"z.gfire.dev/gvx/pkg/fspath"
-	"z.gfire.dev/gvx/pkg/hostarch"
-	"z.gfire.dev/gvx/pkg/sentry/arch"
-	"z.gfire.dev/gvx/pkg/sentry/fsimpl/rpcfs"
-	"z.gfire.dev/gvx/pkg/sentry/kernel"
-	"z.gfire.dev/gvx/pkg/sentry/vfs"
-
 	"errors"
 	"os"
 	"path/filepath"
 	"sync/atomic"
 	"time"
+
+	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/fspath"
+	"z.gfire.dev/gvx/pkg/hostarch"
+	"z.gfire.dev/gvx/pkg/sentry/arch"
+	"z.gfire.dev/gvx/pkg/sentry/fsimpl/rpcfs"
 	"z.gfire.dev/gvx/pkg/sentry/iouring"
+	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
 
 type hookRPCFSClient struct {
@@ -122,22 +122,41 @@ type ckptRing struct {
 	sqTail    uint32
 }
 
-// q2SubmitRing submits sqe on r and advances r.sqTail.
-func q2SubmitRing(task *kernel.Task, r *ckptRing, sqe linux.IOUringSqe, opFlags uint32) error {
-	return q2SubmitOne(task, r.ringFD, r.params, r.ringsAddr, r.sqesAddr, &r.sqTail, sqe, opFlags)
+// q2RawRing names a ring by its parts and a caller-owned SQ tail, for
+// tests that keep those parts in separate variables.
+type q2RawRing struct {
+	ring   ckptRing
+	sqTail *uint32
 }
 
-func q2SubmitOne(task *kernel.Task, ringFD int32, params linux.IOUringParams, ringsAddr, sqesAddr hostarch.Addr, sqTail *uint32, sqe linux.IOUringSqe, opFlags uint32) error {
-	slot := *sqTail & (params.SqEntries - 1)
-	if err := ckptPutSQE(task, sqesAddr, slot, sqe, opFlags, 0); err != nil {
+// newQ2RawRing returns a q2RawRing that advances *sqTail on each submit.
+func newQ2RawRing(ringFD int32, params linux.IOUringParams, ringsAddr, sqesAddr hostarch.Addr, sqTail *uint32) q2RawRing {
+	return q2RawRing{
+		ring:   ckptRing{ringFD: ringFD, params: params, ringsAddr: ringsAddr, sqesAddr: sqesAddr},
+		sqTail: sqTail,
+	}
+}
+
+// submit submits sqe with q2SubmitOne and stores the new SQ tail.
+func (r q2RawRing) submit(task *kernel.Task, sqe linux.IOUringSqe, opFlags uint32) error {
+	r.ring.sqTail = *r.sqTail
+	err := q2SubmitOne(task, &r.ring, sqe, opFlags)
+	*r.sqTail = r.ring.sqTail
+	return err
+}
+
+// q2SubmitOne writes sqe at the SQ tail of r and submits it.
+func q2SubmitOne(task *kernel.Task, r *ckptRing, sqe linux.IOUringSqe, opFlags uint32) error {
+	slot := r.sqTail & (r.params.SqEntries - 1)
+	if err := ckptPutSQE(task, r.sqesAddr, slot, sqe, opFlags); err != nil {
 		return err
 	}
-	*sqTail++
-	if err := ckptPutU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), *sqTail); err != nil {
+	r.sqTail++
+	if err := ckptPutU32(task, r.ringsAddr+hostarch.Addr(r.params.SqOff.Tail), r.sqTail); err != nil {
 		return err
 	}
 	n, err := ckptInvokeSyscall(task, 426, arch.SyscallArguments{
-		{Value: uintptr(ringFD)},
+		{Value: uintptr(r.ringFD)},
 		{Value: 1},
 		{Value: 0},
 		{Value: 0},
@@ -274,7 +293,7 @@ func TestIOUringQ2RPCFSApplyThenStallWriteNoDoubleApply(t *testing.T) {
 			Len:              uint32(len(payload)),
 			UserData:         0x7001,
 		}
-		return q2SubmitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, sqe, 0)
+		return newQ2RawRing(ringFD, params, ringsAddr, sqesAddr, &sqTail).submit(task, sqe, 0)
 	})
 
 	select {
@@ -375,7 +394,7 @@ func TestIOUringQ2RPCFSOpenatCreateExclNoSpuriousEEXIST(t *testing.T) {
 			Len:             0o644,
 			UserData:        0x7002,
 		}
-		return q2SubmitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, sqe, linux.O_CREAT|linux.O_EXCL|linux.O_RDWR)
+		return newQ2RawRing(ringFD, params, ringsAddr, sqesAddr, &sqTail).submit(task, sqe, linux.O_CREAT|linux.O_EXCL|linux.O_RDWR)
 	})
 
 	select {
@@ -487,7 +506,7 @@ func TestIOUringQ2FPosReadRequeuedAndFixedOffsetBufSelectRecycled(t *testing.T) 
 			BufIndexOrGroup:  bgid,
 			UserData:         0x7009,
 		}
-		if err := q2SubmitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, prov, 0); err != nil {
+		if err := newQ2RawRing(ringFD, params, ringsAddr, sqesAddr, &sqTail).submit(task, prov, 0); err != nil {
 			return err
 		}
 		cqe, err := q2ReapOne(task, ringFD, params, ringsAddr, &cqHead)
@@ -504,7 +523,7 @@ func TestIOUringQ2FPosReadRequeuedAndFixedOffsetBufSelectRecycled(t *testing.T) 
 			Len:              4,
 			UserData:         0x7010,
 		}
-		return q2SubmitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, sqe, 0)
+		return newQ2RawRing(ringFD, params, ringsAddr, sqesAddr, &sqTail).submit(task, sqe, 0)
 	})
 
 	select {
@@ -570,7 +589,7 @@ func TestIOUringQ2FPosReadRequeuedAndFixedOffsetBufSelectRecycled(t *testing.T) 
 			BufIndexOrGroup:  bgid,
 			UserData:         0x7011,
 		}
-		return q2SubmitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, sqe, 0)
+		return newQ2RawRing(ringFD, params, ringsAddr, sqesAddr, &sqTail).submit(task, sqe, 0)
 	})
 
 	// Run two consecutive quiesce/resume cycles while the fixed-offset READ is

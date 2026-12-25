@@ -517,16 +517,6 @@ func (r *benchRing) reap(n uint32, want int32) error {
 	return nil
 }
 
-// closeTaskFD closes fd. It ignores the invalid descriptor -1.
-func closeTaskFD(task *kernel.Task, fd int32) {
-	if fd < 0 {
-		return
-	}
-	if f := task.FDTable().Remove(task, fd); f != nil {
-		f.DecRef(task)
-	}
-}
-
 // benchFile is a tmpfs file of benchMaxQD blocks and one buffer for each block.
 type benchFile struct {
 	fd   int32
@@ -622,7 +612,7 @@ func registerBenchResources(task *kernel.Task, r *benchRing, f *benchFile, scrat
 	if err := putUserU32(task, scratch, uint32(f.fd)); err != nil {
 		return err
 	}
-	if _, err := registerIOUringOp(task, r.fd, linux.IORING_REGISTER_FILES, scratch, 1); err != nil {
+	if err := registerIOUringOp(task, r.fd, linux.IORING_REGISTER_FILES, scratch, 1); err != nil {
 		return fmt.Errorf("IORING_REGISTER_FILES: %w", err)
 	}
 	if res != resFixedBuf {
@@ -635,7 +625,7 @@ func registerBenchResources(task *kernel.Task, r *benchRing, f *benchFile, scrat
 	if err := putUserFixedIovecs(task, scratch, iovs); err != nil {
 		return err
 	}
-	if _, err := registerIOUringOp(task, r.fd, linux.IORING_REGISTER_BUFFERS, scratch, benchMaxQD); err != nil {
+	if err := registerIOUringOp(task, r.fd, linux.IORING_REGISTER_BUFFERS, scratch, benchMaxQD); err != nil {
 		return fmt.Errorf("IORING_REGISTER_BUFFERS: %w", err)
 	}
 	return nil
@@ -863,7 +853,7 @@ func (p *benchPair) setup(task *kernel.Task, scratch hostarch.Addr, kind string)
 	switch kind {
 	case "pipe":
 		p.size = 64
-		rfd, wfd, err := makeFileOpsPipeFDs(task, scratch, 0)
+		rfd, wfd, err := makeFileOpsPipeFDs(task, scratch)
 		if err != nil {
 			return err
 		}

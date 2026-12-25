@@ -1547,7 +1547,7 @@ func (d *dentry) statTo(stat *linux.Statx) {
 }
 
 // Precondition: fs.renameMu is locked.
-func (d *dentry) setStat(ctx context.Context, creds *auth.Credentials, opts *vfs.SetStatOptions, mnt *vfs.Mount) error {
+func (d *dentry) setStat(ctx context.Context, creds *auth.Credentials, opts *vfs.SetStatOptions, mnt *vfs.Mount, rp *vfs.ResolvingPath) error {
 	stat := &opts.Stat
 	if stat.Mask == 0 {
 		return nil
@@ -1556,22 +1556,6 @@ func (d *dentry) setStat(ctx context.Context, creds *auth.Credentials, opts *vfs
 		return linuxerr.EPERM
 	}
 	mode := linux.FileMode(d.inode.mode.Load())
-	if err := vfs.CheckSetStat(ctx, creds, opts, mode, nil, auth.KUID(d.inode.uid.Load()), auth.KGID(d.inode.gid.Load())); err != nil {
-		return err
-	}
-	if opts.NeedWritePerm {
-		// truncate(2), unlike ftruncate(2), acquires write access to the file
-		// and so fails with ETXTBSY if it is being executed. See
-		// fs/open.c:do_sys_truncate().
-		if err := d.inode.writeCount.CheckWrite(); err != nil {
-			return err
-		}
-	}
-	if err := mnt.CheckBeginWrite(); err != nil {
-		return err
-	}
-	defer mnt.EndWrite()
-
 	if stat.Mask&linux.STATX_SIZE != 0 {
 		// Reject attempts to truncate files other than regular files, since
 		// filesystem implementations may return the wrong errno.
@@ -1582,6 +1566,30 @@ func (d *dentry) setStat(ctx context.Context, creds *auth.Credentials, opts *vfs
 			return linuxerr.EISDIR
 		default:
 			return linuxerr.EINVAL
+		}
+	}
+	if err := vfs.CheckSetStatPermissions(creds, opts, mode, nil, auth.KUID(d.inode.uid.Load()), auth.KGID(d.inode.gid.Load())); err != nil {
+		return err
+	}
+	if err := mnt.CheckBeginWrite(); err != nil {
+		return err
+	}
+	defer mnt.EndWrite()
+	if opts.NeedWritePerm {
+		// truncate(2), unlike ftruncate(2), acquires write access to the file
+		// and so fails with ETXTBSY if it is being executed.
+		if err := d.inode.writeCount.CheckWrite(); err != nil {
+			return err
+		}
+	}
+	if stat.Mask&linux.STATX_SIZE != 0 {
+		if rp != nil {
+			if err := rp.CheckLandlockSetStat(ctx, &d.vfsd, mode, opts); err != nil {
+				return err
+			}
+		}
+		if err := vfs.CheckSetStatSizeLimit(ctx, opts); err != nil {
+			return err
 		}
 	}
 
@@ -2700,7 +2708,7 @@ func (fd *fileDescription) SetStat(ctx context.Context, opts vfs.SetStatOptions)
 	fs := fd.filesystem()
 	fs.renameMu.RLock()
 	defer fs.renameMu.RUnlock()
-	return fd.dentry().setStat(ctx, auth.CredentialsFromContext(ctx), &opts, fd.vfsfd.Mount())
+	return fd.dentry().setStat(ctx, auth.CredentialsFromContext(ctx), &opts, fd.vfsfd.Mount(), nil /* rp */)
 }
 
 // ListXattr implements vfs.FileDescriptionImpl.ListXattr.

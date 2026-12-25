@@ -22,7 +22,7 @@ Historically, `gvx` relied on upstream `iouringfs` (`NOP` and `READV` only), lef
 
 ### 1.1 Merge Status
 
-This document describes the full engine; the repository holds part of it. The syscall wiring registers only the opcodes that `pkg/sentry/iouring` implements itself: `NOP`, `POLL_ADD`, `POLL_REMOVE`, `TIMEOUT`, `TIMEOUT_REMOVE`, `ASYNC_CANCEL`, and `LINK_TIMEOUT`. Every register opcode of Section 11.6 works.
+This document describes the full engine; the repository holds part of it. The syscall wiring registers the opcodes that `pkg/sentry/iouring` implements itself: `NOP`, `POLL_ADD`, `POLL_REMOVE`, `TIMEOUT`, `TIMEOUT_REMOVE`, `ASYNC_CANCEL`, and `LINK_TIMEOUT`. The `rw` group adds `READ`, `WRITE`, `READV`, `WRITEV`, and `FSYNC`. Every register opcode of Section 11.6 works.
 
 The opcode groups of `pkg/sentry/syscalls/linux` land in later changes, one group per change. Until a group lands, `IORING_REGISTER_PROBE` reports its opcodes as unsupported, and an SQE that names one completes with `EINVAL`. The liburing conformance gate, the engine benchmarks, and the off-task matrix land with the opcode groups they exercise. Section 11.4 marks each opcode as registered or not yet registered.
 
@@ -65,7 +65,8 @@ The table lists every file the plan creates or edits. "Cost" counts audit budget
 | `pkg/sentry/iouring/sqpoll.go` | 1 | SQPOLL goroutine and wake protocol. | M12 | 0 |
 | `pkg/sentry/syscalls/linux/sys_iouring_xplat.go` | 2 | `io_uring_setup`, `io_uring_enter`, `io_uring_register` entry points. | M1 | 0 |
 | `pkg/sentry/syscalls/linux/table_xplat.go` | 2 | Rebind entries 425, 426, and 427 on both tables. | M1 | 0 |
-| Opcode group files in `pkg/sentry/syscalls/linux` (not yet merged; Section 1.1) | 2 | `READ`, `WRITE`, and the other opcodes that Section 11.4 marks as not yet registered. | M3 to M11 | 0 |
+| `pkg/sentry/syscalls/linux/iouring_ops_rw_xplat.go` | 2 | `READ`, `WRITE`, `READV`, `WRITEV`, `FSYNC`. | M3 | 0 |
+| Other opcode group files in `pkg/sentry/syscalls/linux` (not yet merged; Section 1.1) | 2 | The opcodes that Section 11.4 marks as not yet registered. | M6 to M11 | 0 |
 | `pkg/sentry/kernel/task_exit_hook_xplat.go` | 2 | `RegisterTaskExitHook` and `runTaskExitHooks`. | M4 | 0 |
 | `pkg/sentry/kernel/task_run.go` | 3 | Call `t.runTaskExitHooks()` when the run state becomes nil. | M4 | 0 (registered seam) |
 | `pkg/sentry/kernel/thread_group_events_xplat.go` | 2 | Child-event waiter registration for `WAITID`. | M11 | 0 |
@@ -420,7 +421,7 @@ While the registering memory manager stays live, `fork` sharers resolve fixed bu
 
 ### 5.3 Provided Buffers
 
-Legacy groups (`PROVIDE_BUFFERS`, `REMOVE_BUFFERS`) store `(addr, len, bid)` lists. Buffer rings (`REGISTER_PBUF_RING`) use guest memory at `ring_addr`, or engine-allocated memory mapped at the `IORING_OFF_PBUF_RING` offset when `IOU_PBUF_RING_MMAP` is set. The head index is private; the guest owns the tail. Selection happens when data is ready, not at arming, so a waiting request never holds a buffer. A selected buffer that the body does not consume returns to its group.
+Legacy groups (`PROVIDE_BUFFERS`, `REMOVE_BUFFERS`) store `(addr, len, bid)` lists. Buffer rings (`REGISTER_PBUF_RING`) use guest memory at `ring_addr`, or engine-allocated memory mapped at the `IORING_OFF_PBUF_RING` offset when `IOU_PBUF_RING_MMAP` is set. The head index is private; the guest owns the tail. Selection happens when data is ready, not at arming, so a waiting request never holds a buffer. A selected buffer that the body does not consume returns to its group. A read that ends with 0 bytes at EOF still consumes its buffer and reports its ID, as Linux does.
 
 `REGISTER_PBUF_STATUS` reports the private head. `IOU_PBUF_RING_INC` returns `EINVAL`.
 
@@ -663,7 +664,9 @@ The io_uring worker context implements `rpcfs.SideEffectTracker` (`MarkSideEffec
 - A write stops between chunks after an interruption and reports the count that the peer confirmed. `writeRegularLoop` also stops after an interruption.
 - `Client.Create` applies `O_TRUNC` to an existing file in its own open, on the local peer and on the stream peer. `OpenAt` therefore sends no `Truncate` after its own `Create`. An older `rungvx mount serve` ignores `O_TRUNC` on the same `gvx-ctrl/2` protocol, so upgrade it together with the sandbox ([`control-protocol.md`](../control-protocol.md)).
 
-Contexts without `SideEffectTracker` (guest tasks) keep the previous `rpcfs` behavior.
+An interrupted guest task or an abandoned worker can stop waiting for a mutating RPC. The peer can still apply it. Until the peer replies or disconnects, `rpcfs` keeps a mount writer and counts the request against the filesystem's limit of 64 pending mutations. At the limit, a new mutation returns `EAGAIN` without reaching the peer. This limit applies to ordinary guest tasks too.
+
+Checkpointing gives all attached `rpcfs` mounts a shared five seconds to drain, or less if the caller cancels earlier. If requests remain, the checkpoint fails with `EBUSY` and the mounts resume accepting requests. The timeout doesn't cancel pending writes or release their mount writers.
 
 #### 9.2.4 Outcome Rules
 
@@ -864,9 +867,9 @@ A feature bit is advertised only from the milestone that satisfies its obligatio
 | Op | Name | Decision | Class | Task | Milestone | Registered |
 | ---: | :--- | :--- | :--- | :--- | :--- | :--- |
 | 0 | `NOP` | Implement | Inline | No | M1 | Yes |
-| 1 | `READV` | Implement | Worker or poll | No | M3 | Not yet (`EINVAL`) |
-| 2 | `WRITEV` | Implement | Worker or poll | No | M3 | Not yet (`EINVAL`) |
-| 3 | `FSYNC` | Implement | Worker | No | M3 | Not yet (`EINVAL`) |
+| 1 | `READV` | Implement | Worker or poll | No | M3 | Yes |
+| 2 | `WRITEV` | Implement | Worker or poll | No | M3 | Yes |
+| 3 | `FSYNC` | Implement | Worker | No | M3 | Yes |
 | 4 | `READ_FIXED` | Implement | Worker or poll | No | M7b | Not yet (`EINVAL`) |
 | 5 | `WRITE_FIXED` | Implement | Worker or poll | No | M7b | Not yet (`EINVAL`) |
 | 6 | `POLL_ADD` | Implement | Wait | No | M6 | Yes |
@@ -885,8 +888,8 @@ A feature bit is advertised only from the milestone that satisfies its obligatio
 | 19 | `CLOSE` | Implement (direct) | Inline | No | M7a | Not yet (`EINVAL`) |
 | 20 | `FILES_UPDATE` | Implement | Inline | No | M7a | Not yet (`EINVAL`) |
 | 21 | `STATX` | Implement | Worker | No | M10a | Not yet (`EINVAL`) |
-| 22 | `READ` | Implement (buffer select) | Worker or poll | No | M3 | Not yet (`EINVAL`) |
-| 23 | `WRITE` | Implement | Worker or poll | No | M3 | Not yet (`EINVAL`) |
+| 22 | `READ` | Implement (buffer select) | Worker or poll | No | M3 | Yes |
+| 23 | `WRITE` | Implement | Worker or poll | No | M3 | Yes |
 | 24 | `FADVISE` | Implement | Inline | No | M10b | Not yet (`EINVAL`) |
 | 25 | `MADVISE` | Implement | Inline | No | M10b | Not yet (`EINVAL`) |
 | 26 | `SEND` | Implement | Poll | Yes | M9 | Not yet (`EINVAL`) |

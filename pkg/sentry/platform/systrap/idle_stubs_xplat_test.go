@@ -396,13 +396,10 @@ func subtractFileRanges(base, exclude []memmap.FileRange) []memmap.FileRange {
 	return out
 }
 
-// residentBytesInRanges queries the host kernel with SEEK_DATA and SEEK_HOLE
-// and returns the total committed bytes inside the sorted, disjoint ranges.
-//
-// Querying owned ranges instead of whole-file st_blocks isolates the test from
-// external host scanners that read-fault free memfd offsets on shared runners.
-// Those read faults charge Linux shmem i_blocks without any leak in pgalloc.
-func residentBytesInRanges(t testing.TB, f *os.File, ranges []memmap.FileRange) uint64 {
+// forEachDataExtent queries the host kernel with SEEK_DATA and SEEK_HOLE over
+// the sorted, disjoint ranges and invokes fn for each committed [start, end)
+// extent without faulting holes.
+func forEachDataExtent(t testing.TB, f *os.File, ranges []memmap.FileRange, fn func(start, end int64)) {
 	t.Helper()
 	defer runtime.KeepAlive(f)
 	fd := int(f.Fd())
@@ -416,7 +413,6 @@ func residentBytesInRanges(t testing.TB, f *os.File, ranges []memmap.FileRange) 
 		}
 	}()
 
-	var total uint64
 	for _, r := range ranges {
 		pos := int64(r.Start)
 		end := int64(r.End)
@@ -439,11 +435,61 @@ func residentBytesInRanges(t testing.TB, f *os.File, ranges []memmap.FileRange) 
 				t.Fatalf("SEEK_HOLE at %#x returned non-advancing offset %#x", dataOff, holeOff)
 			}
 			segEnd := min(holeOff, end)
-			total += uint64(segEnd - dataOff)
+			fn(dataOff, segEnd)
 			pos = segEnd
 		}
 	}
+}
+
+// residentBytesInRanges queries the host kernel with SEEK_DATA and SEEK_HOLE
+// and returns the total committed bytes inside the sorted, disjoint ranges.
+//
+// Querying owned ranges instead of whole-file st_blocks isolates the test from
+// external host scanners that read-fault free memfd offsets on shared runners.
+// Those read faults charge Linux shmem i_blocks without any leak in pgalloc.
+func residentBytesInRanges(t testing.TB, f *os.File, ranges []memmap.FileRange) uint64 {
+	t.Helper()
+	var total uint64
+	forEachDataExtent(t, f, ranges, func(start, end int64) {
+		total += uint64(end - start)
+	})
 	return total
+}
+
+// nonZeroDataBytesInRanges sums the byte length of host-page chunks containing
+// any non-zero byte inside committed SEEK_DATA extents of ranges.
+//
+// External host VMA scanners can also read-fault zero pages into globalPool.source's
+// unused 16 MiB MAP_SHARED threadContextRegion without any leak in systrap. Checking
+// non-zero bytes inside committed extents ignores read-faulted zero pages while
+// catching real writes into the source stub's memory ranges.
+func nonZeroDataBytesInRanges(t testing.TB, f *os.File, ranges []memmap.FileRange) uint64 {
+	t.Helper()
+	page := int64(unix.Getpagesize())
+	buf := make([]byte, page)
+	var total uint64
+	forEachDataExtent(t, f, ranges, func(start, end int64) {
+		for off := start; off < end; {
+			n := min(page, end-off)
+			if _, err := io.ReadFull(io.NewSectionReader(f, off, n), buf[:n]); err != nil {
+				t.Fatalf("read committed extent [%#x, %#x): %v", off, off+n, err)
+			}
+			if hasNonZeroByte(buf[:n]) {
+				total += uint64(n)
+			}
+			off += n
+		}
+	})
+	return total
+}
+
+func hasNonZeroByte(b []byte) bool {
+	for _, v := range b {
+		if v != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func ownedSeccompNotifyFDs() int {
@@ -457,14 +503,15 @@ type hostCounts struct {
 	seccompNotifyOwned                                   int
 	memfdBytes, totalMemfdBytes                          uint64
 	allocatedBytes, pendingBytes, totalSize              uint64
-	sourceResidentBytes, stubResidentBytes               uint64
+	sourceResidentBytes, sourceNonZeroBytes              uint64
+	stubResidentBytes                                    uint64
 }
 
 func (c hostCounts) String() string {
 	return fmt.Sprintf(
-		"fds=%d seccompNotifyOwned=%d children=%d memfd mapping lines=%d memfd mapped bytes=%d all memfd lines=%d all memfd bytes=%d all mapping lines=%d allocated=%d pending=%d totalSize=%d sourceResident=%d stubResident=%d",
+		"fds=%d seccompNotifyOwned=%d children=%d memfd mapping lines=%d memfd mapped bytes=%d all memfd lines=%d all memfd bytes=%d all mapping lines=%d allocated=%d pending=%d totalSize=%d sourceResident=%d sourceNonZero=%d stubResident=%d",
 		c.fds, c.seccompNotifyOwned, c.children, c.memfdLines, c.memfdBytes, c.totalMemfdLines, c.totalMemfdBytes, c.allLines,
-		c.allocatedBytes, c.pendingBytes, c.totalSize, c.sourceResidentBytes, c.stubResidentBytes,
+		c.allocatedBytes, c.pendingBytes, c.totalSize, c.sourceResidentBytes, c.sourceNonZeroBytes, c.stubResidentBytes,
 	)
 }
 
@@ -486,8 +533,29 @@ func measureHost(t testing.TB, mf *pgalloc.MemoryFile, ino uint64, sourceRanges,
 		pendingBytes:        stats.PendingReleaseBytes,
 		totalSize:           mf.TotalSize(),
 		sourceResidentBytes: residentBytesInRanges(t, mf.File(), sourceRanges),
+		sourceNonZeroBytes:  nonZeroDataBytesInRanges(t, mf.File(), sourceRanges),
 		stubResidentBytes:   residentBytesInRanges(t, mf.File(), stubRanges),
 	}
+}
+
+func hostMappingsMatch(first, last hostCounts, runtimeSlack int) bool {
+	return last.fds == first.fds &&
+		last.seccompNotifyOwned == 0 &&
+		last.children == first.children &&
+		last.memfdLines == first.memfdLines &&
+		last.memfdBytes == first.memfdBytes &&
+		last.totalMemfdLines == first.totalMemfdLines &&
+		last.totalMemfdBytes == first.totalMemfdBytes &&
+		last.allLines <= first.allLines+runtimeSlack
+}
+
+func hostMemoryMatches(first, last hostCounts, sourceRangesMatch bool) bool {
+	return last.allocatedBytes == first.allocatedBytes &&
+		last.pendingBytes == 0 &&
+		last.totalSize == first.totalSize &&
+		sourceRangesMatch &&
+		last.sourceNonZeroBytes <= first.sourceNonZeroBytes &&
+		last.stubResidentBytes == 0
 }
 
 func TestDestroyingEveryReleasedStubLeaksNothing(t *testing.T) {
@@ -557,17 +625,76 @@ func TestDestroyingEveryReleasedStubLeaksNothing(t *testing.T) {
 	// Every systrap shared mapping backs a memfd, so totalMemfdLines and
 	// totalMemfdBytes require exact equality. Go GC madvise calls can split
 	// anonymous heap and stack VMAs, while a per-round anonymous VMA leak across
-	// 500 rounds adds at least 500 lines.
+	// 500 rounds adds at least 500 lines. External host scanners can read-fault
+	// zero pages inside globalPool.source's unused 16 MiB threadContextRegion,
+	// so source ranges check non-zero committed bytes and unchanged ownership
+	// while destroyed stub ranges still require exact zero residency.
 	const runtimeSlack = 128
-	if last.fds != first.fds || last.seccompNotifyOwned != 0 || last.children != first.children ||
-		last.memfdLines != first.memfdLines || last.memfdBytes != first.memfdBytes ||
-		last.totalMemfdLines != first.totalMemfdLines || last.totalMemfdBytes != first.totalMemfdBytes ||
-		last.allocatedBytes != first.allocatedBytes || last.pendingBytes != 0 ||
-		last.totalSize != first.totalSize ||
-		last.sourceResidentBytes > first.sourceResidentBytes || last.stubResidentBytes != 0 ||
-		last.allLines > first.allLines+runtimeSlack {
+	sourceRangesMatch := slices.Equal(mergeFileRanges(stubMemoryRanges(globalPool.source)), sourceRanges)
+	if !hostMappingsMatch(first, last, runtimeSlack) || !hostMemoryMatches(first, last, sourceRangesMatch) {
 		t.Fatalf("after %d create and release rounds with bound 0, the host counts differ from the baseline\nfirst: %v\nlast:  %v\nsourceHostRanges: %v\nstubRanges:       %v",
 			rounds, first, last, sourceHostRanges, allStubRanges)
+	}
+}
+
+func TestNonZeroDataBytesIgnoresExternalReadFaultsAndDetectsWrites(t *testing.T) {
+	const (
+		fileSize   = 16 << 20
+		scanLength = 8 << 20
+	)
+	page := uint64(unix.Getpagesize())
+	fd, err := memutil.CreateMemFD("systrap-source-scan-test", 0)
+	if err != nil {
+		t.Fatalf("CreateMemFD: %v", err)
+	}
+	f := os.NewFile(uintptr(fd), "systrap-source-scan-test")
+	defer func() {
+		if err := f.Close(); err != nil {
+			t.Errorf("close memfd: %v", err)
+		}
+	}()
+	if err := f.Truncate(fileSize); err != nil {
+		t.Fatalf("truncate memfd: %v", err)
+	}
+
+	// Simulate an external host scanner read-faulting 8 MiB of a sparse 16 MiB
+	// MAP_SHARED region (such as globalPool.source.threadContextRegion).
+	mapped, err := unix.Mmap(fd, 0, scanLength, unix.PROT_READ, unix.MAP_SHARED)
+	if err != nil {
+		t.Fatalf("mmap source window: %v", err)
+	}
+	defer func() {
+		if err := unix.Munmap(mapped); err != nil {
+			t.Errorf("munmap source window: %v", err)
+		}
+	}()
+	var sink byte
+	for off := 0; off < len(mapped); off += int(page) {
+		sink ^= mapped[off]
+	}
+	runtime.KeepAlive(sink)
+
+	sourceRange := []memmap.FileRange{{Start: 0, End: fileSize}}
+	if got := residentBytesInRanges(t, f, sourceRange); got < scanLength {
+		t.Fatalf("residentBytesInRanges after read-fault scan = %d, want at least %d", got, scanLength)
+	}
+	if got := nonZeroDataBytesInRanges(t, f, sourceRange); got != 0 {
+		t.Fatalf("nonZeroDataBytesInRanges after zero-page read-fault scan = %d, want 0", got)
+	}
+
+	// A real non-zero write into the range must be detected immediately.
+	writeOff := int64(2 * page)
+	if _, err := f.WriteAt([]byte{0x7f}, writeOff); err != nil {
+		t.Fatalf("write non-zero byte: %v", err)
+	}
+	if got := nonZeroDataBytesInRanges(t, f, sourceRange); got != page {
+		t.Fatalf("nonZeroDataBytesInRanges after single-page write = %d, want %d", got, page)
+	}
+	if err := unix.Fallocate(fd, unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, writeOff, int64(page)); err != nil {
+		t.Fatalf("punch written page: %v", err)
+	}
+	if got := nonZeroDataBytesInRanges(t, f, sourceRange); got != 0 {
+		t.Fatalf("nonZeroDataBytesInRanges after punch = %d, want 0", got)
 	}
 }
 

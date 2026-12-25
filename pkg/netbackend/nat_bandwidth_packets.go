@@ -318,10 +318,17 @@ func (nf *NATForwarder) newNATBandwidthLink(base stack.LinkEndpoint) *natBandwid
 }
 
 func (nf *NATForwarder) hostLink(ep stack.LinkEndpoint) stack.LinkEndpoint {
-	base := pausableLink{ep, nf.paused}
 	if nf.cfg.Bandwidth == nil && nf.cfg.Policy == nil {
-		return base
+		gate := &gatedPausableLink{LinkEndpoint: ep, paused: nf.paused}
+		if old := nf.hostGate.Swap(gate); old != nil {
+			old.close()
+		}
+		return gate
 	}
+	if old := nf.hostGate.Swap(nil); old != nil {
+		old.close()
+	}
+	base := pausableLink{ep, nf.paused}
 	link := nf.newNATBandwidthLink(base)
 	if old := nf.packetLink.Swap(link); old != nil {
 		old.stop(true)

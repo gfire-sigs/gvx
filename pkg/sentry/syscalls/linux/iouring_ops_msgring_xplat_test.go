@@ -53,7 +53,7 @@ func TestIOUringRegisterSendMsgRing(t *testing.T) {
 			if _, err := task.CopyOutBytes(sqeAddr, buf[:]); err != nil {
 				return err
 			}
-			_, err := registerIOUringOp(task, -1, linux.IORING_REGISTER_SEND_MSG_RING, sqeAddr, nr)
+			err := registerIOUringOp(task, -1, linux.IORING_REGISTER_SEND_MSG_RING, sqeAddr, nr)
 			return err
 		}
 
@@ -94,7 +94,7 @@ func TestIOUringRegisterSendMsgRing(t *testing.T) {
 func TestIOUringMsgRingBidirectionalAndSQPoll(t *testing.T) {
 	h := bootIOUringTestTask(t, "iouring-msg-sqpoll")
 	sharedFDs := h.task.FDTable()
-	peer := spawnPeerTaskWithCreds(t, h, h.task.Credentials(), sharedFDs)
+	peer := spawnPeerTaskWithFDTable(t, h, h.task.Credentials(), sharedFDs)
 
 	var (
 		ringAFD, ringBFD int32
@@ -535,7 +535,7 @@ func TestIOUringMsgRingDataFlagsSelfAndErrors(t *testing.T) {
 func TestIOUringMsgRingDeferTaskrunAndSingleIssuer(t *testing.T) {
 	h := bootIOUringTestTask(t, "iouring-msg-defer")
 	sharedFDs := h.task.FDTable()
-	peer := spawnPeerTaskWithCreds(t, h, h.task.Credentials(), sharedFDs)
+	peer := spawnPeerTaskWithFDTable(t, h, h.task.Credentials(), sharedFDs)
 
 	var (
 		ringBFD int32
@@ -637,13 +637,13 @@ func TestIOUringMsgRingSendFDAndReadFixed(t *testing.T) {
 		if err := putInt32Slice(task, fdsAddr, []int32{srcRegFD, -1}); err != nil {
 			return err
 		}
-		if _, err := registerIOUringOp(task, ringAFD, linux.IORING_REGISTER_FILES, fdsAddr, 2); err != nil {
+		if err := registerIOUringOp(task, ringAFD, linux.IORING_REGISTER_FILES, fdsAddr, 2); err != nil {
 			return fmt.Errorf("REGISTER_FILES(A): %w", err)
 		}
 		if err := putInt32Slice(task, fdsAddr, []int32{-1, -1, -1, -1}); err != nil {
 			return err
 		}
-		if _, err := registerIOUringOp(task, ringBFD, linux.IORING_REGISTER_FILES, fdsAddr, 4); err != nil {
+		if err := registerIOUringOp(task, ringBFD, linux.IORING_REGISTER_FILES, fdsAddr, 4); err != nil {
 			return fmt.Errorf("REGISTER_FILES(B): %w", err)
 		}
 

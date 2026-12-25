@@ -42,8 +42,8 @@ import (
 func TestIOUringPersonalityNeverMutatesTaskCredentialsForCrossTaskObservers(t *testing.T) {
 	hRoot := bootIOUringTestTask(t, "iouring-mja-creds")
 	unpriv := auth.NewUserCredentials(1000, 1000, nil, &auth.TaskCapabilities{}, hRoot.k.RootUserNamespace())
-	hUser := spawnPeerTaskWithCreds(t, hRoot, unpriv, nil)
-	hAttacker := spawnPeerTaskWithCreds(t, hRoot, unpriv, nil)
+	hUser := spawnPeerTaskWithCreds(t, hRoot, unpriv)
+	hAttacker := spawnPeerTaskWithCreds(t, hRoot, unpriv)
 
 	var (
 		ringFile *vfs.FileDescription
@@ -212,7 +212,7 @@ func TestIOUringSendZCFixedBufferAndTagLifetime(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if _, err := ioUringEnterBounded(task, ringFD, 1, 2, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 1, 2, 0); err != nil {
 			return fmt.Errorf("enter(SEND_ZC fixed): %w", err)
 		}
 		cqe1, err := popUserCQE(task, params, ringsAddr, &cqHead)
@@ -275,7 +275,7 @@ func TestIOUringSendZCFixedBufferAndTagLifetime(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if _, err := ioUringEnterBounded(task, ringFD, 2, 2, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 2, 2, 0); err != nil {
 			return fmt.Errorf("enter(linked prep fail): %w", err)
 		}
 		cqeFail0, err := popUserCQE(task, params, ringsAddr, &cqHead)
@@ -355,7 +355,7 @@ func TestIOUringSendZCFixedBufferAndTagLifetime(t *testing.T) {
 			}
 		}
 
-		if _, err := ioUringEnterBounded(task, ringFD, 0, 3, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 0, 3, 0); err != nil {
 			return fmt.Errorf("enter(GETEVENTS=3): %w", err)
 		}
 		var sawResult, sawNotif, sawTag bool
@@ -536,7 +536,7 @@ func TestIOUringIssueTimeFileResolutionInteractions(t *testing.T) {
 			if _, err := wF1.Write(task, usermem.BytesIOSequence([]byte("alive")), vfs.WriteOptions{}); err != nil {
 				return err
 			}
-			if _, err := ioUringEnterBounded(task, ringFD, 0, 1, 0, defaultTestEnterTimeout); err != nil {
+			if _, err := ioUringEnterBounded(task, ringFD, 0, 1, 0); err != nil {
 				return err
 			}
 			cqe1, err := popUserCQE(task, params, ringsAddr, &cqHead)
@@ -603,7 +603,7 @@ func TestIOUringIssueTimeFileResolutionInteractions(t *testing.T) {
 			}); err != nil {
 				return err
 			}
-			if _, err := ioUringEnterBounded(task, ringFD, 2, 2, 0, defaultTestEnterTimeout); err != nil {
+			if _, err := ioUringEnterBounded(task, ringFD, 2, 2, 0); err != nil {
 				return err
 			}
 			cqeClose, _ := popUserCQE(task, params, ringsAddr, &cqHead)
@@ -697,7 +697,7 @@ func TestIOUringIssueTimeFileResolutionInteractions(t *testing.T) {
 			if _, err := wFA.Write(task, usermem.BytesIOSequence([]byte("old-pipe")), vfs.WriteOptions{}); err != nil {
 				return err
 			}
-			if _, err := ioUringEnterBounded(task, ringFD, 0, 2, 0, defaultTestEnterTimeout); err != nil {
+			if _, err := ioUringEnterBounded(task, ringFD, 0, 2, 0); err != nil {
 				return err
 			}
 			gotTag := make(map[uint64]int32)
@@ -742,7 +742,7 @@ func TestIOUringIssueTimeFileResolutionInteractions(t *testing.T) {
 			}); err != nil {
 				return err
 			}
-			if _, err := ioUringEnterBounded(task, ringFD, 2, 2, 0, defaultTestEnterTimeout); err != nil {
+			if _, err := ioUringEnterBounded(task, ringFD, 2, 2, 0); err != nil {
 				return err
 			}
 			cqeUpd, _ := popUserCQE(task, params, ringsAddr, &cqHead)
@@ -833,7 +833,7 @@ func TestIOUringIssueTimeFileResolutionInteractions(t *testing.T) {
 				return err
 			}
 
-			if _, err := ioUringEnterBounded(task, ringFD, 0, 3, 0, defaultTestEnterTimeout); err != nil {
+			if _, err := ioUringEnterBounded(task, ringFD, 0, 3, 0); err != nil {
 				return err
 			}
 			got := make(map[uint64]int32)
@@ -1040,7 +1040,7 @@ func TestIOUringIssueTimeFileResolutionInteractions(t *testing.T) {
 func TestIOUringSocketAndPathPersonalityAndRestrictions(t *testing.T) {
 	hRoot := bootIOUringTestTask(t, "iouring-net-path-pers")
 	unprivCreds := auth.NewUserCredentials(1000, 1000, nil, &auth.TaskCapabilities{}, hRoot.k.RootUserNamespace())
-	hUser := spawnPeerTaskWithCreds(t, hRoot, unprivCreds, nil)
+	hUser := spawnPeerTaskWithCreds(t, hRoot, unprivCreds)
 
 	var (
 		ringFile *vfs.FileDescription
@@ -1259,8 +1259,8 @@ func TestIOUringTaskExitAndReleaseCancelParkedNetFutexAndWaitid(t *testing.T) {
 		t.Fatalf("SetLimits: %v", err)
 	}
 
-	child := spawnPeerTaskWithCreds(t, h, h.task.Credentials(), nil)
-	grandchild := spawnPeerTaskWithCreds(t, h, h.task.Credentials(), nil)
+	child := spawnPeerTaskWithCreds(t, h, h.task.Credentials())
+	grandchild := spawnPeerTaskWithCreds(t, h, h.task.Credentials())
 
 	var (
 		ringFile  *vfs.FileDescription

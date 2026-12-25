@@ -245,7 +245,7 @@ func TestIOUringCheckpointFUSEMkdirNotRequeued(t *testing.T) {
 		if _, err := task.CopyOutBytes(pathAddr, append([]byte("/fuse/d"), 0)); err != nil {
 			return err
 		}
-		return q2SubmitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, linux.IOUringSqe{
+		return newQ2RawRing(ringFD, params, ringsAddr, sqesAddr, &sqTail).submit(task, linux.IOUringSqe{
 			Opcode:          linux.IORING_OP_MKDIRAT,
 			Fd:              linux.AT_FDCWD,
 			AddrOrSpliceOff: uint64(pathAddr),

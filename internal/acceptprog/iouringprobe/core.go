@@ -18,6 +18,7 @@ package main
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -44,6 +45,44 @@ var coreSubtests = []subtest{
 	{"sq-dropped", testSQDropped},
 	{"r-disabled-ebadfd", testRDisabledEBADFD},
 	{"submit-under-signal-storm", testSubmitUnderSignalStorm},
+	{"scm-rights-einval", testSCMRightsRingEINVAL},
+}
+
+// testSCMRightsRingEINVAL verifies that a ring descriptor cannot travel over
+// SCM_RIGHTS. Linux v6.18 net/core/scm.c:scm_fp_copy returns EINVAL for an
+// io_uring file. A pipe descriptor in the same message shape must still pass,
+// so the EINVAL comes from the ring and not from the message.
+func testSCMRightsRingEINVAL() error {
+	sp, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("socketpair: %w", err)
+	}
+	defer unix.Close(sp[0])
+	defer unix.Close(sp[1])
+
+	var pfd [2]int
+	if err := unix.Pipe2(pfd[:], unix.O_CLOEXEC); err != nil {
+		return fmt.Errorf("pipe2: %w", err)
+	}
+	defer unix.Close(pfd[0])
+	defer unix.Close(pfd[1])
+	if err := unix.Sendmsg(sp[0], []byte{'p'}, unix.UnixRights(pfd[0]), nil, 0); err != nil {
+		return fmt.Errorf("sendmsg(pipe fd) = %w, want success", err)
+	}
+
+	r, err := openRing(4, 0, 0)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	err = unix.Sendmsg(sp[0], []byte{'r'}, unix.UnixRights(r.fd), nil, 0)
+	if err == nil {
+		return errors.New("sendmsg(ring fd) succeeded, want EINVAL")
+	}
+	if err != unix.EINVAL {
+		return fmt.Errorf("sendmsg(ring fd) = %w, want EINVAL", err)
+	}
+	return nil
 }
 
 func testSetupParams() error {
@@ -364,12 +403,34 @@ func testEnterTimeoutETIME() error {
 	}
 	defer r.Close()
 
-	ts := kernelTimespec{Sec: 0, Nsec: int64(25 * time.Millisecond)}
+	const (
+		wantWait   = 25 * time.Millisecond
+		minRetries = 8
+	)
+	ts := new(kernelTimespec)
+	var pinner runtime.Pinner
+	pinner.Pin(ts)
+	defer pinner.Unpin()
 	arg := ioUringGeteventsArg{
-		Ts: uint64(uintptr(unsafe.Pointer(&ts))),
+		Ts: uint64(uintptr(unsafe.Pointer(ts))),
 	}
+
 	start := time.Now()
-	_, errno := r.enter(0, 1, ioRingEnterGetEvents|ioRingEnterExtArg, unsafe.Pointer(&arg), unsafe.Sizeof(arg))
+	deadline := start.Add(wantWait)
+	retryCap := start.Add(5 * time.Second)
+	var errno syscall.Errno
+	for retries := 0; ; retries++ {
+		rem := max(time.Until(deadline), time.Millisecond)
+		ts.Sec = int64(rem / time.Second)
+		ts.Nsec = int64(rem % time.Second)
+		_, errno = r.enter(0, 1, ioRingEnterGetEvents|ioRingEnterExtArg, unsafe.Pointer(&arg), unsafe.Sizeof(arg))
+		if errno != unix.EINTR {
+			break
+		}
+		if retries >= minRetries && time.Now().After(retryCap) {
+			return fmt.Errorf("enter timeout kept returning EINTR for %v", time.Since(start))
+		}
+	}
 	elapsed := time.Since(start)
 	if errno != unix.ETIME {
 		return fmt.Errorf("enter timeout errno = %w, want ETIME", errno)
@@ -380,13 +441,20 @@ func testEnterTimeoutETIME() error {
 	return nil
 }
 
-// sigmaskWaitResult is what enterWithEmptySigmask observed.
+// sigmaskWaitResult is what enterWithTempSigmask observed.
 type sigmaskWaitResult struct {
 	n         int
 	errno     syscall.Errno
+	origMask  uint64
 	afterMask uint64
 	err       error
 }
+
+var (
+	errWaiterTIDTimeout    = errors.New("timed out waiting for waiter tid")
+	errSigmaskEnterTimeout = errors.New("enter with sigmask timed out waiting for EINTR")
+	errSigmaskNotDelivered = errors.New("SIGUSR1 was not delivered during temporary sigmask")
+)
 
 func testEnterSigmaskEINTR() error {
 	r, err := openRing(4, ioRingSetupNoSQArray, 0)
@@ -397,37 +465,78 @@ func testEnterSigmaskEINTR() error {
 
 	sigCh := make(chan os.Signal, 8)
 	signal.Notify(sigCh, syscall.SIGUSR1)
-	defer signal.Stop(sigCh)
+	defer func() {
+		// Leave SIGUSR1 ignored for the remainder of the probe process after stopping
+		// delivery so no late signal can terminate the binary with SIG_DFL.
+		signal.Ignore(syscall.SIGUSR1)
+		signal.Stop(sigCh)
+	}()
 
 	resCh := make(chan sigmaskWaitResult, 1)
 	tidCh := make(chan int, 1)
 	stopSend := make(chan struct{})
+	sendDone := make(chan struct{})
+	releaseThread := make(chan struct{})
+	waiterDone := make(chan struct{})
 	usr1Bit := uint64(1) << (uint64(syscall.SIGUSR1) - 1)
+	urgBit := uint64(1) << (uint64(unix.SIGURG) - 1)
 
-	go func() { resCh <- enterWithEmptySigmask(r, usr1Bit, tidCh) }()
+	go func() {
+		defer close(waiterDone)
+		enterWithTempSigmask(r, usr1Bit, tidCh, resCh, releaseThread)
+	}()
 
-	var tid int
-	select {
-	case tid = <-tidCh:
-	case res := <-resCh:
-		return res.err
-	case <-time.After(5 * time.Second):
-		return fmt.Errorf("timed out waiting for waiter tid")
+	tid, err := waitForThreadID(tidCh, resCh)
+	if err != nil {
+		close(releaseThread)
+		<-waiterDone
+		return err
 	}
-	go sendSignalUntil(os.Getpid(), tid, syscall.SIGUSR1, stopSend)
+	go sendSIGUSR1Until(os.Getpid(), tid, stopSend, sendDone)
 
-	var res sigmaskWaitResult
+	res, timedOut := waitForSigmaskEnter(r, resCh, stopSend, sendDone)
+	// Stop all tgkill senders before releasing the waiter thread to drain and unmask SIGUSR1.
+	close(releaseThread)
+	<-waiterDone
+	if timedOut {
+		return errSigmaskEnterTimeout
+	}
+
+	return verifySigmaskEnterResult(res, usr1Bit, urgBit, sigCh)
+}
+
+func waitForThreadID(tidCh <-chan int, resCh <-chan sigmaskWaitResult) (int, error) {
 	select {
-	case res = <-resCh:
+	case tid := <-tidCh:
+		return tid, nil
+	case res := <-resCh:
+		return 0, res.err
+	case <-time.After(5 * time.Second):
+		return 0, errWaiterTIDTimeout
+	}
+}
+
+func waitForSigmaskEnter(r *probeRing, resCh <-chan sigmaskWaitResult, stopSend chan<- struct{}, sendDone <-chan struct{}) (sigmaskWaitResult, bool) {
+	select {
+	case res := <-resCh:
 		close(stopSend)
+		<-sendDone
+		return res, false
 	case <-time.After(5 * time.Second):
 		close(stopSend)
+		<-sendDone
 		// Unblock the waiter with a NOP so the goroutine exits cleanly.
 		r.pushSQE(ioUringSQE{Opcode: ioRingOpNOP, UserData: 1})
 		_, _ = r.enter(1, 0, 0, nil, 0)
-		return fmt.Errorf("enter with sigmask timed out waiting for EINTR")
+		select {
+		case <-resCh:
+		case <-time.After(2 * time.Second):
+		}
+		return sigmaskWaitResult{}, true
 	}
+}
 
+func verifySigmaskEnterResult(res sigmaskWaitResult, usr1Bit, urgBit uint64, sigCh <-chan os.Signal) error {
 	if res.err != nil {
 		return res.err
 	}
@@ -437,18 +546,23 @@ func testEnterSigmaskEINTR() error {
 	if res.afterMask&usr1Bit == 0 {
 		return fmt.Errorf("SIGUSR1 was not restored to blocked mask after enter (mask=%#x)", res.afterMask)
 	}
+	if (res.afterMask & urgBit) != (res.origMask & urgBit) {
+		return fmt.Errorf("SIGURG mask was not restored after enter (after=%#x orig=%#x)", res.afterMask, res.origMask)
+	}
 	select {
 	case <-sigCh:
-	case <-time.After(2 * time.Second):
-		return fmt.Errorf("SIGUSR1 was not delivered during temporary sigmask")
+		return nil
+	case <-time.After(5 * time.Second):
+		return errSigmaskNotDelivered
 	}
-	return nil
 }
 
-// enterWithEmptySigmask blocks the signals in blockMask on its own OS thread,
-// sends the thread ID to tidCh, and waits in io_uring_enter with an empty
-// temporary signal mask. It reports the result and the mask after the call.
-func enterWithEmptySigmask(r *probeRing, blockMask uint64, tidCh chan<- int) sigmaskWaitResult {
+// enterWithTempSigmask blocks blockMask on its OS thread and waits in
+// io_uring_enter. The temporary mask unblocks blockMask while masking SIGURG
+// so Go async preemption cannot return EINTR before SIGUSR1 arrives.
+// It keeps blockMask blocked until release closes, then drains any queued
+// signal on this thread before restoring origMask.
+func enterWithTempSigmask(r *probeRing, blockMask uint64, tidCh chan<- int, resCh chan<- sigmaskWaitResult, release <-chan struct{}) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
@@ -460,18 +574,23 @@ func enterWithEmptySigmask(r *probeRing, blockMask uint64, tidCh chan<- int) sig
 		uintptr(unsafe.Pointer(&origMask)),
 		8, 0, 0,
 	); e != 0 {
-		return sigmaskWaitResult{err: fmt.Errorf("block SIGUSR1: %w", e)}
+		resCh <- sigmaskWaitResult{err: fmt.Errorf("block SIGUSR1: %w", e)}
+		return
 	}
-	defer syscall.RawSyscall6(
-		syscall.SYS_RT_SIGPROCMASK,
-		unix.SIG_SETMASK,
-		uintptr(unsafe.Pointer(&origMask)),
-		0, 8, 0, 0,
-	)
+	defer func() {
+		<-release
+		drainBlockedSignals(blockMask)
+		syscall.RawSyscall6(
+			syscall.SYS_RT_SIGPROCMASK,
+			unix.SIG_SETMASK,
+			uintptr(unsafe.Pointer(&origMask)),
+			0, 8, 0, 0,
+		)
+	}()
 
 	tidCh <- unix.Gettid()
-	var emptyMask uint64
-	n, errno := r.enter(0, 1, ioRingEnterGetEvents, unsafe.Pointer(&emptyMask), 8)
+	tempMask := (origMask &^ blockMask) | (uint64(1) << (uint64(unix.SIGURG) - 1))
+	n, errno := r.enter(0, 1, ioRingEnterGetEvents, unsafe.Pointer(&tempMask), 8)
 
 	var afterMask uint64
 	if _, _, e := syscall.RawSyscall6(
@@ -481,14 +600,37 @@ func enterWithEmptySigmask(r *probeRing, blockMask uint64, tidCh chan<- int) sig
 		uintptr(unsafe.Pointer(&afterMask)),
 		8, 0, 0,
 	); e != 0 {
-		return sigmaskWaitResult{err: fmt.Errorf("read restored sigmask: %w", e)}
+		resCh <- sigmaskWaitResult{err: fmt.Errorf("read restored sigmask: %w", e)}
+		return
 	}
-	return sigmaskWaitResult{n: n, errno: errno, afterMask: afterMask}
+	resCh <- sigmaskWaitResult{n: n, errno: errno, origMask: origMask, afterMask: afterMask}
 }
 
-// sendSignalUntil sends sig to thread tid of process pid every 2 ms until
-// stop closes.
-func sendSignalUntil(pid, tid int, sig syscall.Signal, stop <-chan struct{}) {
+// drainBlockedSignals consumes any pending signals in mask on the current thread
+// using a zero-timeout rt_sigtimedwait before the caller unmasks them.
+func drainBlockedSignals(mask uint64) {
+	var zero unix.Timespec
+	for {
+		_, _, e := syscall.RawSyscall6(
+			syscall.SYS_RT_SIGTIMEDWAIT,
+			uintptr(unsafe.Pointer(&mask)),
+			0,
+			uintptr(unsafe.Pointer(&zero)),
+			8, 0, 0,
+		)
+		if e == unix.EINTR {
+			continue
+		}
+		if e != 0 {
+			return
+		}
+	}
+}
+
+// sendSIGUSR1Until sends SIGUSR1 to thread tid of process pid every 2 ms until
+// stop closes, then closes done.
+func sendSIGUSR1Until(pid, tid int, stop <-chan struct{}, done chan<- struct{}) {
+	defer close(done)
 	ticker := time.NewTicker(2 * time.Millisecond)
 	defer ticker.Stop()
 	for {
@@ -496,7 +638,7 @@ func sendSignalUntil(pid, tid int, sig syscall.Signal, stop <-chan struct{}) {
 		case <-stop:
 			return
 		case <-ticker.C:
-			_ = unix.Tgkill(pid, tid, sig)
+			_ = unix.Tgkill(pid, tid, syscall.SIGUSR1)
 		}
 	}
 }

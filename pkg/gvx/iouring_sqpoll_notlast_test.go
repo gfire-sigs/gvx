@@ -106,14 +106,14 @@ func TestIOUringSQPollBatchHandsLastFileReferenceToLaneDrop(t *testing.T) {
 			Opcode:   linux.IORING_OP_FADVISE,
 			Fd:       xFD,
 			UserData: 0x7b01,
-		}, 0, 0); err != nil {
+		}, 0); err != nil {
 			return err
 		}
 		if err := ckptPutSQE(task, sqesAddr, 1, linux.IOUringSqe{
 			Opcode:   linux.IORING_OP_POLL_ADD,
 			Fd:       gateFD,
 			UserData: 0x7b02,
-		}, linux.POLLIN, 0); err != nil {
+		}, linux.POLLIN); err != nil {
 			return err
 		}
 		return submitSQPollTail(task, ringFD, ringsAddr, params, 2)
@@ -152,7 +152,7 @@ func TestIOUringSQPollBatchHandsLastFileReferenceToLaneDrop(t *testing.T) {
 		if err := ckptPutSQE(task, sqesAddr, 2, linux.IOUringSqe{
 			Opcode:   linux.IORING_OP_NOP,
 			UserData: 0x7b03,
-		}, 0, 0); err != nil {
+		}, 0); err != nil {
 			return err
 		}
 		if err := submitSQPollTail(task, ringFD, ringsAddr, params, 3); err != nil {

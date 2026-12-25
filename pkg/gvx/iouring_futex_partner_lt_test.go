@@ -39,7 +39,7 @@ func TestIOUringAsyncCancelOfContendedFutexWithImmediateLinkTimeout(t *testing.T
 			Flags:           linux.IOSQE_IO_LINK,
 			AddrOrSpliceOff: 0x8801,
 			UserData:        0x8803,
-		}, 0, 0); err != nil {
+		}, 0); err != nil {
 			return err
 		}
 		if err := ckptPutSQE(task, c.sqesAddr, c.slot(1), linux.IOUringSqe{
@@ -47,7 +47,7 @@ func TestIOUringAsyncCancelOfContendedFutexWithImmediateLinkTimeout(t *testing.T
 			AddrOrSpliceOff: uint64(c.owner.scratch),
 			Len:             1,
 			UserData:        0x8807,
-		}, 0, 0); err != nil {
+		}, 0); err != nil {
 			return err
 		}
 		return c.submit(task, 2)

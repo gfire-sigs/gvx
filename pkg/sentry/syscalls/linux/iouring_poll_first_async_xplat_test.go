@@ -471,7 +471,7 @@ func submitPollFirst(task *kernel.Task, ring *taskRingHelper, sqe rawIOUringSQE,
 	if !linked {
 		return ring.submitOnly(sqe)
 	}
-	rfd, wfd, err := makeFileOpsPipeFDs(task, buf, 0)
+	rfd, wfd, err := makeFileOpsPipeFDs(task, buf)
 	if err != nil {
 		return err
 	}

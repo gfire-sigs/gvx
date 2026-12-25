@@ -22,13 +22,12 @@ import (
 	"time"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
 	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/mm"
-
-	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
 
@@ -56,12 +55,74 @@ func waitRingQuiesceAndDeadMM(t *testing.T, k *kernel.Kernel, deadMM *mm.MemoryM
 	}
 }
 
+// TestIOUringUnreachableStandaloneTimeoutReleasesRingAndSlot confirms that a
+// standalone 3600s TIMEOUT on a ring with no remaining FD or VMA references
+// releases the ring and its MaxRings slot immediately when the process exits.
+func TestIOUringUnreachableStandaloneTimeoutReleasesRingAndSlot(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-unreachable-timeout")
+	if err := iouring.SetLimits(h.k, iouring.Limits{MaxRings: 1}); err != nil {
+		t.Fatalf("SetLimits(MaxRings=1): %v", err)
+	}
+
+	exiter := spawnPeerTaskWithCreds(t, h, h.task.Credentials())
+	var exiterMM *mm.MemoryManager
+	exiter.run(t, func(task *kernel.Task) error {
+		exiterMM = task.MemoryManager()
+		ringFD, params, ringsAddr, sqesAddr, err := setupRingForTask(task, exiter.scratch, 4, linux.IORING_SETUP_NO_SQARRAY, 0)
+		if err != nil {
+			return err
+		}
+		tsPage, err := mmapTaskAnonPages(task, 1)
+		if err != nil {
+			return err
+		}
+		ts := linux.Timespec{Sec: 3600}
+		if _, err := ts.CopyOut(task, tsPage); err != nil {
+			return err
+		}
+		if err := putUserSQE(task, sqesAddr, 0, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_TIMEOUT,
+			Fd:              -1,
+			AddrOrSpliceOff: uint64(tsPage),
+			Len:             1,
+			UserData:        77,
+		}); err != nil {
+			return err
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
+			return err
+		}
+		if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: 1}, {Value: 0}, {Value: 0},
+		}); err != nil || n != 1 {
+			return fmt.Errorf("enter = (%d, %w)", n, err)
+		}
+		return nil
+	})
+	if err := h.k.SendExternalSignalThreadGroup(exiter.task.ThreadGroup(), &linux.SignalInfo{Signo: int32(linux.SIGKILL)}); err != nil {
+		t.Fatalf("SIGKILL: %v", err)
+	}
+	waitRingQuiesceAndDeadMM(t, h.k, exiterMM, "unreachable-3600s-timeout")
+
+	// Prove the sole MaxRings slot returned by setting up a fresh ring.
+	h.run(t, func(task *kernel.Task) error {
+		ringFD, _, _, _, err := setupRingForTask(task, h.scratch, 4, linux.IORING_SETUP_NO_SQARRAY, 0)
+		if err != nil {
+			return fmt.Errorf("MaxRings=1 slot did not return after unreachable ring exit: %w", err)
+		}
+		if file := task.FDTable().Remove(task, ringFD); file != nil {
+			file.DecRef(task)
+		}
+		return nil
+	})
+}
+
 // linkedReadExitReleaseTest maps a ring in an exiting process, submits
-// head -> IOSQE_IO_LINK -> READ(pipe), kills the process, and verifies both
+// head linked via IOSQE_IO_LINK to READ(pipe), kills the process, and verifies both
 // the ring and the process address space release promptly.
 func linkedReadExitReleaseTest(t *testing.T, name string, head func(task *kernel.Task, scratch hostarch.Addr, rfd int32) (linux.IOUringSqe, error)) {
 	h := bootIOUringTestTask(t, name)
-	exiter := spawnPeerTaskWithCreds(t, h, h.task.Credentials(), nil)
+	exiter := spawnPeerTaskWithCreds(t, h, h.task.Credentials())
 	var exiterMM *mm.MemoryManager
 	exiter.run(t, func(task *kernel.Task) error {
 		exiterMM = task.MemoryManager()
@@ -103,7 +164,7 @@ func linkedReadExitReleaseTest(t *testing.T, name string, head func(task *kernel
 		if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
 			{Value: uintptr(ringFD)}, {Value: 2}, {Value: 0}, {Value: 0},
 		}); err != nil || n != 2 {
-			return fmt.Errorf("enter = (%d, %v)", n, err)
+			return fmt.Errorf("enter = (%d, %w)", n, err)
 		}
 		return nil
 	})
@@ -141,7 +202,7 @@ func TestIOUringPlainReadControlReleasesRingOnProcessExit(t *testing.T) {
 // exits regardless of ownerTask so the ring and MM release cleanly.
 func TestIOUringDeferTaskrunTwoThreadLastExiterReleasesRingAndMM(t *testing.T) {
 	h := bootIOUringTestTask(t, "iouring-defer-twothread-exit")
-	proc := spawnPeerTaskWithCreds(t, h, h.task.Credentials(), nil)
+	proc := spawnPeerTaskWithCreds(t, h, h.task.Credentials())
 
 	var (
 		procMM    *mm.MemoryManager
@@ -219,7 +280,7 @@ func TestIOUringDeferTaskrunTwoThreadLastExiterReleasesRingAndMM(t *testing.T) {
 		if n, _, err := ioUringEnterXplat(st, ioUringEnterNo, arch.SyscallArguments{
 			{Value: uintptr(ringFD)}, {Value: 1},
 		}); err != nil || n != 1 {
-			sibDone <- fmt.Errorf("issuer enter = (%d, %v)", n, err)
+			sibDone <- fmt.Errorf("issuer enter = (%d, %w)", n, err)
 			return
 		}
 		sibPctx.exitSyscall.Store(true)
@@ -258,7 +319,7 @@ func TestIOUringDeferTaskrunTwoThreadLastExiterReleasesRingAndMM(t *testing.T) {
 			{Value: uintptr(ringFD)}, {Value: 0}, {Value: 1}, {Value: linux.IORING_ENTER_GETEVENTS},
 		})
 		if !linuxerr.Equals(linuxerr.EEXIST, err) {
-			return fmt.Errorf("sibling GETEVENTS err = %v, want EEXIST", err)
+			return fmt.Errorf("sibling GETEVENTS err = %w, want EEXIST", err)
 		}
 		return nil
 	})
@@ -272,68 +333,6 @@ func TestIOUringDeferTaskrunTwoThreadLastExiterReleasesRingAndMM(t *testing.T) {
 	waitRingQuiesceAndDeadMM(t, h.k, procMM, "defer-taskrun-two-thread")
 }
 
-// TestIOUringUnreachableStandaloneTimeoutReleasesRingAndSlot confirms that a
-// standalone 3600s TIMEOUT on a ring with no remaining FD or VMA references
-// releases the ring and its MaxRings slot immediately when the process exits.
-func TestIOUringUnreachableStandaloneTimeoutReleasesRingAndSlot(t *testing.T) {
-	h := bootIOUringTestTask(t, "iouring-unreachable-timeout")
-	if err := iouring.SetLimits(h.k, iouring.Limits{MaxRings: 1}); err != nil {
-		t.Fatalf("SetLimits(MaxRings=1): %v", err)
-	}
-
-	exiter := spawnPeerTaskWithCreds(t, h, h.task.Credentials(), nil)
-	var exiterMM *mm.MemoryManager
-	exiter.run(t, func(task *kernel.Task) error {
-		exiterMM = task.MemoryManager()
-		ringFD, params, ringsAddr, sqesAddr, err := setupRingForTask(task, exiter.scratch, 4, linux.IORING_SETUP_NO_SQARRAY, 0)
-		if err != nil {
-			return err
-		}
-		tsPage, err := mmapTaskAnonPages(task, 1)
-		if err != nil {
-			return err
-		}
-		ts := linux.Timespec{Sec: 3600}
-		if _, err := ts.CopyOut(task, tsPage); err != nil {
-			return err
-		}
-		if err := putUserSQE(task, sqesAddr, 0, linux.IOUringSqe{
-			Opcode:          linux.IORING_OP_TIMEOUT,
-			Fd:              -1,
-			AddrOrSpliceOff: uint64(tsPage),
-			Len:             1,
-			UserData:        77,
-		}); err != nil {
-			return err
-		}
-		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
-			return err
-		}
-		if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 1}, {Value: 0}, {Value: 0},
-		}); err != nil || n != 1 {
-			return fmt.Errorf("enter = (%d, %w)", n, err)
-		}
-		return nil
-	})
-	if err := h.k.SendExternalSignalThreadGroup(exiter.task.ThreadGroup(), &linux.SignalInfo{Signo: int32(linux.SIGKILL)}); err != nil {
-		t.Fatalf("SIGKILL: %v", err)
-	}
-	waitRingQuiesceAndDeadMM(t, h.k, exiterMM, "unreachable-3600s-timeout")
-
-	// Prove the sole MaxRings slot returned by setting up a fresh ring.
-	h.run(t, func(task *kernel.Task) error {
-		ringFD, _, _, _, err := setupRingForTask(task, h.scratch, 4, linux.IORING_SETUP_NO_SQARRAY, 0)
-		if err != nil {
-			return fmt.Errorf("MaxRings=1 slot did not return after unreachable ring exit: %w", err)
-		}
-		if file := task.FDTable().Remove(task, ringFD); file != nil {
-			file.DecRef(task)
-		}
-		return nil
-	})
-}
-
 // TestIOUringForkExitLoopReturnsRingAndMMCountToBaseline repeatedly spawns
 // real processes submitting survivor-head chains and standalone long timeouts,
 // kills each process, and verifies MaxRings slots and MMs return to baseline.
@@ -345,7 +344,7 @@ func TestIOUringForkExitLoopReturnsRingAndMMCountToBaseline(t *testing.T) {
 
 	const rounds = 6
 	for i := range rounds {
-		exiter := spawnPeerTaskWithCreds(t, h, h.task.Credentials(), nil)
+		exiter := spawnPeerTaskWithCreds(t, h, h.task.Credentials())
 		var exiterMM *mm.MemoryManager
 		exiter.run(t, func(task *kernel.Task) error {
 			exiterMM = task.MemoryManager()
@@ -364,75 +363,23 @@ func TestIOUringForkExitLoopReturnsRingAndMMCountToBaseline(t *testing.T) {
 			defer rFile.DecRef(task)
 			defer wFile.DecRef(task)
 
-			var toSubmit uint32
-			switch i % 3 {
-			case 0:
-				ts := linux.Timespec{Sec: 3600}
-				if _, err := ts.CopyOut(task, bufPage); err != nil {
-					return err
-				}
-				if err := putUserSQE(task, sqesAddr, 0, linux.IOUringSqe{
-					Opcode:          linux.IORING_OP_TIMEOUT,
-					Flags:           linux.IOSQE_IO_LINK,
-					Fd:              -1,
-					AddrOrSpliceOff: uint64(bufPage),
-					Len:             1,
-					UserData:        1,
-				}); err != nil {
-					return err
-				}
-				if err := putUserSQE(task, sqesAddr, 1, linux.IOUringSqe{
-					Opcode:          linux.IORING_OP_READ,
-					Fd:              rfd,
-					AddrOrSpliceOff: uint64(bufPage + 256),
-					Len:             16,
-					UserData:        2,
-				}); err != nil {
-					return err
-				}
-				toSubmit = 2
-			case 1:
-				if err := putUserSQE(task, sqesAddr, 0, linux.IOUringSqe{
-					Opcode:   linux.IORING_OP_POLL_ADD,
-					Flags:    linux.IOSQE_IO_LINK,
-					Fd:       rfd,
-					UserData: 1,
-				}); err != nil {
-					return err
-				}
-				if err := putUserSQE(task, sqesAddr, 1, linux.IOUringSqe{
-					Opcode:          linux.IORING_OP_READ,
-					Fd:              rfd,
-					AddrOrSpliceOff: uint64(bufPage + 256),
-					Len:             16,
-					UserData:        2,
-				}); err != nil {
-					return err
-				}
-				toSubmit = 2
-			default:
-				ts := linux.Timespec{Sec: 3600}
-				if _, err := ts.CopyOut(task, bufPage); err != nil {
-					return err
-				}
-				if err := putUserSQE(task, sqesAddr, 0, linux.IOUringSqe{
-					Opcode:          linux.IORING_OP_TIMEOUT,
-					Fd:              -1,
-					AddrOrSpliceOff: uint64(bufPage),
-					Len:             1,
-					UserData:        1,
-				}); err != nil {
-					return err
-				}
-				toSubmit = 1
+			sqes, err := forkExitRoundSQEs(task, bufPage, rfd, i)
+			if err != nil {
+				return err
 			}
+			for idx, sqe := range sqes {
+				if err := putUserSQE(task, sqesAddr, uint32(idx), sqe); err != nil {
+					return err
+				}
+			}
+			toSubmit := uint32(len(sqes))
 			if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), toSubmit); err != nil {
 				return err
 			}
 			if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
 				{Value: uintptr(ringFD)}, {Value: uintptr(toSubmit)}, {Value: 0}, {Value: 0},
 			}); err != nil || uint32(n) != toSubmit {
-				return fmt.Errorf("round %d enter = (%d, %v)", i, n, err)
+				return fmt.Errorf("round %d enter = (%d, %w)", i, n, err)
 			}
 			return nil
 		})
@@ -440,5 +387,45 @@ func TestIOUringForkExitLoopReturnsRingAndMMCountToBaseline(t *testing.T) {
 			t.Fatalf("round %d SIGKILL: %v", i, err)
 		}
 		waitRingQuiesceAndDeadMM(t, h.k, exiterMM, fmt.Sprintf("fork-exit-round-%d", i))
+	}
+}
+
+// forkExitRoundSQEs returns the SQEs that round submits: a long TIMEOUT linked
+// to a pipe READ, a POLL_ADD linked to a pipe READ, or a standalone long
+// TIMEOUT. It writes the one-hour timespec to bufPage when a TIMEOUT needs it.
+func forkExitRoundSQEs(task *kernel.Task, bufPage hostarch.Addr, rfd int32, round int) ([]linux.IOUringSqe, error) {
+	read := linux.IOUringSqe{
+		Opcode:          linux.IORING_OP_READ,
+		Fd:              rfd,
+		AddrOrSpliceOff: uint64(bufPage + 256),
+		Len:             16,
+		UserData:        2,
+	}
+	timeout := linux.IOUringSqe{
+		Opcode:          linux.IORING_OP_TIMEOUT,
+		Fd:              -1,
+		AddrOrSpliceOff: uint64(bufPage),
+		Len:             1,
+		UserData:        1,
+	}
+	if round%3 != 1 {
+		ts := linux.Timespec{Sec: 3600}
+		if _, err := ts.CopyOut(task, bufPage); err != nil {
+			return nil, err
+		}
+	}
+	switch round % 3 {
+	case 0:
+		timeout.Flags = linux.IOSQE_IO_LINK
+		return []linux.IOUringSqe{timeout, read}, nil
+	case 1:
+		return []linux.IOUringSqe{{
+			Opcode:   linux.IORING_OP_POLL_ADD,
+			Flags:    linux.IOSQE_IO_LINK,
+			Fd:       rfd,
+			UserData: 1,
+		}, read}, nil
+	default:
+		return []linux.IOUringSqe{timeout}, nil
 	}
 }

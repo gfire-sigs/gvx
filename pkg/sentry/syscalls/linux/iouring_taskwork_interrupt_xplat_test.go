@@ -50,7 +50,7 @@ func TestIOUringSQPollTaskWorkIgnoresSyntheticInterrupt(t *testing.T) {
 		if err != nil {
 			return fmt.Errorf("open /proc/self/mounts: %w", err)
 		}
-		_, wfd, err := makeFileOpsPipeFDs(task, h.scratch+512, 0)
+		_, wfd, err := makeFileOpsPipeFDs(task, h.scratch+512)
 		if err != nil {
 			return err
 		}
@@ -92,7 +92,7 @@ func TestIOUringSQPollTaskWorkIgnoresSyntheticInterrupt(t *testing.T) {
 			}
 			time.Sleep(time.Millisecond)
 		}
-		if _, err := ioUringEnterBounded(task, ringFD, 0, 1, 0, taskWorkInterruptBound); err != nil {
+		if _, err := ioUringEnterWithin(task, ringFD, 0, 1, 0, taskWorkInterruptBound); err != nil {
 			return fmt.Errorf("SPLICE from /proc/self/mounts with SQPOLL: no CQE within %v: %w", taskWorkInterruptBound, err)
 		}
 		cqe, err := getUserCQE(task, ringsAddr, params, 0)
@@ -144,11 +144,11 @@ func TestIOUringTaskWorkEnqueueDoesNotInterruptDrain(t *testing.T) {
 			return err
 		}
 		h.onRelease(root.Close)
-		rfd, wfd, err := makeFileOpsPipeFDs(task, h.scratch+512, 0)
+		rfd, wfd, err := makeFileOpsPipeFDs(task, h.scratch+512)
 		if err != nil {
 			return err
 		}
-		_, outFD, err := makeFileOpsPipeFDs(task, h.scratch+520, 0)
+		_, outFD, err := makeFileOpsPipeFDs(task, h.scratch+520)
 		if err != nil {
 			return err
 		}

@@ -409,6 +409,17 @@ func (noVDSOClocks) TSCSnapshot() (sentrytime.TSCSnapshot, bool) {
 	return sentrytime.TSCSnapshot{}, false
 }
 
+func (c noVDSOClocks) ResetCount() uint64 {
+	if rc, ok := c.inner.(interface{ ResetCount() uint64 }); ok {
+		return rc.ResetCount()
+	}
+	return 0
+}
+
+func (noVDSOClocks) VDSOEnabled() bool {
+	return false
+}
+
 func (s *Sandbox) newBootClocks() sentrytime.Clocks {
 	if dom, ok := s.plat.(sentrytime.GuestCounterDomain); ok {
 		return sentrytime.NewPrimedCalibratedClocksForDomain(false, dom)
@@ -787,7 +798,12 @@ func (s *Sandbox) executeActiveKernel(ctx context.Context, k *kernel.Kernel, tg 
 			k.Unpause()
 		}
 		dog.Start()
-		stopGuard = sync.OnceFunc(s.startKernelMemoryGuard(ctx, k, tg, dog, mf, hostRAM, &memoryExceeded))
+		stopMemoryGuard := s.startKernelMemoryGuard(ctx, k, tg, dog, mf, hostRAM, &memoryExceeded)
+		stopImageRelease := s.startImagePageRelease(ctx, k)
+		stopGuard = sync.OnceFunc(func() {
+			stopImageRelease()
+			stopMemoryGuard()
+		})
 		started = true
 		return nil
 	}()

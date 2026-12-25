@@ -54,6 +54,12 @@ type guestStream interface {
 	CloseWrite() error
 }
 
+type guestDatagramStream struct {
+	net.Conn
+}
+
+func (guestDatagramStream) CloseWrite() error { return nil }
+
 // Dial connects to addr in s. It fails with net.ErrClosed while d drains, and
 // when Drain ends the dial.
 func (d *GuestTCPDialer) Dial(ctx context.Context, s *stack.Stack, addr tcpip.FullAddress) (*GuestTCPConn, error) {
@@ -63,6 +69,19 @@ func (d *GuestTCPDialer) Dial(ctx context.Context, s *stack.Stack, addr tcpip.Fu
 			return nil, err
 		}
 		return conn, nil
+	})
+}
+
+func (d *GuestTCPDialer) dialConn(ctx context.Context, connect func(context.Context) (net.Conn, error)) (*GuestTCPConn, error) {
+	return d.dial(ctx, func(ctx context.Context) (guestStream, error) {
+		conn, err := connect(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if stream, ok := conn.(guestStream); ok {
+			return stream, nil
+		}
+		return guestDatagramStream{conn}, nil
 	})
 }
 

@@ -136,7 +136,7 @@ func TestIOUringXattrSetGetAndFixedFile(t *testing.T) {
 		if _, err := task.CopyOutBytes(h.scratch+512, upBuf[:]); err != nil {
 			return err
 		}
-		if _, err := registerIOUringOp(task, ring.ringFD, linux.IORING_REGISTER_FILES_UPDATE, h.scratch+512, 1); err != nil {
+		if err := registerIOUringOp(task, ring.ringFD, linux.IORING_REGISTER_FILES_UPDATE, h.scratch+512, 1); err != nil {
 			return fmt.Errorf("REGISTER_FILES_UPDATE: %w", err)
 		}
 
@@ -369,7 +369,7 @@ func TestIOUringXattrSetGetAndFixedFile(t *testing.T) {
 func TestIOUringXattrPersonalityAndSQPoll(t *testing.T) {
 	hRoot := bootIOUringTestTask(t, "iouring-xattr-pers-sqp")
 	unprivCreds := auth.NewUserCredentials(65534, 65534, nil, &auth.TaskCapabilities{}, hRoot.k.RootUserNamespace())
-	hUnpriv := spawnPeerTaskWithCreds(t, hRoot, unprivCreds, nil)
+	hUnpriv := spawnPeerTaskWithCreds(t, hRoot, unprivCreds)
 
 	var (
 		ringFile  *vfs.FileDescription
@@ -411,7 +411,7 @@ func TestIOUringXattrPersonalityAndSQPoll(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		id, err := registerIOUringOp(task, fd, linux.IORING_REGISTER_PERSONALITY, 0, 0)
+		id, err := registerIOUringOpN(task, fd, linux.IORING_REGISTER_PERSONALITY, 0, 0)
 		if err != nil {
 			return err
 		}
@@ -449,7 +449,7 @@ func TestIOUringXattrPersonalityAndSQPoll(t *testing.T) {
 		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), uint32(len(sqes))); err != nil {
 			return err
 		}
-		if _, err := ioUringEnterBounded(task, ringFD, 0, uint32(len(sqes)), linux.IORING_ENTER_SQ_WAKEUP, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 0, uint32(len(sqes)), linux.IORING_ENTER_SQ_WAKEUP); err != nil {
 			return err
 		}
 		gotRes := make(map[uint64]int32, 3)

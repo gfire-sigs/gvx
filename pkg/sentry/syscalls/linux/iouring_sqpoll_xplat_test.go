@@ -15,12 +15,19 @@
 package linux
 
 import (
+	"bytes"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
+	"z.gfire.dev/gvx/pkg/context"
+	"z.gfire.dev/gvx/pkg/sentry/fsimpl/pipefs"
+	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
+	"z.gfire.dev/gvx/pkg/sentry/mm"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/fspath"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
 	"z.gfire.dev/gvx/pkg/sentry/iouring"
@@ -28,14 +35,6 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/memmap"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/usermem"
-
-	"bytes"
-	"sync"
-	"z.gfire.dev/gvx/pkg/context"
-	"z.gfire.dev/gvx/pkg/fspath"
-	"z.gfire.dev/gvx/pkg/sentry/fsimpl/pipefs"
-	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
-	"z.gfire.dev/gvx/pkg/sentry/mm"
 )
 
 func setupSQPollRingForTask(task *kernel.Task, scratch hostarch.Addr, entries uint32, params linux.IOUringParams) (int32, linux.IOUringParams, hostarch.Addr, hostarch.Addr, error) {
@@ -152,125 +151,6 @@ func waitUserCQTail(task *kernel.Task, ringsAddr hostarch.Addr, params linux.IOU
 	}
 }
 
-func TestIOUringSQPollNonFixedRWAndReadv(t *testing.T) {
-	h := bootIOUringTestTask(t, "sqpoll-rw-readv")
-	h.run(t, func(task *kernel.Task) error {
-		ringFD, params, ringsAddr, sqesAddr, err := setupSQPollRingForTask(task, h.scratch, 8, linux.IOUringParams{
-			Flags:        linux.IORING_SETUP_SQPOLL | linux.IORING_SETUP_NO_SQARRAY,
-			SqThreadIdle: 50,
-		})
-		if err != nil {
-			return err
-		}
-		defer func() {
-			if f := task.FDTable().Remove(task, ringFD); f != nil {
-				f.DecRef(task)
-			}
-		}()
-
-		root := task.FSContext().RootDirectory()
-		defer root.DecRef(task)
-		file, err := h.k.VFS().OpenAt(task, task.Credentials(), &vfs.PathOperation{
-			Root:  root,
-			Start: root,
-			Path:  fspath.Parse("/sqpoll-data"),
-		}, &vfs.OpenOptions{Flags: linux.O_CREAT | linux.O_RDWR, Mode: 0o644})
-		if err != nil {
-			return fmt.Errorf("OpenAt: %w", err)
-		}
-		defer file.DecRef(task)
-		dataFD, err := task.NewFDFrom(0, file, kernel.FDFlags{})
-		if err != nil {
-			return err
-		}
-
-		// Write payload via SQPOLL without calling io_uring_enter.
-		writeAddr := h.scratch + 512
-		payload := []byte("hello-sqpoll-nonfixed")
-		if _, err := task.CopyOutBytes(writeAddr, payload); err != nil {
-			return err
-		}
-		if err := putUserSQE(task, sqesAddr, 0, linux.IOUringSqe{
-			Opcode:          linux.IORING_OP_WRITE,
-			Fd:              dataFD,
-			AddrOrSpliceOff: uint64(writeAddr),
-			Len:             uint32(len(payload)),
-			UserData:        101,
-		}); err != nil {
-			return err
-		}
-		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
-			return err
-		}
-		if err := waitUserCQTail(task, ringsAddr, params, 1, 2*time.Second); err != nil {
-			return err
-		}
-		cqe0, err := sqPollGetUserCQE(task, ringsAddr, params, 0)
-		if err != nil {
-			return err
-		}
-		if cqe0.UserData != 101 || cqe0.Res != int32(len(payload)) {
-			return fmt.Errorf("write cqe = %+v, want UserData=101 Res=%d", cqe0, len(payload))
-		}
-
-		// Read back via READV (exercises sqPollPrepContext.CopyInIovecs).
-		readAddr1 := h.scratch + 1024
-		readAddr2 := h.scratch + 1056
-		iovAddr := h.scratch + 1200
-		var iovBuf [32]byte
-		hostarch.ByteOrder.PutUint64(iovBuf[0:8], uint64(readAddr1))
-		hostarch.ByteOrder.PutUint64(iovBuf[8:16], 6)
-		hostarch.ByteOrder.PutUint64(iovBuf[16:24], uint64(readAddr2))
-		hostarch.ByteOrder.PutUint64(iovBuf[24:32], uint64(len(payload)-6))
-		if _, err := task.CopyOutBytes(iovAddr, iovBuf[:]); err != nil {
-			return err
-		}
-		if err := putUserSQE(task, sqesAddr, 1, linux.IOUringSqe{
-			Opcode:           linux.IORING_OP_READV,
-			Fd:               dataFD,
-			OffOrAddrOrCmdOp: 0,
-			AddrOrSpliceOff:  uint64(iovAddr),
-			Len:              2,
-			UserData:         102,
-		}); err != nil {
-			return err
-		}
-		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 2); err != nil {
-			return err
-		}
-		if err := waitUserCQTail(task, ringsAddr, params, 2, 2*time.Second); err != nil {
-			return err
-		}
-		cqe1, err := sqPollGetUserCQE(task, ringsAddr, params, 1)
-		if err != nil {
-			return err
-		}
-		if cqe1.UserData != 102 || cqe1.Res != int32(len(payload)) {
-			return fmt.Errorf("readv cqe = %+v, want UserData=102 Res=%d", cqe1, len(payload))
-		}
-		got1 := make([]byte, 6)
-		got2 := make([]byte, len(payload)-6)
-		if _, err := task.CopyInBytes(readAddr1, got1); err != nil {
-			return err
-		}
-		if _, err := task.CopyInBytes(readAddr2, got2); err != nil {
-			return err
-		}
-		if !bytes.Equal(append(got1, got2...), payload) {
-			return fmt.Errorf("readv data = %q, want %q", append(got1, got2...), payload)
-		}
-
-		// Enter with to_submit=5 returns 5 without consuming SQEs in caller.
-		rval, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 5}, {Value: 0}, {Value: 0},
-		})
-		if err != nil || rval != 5 {
-			return fmt.Errorf("enter(to_submit=5) = (%d, %v), want (5, nil)", rval, err)
-		}
-		return nil
-	})
-}
-
 func TestIOUringSQPollRDisabledAndAttachWQ(t *testing.T) {
 	h := bootIOUringTestTask(t, "sqpoll-rdisabled-attach")
 	h.run(t, func(task *kernel.Task) error {
@@ -334,139 +214,6 @@ func TestIOUringSQPollRDisabledAndAttachWQ(t *testing.T) {
 			return fmt.Errorf("SQPOLL|ATTACH_WQ to SQPOLL: %w", err)
 		}
 		if f := task.FDTable().Remove(task, attSQFD); f != nil {
-			f.DecRef(task)
-		}
-		return nil
-	})
-}
-
-func enterWaitEvents(task *kernel.Task, ringFD int32, minComplete uint32) error {
-	deadline := time.Now().Add(defaultTestEnterTimeout)
-	for {
-		rem := time.Until(deadline)
-		if rem <= 0 {
-			return fmt.Errorf("enterWaitEvents(fd=%d, minComplete=%d) timed out after %v", ringFD, minComplete, defaultTestEnterTimeout)
-		}
-		_, err := ioUringEnterBounded(task, ringFD, 0, minComplete, 0, rem)
-		if err == linuxerr.ERESTART_RESTARTBLOCK {
-			continue
-		}
-		return err
-	}
-}
-
-func TestIOUringSQPollTaskBoundOps(t *testing.T) {
-	h := bootIOUringTestTask(t, "sqpoll-taskbound")
-	var (
-		ringFD    int32
-		params    linux.IOUringParams
-		ringsAddr hostarch.Addr
-		sqesAddr  hostarch.Addr
-		pipeAddr  hostarch.Addr
-	)
-	h.run(t, func(task *kernel.Task) error {
-		var err error
-		ringFD, params, ringsAddr, sqesAddr, err = setupSQPollRingForTask(task, h.scratch, 8, linux.IOUringParams{
-			Flags:        linux.IORING_SETUP_SQPOLL | linux.IORING_SETUP_NO_SQARRAY,
-			SqThreadIdle: 50,
-		})
-		if err != nil {
-			return err
-		}
-
-		// Submit IORING_OP_PIPE (NeedsTask: true, ClassInline) via SQPOLL.
-		pipeAddr = h.scratch + 512
-		if err := putUserSQE(task, sqesAddr, 0, linux.IOUringSqe{
-			Opcode:          linux.IORING_OP_PIPE,
-			AddrOrSpliceOff: uint64(pipeAddr),
-			UserData:        401,
-		}); err != nil {
-			return err
-		}
-		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
-			return err
-		}
-		// Wait via GETEVENTS so task work runs on the creator task.
-		if err := enterWaitEvents(task, ringFD, 1); err != nil {
-			return fmt.Errorf("enter GETEVENTS for PIPE: %w", err)
-		}
-		cqe, err := sqPollGetUserCQE(task, ringsAddr, params, 0)
-		if err != nil {
-			return err
-		}
-		if cqe.UserData != 401 || cqe.Res != 0 {
-			return fmt.Errorf("PIPE cqe = %+v, want UserData=401 Res=0", cqe)
-		}
-		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Head), 1); err != nil {
-			return err
-		}
-		var fdsBuf [8]byte
-		if _, err := task.CopyInBytes(pipeAddr, fdsBuf[:]); err != nil {
-			return err
-		}
-		rfd := int32(hostarch.ByteOrder.Uint32(fdsBuf[0:4]))
-		wfd := int32(hostarch.ByteOrder.Uint32(fdsBuf[4:8]))
-		if rfd < 0 || wfd < 0 || rfd == wfd {
-			return fmt.Errorf("PIPE fds = (%d, %d), want distinct valid fds", rfd, wfd)
-		}
-
-		// Create a second pipe and exercise SPLICE (NeedsTask: true, ClassPoll) via SQPOLL.
-		p2R, p2W, err := pipefs.NewConnectedPipeFDs(task, h.k.PipeMount(), 0)
-		if err != nil {
-			return err
-		}
-		defer p2R.DecRef(task)
-		defer p2W.DecRef(task)
-		p2WFD, err := task.NewFDFrom(0, p2W, kernel.FDFlags{})
-		if err != nil {
-			return err
-		}
-
-		// Write data into pipe 1 write end, then splice pipe 1 read end into pipe 2 write end.
-		wFile := task.GetFile(wfd)
-		if wFile == nil {
-			return fmt.Errorf("GetFile(wfd=%d) nil", wfd)
-		}
-		defer wFile.DecRef(task)
-		if _, err := wFile.Write(task, usermem.BytesIOSequence([]byte("splice-ok")), vfs.WriteOptions{}); err != nil {
-			return err
-		}
-
-		var spliceSQE linux.IOUringSqe
-		var raw [64]byte
-		spliceSQE.Opcode = linux.IORING_OP_SPLICE
-		spliceSQE.Fd = p2WFD
-		spliceSQE.OffOrAddrOrCmdOp = ^uint64(0)
-		spliceSQE.AddrOrSpliceOff = ^uint64(0)
-		spliceSQE.Len = 9
-		spliceSQE.UserData = 402
-		spliceSQE.MarshalBytes(raw[:])
-		hostarch.ByteOrder.PutUint32(raw[44:48], uint32(rfd))
-		if _, err := task.CopyOutBytes(sqesAddr+64, raw[:]); err != nil {
-			return err
-		}
-		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 2); err != nil {
-			return err
-		}
-		if err := enterWaitEvents(task, ringFD, 1); err != nil {
-			return fmt.Errorf("enter GETEVENTS for SPLICE: %w", err)
-		}
-		cqe1, err := sqPollGetUserCQE(task, ringsAddr, params, 1)
-		if err != nil {
-			return err
-		}
-		if cqe1.UserData != 402 || cqe1.Res != 9 {
-			return fmt.Errorf("SPLICE cqe = %+v, want UserData=402 Res=9", cqe1)
-		}
-
-		got := make([]byte, 9)
-		if _, err := p2R.Read(task, usermem.BytesIOSequence(got), vfs.ReadOptions{}); err != nil {
-			return err
-		}
-		if string(got) != "splice-ok" {
-			return fmt.Errorf("spliced bytes = %q, want splice-ok", string(got))
-		}
-		if f := task.FDTable().Remove(task, ringFD); f != nil {
 			f.DecRef(task)
 		}
 		return nil
@@ -592,250 +339,6 @@ func TestIOUringSQPollWaitSpaceAndKillBound(t *testing.T) {
 	})
 }
 
-func TestIOUringSQPollDataAccessAfterMMExitGivesErrorCQE(t *testing.T) {
-	h := bootIOUringTestTask(t, "sqpoll-mm-exit")
-	var (
-		ringFD    int32
-		params    linux.IOUringParams
-		ringsAddr hostarch.Addr
-		sqesAddr  hostarch.Addr
-		dataFD    int32
-	)
-	h.run(t, func(task *kernel.Task) error {
-		var err error
-		ringFD, params, ringsAddr, sqesAddr, err = setupSQPollRingForTask(task, h.scratch, 4, linux.IOUringParams{
-			Flags:        linux.IORING_SETUP_SQPOLL | linux.IORING_SETUP_NO_SQARRAY,
-			SqThreadIdle: 50,
-		})
-		if err != nil {
-			return err
-		}
-		root := task.FSContext().RootDirectory()
-		defer root.DecRef(task)
-		file, err := h.k.VFS().OpenAt(task, task.Credentials(), &vfs.PathOperation{
-			Root:  root,
-			Start: root,
-			Path:  fspath.Parse("/sqpoll-efault"),
-		}, &vfs.OpenOptions{Flags: linux.O_CREAT | linux.O_RDWR, Mode: 0o644})
-		if err != nil {
-			return err
-		}
-		defer file.DecRef(task)
-		if _, err := file.Write(task, usermem.BytesIOSequence([]byte("abcdef")), vfs.WriteOptions{}); err != nil {
-			return err
-		}
-		dataFD, err = task.NewFDFrom(0, file, kernel.FDFlags{})
-		if err != nil {
-			return err
-		}
-
-		// Submit READ into an unmapped user address; SQPOLL must post -EFAULT CQE.
-		if err := putUserSQE(task, sqesAddr, 0, linux.IOUringSqe{
-			Opcode:           linux.IORING_OP_READ,
-			Fd:               dataFD,
-			OffOrAddrOrCmdOp: 0,
-			AddrOrSpliceOff:  0x1000, // unmapped page
-			Len:              6,
-			UserData:         601,
-		}); err != nil {
-			return err
-		}
-		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
-			return err
-		}
-		if err := waitUserCQTail(task, ringsAddr, params, 1, 2*time.Second); err != nil {
-			return err
-		}
-		cqe, err := sqPollGetUserCQE(task, ringsAddr, params, 0)
-		if err != nil {
-			return err
-		}
-		if cqe.UserData != 601 || cqe.Res != -int32(linuxerr.EFAULT.Errno()) {
-			return fmt.Errorf("unmapped READ cqe = %+v, want UserData=601 Res=-EFAULT", cqe)
-		}
-		if f := task.FDTable().Remove(task, ringFD); f != nil {
-			f.DecRef(task)
-		}
-		return nil
-	})
-}
-
-// TestIOUringSQPollForeignFDTableCannotAdoptSplice verifies MJ-1: when an
-// SQPOLL creator queues a task-bound SPLICE and no live task shares the
-// creator's MM and FDTable, another process with a different FDTable entering
-// the ring must not adopt the request or resolve fd_in against its own table;
-// the request completes with -ECANCELED and the peer's fd remains untouched.
-func TestIOUringSQPollForeignFDTableCannotAdoptSplice(t *testing.T) {
-	h := bootIOUringTestTask(t, "sqpoll-foreign-fdtable")
-	sctx := h.k.SupervisorContext()
-
-	const targetInFD = int32(20)
-	var (
-		ringFile    *vfs.FileDescription
-		params      linux.IOUringParams
-		ringsAddr   hostarch.Addr
-		sqesAddr    hostarch.Addr
-		outRFile    *vfs.FileDescription
-		outWFD      int32
-		creatorFDT  *kernel.FDTable
-		peerSecretR *vfs.FileDescription
-		peerSecretW *vfs.FileDescription
-	)
-
-	h.run(t, func(task *kernel.Task) error {
-		ringFD, p, rAddr, sAddr, err := setupSQPollRingForTask(task, h.scratch, 4, linux.IOUringParams{
-			Flags:        linux.IORING_SETUP_SQPOLL | linux.IORING_SETUP_NO_SQARRAY,
-			SqThreadIdle: 500,
-		})
-		if err != nil {
-			return err
-		}
-		params, ringsAddr, sqesAddr = p, rAddr, sAddr
-		ringFile = task.GetFile(ringFD)
-		if ringFile == nil {
-			return fmt.Errorf("GetFile(ringFD) nil")
-		}
-
-		// Create output pipe in creator's FDTable; targetInFD is absent in creator.
-		outR, outW, err := pipefs.NewConnectedPipeFDs(task, h.k.PipeMount(), linux.O_NONBLOCK)
-		if err != nil {
-			return err
-		}
-		outRFile = outR
-		defer outW.DecRef(task)
-		outWFD, err = task.NewFDFrom(0, outW, kernel.FDFlags{})
-		if err != nil {
-			return err
-		}
-
-		// Keep creator's original FDTable alive across unshare(CLONE_FILES) so
-		// SQPOLL borrowBatch still resolves outWFD from creatorFDTable while no
-		// live task matches creatorFDTable anymore.
-		creatorFDT = task.FDTable()
-		creatorFDT.IncRef()
-		return nil
-	})
-	defer func() {
-		if ringFile != nil {
-			ringFile.DecRef(sctx)
-		}
-		if outRFile != nil {
-			outRFile.DecRef(sctx)
-		}
-		if creatorFDT != nil {
-			creatorFDT.DecRef(sctx)
-		}
-		if peerSecretR != nil {
-			peerSecretR.DecRef(sctx)
-		}
-		if peerSecretW != nil {
-			peerSecretW.DecRef(sctx)
-		}
-	}()
-
-	// Spawn a separate process with its own MM and FDTable, sharing ringFile
-	// and placing a secret pipe containing "SECRET" at fd number targetInFD.
-	peer := spawnPeerTaskWithCreds(t, h, h.task.Credentials(), nil)
-	var (
-		peerRingFD    int32
-		peerRingsAddr hostarch.Addr
-	)
-	peer.run(t, func(task *kernel.Task) error {
-		var err error
-		peerRingFD, err = task.NewFDFrom(0, ringFile, kernel.FDFlags{})
-		if err != nil {
-			return err
-		}
-		peerRingsAddr, _, err = mapExistingRingForTask(task, peerRingFD, &params)
-		if err != nil {
-			return err
-		}
-		r, w, err := pipefs.NewConnectedPipeFDs(task, h.k.PipeMount(), linux.O_NONBLOCK)
-		if err != nil {
-			return err
-		}
-		peerSecretR, peerSecretW = r, w
-		if _, err := w.Write(task, usermem.BytesIOSequence([]byte("SECRET")), vfs.WriteOptions{}); err != nil {
-			return err
-		}
-		if old, err := task.FDTable().NewFDAt(task, targetInFD, r, kernel.FDFlags{}); err != nil {
-			return err
-		} else if old != nil {
-			old.DecRef(task)
-		}
-		return nil
-	})
-
-	// Unshare creator's FDTable so no live task shares creatorFDTable, then
-	// submit SPLICE(fd_in=targetInFD, fd_out=outWFD) via SQPOLL.
-	h.run(t, func(task *kernel.Task) error {
-		if _, _, err := Unshare(task, 0, arch.SyscallArguments{{Value: linux.CLONE_FILES}}); err != nil {
-			return fmt.Errorf("unshare(CLONE_FILES): %w", err)
-		}
-		raw := (rawIOUringSQE{
-			opcode:   linux.IORING_OP_SPLICE,
-			fd:       outWFD,
-			off:      ^uint64(0),
-			addr:     ^uint64(0),
-			length:   6,
-			userData: 901,
-			spliceFD: targetInFD,
-		}).marshal()
-		if _, err := task.CopyOutBytes(sqesAddr, raw[:]); err != nil {
-			return err
-		}
-		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
-			return err
-		}
-		// Wait until SQPOLL consumes the SPLICE SQE.
-		deadline := time.Now().Add(2 * time.Second)
-		for {
-			head, err := sqPollGetUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Head))
-			if err != nil {
-				return err
-			}
-			if head >= 1 {
-				break
-			}
-			if time.Now().After(deadline) {
-				return fmt.Errorf("SQPOLL did not consume SPLICE SQE")
-			}
-			time.Sleep(time.Millisecond)
-		}
-		return nil
-	})
-
-	// Foreign peer enters the ring. It must NOT adopt SPLICE or read targetInFD
-	// from its own FDTable; SPLICE must complete with -ECANCELED.
-	peer.run(t, func(task *kernel.Task) error {
-		if _, err := ioUringEnterBounded(task, peerRingFD, 0, 1, 0, 2*time.Second); err != nil {
-			return fmt.Errorf("peer enter(GETEVENTS): %w", err)
-		}
-		if err := waitUserCQTail(task, peerRingsAddr, params, 1, 2*time.Second); err != nil {
-			return err
-		}
-		cqe, err := sqPollGetUserCQE(task, peerRingsAddr, params, 0)
-		if err != nil {
-			return err
-		}
-		want := -int32(linuxerr.ECANCELED.Errno())
-		if cqe.UserData != 901 || cqe.Res != want {
-			return fmt.Errorf("foreign-adopted SPLICE cqe = %+v, want UserData=901 Res=%d (-ECANCELED)", cqe, want)
-		}
-		// Confirm peer's secret pipe still holds all 6 bytes untouched.
-		var buf [6]byte
-		n, err := peerSecretR.Read(task, usermem.BytesIOSequence(buf[:]), vfs.ReadOptions{})
-		if err != nil || n != 6 || string(buf[:]) != "SECRET" {
-			return fmt.Errorf("peer secret pipe read = (%d, %q, %v), want (6, %q, nil)", n, string(buf[:n]), err, "SECRET")
-		}
-		// Confirm creator's output pipe received nothing.
-		if _, err := outRFile.Read(task, usermem.BytesIOSequence(buf[:]), vfs.ReadOptions{}); !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
-			return fmt.Errorf("creator outR read err = %v, want ErrWouldBlock", err)
-		}
-		return nil
-	})
-}
-
 // TestIOUringSQPollEBUSYBacklogWakesOnReleaseInflight verifies MN-2: when an
 // SQPOLL poller hits MaxInflight (EBUSY) with unconsumed SQEs remaining and
 // parks, completing an in-flight request (releaseInflight) wakes the poller
@@ -946,7 +449,7 @@ func TestIOUringSQPollEBUSYBacklogWakesOnReleaseInflight(t *testing.T) {
 			return err
 		}
 		// Drain task work once so the 2 POLL_ADD completions post CQEs and release inflight slots.
-		if _, err := ioUringEnterBounded(task, ringFD, 0, 2, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 0, 2, 0); err != nil {
 			return fmt.Errorf("enter(GETEVENTS for polls): %w", err)
 		}
 		// Advance CQ head past the 2 poll CQEs and wait for the 2 NOPs to complete
@@ -1045,6 +548,502 @@ func TestIOUringSQPollWaitSQReturnsToSubmitOnSignal(t *testing.T) {
 	})
 }
 
+func TestIOUringSQPollDataAccessAfterMMExitGivesErrorCQE(t *testing.T) {
+	h := bootIOUringTestTask(t, "sqpoll-mm-exit")
+	var (
+		ringFD    int32
+		params    linux.IOUringParams
+		ringsAddr hostarch.Addr
+		sqesAddr  hostarch.Addr
+		dataFD    int32
+	)
+	h.run(t, func(task *kernel.Task) error {
+		var err error
+		ringFD, params, ringsAddr, sqesAddr, err = setupSQPollRingForTask(task, h.scratch, 4, linux.IOUringParams{
+			Flags:        linux.IORING_SETUP_SQPOLL | linux.IORING_SETUP_NO_SQARRAY,
+			SqThreadIdle: 50,
+		})
+		if err != nil {
+			return err
+		}
+		root := task.FSContext().RootDirectory()
+		defer root.DecRef(task)
+		file, err := h.k.VFS().OpenAt(task, task.Credentials(), &vfs.PathOperation{
+			Root:  root,
+			Start: root,
+			Path:  fspath.Parse("/sqpoll-efault"),
+		}, &vfs.OpenOptions{Flags: linux.O_CREAT | linux.O_RDWR, Mode: 0o644})
+		if err != nil {
+			return err
+		}
+		defer file.DecRef(task)
+		if _, err := file.Write(task, usermem.BytesIOSequence([]byte("abcdef")), vfs.WriteOptions{}); err != nil {
+			return err
+		}
+		dataFD, err = task.NewFDFrom(0, file, kernel.FDFlags{})
+		if err != nil {
+			return err
+		}
+
+		// Submit READ into an unmapped user address; SQPOLL must post -EFAULT CQE.
+		if err := putUserSQE(task, sqesAddr, 0, linux.IOUringSqe{
+			Opcode:           linux.IORING_OP_READ,
+			Fd:               dataFD,
+			OffOrAddrOrCmdOp: 0,
+			AddrOrSpliceOff:  0x1000, // unmapped page
+			Len:              6,
+			UserData:         601,
+		}); err != nil {
+			return err
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
+			return err
+		}
+		if err := waitUserCQTail(task, ringsAddr, params, 1, 2*time.Second); err != nil {
+			return err
+		}
+		cqe, err := sqPollGetUserCQE(task, ringsAddr, params, 0)
+		if err != nil {
+			return err
+		}
+		if cqe.UserData != 601 || cqe.Res != -int32(linuxerr.EFAULT.Errno()) {
+			return fmt.Errorf("unmapped READ cqe = %+v, want UserData=601 Res=-EFAULT", cqe)
+		}
+		if f := task.FDTable().Remove(task, ringFD); f != nil {
+			f.DecRef(task)
+		}
+		return nil
+	})
+}
+
+func TestIOUringSQPollNonFixedRWAndReadv(t *testing.T) {
+	h := bootIOUringTestTask(t, "sqpoll-rw-readv")
+	h.run(t, func(task *kernel.Task) error {
+		ringFD, params, ringsAddr, sqesAddr, err := setupSQPollRingForTask(task, h.scratch, 8, linux.IOUringParams{
+			Flags:        linux.IORING_SETUP_SQPOLL | linux.IORING_SETUP_NO_SQARRAY,
+			SqThreadIdle: 50,
+		})
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if f := task.FDTable().Remove(task, ringFD); f != nil {
+				f.DecRef(task)
+			}
+		}()
+
+		root := task.FSContext().RootDirectory()
+		defer root.DecRef(task)
+		file, err := h.k.VFS().OpenAt(task, task.Credentials(), &vfs.PathOperation{
+			Root:  root,
+			Start: root,
+			Path:  fspath.Parse("/sqpoll-data"),
+		}, &vfs.OpenOptions{Flags: linux.O_CREAT | linux.O_RDWR, Mode: 0o644})
+		if err != nil {
+			return fmt.Errorf("OpenAt: %w", err)
+		}
+		defer file.DecRef(task)
+		dataFD, err := task.NewFDFrom(0, file, kernel.FDFlags{})
+		if err != nil {
+			return err
+		}
+
+		// Write payload via SQPOLL without calling io_uring_enter.
+		writeAddr := h.scratch + 512
+		payload := []byte("hello-sqpoll-nonfixed")
+		if _, err := task.CopyOutBytes(writeAddr, payload); err != nil {
+			return err
+		}
+		if err := putUserSQE(task, sqesAddr, 0, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_WRITE,
+			Fd:              dataFD,
+			AddrOrSpliceOff: uint64(writeAddr),
+			Len:             uint32(len(payload)),
+			UserData:        101,
+		}); err != nil {
+			return err
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
+			return err
+		}
+		if err := waitUserCQTail(task, ringsAddr, params, 1, 2*time.Second); err != nil {
+			return err
+		}
+		cqe0, err := sqPollGetUserCQE(task, ringsAddr, params, 0)
+		if err != nil {
+			return err
+		}
+		if cqe0.UserData != 101 || cqe0.Res != int32(len(payload)) {
+			return fmt.Errorf("write cqe = %+v, want UserData=101 Res=%d", cqe0, len(payload))
+		}
+
+		// Read back via READV (exercises sqPollPrepContext.CopyInIovecs).
+		readAddr1 := h.scratch + 1024
+		readAddr2 := h.scratch + 1056
+		iovAddr := h.scratch + 1200
+		var iovBuf [32]byte
+		hostarch.ByteOrder.PutUint64(iovBuf[0:8], uint64(readAddr1))
+		hostarch.ByteOrder.PutUint64(iovBuf[8:16], 6)
+		hostarch.ByteOrder.PutUint64(iovBuf[16:24], uint64(readAddr2))
+		hostarch.ByteOrder.PutUint64(iovBuf[24:32], uint64(len(payload)-6))
+		if _, err := task.CopyOutBytes(iovAddr, iovBuf[:]); err != nil {
+			return err
+		}
+		if err := putUserSQE(task, sqesAddr, 1, linux.IOUringSqe{
+			Opcode:           linux.IORING_OP_READV,
+			Fd:               dataFD,
+			OffOrAddrOrCmdOp: 0,
+			AddrOrSpliceOff:  uint64(iovAddr),
+			Len:              2,
+			UserData:         102,
+		}); err != nil {
+			return err
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 2); err != nil {
+			return err
+		}
+		if err := waitUserCQTail(task, ringsAddr, params, 2, 2*time.Second); err != nil {
+			return err
+		}
+		cqe1, err := sqPollGetUserCQE(task, ringsAddr, params, 1)
+		if err != nil {
+			return err
+		}
+		if cqe1.UserData != 102 || cqe1.Res != int32(len(payload)) {
+			return fmt.Errorf("readv cqe = %+v, want UserData=102 Res=%d", cqe1, len(payload))
+		}
+		got1 := make([]byte, 6)
+		got2 := make([]byte, len(payload)-6)
+		if _, err := task.CopyInBytes(readAddr1, got1); err != nil {
+			return err
+		}
+		if _, err := task.CopyInBytes(readAddr2, got2); err != nil {
+			return err
+		}
+		if !bytes.Equal(append(got1, got2...), payload) {
+			return fmt.Errorf("readv data = %q, want %q", append(got1, got2...), payload)
+		}
+
+		// Enter with to_submit=5 returns 5 without consuming SQEs in caller.
+		rval, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: 5}, {Value: 0}, {Value: 0},
+		})
+		if err != nil || rval != 5 {
+			return fmt.Errorf("enter(to_submit=5) = (%d, %v), want (5, nil)", rval, err)
+		}
+		return nil
+	})
+}
+
+func enterWaitEvents(task *kernel.Task, ringFD int32, minComplete uint32) error {
+	deadline := time.Now().Add(defaultTestEnterTimeout)
+	for {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			return fmt.Errorf("enterWaitEvents(fd=%d, minComplete=%d) timed out after %v", ringFD, minComplete, defaultTestEnterTimeout)
+		}
+		_, err := ioUringEnterWithin(task, ringFD, 0, minComplete, 0, rem)
+		if err == linuxerr.ERESTART_RESTARTBLOCK {
+			continue
+		}
+		return err
+	}
+}
+
+func TestIOUringSQPollTaskBoundOps(t *testing.T) {
+	h := bootIOUringTestTask(t, "sqpoll-taskbound")
+	var (
+		ringFD    int32
+		params    linux.IOUringParams
+		ringsAddr hostarch.Addr
+		sqesAddr  hostarch.Addr
+		pipeAddr  hostarch.Addr
+	)
+	h.run(t, func(task *kernel.Task) error {
+		var err error
+		ringFD, params, ringsAddr, sqesAddr, err = setupSQPollRingForTask(task, h.scratch, 8, linux.IOUringParams{
+			Flags:        linux.IORING_SETUP_SQPOLL | linux.IORING_SETUP_NO_SQARRAY,
+			SqThreadIdle: 50,
+		})
+		if err != nil {
+			return err
+		}
+
+		// Submit IORING_OP_PIPE (NeedsTask: true, ClassInline) via SQPOLL.
+		pipeAddr = h.scratch + 512
+		if err := putUserSQE(task, sqesAddr, 0, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_PIPE,
+			AddrOrSpliceOff: uint64(pipeAddr),
+			UserData:        401,
+		}); err != nil {
+			return err
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
+			return err
+		}
+		// Wait via GETEVENTS so task work runs on the creator task.
+		if err := enterWaitEvents(task, ringFD, 1); err != nil {
+			return fmt.Errorf("enter GETEVENTS for PIPE: %w", err)
+		}
+		cqe, err := sqPollGetUserCQE(task, ringsAddr, params, 0)
+		if err != nil {
+			return err
+		}
+		if cqe.UserData != 401 || cqe.Res != 0 {
+			return fmt.Errorf("PIPE cqe = %+v, want UserData=401 Res=0", cqe)
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Head), 1); err != nil {
+			return err
+		}
+		var fdsBuf [8]byte
+		if _, err := task.CopyInBytes(pipeAddr, fdsBuf[:]); err != nil {
+			return err
+		}
+		rfd := int32(hostarch.ByteOrder.Uint32(fdsBuf[0:4]))
+		wfd := int32(hostarch.ByteOrder.Uint32(fdsBuf[4:8]))
+		if rfd < 0 || wfd < 0 || rfd == wfd {
+			return fmt.Errorf("PIPE fds = (%d, %d), want distinct valid fds", rfd, wfd)
+		}
+
+		// Create a second pipe and exercise SPLICE (NeedsTask: true, ClassPoll) via SQPOLL.
+		p2R, p2W, err := pipefs.NewConnectedPipeFDs(task, h.k.PipeMount(), 0)
+		if err != nil {
+			return err
+		}
+		defer p2R.DecRef(task)
+		defer p2W.DecRef(task)
+		p2WFD, err := task.NewFDFrom(0, p2W, kernel.FDFlags{})
+		if err != nil {
+			return err
+		}
+
+		// Write data into pipe 1 write end, then splice pipe 1 read end into pipe 2 write end.
+		wFile := task.GetFile(wfd)
+		if wFile == nil {
+			return fmt.Errorf("GetFile(wfd=%d) nil", wfd)
+		}
+		defer wFile.DecRef(task)
+		if _, err := wFile.Write(task, usermem.BytesIOSequence([]byte("splice-ok")), vfs.WriteOptions{}); err != nil {
+			return err
+		}
+
+		var spliceSQE linux.IOUringSqe
+		var raw [64]byte
+		spliceSQE.Opcode = linux.IORING_OP_SPLICE
+		spliceSQE.Fd = p2WFD
+		spliceSQE.OffOrAddrOrCmdOp = ^uint64(0)
+		spliceSQE.AddrOrSpliceOff = ^uint64(0)
+		spliceSQE.Len = 9
+		spliceSQE.UserData = 402
+		spliceSQE.MarshalBytes(raw[:])
+		hostarch.ByteOrder.PutUint32(raw[44:48], uint32(rfd))
+		if _, err := task.CopyOutBytes(sqesAddr+64, raw[:]); err != nil {
+			return err
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 2); err != nil {
+			return err
+		}
+		if err := enterWaitEvents(task, ringFD, 1); err != nil {
+			return fmt.Errorf("enter GETEVENTS for SPLICE: %w", err)
+		}
+		cqe1, err := sqPollGetUserCQE(task, ringsAddr, params, 1)
+		if err != nil {
+			return err
+		}
+		if cqe1.UserData != 402 || cqe1.Res != 9 {
+			return fmt.Errorf("SPLICE cqe = %+v, want UserData=402 Res=9", cqe1)
+		}
+
+		got := make([]byte, 9)
+		if _, err := p2R.Read(task, usermem.BytesIOSequence(got), vfs.ReadOptions{}); err != nil {
+			return err
+		}
+		if string(got) != "splice-ok" {
+			return fmt.Errorf("spliced bytes = %q, want splice-ok", string(got))
+		}
+		if f := task.FDTable().Remove(task, ringFD); f != nil {
+			f.DecRef(task)
+		}
+		return nil
+	})
+}
+
+// TestIOUringSQPollForeignFDTableCannotAdoptSplice verifies MJ-1: when an
+// SQPOLL creator queues a task-bound SPLICE and no live task shares the
+// creator's MM and FDTable, another process with a different FDTable entering
+// the ring must not adopt the request or resolve fd_in against its own table;
+// the request completes with -ECANCELED and the peer's fd remains untouched.
+func TestIOUringSQPollForeignFDTableCannotAdoptSplice(t *testing.T) {
+	h := bootIOUringTestTask(t, "sqpoll-foreign-fdtable")
+	sctx := h.k.SupervisorContext()
+
+	const targetInFD = int32(20)
+	var (
+		ringFile    *vfs.FileDescription
+		params      linux.IOUringParams
+		ringsAddr   hostarch.Addr
+		sqesAddr    hostarch.Addr
+		outRFile    *vfs.FileDescription
+		outWFD      int32
+		creatorFDT  *kernel.FDTable
+		peerSecretR *vfs.FileDescription
+		peerSecretW *vfs.FileDescription
+	)
+
+	h.run(t, func(task *kernel.Task) error {
+		ringFD, p, rAddr, sAddr, err := setupSQPollRingForTask(task, h.scratch, 4, linux.IOUringParams{
+			Flags:        linux.IORING_SETUP_SQPOLL | linux.IORING_SETUP_NO_SQARRAY,
+			SqThreadIdle: 500,
+		})
+		if err != nil {
+			return err
+		}
+		params, ringsAddr, sqesAddr = p, rAddr, sAddr
+		ringFile = task.GetFile(ringFD)
+		if ringFile == nil {
+			return fmt.Errorf("GetFile(ringFD) nil")
+		}
+
+		// Create output pipe in creator's FDTable; targetInFD is absent in creator.
+		outR, outW, err := pipefs.NewConnectedPipeFDs(task, h.k.PipeMount(), linux.O_NONBLOCK)
+		if err != nil {
+			return err
+		}
+		outRFile = outR
+		defer outW.DecRef(task)
+		outWFD, err = task.NewFDFrom(0, outW, kernel.FDFlags{})
+		if err != nil {
+			return err
+		}
+
+		// Keep creator's original FDTable alive across unshare(CLONE_FILES) so
+		// SQPOLL borrowBatch still resolves outWFD from creatorFDTable while no
+		// live task matches creatorFDTable anymore.
+		creatorFDT = task.FDTable()
+		creatorFDT.IncRef()
+		return nil
+	})
+	defer func() {
+		if ringFile != nil {
+			ringFile.DecRef(sctx)
+		}
+		if outRFile != nil {
+			outRFile.DecRef(sctx)
+		}
+		if creatorFDT != nil {
+			creatorFDT.DecRef(sctx)
+		}
+		if peerSecretR != nil {
+			peerSecretR.DecRef(sctx)
+		}
+		if peerSecretW != nil {
+			peerSecretW.DecRef(sctx)
+		}
+	}()
+
+	// Spawn a separate process with its own MM and FDTable, sharing ringFile
+	// and placing a secret pipe containing "SECRET" at fd number targetInFD.
+	peer := spawnPeerTaskWithCreds(t, h, h.task.Credentials())
+	var (
+		peerRingFD    int32
+		peerRingsAddr hostarch.Addr
+	)
+	peer.run(t, func(task *kernel.Task) error {
+		var err error
+		peerRingFD, err = task.NewFDFrom(0, ringFile, kernel.FDFlags{})
+		if err != nil {
+			return err
+		}
+		peerRingsAddr, _, err = mapExistingRingForTask(task, peerRingFD, &params)
+		if err != nil {
+			return err
+		}
+		r, w, err := pipefs.NewConnectedPipeFDs(task, h.k.PipeMount(), linux.O_NONBLOCK)
+		if err != nil {
+			return err
+		}
+		peerSecretR, peerSecretW = r, w
+		if _, err := w.Write(task, usermem.BytesIOSequence([]byte("SECRET")), vfs.WriteOptions{}); err != nil {
+			return err
+		}
+		if old, err := task.FDTable().NewFDAt(task, targetInFD, r, kernel.FDFlags{}); err != nil {
+			return err
+		} else if old != nil {
+			old.DecRef(task)
+		}
+		return nil
+	})
+
+	// Unshare creator's FDTable so no live task shares creatorFDTable, then
+	// submit SPLICE(fd_in=targetInFD, fd_out=outWFD) via SQPOLL.
+	h.run(t, func(task *kernel.Task) error {
+		if _, _, err := Unshare(task, 0, arch.SyscallArguments{{Value: linux.CLONE_FILES}}); err != nil {
+			return fmt.Errorf("unshare(CLONE_FILES): %w", err)
+		}
+		raw := (rawIOUringSQE{
+			opcode:   linux.IORING_OP_SPLICE,
+			fd:       outWFD,
+			off:      ^uint64(0),
+			addr:     ^uint64(0),
+			length:   6,
+			userData: 901,
+			spliceFD: targetInFD,
+		}).marshal()
+		if _, err := task.CopyOutBytes(sqesAddr, raw[:]); err != nil {
+			return err
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
+			return err
+		}
+		// Wait until SQPOLL consumes the SPLICE SQE.
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			head, err := sqPollGetUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Head))
+			if err != nil {
+				return err
+			}
+			if head >= 1 {
+				break
+			}
+			if time.Now().After(deadline) {
+				return fmt.Errorf("SQPOLL did not consume SPLICE SQE")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		return nil
+	})
+
+	// Foreign peer enters the ring. It must NOT adopt SPLICE or read targetInFD
+	// from its own FDTable; SPLICE must complete with -ECANCELED.
+	peer.run(t, func(task *kernel.Task) error {
+		if _, err := ioUringEnterWithin(task, peerRingFD, 0, 1, 0, 2*time.Second); err != nil {
+			return fmt.Errorf("peer enter(GETEVENTS): %w", err)
+		}
+		if err := waitUserCQTail(task, peerRingsAddr, params, 1, 2*time.Second); err != nil {
+			return err
+		}
+		cqe, err := sqPollGetUserCQE(task, peerRingsAddr, params, 0)
+		if err != nil {
+			return err
+		}
+		want := -int32(linuxerr.ECANCELED.Errno())
+		if cqe.UserData != 901 || cqe.Res != want {
+			return fmt.Errorf("foreign-adopted SPLICE cqe = %+v, want UserData=901 Res=%d (-ECANCELED)", cqe, want)
+		}
+		// Confirm peer's secret pipe still holds all 6 bytes untouched.
+		var buf [6]byte
+		n, err := peerSecretR.Read(task, usermem.BytesIOSequence(buf[:]), vfs.ReadOptions{})
+		if err != nil || n != 6 || string(buf[:]) != "SECRET" {
+			return fmt.Errorf("peer secret pipe read = (%d, %q, %v), want (6, %q, nil)", n, string(buf[:n]), err, "SECRET")
+		}
+		// Confirm creator's output pipe received nothing.
+		if _, err := outRFile.Read(task, usermem.BytesIOSequence(buf[:]), vfs.ReadOptions{}); !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
+			return fmt.Errorf("creator outR read err = %v, want ErrWouldBlock", err)
+		}
+		return nil
+	})
+}
+
 // blockingReleaseFile pauses its owner task inside FDTable.DecRef during
 // runExitMain (after TaskExitInitiated is published and before
 // runTaskExitHooks runs), allowing deterministic observation of an exiting
@@ -1081,8 +1080,8 @@ func TestIOUringSQPollExitingCreatorForeignPeerCannotAdoptSplice(t *testing.T) {
 	sctx := h.k.SupervisorContext()
 
 	const targetInFD = int32(20)
-	creator := spawnPeerTaskWithCreds(t, h, h.task.Credentials(), nil)
-	peer := spawnPeerTaskWithCreds(t, h, h.task.Credentials(), nil)
+	creator := spawnPeerTaskWithCreds(t, h, h.task.Credentials())
+	peer := spawnPeerTaskWithCreds(t, h, h.task.Credentials())
 
 	inRelease := make(chan struct{})
 	allowDone := make(chan struct{})
@@ -1268,7 +1267,7 @@ func TestIOUringSQPollExitingCreatorForeignPeerCannotAdoptSplice(t *testing.T) {
 			time.Sleep(time.Millisecond)
 		}
 
-		if _, err := ioUringEnterBounded(task, peerRingFD, 0, 1, 0, 2*time.Second); err != nil {
+		if _, err := ioUringEnterWithin(task, peerRingFD, 0, 1, 0, 2*time.Second); err != nil {
 			return fmt.Errorf("peer enter(GETEVENTS): %w", err)
 		}
 		if err := waitUserCQTail(task, peerRingsAddr, params, 1, 2*time.Second); err != nil {
@@ -1417,7 +1416,7 @@ func TestIOUringArmedSpliceAndDeferredCloseSurviveOwnerUnshareFiles(t *testing.T
 			return err
 		}
 
-		if _, err := ioUringEnterBounded(task, ringFD, 0, 3, 0, defaultTestEnterTimeout); err != nil {
+		if _, err := ioUringEnterBounded(task, ringFD, 0, 3, 0); err != nil {
 			return fmt.Errorf("enter(GETEVENTS=3): %w", err)
 		}
 
@@ -1604,8 +1603,8 @@ func TestIOUringSQPollExitingCreatorTaskBoundNeverStrands(t *testing.T) {
 	sctx := h.k.SupervisorContext()
 
 	for round := range 8 {
-		creator := spawnPeerTaskWithCreds(t, h, h.task.Credentials(), nil)
-		peer := spawnPeerTaskWithCreds(t, h, h.task.Credentials(), nil)
+		creator := spawnPeerTaskWithCreds(t, h, h.task.Credentials())
+		peer := spawnPeerTaskWithCreds(t, h, h.task.Credentials())
 
 		var (
 			ringFile  *vfs.FileDescription
@@ -1647,7 +1646,7 @@ func TestIOUringSQPollExitingCreatorTaskBoundNeverStrands(t *testing.T) {
 			if _, err := task.CopyOutBytes(fdsAddr, fdBytes[:]); err != nil {
 				return err
 			}
-			if _, err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_FILES, fdsAddr, 2); err != nil {
+			if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_FILES, fdsAddr, 2); err != nil {
 				return fmt.Errorf("IORING_REGISTER_FILES: %w", err)
 			}
 

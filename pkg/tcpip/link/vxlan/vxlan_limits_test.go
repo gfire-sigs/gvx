@@ -182,7 +182,7 @@ func TestLinkUnderABridgeThatCarriesItsOuterRouteBoundsTheNesting(t *testing.T) 
 		t.Fatalf("CreateNIC(vxlan): %v", err)
 	}
 	probe := channel.New(1024, 1500, "\x02\x00\x00\x00\x00\x03")
-	if err := s.CreateNIC(probeNIC, probe); err != nil {
+	if err := s.CreateNIC(probeNIC, ethernet.New(probe)); err != nil {
 		t.Fatalf("CreateNIC(probe): %v", err)
 	}
 	for _, port := range []tcpip.NICID{vxlanNIC, probeNIC} {

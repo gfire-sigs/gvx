@@ -16,6 +16,7 @@ package netbackend
 
 import (
 	"maps"
+	"math/rand"
 	"testing"
 
 	"z.gfire.dev/gvx/pkg/tcpip"
@@ -174,5 +175,28 @@ func TestReceiveBufferLimitFollowsMemory(t *testing.T) {
 				t.Errorf("TCPReceiveBufferSizeRangeOption.Max = %d, want %d", opt.Max, tc.wantMax)
 			}
 		})
+	}
+}
+
+func TestStackOptionsIPTablesAppliesWithoutRawSockets(t *testing.T) {
+	called := false
+	var want *stack.IPTables
+	s, err := NewLoopbackStack(StackOptions{
+		RawSockets: false,
+		IPTables: func(clock tcpip.Clock, rng *rand.Rand) *stack.IPTables {
+			called = true
+			want = stack.DefaultTables(clock, rng)
+			return want
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewLoopbackStack: %v", err)
+	}
+	defer s.Close()
+	if !called {
+		t.Fatal("StackOptions.IPTables callback was not called when RawSockets=false")
+	}
+	if s.IPTables() != want {
+		t.Fatalf("stack IPTables = %p, want %p from StackOptions.IPTables", s.IPTables(), want)
 	}
 }

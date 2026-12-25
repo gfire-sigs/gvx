@@ -170,16 +170,13 @@ func sysSubdirs(path string) []string {
 // sysDirChildren returns the children of the /proc/sys directory at path,
 // which is relative to /proc/sys.
 func (fs *filesystem) sysDirChildren(ctx context.Context, root *auth.Credentials, k *kernel.Kernel, path string) map[string]kernfs.Inode {
-	// TODO(gvisor.dev/issue/1833): Support for using the network stack in the
-	// network namespace of the calling process.
-	//
 	// The stack of the root network namespace is set when the kernel is
 	// initialized, before tasks run. It is saved and restored with
 	// inet.Namespace, and it does not change after that. So it is safe to
 	// retrieve it here instead of when procfs is mounted.
 	stack := k.RootNetworkNamespace().Stack()
 
-	children := fs.sysDirFiles(ctx, root, k, stack, path)
+	children := fs.sysDirFiles(ctx, root, k, path)
 	subdirs := sysSubdirs(path)
 	if children == nil {
 		children = make(map[string]kernfs.Inode, len(subdirs))
@@ -201,9 +198,8 @@ func (fs *filesystem) sysDirChildren(ctx context.Context, root *auth.Credentials
 }
 
 // sysDirFiles returns the non-directory children of the /proc/sys directory at
-// path, which is relative to /proc/sys. stack is the network stack of the
-// root network namespace.
-func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k *kernel.Kernel, stack inet.Stack, path string) map[string]kernfs.Inode {
+// path, which is relative to /proc/sys.
+func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k *kernel.Kernel, path string) map[string]kernfs.Inode {
 	switch path {
 	case "", "net", "net/ipv4/conf", "net/ipv6/conf":
 		// These directories only contain subdirectories.
@@ -265,12 +261,12 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 		}
 	case "net/ipv4":
 		return map[string]kernfs.Inode{
-			"ip_forward":          fs.newInode(ctx, root, 0644, &ipForwarding{stack: stack, protocol: ipv4.ProtocolNumber}),
-			"ip_local_port_range": fs.newInode(ctx, root, 0644, &portRange{stack: stack}),
-			"tcp_recovery":        fs.newInode(ctx, root, 0644, &tcpRecoveryData{stack: stack}),
-			"tcp_rmem":            fs.newInode(ctx, root, 0644, &tcpMemData{stack: stack, dir: tcpRMem}),
-			"tcp_sack":            fs.newInode(ctx, root, 0644, &tcpSackData{stack: stack}),
-			"tcp_wmem":            fs.newInode(ctx, root, 0644, &tcpMemData{stack: stack, dir: tcpWMem}),
+			"ip_forward":          fs.newInode(ctx, root, 0644, &netnsSysctlFile{sysctl: ipv4ForwardingSysctl}),
+			"ip_local_port_range": fs.newInode(ctx, root, 0644, &netnsSysctlFile{sysctl: portRangeSysctl}),
+			"tcp_recovery":        fs.newInode(ctx, root, 0644, &netnsSysctlFile{sysctl: tcpRecoverySysctl}),
+			"tcp_rmem":            fs.newInode(ctx, root, 0644, &netnsSysctlFile{sysctl: tcpRMemSysctl}),
+			"tcp_sack":            fs.newInode(ctx, root, 0644, &netnsSysctlFile{sysctl: tcpSackSysctl}),
+			"tcp_wmem":            fs.newInode(ctx, root, 0644, &netnsSysctlFile{sysctl: tcpWMemSysctl}),
 
 			// The following files are simple stubs until they are implemented in
 			// netstack, most of these files are configuration related. We use the
@@ -317,7 +313,7 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 		// non-loopback NICs (kube-proxy enables this). It is backed by the
 		// IPv4 protocol's AllowExternalLoopbackTraffic option.
 		return map[string]kernfs.Inode{
-			"route_localnet": fs.newInode(ctx, root, 0644, &routeLocalnetData{stack: stack}),
+			"route_localnet": fs.newInode(ctx, root, 0644, &netnsSysctlFile{sysctl: routeLocalnetSysctl}),
 		}
 	case "net/core":
 		return map[string]kernfs.Inode{
@@ -340,8 +336,8 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 		}
 	case "net/ipv6/conf/all":
 		return map[string]kernfs.Inode{
-			"forwarding":        fs.newInode(ctx, root, 0644, &ipForwarding{stack: stack, protocol: ipv6.ProtocolNumber}),
-			"keep_addr_on_down": fs.newInode(ctx, root, 0644, &ipv6KeepAddrOnDown{stack: stack}),
+			"forwarding":        fs.newInode(ctx, root, 0644, &netnsSysctlFile{sysctl: ipv6ForwardingSysctl}),
+			"keep_addr_on_down": fs.newInode(ctx, root, 0644, &netnsSysctlFile{sysctl: ipv6KeepAddrOnDownSysctl}),
 		}
 	case "net/ipv6/conf/default":
 		// Stub for conf/default/forwarding.
@@ -349,7 +345,7 @@ func (fs *filesystem) sysDirFiles(ctx context.Context, root *auth.Credentials, k
 			"forwarding": fs.newInode(ctx, root, 0644, &atomicInt32File{val: new(atomicbitops.Int32), min: 0, max: 1}),
 		}
 	}
-	if files, ok := fs.sysNetXplatFiles(ctx, root, stack, path); ok {
+	if files, ok := fs.sysNetXplatFiles(ctx, root, k.RootNetworkNamespace().Stack(), path); ok {
 		return files
 	}
 	panic(fmt.Sprintf("unknown /proc/sys directory %q", path))
@@ -482,14 +478,175 @@ func (*maxUserNamespacesData) Write(ctx context.Context, _ *vfs.FileDescription,
 	return n, nil
 }
 
-// ipv6KeepAddrOnDown implements vfs.WritableDynamicBytesSource for
-// /proc/sys/net/ipv6/conf/all/keep_addr_on_down.
+// netnsSysctl identifies the value of a netnsSysctlFile.
+type netnsSysctl int
+
+const (
+	ipv4ForwardingSysctl netnsSysctl = iota
+	ipv6ForwardingSysctl
+	ipv6KeepAddrOnDownSysctl
+	portRangeSysctl
+	routeLocalnetSysctl
+	tcpRecoverySysctl
+	tcpRMemSysctl
+	tcpSackSysctl
+	tcpWMemSysctl
+)
+
+// netnsSysctlFile is a /proc/sys/net file whose value belongs to the network
+// namespace of the task that opens the file. A file description keeps
+// referring to that network namespace, and holds a reference on it.
 //
 // +stateify savable
-type ipv6KeepAddrOnDown struct {
+type netnsSysctlFile struct {
 	kernfs.DynamicBytesFile
 
-	stack inet.Stack `state:"wait"`
+	sysctl netnsSysctl
+
+	// mu serializes reads and read-modify-write updates of tcp_rmem and
+	// tcp_wmem through this file.
+	mu sync.Mutex `state:"nosave"`
+}
+
+var _ dynamicInode = (*netnsSysctlFile)(nil)
+
+// CheckPermissions implements kernfs.Inode.CheckPermissions.
+func (f *netnsSysctlFile) CheckPermissions(ctx context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error {
+	netns, bound := sysctlNamespaceRef(ctx)
+	if netns != nil {
+		// kernfs holds Filesystem.mu here, which precedes Task.mu. Path
+		// permission checks don't run in Linux AIO's taskAsyncContext:
+		// the task, supervisor, or explicit binding still owns a reference,
+		// so this DecRef can't destroy the namespace under Filesystem.mu.
+		defer netns.DecRef(ctx)
+	} else if bound {
+		return linuxerr.ENOENT
+	}
+	return f.checkPermissions(ctx, creds, netns, ats)
+}
+
+// checkPermissions checks whether creds may access the sysctl of f in netns.
+//
+// A caller with CAP_NET_ADMIN in the user namespace that owns netns gets the
+// access of the owner of the file. Other callers are checked against the owner
+// and mode of the file.
+func (f *netnsSysctlFile) checkPermissions(ctx context.Context, creds *auth.Credentials, netns *inet.Namespace, ats vfs.AccessTypes) error {
+	if creds == nil {
+		return linuxerr.EACCES
+	}
+	if netns != nil && netns.UserNamespace() != nil && creds.HasCapabilityIn(linux.CAP_NET_ADMIN, netns.UserNamespace()) {
+		owner := vfs.AccessTypes(f.Mode().Permissions()>>6) & (vfs.MayRead | vfs.MayWrite | vfs.MayExec)
+		if ats&owner != ats {
+			return linuxerr.EACCES
+		}
+		return nil
+	}
+	return f.DynamicBytesFile.CheckPermissions(ctx, creds, ats)
+}
+
+// Open implements kernfs.Inode.Open.
+func (f *netnsSysctlFile) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernfs.Dentry, opts vfs.OpenOptions) (*vfs.FileDescription, error) {
+	return f.openInNamespace(ctx, rp, d, opts, func(netns *inet.Namespace) vfs.DynamicBytesSource {
+		return &netnsSysctlData{netns: netns, file: f}
+	})
+}
+
+// Generate implements vfs.DynamicBytesSource.Generate.
+//
+// netnsSysctlFile.Open gives each file description its own data source, so
+// the data source of the inode is not used.
+func (*netnsSysctlFile) Generate(context.Context, *bytes.Buffer) error {
+	return linuxerr.EIO
+}
+
+// netnsSysctlFD is a file description of a netnsSysctlFile.
+//
+// +stateify savable
+type netnsSysctlFD struct {
+	kernfs.DynamicBytesFD
+
+	// netns is the network namespace that the file description reads and
+	// writes. The file description holds a reference on it.
+	netns *inet.Namespace
+}
+
+// Release implements vfs.FileDescriptionImpl.Release.
+func (fd *netnsSysctlFD) Release(ctx context.Context) {
+	fd.DynamicBytesFD.Release(ctx)
+	fd.netns.DecRef(ctx)
+}
+
+// netnsSysctlData implements vfs.WritableDynamicBytesSource for a
+// netnsSysctlFile in one network namespace. It holds the network namespace
+// rather than its stack because a restore gives network namespaces other than
+// the root one new stacks.
+//
+// +stateify savable
+type netnsSysctlData struct {
+	netns *inet.Namespace
+	file  *netnsSysctlFile
+}
+
+var _ vfs.WritableDynamicBytesSource = (*netnsSysctlData)(nil)
+
+// value returns the sysctl of d.file in the stack of d.netns, or ENOENT if
+// d.netns has no stack.
+func (d *netnsSysctlData) value() (vfs.WritableDynamicBytesSource, error) {
+	stack := d.netns.Stack()
+	if stack == nil {
+		return nil, linuxerr.ENOENT
+	}
+	switch d.file.sysctl {
+	case ipv4ForwardingSysctl:
+		return &ipForwarding{stack: stack, protocol: ipv4.ProtocolNumber}, nil
+	case ipv6ForwardingSysctl:
+		return &ipForwarding{stack: stack, protocol: ipv6.ProtocolNumber}, nil
+	case ipv6KeepAddrOnDownSysctl:
+		return &ipv6KeepAddrOnDown{stack: stack}, nil
+	case portRangeSysctl:
+		return &portRange{stack: stack}, nil
+	case routeLocalnetSysctl:
+		return &routeLocalnetData{stack: stack}, nil
+	case tcpRecoverySysctl:
+		return &tcpRecoveryData{stack: stack}, nil
+	case tcpRMemSysctl:
+		return &tcpMemData{stack: stack, dir: tcpRMem, file: d.file}, nil
+	case tcpSackSysctl:
+		return &tcpSackData{stack: stack}, nil
+	case tcpWMemSysctl:
+		return &tcpMemData{stack: stack, dir: tcpWMem, file: d.file}, nil
+	default:
+		panic(fmt.Sprintf("unknown sysctl: %v", d.file.sysctl))
+	}
+}
+
+// Generate implements vfs.DynamicBytesSource.Generate.
+func (d *netnsSysctlData) Generate(ctx context.Context, buf *bytes.Buffer) error {
+	v, err := d.value()
+	if err != nil {
+		return err
+	}
+	return v.Generate(ctx, buf)
+}
+
+// Write implements vfs.WritableDynamicBytesSource.Write.
+func (d *netnsSysctlData) Write(ctx context.Context, fd *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
+	v, err := d.value()
+	if err != nil {
+		return 0, err
+	}
+	// As in Linux, the current credentials of the writer must allow the
+	// write, even though the file was opened for writing.
+	if err := d.file.checkPermissions(ctx, auth.CredentialsFromContext(ctx), d.netns, vfs.MayWrite); err != nil {
+		return 0, linuxerr.EPERM
+	}
+	return v.Write(ctx, fd, src, offset)
+}
+
+// ipv6KeepAddrOnDown implements vfs.WritableDynamicBytesSource for
+// /proc/sys/net/ipv6/conf/all/keep_addr_on_down.
+type ipv6KeepAddrOnDown struct {
+	stack inet.Stack
 }
 
 var _ vfs.WritableDynamicBytesSource = (*ipv6KeepAddrOnDown)(nil)
@@ -523,12 +680,8 @@ func (d *ipv6KeepAddrOnDown) Write(ctx context.Context, _ *vfs.FileDescription, 
 
 // tcpSackData implements vfs.WritableDynamicBytesSource for
 // /proc/sys/net/ipv4/tcp_sack.
-//
-// +stateify savable
 type tcpSackData struct {
-	kernfs.DynamicBytesFile
-
-	stack inet.Stack `state:"wait"`
+	stack inet.Stack
 }
 
 var _ vfs.WritableDynamicBytesSource = (*tcpSackData)(nil)
@@ -567,12 +720,8 @@ func (d *tcpSackData) Write(ctx context.Context, _ *vfs.FileDescription, src use
 
 // tcpRecoveryData implements vfs.WritableDynamicBytesSource for
 // /proc/sys/net/ipv4/tcp_recovery.
-//
-// +stateify savable
 type tcpRecoveryData struct {
-	kernfs.DynamicBytesFile
-
-	stack inet.Stack `state:"wait"`
+	stack inet.Stack
 }
 
 var _ vfs.WritableDynamicBytesSource = (*tcpRecoveryData)(nil)
@@ -607,26 +756,22 @@ func (d *tcpRecoveryData) Write(ctx context.Context, _ *vfs.FileDescription, src
 
 // tcpMemData implements vfs.WritableDynamicBytesSource for
 // /proc/sys/net/ipv4/tcp_rmem and /proc/sys/net/ipv4/tcp_wmem.
-//
-// +stateify savable
 type tcpMemData struct {
-	kernfs.DynamicBytesFile
-
+	stack inet.Stack
 	dir   tcpMemDir
-	stack inet.Stack `state:"wait"`
 
-	// mu serializes reads and read-modify-write updates through this byte source.
-	mu sync.Mutex `state:"nosave"`
+	// file is the file that the value is read and written through.
+	file *netnsSysctlFile
 }
 
 var _ vfs.WritableDynamicBytesSource = (*tcpMemData)(nil)
 
 // Generate implements vfs.DynamicBytesSource.Generate.
 //
-// +checklocksexclude:d.mu
+// +checklocksexclude:d.file.mu
 func (d *tcpMemData) Generate(ctx context.Context, buf *bytes.Buffer) error {
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.file.mu.Lock()
+	defer d.file.mu.Unlock()
 
 	size, err := d.readSizeLocked()
 	if err != nil {
@@ -638,20 +783,26 @@ func (d *tcpMemData) Generate(ctx context.Context, buf *bytes.Buffer) error {
 
 // Write implements vfs.WritableDynamicBytesSource.Write.
 //
-// +checklocksexclude:d.mu
+// +checklocksexclude:d.file.mu
 func (d *tcpMemData) Write(ctx context.Context, _ *vfs.FileDescription, src usermem.IOSequence, offset int64) (int64, error) {
 	if offset != 0 {
 		// No need to handle partial writes thus far.
 		return 0, linuxerr.EINVAL
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	// Copy the input before d.file.mu is locked, so that a copy that does not
+	// complete does not block other users of the file.
+	in := make([]byte, min(src.NumBytes(), int64(maxSysctlWrite())))
+	if _, err := src.CopyIn(ctx, in); err != nil {
+		return 0, err
+	}
+	d.file.mu.Lock()
+	defer d.file.mu.Unlock()
 	size, err := d.readSizeLocked()
 	if err != nil {
 		return 0, err
 	}
 	buf := []int32{int32(size.Min), int32(size.Default), int32(size.Max)}
-	n, err := ParseInt32Vec(ctx, src, buf)
+	n, err := ParseInt32Vec(ctx, usermem.BytesIOSequence(in), buf)
 	if err != nil || n == 0 {
 		return 0, err
 	}
@@ -668,7 +819,7 @@ func (d *tcpMemData) Write(ctx context.Context, _ *vfs.FileDescription, src user
 
 // readSizeLocked returns the stack's configured TCP buffer sizes.
 //
-// +checklocks:d.mu
+// +checklocks:d.file.mu
 func (d *tcpMemData) readSizeLocked() (inet.TCPBufferSize, error) {
 	switch d.dir {
 	case tcpRMem:
@@ -682,7 +833,7 @@ func (d *tcpMemData) readSizeLocked() (inet.TCPBufferSize, error) {
 
 // writeSizeLocked updates the stack's configured TCP buffer sizes.
 //
-// +checklocks:d.mu
+// +checklocks:d.file.mu
 func (d *tcpMemData) writeSizeLocked(size inet.TCPBufferSize) error {
 	switch d.dir {
 	case tcpRMem:
@@ -696,12 +847,8 @@ func (d *tcpMemData) writeSizeLocked(size inet.TCPBufferSize) error {
 
 // ipForwarding implements vfs.WritableDynamicBytesSource for
 // /proc/sys/net/ipv4/ip_forward and /proc/sys/net/ipv6/conf/all/forwarding.
-//
-// +stateify savable
 type ipForwarding struct {
-	kernfs.DynamicBytesFile
-
-	stack    inet.Stack `state:"wait"`
+	stack    inet.Stack
 	protocol tcpip.NetworkProtocolNumber
 }
 
@@ -740,12 +887,8 @@ func (ipf *ipForwarding) Write(ctx context.Context, _ *vfs.FileDescription, src 
 // /proc/sys/net/ipv4/conf/{all,default}/route_localnet. Enabling it accepts
 // martian loopback packets (IPv4 AllowExternalLoopbackTraffic), matching
 // Linux's net.ipv4.conf.*.route_localnet.
-//
-// +stateify savable
 type routeLocalnetData struct {
-	kernfs.DynamicBytesFile
-
-	stack inet.Stack `state:"wait"`
+	stack inet.Stack
 }
 
 var _ vfs.WritableDynamicBytesSource = (*routeLocalnetData)(nil)
@@ -783,19 +926,15 @@ func (rl *routeLocalnetData) Write(ctx context.Context, _ *vfs.FileDescription, 
 
 // portRange implements vfs.WritableDynamicBytesSource for
 // /proc/sys/net/ipv4/ip_local_port_range.
-//
-// +stateify savable
 type portRange struct {
-	kernfs.DynamicBytesFile
-
-	stack inet.Stack `state:"wait"`
+	stack inet.Stack
 }
 
 var _ vfs.WritableDynamicBytesSource = (*portRange)(nil)
 
 // Generate implements vfs.DynamicBytesSource.Generate.
 func (pr *portRange) Generate(ctx context.Context, buf *bytes.Buffer) error {
-	start, end := sysctlStack(ctx, pr.stack).PortRange()
+	start, end := pr.stack.PortRange()
 	_, err := fmt.Fprintf(buf, "%d %d\n", start, end)
 	return err
 }
@@ -818,7 +957,7 @@ func (pr *portRange) Write(ctx context.Context, _ *vfs.FileDescription, src user
 		return 0, linuxerr.EINVAL
 	}
 
-	if err := sysctlStack(ctx, pr.stack).SetPortRange(uint16(ports[0]), uint16(ports[1])); err != nil {
+	if err := pr.stack.SetPortRange(uint16(ports[0]), uint16(ports[1])); err != nil {
 		return 0, err
 	}
 	return n, nil
@@ -882,6 +1021,12 @@ func (f *fileNrData) Generate(ctx context.Context, buf *bytes.Buffer) error {
 	return err
 }
 
+// maxSysctlWrite returns the number of bytes of a write that ParseInt32Vec
+// reads.
+func maxSysctlWrite() int {
+	return int(hostarch.PageSize) - 1
+}
+
 // ParseInt32Vec interprets src as string encoding slice of int32, and
 // returns the parsed value and the number of bytes read.
 //
@@ -891,7 +1036,7 @@ func ParseInt32Vec(ctx context.Context, src usermem.IOSequence, buf []int32) (in
 		return 0, nil
 	}
 	// Limit input size so as not to impact performance if input size is large.
-	src = src.TakeFirst(int(hostarch.PageSize) - 1)
+	src = src.TakeFirst(maxSysctlWrite())
 
 	return usermem.CopyInt32StringsInVec(ctx, src.IO, src.Addrs, buf, src.Opts)
 }

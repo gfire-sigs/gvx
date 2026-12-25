@@ -15,16 +15,8 @@
 package linux
 
 import (
-	"fmt"
-
-	"z.gfire.dev/gvx/pkg/abi/linux"
-	"z.gfire.dev/gvx/pkg/fspath"
-	"z.gfire.dev/gvx/pkg/hostarch"
-	"z.gfire.dev/gvx/pkg/sentry/arch"
-	"z.gfire.dev/gvx/pkg/sentry/kernel"
-	"z.gfire.dev/gvx/pkg/sentry/vfs"
-
 	"bytes"
+	"fmt"
 	"testing"
 	"time"
 	"z.gfire.dev/gvx/pkg/context"
@@ -35,6 +27,13 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/memmap"
 	"z.gfire.dev/gvx/pkg/sentry/mm"
 	"z.gfire.dev/gvx/pkg/usermem"
+
+	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/fspath"
+	"z.gfire.dev/gvx/pkg/hostarch"
+	"z.gfire.dev/gvx/pkg/sentry/arch"
+	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
 
 type rawIOUringSQE struct {
@@ -124,7 +123,7 @@ func (r *taskRingHelper) submitOnly(sqe rawIOUringSQE) error {
 }
 
 func (r *taskRingHelper) waitOne() (linux.IOUringCqe, error) {
-	if _, err := ioUringEnterBounded(r.task, r.ringFD, 0, 1, 0, defaultTestEnterTimeout); err != nil {
+	if _, err := ioUringEnterBounded(r.task, r.ringFD, 0, 1, 0); err != nil {
 		return linux.IOUringCqe{}, fmt.Errorf("io_uring_enter(GETEVENTS): %w", err)
 	}
 	cqe, err := getUserCQE(r.task, r.ringsAddr, r.params, r.cqHead)
@@ -161,7 +160,12 @@ func openTmpfsFileFD(task *kernel.Task, name string, openFlags uint32) (int32, e
 	return task.NewFDFrom(0, file, kernel.FDFlags{})
 }
 
-func makeFileOpsPipeFDs(task *kernel.Task, scratch hostarch.Addr, flags int32) (int32, int32, error) {
+func makeFileOpsPipeFDs(task *kernel.Task, scratch hostarch.Addr) (int32, int32, error) {
+	return makeTaskPipeFDs(task, scratch, 0)
+}
+
+// makeFileOpsPipeFDsFlags is makeFileOpsPipeFDs with pipe2 flags.
+func makeFileOpsPipeFDsFlags(task *kernel.Task, scratch hostarch.Addr, flags int32) (int32, int32, error) {
 	if err := pipe2(task, scratch, flags); err != nil {
 		return -1, -1, err
 	}
@@ -452,7 +456,7 @@ func TestIOUringFadviseAndSyncFileRange(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		pr, _, err := makeFileOpsPipeFDs(task, h.scratch+256, 0)
+		pr, _, err := makeFileOpsPipeFDs(task, h.scratch+256)
 		if err != nil {
 			return err
 		}
@@ -648,11 +652,11 @@ func TestIOUringSpliceAndTeeAndPipeWaitTargets(t *testing.T) {
 		}
 		srcFile.DecRef(task)
 
-		p1r, p1w, err := makeFileOpsPipeFDs(task, h.scratch+256, 0)
+		p1r, p1w, err := makeFileOpsPipeFDs(task, h.scratch+256)
 		if err != nil {
 			return err
 		}
-		p2r, p2w, err := makeFileOpsPipeFDs(task, h.scratch+288, 0)
+		p2r, p2w, err := makeFileOpsPipeFDs(task, h.scratch+288)
 		if err != nil {
 			return err
 		}
@@ -828,7 +832,7 @@ func TestIOUringSpliceAndTeeAndPipeWaitTargets(t *testing.T) {
 		}
 
 		// 9. SPLICE to a broken pipe (read end closed) returns -EPIPE.
-		bpr, bpw, err := makeFileOpsPipeFDs(task, h.scratch+544, 0)
+		bpr, bpw, err := makeFileOpsPipeFDs(task, h.scratch+544)
 		if err != nil {
 			return err
 		}
@@ -843,7 +847,7 @@ func TestIOUringSpliceAndTeeAndPipeWaitTargets(t *testing.T) {
 		}
 
 		// 10. SPLICE exceeding RLIMIT_FSIZE returns -EFBIG and posts SIGXFSZ.
-		p3r, p3w, err := makeFileOpsPipeFDs(task, h.scratch+576, 0)
+		p3r, p3w, err := makeFileOpsPipeFDs(task, h.scratch+576)
 		if err != nil {
 			return err
 		}

@@ -41,9 +41,10 @@ func TestE2EIOUringSQPollLimitsArePerSandbox(t *testing.T) {
 			defer cancel()
 
 			type runResult struct {
-				code int
-				out  string
-				err  error
+				code   int
+				out    string
+				errOut string
+				err    error
 			}
 			runOne := func(ioCfg gvx.IOUringConfig, arg string) runResult {
 				var out, errOut bytes.Buffer
@@ -63,7 +64,7 @@ func TestE2EIOUringSQPollLimitsArePerSandbox(t *testing.T) {
 				}
 				defer func() { _ = sb.Close() }()
 				code, err := sb.Run(ctx)
-				return runResult{code: code, out: out.String(), err: err}
+				return runResult{code: code, out: out.String(), errOut: errOut.String(), err: err}
 			}
 
 			var (
@@ -89,10 +90,10 @@ func TestE2EIOUringSQPollLimitsArePerSandbox(t *testing.T) {
 			skipWhenFixedAddressRefused(t, "default SQPOLL sandbox", resDefault.err)
 
 			if resCapped.code != 0 || !strings.Contains(resCapped.out, "PASS max-sqpoll-eperm\n") {
-				t.Errorf("capped sandbox = (code=%d)\n%s", resCapped.code, resCapped.out)
+				t.Errorf("capped sandbox = (code=%d)\nstdout=%s\nstderr=%s", resCapped.code, resCapped.out, resCapped.errOut)
 			}
 			if resDefault.code != 0 || !strings.Contains(resDefault.out, "PASS max-sqpoll-ok\n") {
-				t.Errorf("default sandbox = (code=%d)\n%s", resDefault.code, resDefault.out)
+				t.Errorf("default sandbox = (code=%d)\nstdout=%s\nstderr=%s", resDefault.code, resDefault.out, resDefault.errOut)
 			}
 		})
 	}
@@ -124,12 +125,28 @@ func TestE2EIOUringSQPollKillTerminatesBounded(t *testing.T) {
 					skipWhenFixedAddressRefused(t, "New(sqpoll-hold)", err)
 
 					runDone := make(chan error, 1)
+					runDrained := false
+					sbClosed := false
 					go func() {
 						_, rErr := sb.Run(ctx)
 						runDone <- rErr
 					}()
+					defer func() {
+						cancel()
+						if !runDrained {
+							drainTimer := time.NewTimer(10 * time.Second)
+							defer drainTimer.Stop()
+							select {
+							case <-runDone:
+							case <-drainTimer.C:
+							}
+						}
+						if !sbClosed {
+							_ = sb.Close()
+						}
+					}()
 
-					stdout.waitForSubstring(t, "READY:sqpoll-"+mode+"\n", 30*time.Second)
+					stdout.waitForSubstring(t, "READY:sqpoll-"+mode+"\n", 30*time.Second, stderr)
 
 					killStart := time.Now()
 					cancel()
@@ -137,9 +154,12 @@ func TestE2EIOUringSQPollKillTerminatesBounded(t *testing.T) {
 					defer killDeadline.Stop()
 					select {
 					case <-runDone:
+						runDrained = true
 					case <-killDeadline.C:
+						runDrained = true
 						t.Fatalf("sb.Run(%s) did not terminate within 10s after kill", mode)
 					}
+					sbClosed = true
 					if err := sb.Close(); err != nil {
 						t.Fatalf("sb.Close(%s): %v", mode, err)
 					}

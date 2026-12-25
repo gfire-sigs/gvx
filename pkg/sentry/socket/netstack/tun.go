@@ -32,9 +32,7 @@ func TUNFlagsToLinux(flags tun.Flags) uint16 {
 	if flags.NoPacketInfo {
 		ret |= linux.IFF_NO_PI
 	}
-	if flags.Exclusive {
-		ret |= linux.IFF_TUN_EXCL
-	}
+	// Linux does not report IFF_TUN_EXCL.
 	if flags.VnetHdr {
 		ret |= linux.IFF_VNET_HDR
 	}

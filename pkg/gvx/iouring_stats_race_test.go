@@ -123,7 +123,7 @@ func TestIOUringQuiesceProbeRacesNoCompletion(t *testing.T) {
 			}
 			sqe.Flags = linux.IOSQE_ASYNC
 			sqe.UserData = uint64(i)
-			if err := q2SubmitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, sqe, opFlags); err != nil {
+			if err := newQ2RawRing(ringFD, params, ringsAddr, sqesAddr, &sqTail).submit(task, sqe, opFlags); err != nil {
 				return err
 			}
 			cqe, err := q2ReapOne(task, ringFD, params, ringsAddr, &cqHead)

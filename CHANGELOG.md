@@ -2,6 +2,117 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [Unreleased]
+
+- On Windows, an idle sandbox uses much less processor time: about 0.04 instead of 0.6 of one core for a guest that only sleeps. The thread sweeper of the host lockdown visits new threads each 2 ms and all threads each 20 ms. Before, it visited all threads each 2 ms, often with a snapshot of all threads of the host. A new thread before the last visited thread now gets its restricted token after up to about 20 ms, and so does a new thread that dropped its token. Each failed attach adds up to about 20 ms. Each of these times was 2 ms before.
+- On Windows, each thread that starts while the host lockdown runs now gets the restricted token if `Apply` can open it. The broker threads and the sweeper thread are exceptions. Before, a thread that started in the last steps of the lockdown kept the primary token.
+
+## [v0.43.10042026122500] - 2026-12-25
+
+- Updated gVisor to `release-20261225.0` (`b1507870c4`). Only unlinked `runsc/cmd` files changed, so checkpoints from `v0.43.10032026122400` stay load-compatible.
+- Added upstream release resolution (`-mode=resolve`) and reachability triage (`-mode=triage`) in `tools/upstream`, along with the scheduled `.github/workflows/upstream-sync.yml` workflow.
+
+## [v0.43.10032026122400] - 2026-12-24
+
+- Updated gVisor to `release-20261224.0` (`06fa0e486e`). Checkpoints from earlier `v0.43.x` releases won't load because the saved state of procfs, mounts, and TCP connections changed.
+- Added `mount_setattr(2)` on `amd64` and `arm64`. Switching a mount to read-only now returns `EBUSY` during active mutations in `rpcfs`, `hostfs`, and `ext4lite`.
+- `rpcfs` now returns `EAGAIN` at 64 pending mutations per filesystem. Interrupted writes count until the peer replies or disconnects. Checkpointing returns `EBUSY` if the attached mounts don't drain within five seconds.
+- Open files for forwarding, `rp_filter` under `all` and `default`, bridge netfilter switches, and other per-namespace network settings now keep using the opener's network namespace. Per-link `conf/<link>` entries still use the root namespace.
+- Updated TCP listener locking and D-SACK tracking. The Linux event loop no longer rearms unchanged epoll interests.
+
+## [v0.43.10022026122300] - 2026-12-23
+
+- Synced upstream gVisor from `release-20261214.0` to `release-20261223.0` (`2f1afbf170ab`, 246 commits). Checkpoints saved by earlier `v0.43.x` releases are not load-compatible because upstream state schemas changed across netstack, filesystems, and VFIO.
+- Enforced read permission checks and `IN_MASK_CREATE` / `IN_MASK_ADD` validation in `inotify_add_watch(2)` across `hostfs`, `ext4lite`, `rpcfs`, and upstream filesystems, and wired Landlock `LANDLOCK_ACCESS_FS_TRUNCATE` checks on `truncate(2)` and `ftruncate(2)`.
+- Retired the temporary `NoMadvFree` Linux Sentry seccomp option after upstream reverted `madvdontneed=0` and restored unconditional `MADV_DONTNEED` alongside `MADV_FREE`, and updated `systrap` stub filter lookups for upstream stub process filtering.
+- Adopted two-phase `veth` and netstack pause, resume, and restore across root and child network namespaces, streaming `tun` reads (`TUN_PKT_STRIP` on truncation, `EFAULT` on partial header copies) with `MaxWriteSize()` validation, `NETLINK_NETFILTER` batch ack and error delivery, and `seqcount`-based clock calibration.
+
+## [v0.43.10012026121400] - 2026-12-23
+
+- Fixed a Sentry panic when guests query `iptables` or `ip6tables` after checkpoint restore, in child network namespaces, or when running with `NetRaw` disabled.
+
+## [v0.43.10002026121400] - 2026-12-22
+
+- Windows sandboxes release resident image pages from the working set periodically. Use `memory.image.release_interval` (default `1m`) to tune the minimum interval.
+- On WHPX, copy-on-write after `fork` copies 16 KiB instead of up to 2 MiB, lowering host memory use in forked guests at the cost of slower random writes over large forked regions.
+- `fs.import` preserves literal backslashes in tar entry paths on Linux-backed mounts and returns `EINVAL` on `rpcfs` (including overlays backed by `rpcfs`).
+- Guest `lo` now has `::1/128` configured alongside `127.0.0.1/8`, including after restore.
+- Fixed a deadlock when restoring checkpoints with active TCP connections in child network namespaces, and fixed cross-sandbox interference during concurrent TCP restores.
+- Netstack supports `RTN_LOCAL` routes in netlink and policy routing, keeping packet marks intact on loopback delivery. Route lookups also respect `SO_BINDTODEVICE`.
+
+## [v0.42.10042026121400] - 2026-12-22
+
+- Guest monotonic clocks guard against timestamp jumps when Linux resumes from suspend-to-idle.
+- Checkpoints pause network timers across child stacks and drain pending DNS and WireGuard operations before saving state.
+- The macOS GPU renderer builds with LLVM 23.1.8.
+
+## [v0.42.10012026121400] - 2026-12-20
+
+This release wires the pure-Go `io_uring` guest syscalls behind an opt-in switch (`-io-uring` / `Config.IOUring`), refuses `io_uring` descriptors in `SCM_RIGHTS` with `EINVAL`, adds extra in-guest NAT DNS stub listeners and lowercase `/etc/hosts` aliases, adds extra L3 packet-link NICs alongside NAT `eth0`, adds a `hostfs` `fstatat` fallback for pre-4.11 Linux kernels, and updates the macOS GPU renderer `mesa-source` Homebrew `spirv-tools` pin to `1.4.370.0`. It supersedes tag `v0.42.10002026121400`, whose `gpu-renderer` release build failed before publication due to the upstream Homebrew `spirv-tools` bump. Existing `v0.41.10052026121400` checkpoint archives remain load-compatible when `io_uring` is disabled; sandboxes with `io_uring` enabled write manifest version 4 (`io_uring: true`) and require matching `Config.IOUring.Enabled` on restore.
+
+### Sentry and `io_uring`
+
+- **Opt-in `io_uring` syscall wiring (`pkg/sentry/syscalls/linux`, `pkg/sentry/iouring`, `pkg/gvx`, `pkg/rungvx`, `docs/components/io-uring.md`, `e2e/`)** (#548):
+  - Routes `io_uring_setup` (425), `io_uring_enter` (426), and `io_uring_register` (427) on `amd64` and `arm64` to `pkg/sentry/iouring` behind `Config.IOUring.Enabled` and `rungvx run -io-uring` (disabled by default, returning `ENOSYS`).
+  - Exposes `Config.IOUring.Limits` (defaulting zero fields and rejecting negative values with `ErrInvalidConfig`) and registers the core engine opcodes (`NOP`, `POLL_ADD`, `POLL_REMOVE`, `TIMEOUT`, `TIMEOUT_REMOVE`, `ASYNC_CANCEL`, and `LINK_TIMEOUT`) along with register opcodes.
+  - Adds two-phase `io_uring` quiesce for `Pause` and `Checkpoint` (`ErrPauseIOUringBusy`, `ErrCheckpointIOUringBusy`, manifest version 4 with `io_uring`), resumes checkpoint teardown in strict reverse quiesce order, and parks restored tasks across `Kernel.Start` before `StartAfterRestore`.
+  - Adds 41 syscall tests, 15 sandbox pause/checkpoint/restore tests, and 10 guest `iouringprobe` E2E tests across backends and 16 KiB / Android suites.
+- **`SCM_RIGHTS` refusal errno parity (`pkg/sentry/socket/control`, `internal/acceptprog/iouringprobe`, `e2e/`)** (#561):
+  - Returns `EINVAL` instead of `EBADF` in `NewSCMRights` when a file reports `DenySCMRights()`, matching Linux v6.18 `net/core/scm.c:scm_fp_copy` while preserving fd-by-fd `EBADF` ordering for invalid descriptors.
+  - Adds the `scm-rights-einval` guest subtest to `iouringprobe` and `TestE2EIOUringCore`.
+
+### Netstack and Networking
+
+- **Extra in-guest DNS stub addresses and lowercase `/etc/hosts` aliases (`pkg/netbackend`, `pkg/gvx`, `pkg/rungvx`, `pkg/tcpip/stack`, `e2e/`)** (#559, fixes #554):
+  - Adds `Config.DNSStubAddrs` and repeatable `--dns-stub` (`run` and `restore`) in NAT mode so guests can query extra stub listeners (such as `127.0.0.11:53` and `10.0.2.53:53`) over UDP and TCP through the virtual DNS relay alongside `10.0.2.3:53`.
+  - Aligns `NATPolicy` explicit stub matching before the `10.0.2.3:53` fallback across admission, replies, upstream tracking, TX bandwidth shaping, and live replacement revocation.
+  - Keeps `dnsStubLoopbackEndpoint` unsavable across checkpoint/restore (`preserve_restore_xplat.go` checks `NetworkLinkEndpoint` before `IsLoopback`) and emits a lowercase `/etc/hosts` alias for mixed-case hostnames.
+- **Extra L3 packet-link NICs alongside NAT `eth0` (`pkg/netbackend`, `pkg/gvx`, `pkg/rungvx`, `e2e/`)** (#560, fixes #558):
+  - Adds `Config.ExtraLinks` and repeatable `--link-nic name=NAME,socket=PATH[,mtu=N]` (`run` and `restore`) in NAT mode, reusing `packet_link` framing and socket handling without owning or closing the shared NAT stack.
+  - Snapshots and reapplies per-NIC `nic_id`, addresses, MTU, and routes by configured name under `CheckpointManifest.ExtraLinks` across checkpoint and restore, preserving stable NIC IDs regardless of slice order.
+
+### Filesystems and Host Compatibility
+
+- **Pre-4.11 Linux `hostfs` `fstatat` fallback (`pkg/sentry/fsimpl/hostfs`, `pkg/gvx`)** (#541):
+  - Falls back from `statx` to `fstatat` (and `fstat` for open descriptors) after the first `ENOSYS` on Linux kernels before 4.11 (such as 4.9 kernels on upgraded Android 11/12 devices).
+  - Keeps `.gvx_meta` records keyed by path when birth time is unavailable and allows `fstatat` in the Sentry seccomp filter only when the host kernel lacks `statx`.
+
+### macOS GPU Renderer Packaging
+
+- **Homebrew `mesa-source` `spirv-tools` toolchain pin (`ext/workers/gpu-renderer/third_party.lock`)** (#563):
+  - Updates `TOOLCHAIN.spirv-tools.version` (`1.4.363.0` to `1.4.370.0`) to match current `macos-26` Homebrew formulas, verified with `--driver-source mesa-source`, `--selftest` (`venus` and `virgl`), GPU extension tests, and Gate G1 (`TestE2EGateGPUVulkan`).
+
+## [v0.42.10002026121400] - 2026-12-20
+
+Superseded before release publication by `v0.42.10012026121400`. This tag wires the pure-Go `io_uring` guest syscalls behind an opt-in switch (`-io-uring` / `Config.IOUring`), refuses `io_uring` descriptors in `SCM_RIGHTS` with `EINVAL`, adds extra in-guest NAT DNS stub listeners and lowercase `/etc/hosts` aliases, adds extra L3 packet-link NICs alongside NAT `eth0`, and adds a `hostfs` `fstatat` fallback for pre-4.11 Linux kernels. Existing `v0.41.10052026121400` checkpoint archives remain load-compatible when `io_uring` is disabled; sandboxes with `io_uring` enabled write manifest version 4 (`io_uring: true`) and require matching `Config.IOUring.Enabled` on restore.
+
+### Sentry and `io_uring`
+
+- **Opt-in `io_uring` syscall wiring (`pkg/sentry/syscalls/linux`, `pkg/sentry/iouring`, `pkg/gvx`, `pkg/rungvx`, `docs/components/io-uring.md`, `e2e/`)** (#548):
+  - Routes `io_uring_setup` (425), `io_uring_enter` (426), and `io_uring_register` (427) on `amd64` and `arm64` to `pkg/sentry/iouring` behind `Config.IOUring.Enabled` and `rungvx run -io-uring` (disabled by default, returning `ENOSYS`).
+  - Exposes `Config.IOUring.Limits` (defaulting zero fields and rejecting negative values with `ErrInvalidConfig`) and registers the core engine opcodes (`NOP`, `POLL_ADD`, `POLL_REMOVE`, `TIMEOUT`, `TIMEOUT_REMOVE`, `ASYNC_CANCEL`, and `LINK_TIMEOUT`) along with register opcodes.
+  - Adds two-phase `io_uring` quiesce for `Pause` and `Checkpoint` (`ErrPauseIOUringBusy`, `ErrCheckpointIOUringBusy`, manifest version 4 with `io_uring`), resumes checkpoint teardown in strict reverse quiesce order, and parks restored tasks across `Kernel.Start` before `StartAfterRestore`.
+  - Adds 41 syscall tests, 15 sandbox pause/checkpoint/restore tests, and 10 guest `iouringprobe` E2E tests across backends and 16 KiB / Android suites.
+- **`SCM_RIGHTS` refusal errno parity (`pkg/sentry/socket/control`, `internal/acceptprog/iouringprobe`, `e2e/`)** (#561):
+  - Returns `EINVAL` instead of `EBADF` in `NewSCMRights` when a file reports `DenySCMRights()`, matching Linux v6.18 `net/core/scm.c:scm_fp_copy` while preserving fd-by-fd `EBADF` ordering for invalid descriptors.
+  - Adds the `scm-rights-einval` guest subtest to `iouringprobe` and `TestE2EIOUringCore`.
+
+### Netstack and Networking
+
+- **Extra in-guest DNS stub addresses and lowercase `/etc/hosts` aliases (`pkg/netbackend`, `pkg/gvx`, `pkg/rungvx`, `pkg/tcpip/stack`, `e2e/`)** (#559, fixes #554):
+  - Adds `Config.DNSStubAddrs` and repeatable `--dns-stub` (`run` and `restore`) in NAT mode so guests can query extra stub listeners (such as `127.0.0.11:53` and `10.0.2.53:53`) over UDP and TCP through the virtual DNS relay alongside `10.0.2.3:53`.
+  - Aligns `NATPolicy` explicit stub matching before the `10.0.2.3:53` fallback across admission, replies, upstream tracking, TX bandwidth shaping, and live replacement revocation.
+  - Keeps `dnsStubLoopbackEndpoint` unsavable across checkpoint/restore (`preserve_restore_xplat.go` checks `NetworkLinkEndpoint` before `IsLoopback`) and emits a lowercase `/etc/hosts` alias for mixed-case hostnames.
+- **Extra L3 packet-link NICs alongside NAT `eth0` (`pkg/netbackend`, `pkg/gvx`, `pkg/rungvx`, `e2e/`)** (#560, fixes #558):
+  - Adds `Config.ExtraLinks` and repeatable `--link-nic name=NAME,socket=PATH[,mtu=N]` (`run` and `restore`) in NAT mode, reusing `packet_link` framing and socket handling without owning or closing the shared NAT stack.
+  - Snapshots and reapplies per-NIC `nic_id`, addresses, MTU, and routes by configured name under `CheckpointManifest.ExtraLinks` across checkpoint and restore, preserving stable NIC IDs regardless of slice order.
+
+### Filesystems and Host Compatibility
+
+- **Pre-4.11 Linux `hostfs` `fstatat` fallback (`pkg/sentry/fsimpl/hostfs`, `pkg/gvx`)** (#541):
+  - Falls back from `statx` to `fstatat` (and `fstat` for open descriptors) after the first `ENOSYS` on Linux kernels before 4.11 (such as 4.9 kernels on upgraded Android 11/12 devices).
+  - Keeps `.gvx_meta` records keyed by path when birth time is unavailable and allows `fstatat` in the Sentry seccomp filter only when the host kernel lacks `statx`.
+
 ## [v0.41.10052026121400] - 2026-12-17
 
 This patch release syncs upstream gVisor from `release-20261207.4` (`be2bd80cce`) to `release-20261214.0` (`6ef94a75066d`, 27 upstream commits) and ports memory-proportional TCP receive buffer clamping to `gvx` netstack initialization. Because upstream `gofer`/`nvproxy` state schemas and `guestNetnsCreator` gained saved fields, checkpoints from earlier `v0.41.x` releases are not load-compatible with this release.

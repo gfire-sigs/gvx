@@ -28,8 +28,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Independent Linux uapi constants and structs for fixed files and direct
-// descriptors (include/uapi/linux/io_uring.h).
+// Independent Linux uapi constant for fixed files
+// (include/uapi/linux/io_uring.h).
 const (
 	ioSQEFixedFile = 1 << 0
 
@@ -50,6 +50,42 @@ const (
 	ioRingRegisterFilesSkip  = -2
 	ioRingFileIndexAlloc     = 0xffffffff
 )
+
+func probeWaitCQE(r *probeRing, want uint32) ([]ioUringCQE, error) {
+	head := r.cqHead()
+	if r.cqTail()-head < want {
+		if errno := waitCQETimeout(r, want, 5*time.Second); errno != 0 {
+			return nil, fmt.Errorf("enter wait(%d): %w", want, errno)
+		}
+	}
+	out := make([]ioUringCQE, want)
+	for i := range want {
+		out[i] = r.readCQE(head + i)
+	}
+	r.setCQHead(head + want)
+	return out, nil
+}
+
+func probeTempFile(prefix string, content []byte) (int, string, error) {
+	dir, err := os.MkdirTemp("", prefix)
+	if err != nil {
+		return -1, "", err
+	}
+	p := filepath.Join(dir, "f")
+	fd, err := unix.Open(p, unix.O_CREAT|unix.O_RDWR|unix.O_TRUNC, 0o600)
+	if err != nil {
+		_ = os.RemoveAll(dir)
+		return -1, "", err
+	}
+	if len(content) > 0 {
+		if _, err := unix.Write(fd, content); err != nil {
+			_ = unix.Close(fd)
+			_ = os.RemoveAll(dir)
+			return -1, "", err
+		}
+	}
+	return fd, dir, nil
+}
 
 type ioUringRsrcRegister struct {
 	Nr    uint32
@@ -89,42 +125,6 @@ var filesSubtests = []subtest{
 	{"fixed-fd-install", testFixedFDInstall},
 	{"close-direct", testCloseDirect},
 	{"rsrc-tags-files", testRsrcTagsFiles},
-}
-
-func probeWaitCQE(r *probeRing, want uint32) ([]ioUringCQE, error) {
-	head := r.cqHead()
-	if r.cqTail()-head < want {
-		if errno := waitCQETimeout(r, want, 5*time.Second); errno != 0 {
-			return nil, fmt.Errorf("enter wait(%d): %v", want, errno)
-		}
-	}
-	out := make([]ioUringCQE, want)
-	for i := range want {
-		out[i] = r.readCQE(head + i)
-	}
-	r.setCQHead(head + want)
-	return out, nil
-}
-
-func probeTempFile(prefix string, content []byte) (int, string, error) {
-	dir, err := os.MkdirTemp("", prefix)
-	if err != nil {
-		return -1, "", err
-	}
-	p := filepath.Join(dir, "f")
-	fd, err := unix.Open(p, unix.O_CREAT|unix.O_RDWR|unix.O_TRUNC, 0o600)
-	if err != nil {
-		_ = os.RemoveAll(dir)
-		return -1, "", err
-	}
-	if len(content) > 0 {
-		if _, err := unix.Write(fd, content); err != nil {
-			_ = unix.Close(fd)
-			_ = os.RemoveAll(dir)
-			return -1, "", err
-		}
-	}
-	return fd, dir, nil
 }
 
 func testFilesRegister() error {

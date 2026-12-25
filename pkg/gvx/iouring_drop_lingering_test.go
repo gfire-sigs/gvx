@@ -26,13 +26,12 @@ import (
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
+	"z.gfire.dev/gvx/pkg/sentry/fsimpl/pipefs"
 	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/memmap"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/waiter"
-
-	"z.gfire.dev/gvx/pkg/sentry/fsimpl/pipefs"
-	"z.gfire.dev/gvx/pkg/sentry/memmap"
 )
 
 // runAsync runs fn as task work on h.task and returns a channel that receives
@@ -235,7 +234,7 @@ func setupLingeringPoll(t *testing.T, h *ckptTaskHarness, userData uint64) *ling
 		if err != nil {
 			return err
 		}
-		if err := q2SubmitRing(task, &lp.ckptRing, linux.IOUringSqe{
+		if err := q2SubmitOne(task, &lp.ckptRing, linux.IOUringSqe{
 			Opcode:   linux.IORING_OP_POLL_ADD,
 			Fd:       sockFD,
 			UserData: userData,
@@ -259,7 +258,7 @@ func TestIOUringAsyncCancelLingeringReleaseIsInterruptible(t *testing.T) {
 	h := bootCkptIOUringKernel(t, "iouring-cancel-linger")
 	lp := setupLingeringPoll(t, h, 0x7801)
 	cancelDone := h.runAsync(func(task *kernel.Task) error {
-		return q2SubmitRing(task, &lp.ckptRing, linux.IOUringSqe{
+		return q2SubmitOne(task, &lp.ckptRing, linux.IOUringSqe{
 			Opcode:          linux.IORING_OP_ASYNC_CANCEL,
 			AddrOrSpliceOff: 0x7801,
 			UserData:        0x7802,
@@ -360,7 +359,7 @@ func TestIOUringLinkedAsyncCancelOnPeerSyncCancelDoesNotBlockPause(t *testing.T)
 			return err
 		}
 		ring := ckptRing{ringFD: ringFD, params: params, ringsAddr: ringsAddr, sqesAddr: sqesAddr}
-		if err := q2SubmitRing(task, &ring, linux.IOUringSqe{
+		if err := q2SubmitOne(task, &ring, linux.IOUringSqe{
 			Opcode:   linux.IORING_OP_POLL_ADD,
 			Fd:       sockFD,
 			UserData: p2Data,
@@ -379,7 +378,7 @@ func TestIOUringLinkedAsyncCancelOnPeerSyncCancelDoesNotBlockPause(t *testing.T)
 			Flags:    linux.IOSQE_IO_HARDLINK,
 			Fd:       quietFD,
 			UserData: p1Data,
-		}, linux.POLLIN, 0); err != nil {
+		}, linux.POLLIN); err != nil {
 			return err
 		}
 		if err := ckptPutSQE(task, sqesAddr, (sqTail+1)&(params.SqEntries-1), linux.IOUringSqe{
@@ -387,7 +386,7 @@ func TestIOUringLinkedAsyncCancelOnPeerSyncCancelDoesNotBlockPause(t *testing.T)
 			Fd:              -1,
 			AddrOrSpliceOff: p2Data,
 			UserData:        cancelData,
-		}, 0, 0); err != nil {
+		}, 0); err != nil {
 			return err
 		}
 		sqTail += 2
@@ -509,7 +508,7 @@ func setupLingeringChain(t *testing.T, owner *ckptTaskHarness, lc *lingerControl
 			return err
 		}
 		var sqTail uint32
-		if err := q2SubmitOne(task, ch.ringFD, params, ch.ringsAddr, ch.sqesAddr, &sqTail, linux.IOUringSqe{
+		if err := newQ2RawRing(ch.ringFD, params, ch.ringsAddr, ch.sqesAddr, &sqTail).submit(task, linux.IOUringSqe{
 			Opcode:   linux.IORING_OP_POLL_ADD,
 			Fd:       sockFD,
 			UserData: 0x7801,
@@ -520,14 +519,14 @@ func setupLingeringChain(t *testing.T, owner *ckptTaskHarness, lc *lingerControl
 		if _, err := ckptInvokeSyscall(task, ckptSysClose, arch.SyscallArguments{{Value: uintptr(sockFD)}}); err != nil {
 			return fmt.Errorf("close(socket): %w", err)
 		}
-		// POLL_ADD (IOSQE_IO_HARDLINK) -> READ: the READ captures the
+		// Hard-linked POLL_ADD followed by READ: the READ captures the
 		// owner's memory manager and descriptor table.
 		if err := ckptPutSQE(task, ch.sqesAddr, sqTail&(params.SqEntries-1), linux.IOUringSqe{
 			Opcode:   linux.IORING_OP_POLL_ADD,
 			Flags:    linux.IOSQE_IO_HARDLINK,
 			Fd:       quietFD,
 			UserData: 0x7802,
-		}, linux.POLLIN, 0); err != nil {
+		}, linux.POLLIN); err != nil {
 			return err
 		}
 		if err := ckptPutSQE(task, ch.sqesAddr, (sqTail+1)&(params.SqEntries-1), linux.IOUringSqe{
@@ -536,7 +535,7 @@ func setupLingeringChain(t *testing.T, owner *ckptTaskHarness, lc *lingerControl
 			AddrOrSpliceOff: uint64(owner.scratch + 2*hostarch.Addr(page)),
 			Len:             8,
 			UserData:        0x7803,
-		}, 0, 0); err != nil {
+		}, 0); err != nil {
 			return err
 		}
 		sqTail += 2
@@ -545,7 +544,7 @@ func setupLingeringChain(t *testing.T, owner *ckptTaskHarness, lc *lingerControl
 		}
 		n, err := ckptInvokeSyscall(task, 426, arch.SyscallArguments{{Value: uintptr(ch.ringFD)}, {Value: 2}})
 		if err != nil || n != 2 {
-			return fmt.Errorf("io_uring_enter(POLL_ADD -> READ) = (%d, %v), want 2", n, err)
+			return fmt.Errorf("io_uring_enter(POLL_ADD linked to READ) = (%d, %w), want 2", n, err)
 		}
 		return nil
 	})
@@ -708,7 +707,7 @@ func TestIOUringSQPollBatchReleasesFDTableBeforeLingeringSocket(t *testing.T) {
 			Opcode:   linux.IORING_OP_CLOSE,
 			Fd:       sockFD,
 			UserData: 0x7901,
-		}, 0, 0); err != nil {
+		}, 0); err != nil {
 			return err
 		}
 		if err := ckptPutU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {

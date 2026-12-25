@@ -692,11 +692,11 @@ func offTaskStaticKinds() []offTaskKind {
 			return matrixFile{fd: fd, absPath: p}, err
 		}},
 		{"pipe-read", func(e *offTaskEnv, task *kernel.Task) (matrixFile, error) {
-			r, _, err := makeFileOpsPipeFDs(task, e.argPage, 0)
+			r, _, err := makeFileOpsPipeFDs(task, e.argPage)
 			return matrixFile{fd: r}, err
 		}},
 		{"pipe-write", func(e *offTaskEnv, task *kernel.Task) (matrixFile, error) {
-			_, w, err := makeFileOpsPipeFDs(task, e.argPage, 0)
+			_, w, err := makeFileOpsPipeFDs(task, e.argPage)
 			return matrixFile{fd: w}, err
 		}},
 		{"eventfd", func(e *offTaskEnv, task *kernel.Task) (matrixFile, error) {

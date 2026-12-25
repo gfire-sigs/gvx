@@ -1087,7 +1087,10 @@ func TestRPCFSWatchNotificationsAndLifecycle(t *testing.T) {
 	if err := oneVD.Dentry().Impl().(interface{ AdmitInotifyWatch() error }).AdmitInotifyWatch(); err != nil {
 		t.Fatalf("AdmitInotifyWatch(/one.txt): %v", err)
 	}
-	oneWD := ino.AddWatch(oneVD.Dentry(), linux.IN_MODIFY|linux.IN_DELETE_SELF)
+	oneWD, err := ino.AddWatch(oneVD.Dentry(), linux.IN_MODIFY|linux.IN_DELETE_SELF)
+	if err != nil {
+		t.Fatalf("AddWatch(/one.txt): %v", err)
+	}
 
 	dirVD, err := vfsObj.GetDentryAt(ctx, creds, pop("/"), &vfs.GetDentryOptions{})
 	if err != nil {
@@ -1097,7 +1100,10 @@ func TestRPCFSWatchNotificationsAndLifecycle(t *testing.T) {
 	if err := dirVD.Dentry().Impl().(interface{ AdmitInotifyWatch() error }).AdmitInotifyWatch(); err != nil {
 		t.Fatalf("AdmitInotifyWatch(/): %v", err)
 	}
-	dirWD := ino.AddWatch(dirVD.Dentry(), linux.IN_CREATE|linux.IN_DELETE)
+	dirWD, err := ino.AddWatch(dirVD.Dentry(), linux.IN_CREATE|linux.IN_DELETE)
+	if err != nil {
+		t.Fatalf("AddWatch(/): %v", err)
+	}
 
 	// Third distinct watched path must hit maxWatches=2 and return ENOSPC.
 	twoVD, err := vfsObj.GetDentryAt(ctx, creds, pop("/two.txt"), &vfs.GetDentryOptions{})
@@ -1143,7 +1149,10 @@ func TestRPCFSWatchNotificationsAndLifecycle(t *testing.T) {
 	if err := oneVD.Dentry().Impl().(interface{ AdmitInotifyWatch() error }).AdmitInotifyWatch(); err != nil {
 		t.Fatalf("re-AdmitInotifyWatch(/one.txt): %v", err)
 	}
-	reWD := ino.AddWatch(oneVD.Dentry(), linux.IN_MODIFY)
+	reWD, err := ino.AddWatch(oneVD.Dentry(), linux.IN_MODIFY)
+	if err != nil {
+		t.Fatalf("re-AddWatch(/one.txt): %v", err)
+	}
 	client.emit(NotifyEvent{Path: "one.txt", Mask: linux.IN_MODIFY})
 	gotWD, gotMask, _, _ = readOneInotifyEvent(t, ctx, inFD)
 	if gotWD != reWD || gotMask != linux.IN_MODIFY {
@@ -1264,5 +1273,570 @@ func TestLandlockSlotAndWalkAncestors(t *testing.T) {
 	}
 	if err := dom.CheckAccessFS(ctx, stayFileVD, linux.LANDLOCK_ACCESS_FS_READ_FILE, nil); err != nil {
 		t.Errorf("CheckAccessFS(file under renamed allowed dir, READ_FILE) = %v, want nil", err)
+	}
+}
+
+type modeOverrideClient struct {
+	Client
+	mu    sync.RWMutex
+	modes map[string]uint32
+}
+
+func (c *modeOverrideClient) setMode(rel string, mode uint32) {
+	c.mu.Lock()
+	if c.modes == nil {
+		c.modes = make(map[string]uint32)
+	}
+	c.modes[rel] = mode
+	c.mu.Unlock()
+}
+
+func (c *modeOverrideClient) Stat(ctx goContext.Context, rel string) (Entry, error) {
+	e, err := c.Client.Stat(ctx, rel)
+	if err != nil {
+		return e, err
+	}
+	key := rel
+	if key == "" {
+		key = "."
+	}
+	c.mu.RLock()
+	m, ok := c.modes[key]
+	c.mu.RUnlock()
+	if ok {
+		e.Mode = (e.Mode & linux.S_IFMT) | m
+		e.UID = 0
+		e.GID = 0
+	}
+	return e, nil
+}
+
+type testRPCFSRootType struct {
+	client Client
+}
+
+func (testRPCFSRootType) Name() string              { return "test-rpcfs-root" }
+func (testRPCFSRootType) Release(gvcontext.Context) {}
+
+func (t testRPCFSRootType) GetFilesystem(ctx gvcontext.Context, vfsObj *vfs.VirtualFilesystem, _ *auth.Credentials, _ string, _ vfs.GetFilesystemOptions) (*vfs.Filesystem, *vfs.Dentry, error) {
+	return NewFilesystem(ctx, vfsObj, t.client, "test-root", false)
+}
+
+func openTempLocalClient(t *testing.T) *localRootClient {
+	t.Helper()
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &localRootClient{root: root}
+	t.Cleanup(func() { _ = client.Close() })
+	return client
+}
+
+type checkReadableEnv struct {
+	t      *testing.T
+	vfsObj *vfs.VirtualFilesystem
+	ctx    gvcontext.Context
+	creds  *auth.Credentials
+	rootVD vfs.VirtualDentry
+	client *modeOverrideClient
+}
+
+func setupMountedRPCFSForCheckReadable(t *testing.T) *checkReadableEnv {
+	t.Helper()
+	outerClient := openTempLocalClient(t)
+	client := &modeOverrideClient{Client: openTempLocalClient(t)}
+	client.setMode(".", 0o755)
+
+	ctx := gvcontext.Background()
+	creds := auth.NewRootCredentials(auth.NewRootUserNamespace())
+	vfsObj := &vfs.VirtualFilesystem{}
+	if err := vfsObj.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { vfsObj.Release(ctx) })
+	vfsObj.MustRegisterFilesystemType("test-rpcfs-root", testRPCFSRootType{client: outerClient}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
+
+	mntns, err := vfsObj.NewMountNamespace(ctx, creds, "", "test-rpcfs-root", &vfs.MountOptions{}, nil)
+	if err != nil {
+		t.Fatalf("NewMountNamespace: %v", err)
+	}
+	t.Cleanup(func() { mntns.DecRef(ctx) })
+	ctx = vfs.WithMountNamespace(ctx, mntns)
+	rootVD := mntns.Root(ctx)
+	t.Cleanup(func() { rootVD.DecRef(ctx) })
+
+	pop := func(p string, follow bool) *vfs.PathOperation {
+		return &vfs.PathOperation{Root: rootVD, Start: rootVD, Path: fspath.Parse(p), FollowFinalSymlink: follow}
+	}
+	if err := vfsObj.MkdirAt(ctx, creds, pop("/mnt", false), &vfs.MkdirOptions{Mode: 0o755}); err != nil {
+		t.Fatalf("MkdirAt(/mnt): %v", err)
+	}
+	rpcFS, rpcRootD, err := NewFilesystem(ctx, vfsObj, client, "host-dir", false)
+	if err != nil {
+		t.Fatalf("NewFilesystem: %v", err)
+	}
+	rpcMnt := vfsObj.NewDisconnectedMount(rpcFS, rpcRootD, &vfs.MountOptions{})
+	rpcFS.DecRef(ctx)
+	rpcRootD.DecRef(ctx)
+	if err := vfsObj.ConnectMountAt(ctx, creds, rpcMnt, pop("/mnt", true)); err != nil {
+		t.Fatalf("ConnectMountAt(/mnt): %v", err)
+	}
+	if err := vfsObj.MkdirAt(ctx, creds, pop("/mnt/sub", false), &vfs.MkdirOptions{Mode: 0o755}); err != nil {
+		t.Fatalf("MkdirAt(/mnt/sub): %v", err)
+	}
+	return &checkReadableEnv{
+		t:      t,
+		vfsObj: vfsObj,
+		ctx:    ctx,
+		creds:  creds,
+		rootVD: rootVD,
+		client: client,
+	}
+}
+
+func (e *checkReadableEnv) createModeFile(path string, mode linux.FileMode) {
+	e.t.Helper()
+	pop := &vfs.PathOperation{Root: e.rootVD, Start: e.rootVD, Path: fspath.Parse(path), FollowFinalSymlink: true}
+	fd, err := e.vfsObj.OpenAt(e.ctx, e.creds, pop, &vfs.OpenOptions{
+		Flags: linux.O_RDWR | linux.O_CREAT | linux.O_TRUNC,
+		Mode:  mode,
+	})
+	if err != nil {
+		e.t.Fatalf("OpenAt(%s): %v", path, err)
+	}
+	fd.DecRef(e.ctx)
+	if err := e.vfsObj.SetStatAt(e.ctx, e.creds, pop, &vfs.SetStatOptions{
+		Stat: linux.Statx{Mask: linux.STATX_MODE, Mode: uint16(mode)},
+	}); err != nil {
+		e.t.Fatalf("SetStatAt(%s): %v", path, err)
+	}
+	e.client.setMode(strings.TrimPrefix(path, "/mnt/"), uint32(mode))
+}
+
+func (e *checkReadableEnv) assertGetDentryReadable(creds *auth.Credentials, path string, checkReadable, wantEACCES bool) {
+	e.t.Helper()
+	pop := &vfs.PathOperation{Root: e.rootVD, Start: e.rootVD, Path: fspath.Parse(path), FollowFinalSymlink: true}
+	vd, err := e.vfsObj.GetDentryAt(e.ctx, creds, pop, &vfs.GetDentryOptions{CheckReadable: checkReadable})
+	if err == nil {
+		vd.DecRef(e.ctx)
+	}
+	if wantEACCES {
+		if !linuxerr.Equals(linuxerr.EACCES, err) {
+			e.t.Fatalf("GetDentryAt(%q, CheckReadable=%t) = %v, want EACCES", path, checkReadable, err)
+		}
+		return
+	}
+	if err != nil {
+		e.t.Fatalf("GetDentryAt(%q, CheckReadable=%t) = %v, want nil", path, checkReadable, err)
+	}
+}
+
+func TestRPCFSGetDentryAtCheckReadable(t *testing.T) {
+	env := setupMountedRPCFSForCheckReadable(t)
+	env.createModeFile("/mnt/secret", 0o600)
+	env.createModeFile("/mnt/public", 0o644)
+
+	unpriv := auth.NewUserCredentials(1000, 1000, nil, nil, env.creds.UserNamespace)
+	env.assertGetDentryReadable(unpriv, "/mnt/secret", true, true)
+	env.assertGetDentryReadable(unpriv, "/mnt/secret", false, false)
+	env.assertGetDentryReadable(unpriv, "/mnt/public", true, false)
+
+	// Remote mount-root mode changes (0700 and execute-only 0711) must be
+	// observed via fresh remote Stat(".") across "/mnt", "/mnt/.", and
+	// "/mnt/sub/..".
+	mountPaths := []string{"/mnt", "/mnt/.", "/mnt/sub/.."}
+	for _, rootMode := range []uint32{0o700, 0o711} {
+		env.client.setMode(".", rootMode)
+		for _, p := range mountPaths {
+			env.assertGetDentryReadable(unpriv, p, true, true)
+		}
+	}
+
+	env.client.setMode(".", 0o755)
+	for _, p := range mountPaths {
+		env.assertGetDentryReadable(unpriv, p, true, false)
+	}
+}
+
+func (m *stallMount) remountReadOnly() error {
+	return m.vfsObj.SetMountAttrAt(m.ctx, m.creds, m.pop("."), &vfs.MountOptions{ReadOnly: true}, &vfs.MountOptions{}, 0, false)
+}
+
+type rpcfsReplyBarrier struct {
+	*trackerCtx
+	waiting chan struct{}
+	replied chan struct{}
+	resume  chan struct{}
+}
+
+func (c *rpcfsReplyBarrier) Block(done <-chan struct{}) error {
+	if !c.HasSideEffect() {
+		return c.trackerCtx.Block(done)
+	}
+	close(c.waiting)
+	<-done
+	close(c.replied)
+	<-c.resume
+	return nil
+}
+
+func awaitMutationResult(t *testing.T, result <-chan error, want error) {
+	t.Helper()
+	select {
+	case err := <-result:
+		if err != want {
+			t.Fatalf("mutation = %v, want %v", err, want)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for mutation")
+	}
+}
+
+type rpcfsPathState struct {
+	dir  bool
+	size int64
+}
+
+var rpcfsMissingPath = rpcfsPathState{size: -1}
+
+func checkRPCFSPath(t *testing.T, hostPath string, want rpcfsPathState) {
+	t.Helper()
+	var got rpcfsPathState
+	switch st, err := os.Stat(hostPath); {
+	case errors.Is(err, os.ErrNotExist):
+		got = rpcfsMissingPath
+	case err != nil:
+		t.Fatal(err)
+	case st.IsDir():
+		got.dir = true
+	default:
+		got.size = st.Size()
+	}
+	if got != want {
+		t.Fatalf("host path %q = %+v, want %+v", hostPath, got, want)
+	}
+}
+
+type rpcfsMountMutation func(gvcontext.Context, *stallMount, string) error
+
+func rpcfsOpenMutation(flags uint32) rpcfsMountMutation {
+	return func(ctx gvcontext.Context, m *stallMount, rel string) error {
+		fd, err := m.vfsObj.OpenAt(ctx, m.creds, m.pop(rel), &vfs.OpenOptions{Flags: flags, Mode: 0o644})
+		if err != nil {
+			return err
+		}
+		fd.DecRef(m.ctx)
+		return nil
+	}
+}
+
+func rpcfsMkdirMutation(ctx gvcontext.Context, m *stallMount, rel string) error {
+	return m.vfsObj.MkdirAt(ctx, m.creds, m.pop(rel), &vfs.MkdirOptions{Mode: 0o755})
+}
+
+func rpcfsSetSizeMutation(ctx gvcontext.Context, m *stallMount, rel string) error {
+	return m.vfsObj.SetStatAt(ctx, m.creds, m.pop(rel), &vfs.SetStatOptions{
+		Stat: linux.Statx{Mask: linux.STATX_SIZE, Size: 1},
+	})
+}
+
+func rpcfsUnlinkMutation(ctx gvcontext.Context, m *stallMount, rel string) error {
+	return m.vfsObj.UnlinkAt(ctx, m.creds, m.pop(rel))
+}
+
+// testRPCFSMutationRemount tries the read-only transition both during the RPC
+// and after its reply but before the syscall can finish (or install its FD).
+func testRPCFSMutationRemount(t *testing.T, mutate rpcfsMountMutation, existing bool, changed rpcfsPathState) {
+	t.Helper()
+	m := newStallMount(t, 0)
+	first, second := filepath.Join(m.dir, "first"), filepath.Join(m.dir, "second")
+	initial := rpcfsMissingPath
+	if existing {
+		for _, p := range []string{first, second} {
+			if err := os.WriteFile(p, []byte("seed"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		initial = rpcfsPathState{size: 4}
+	}
+	barrier := &rpcfsReplyBarrier{
+		trackerCtx: newTrackerCtx(),
+		waiting:    make(chan struct{}),
+		replied:    make(chan struct{}),
+		resume:     make(chan struct{}),
+	}
+	resume := sync.OnceFunc(func() { close(barrier.resume) })
+	t.Cleanup(resume)
+	result := make(chan error, 1)
+	go func() { result <- mutate(barrier, m, "first") }()
+	awaitEnter(t, m.client.entered)
+	awaitEnter(t, barrier.waiting)
+	if err := m.remountReadOnly(); err != linuxerr.EBUSY {
+		t.Fatalf("read-only transition during RPC = %v, want EBUSY", err)
+	}
+	m.client.unblock()
+	awaitEnter(t, barrier.replied)
+	if err := m.remountReadOnly(); err != linuxerr.EBUSY {
+		t.Fatalf("read-only transition after reply, before syscall completion = %v, want EBUSY", err)
+	}
+	resume()
+	awaitMutationResult(t, result, nil)
+	checkRPCFSPath(t, first, changed)
+
+	if err := m.remountReadOnly(); err != nil {
+		t.Fatalf("read-only transition after syscall and FD close: %v", err)
+	}
+	if err := mutate(m.ctx, m, "second"); err != linuxerr.EROFS {
+		t.Fatalf("mutation on read-only mount = %v, want EROFS", err)
+	}
+	checkRPCFSPath(t, second, initial)
+}
+
+func TestRPCFSMutationMountSetattr(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		mutate   rpcfsMountMutation
+		existing bool
+		changed  rpcfsPathState
+	}{
+		{name: "Mkdir", mutate: rpcfsMkdirMutation, changed: rpcfsPathState{dir: true}},
+		{name: "CreateWriteOnly", mutate: rpcfsOpenMutation(linux.O_CREAT | linux.O_WRONLY)},
+		{name: "CreateReadOnly", mutate: rpcfsOpenMutation(linux.O_CREAT | linux.O_RDONLY)},
+		{name: "TruncateReadOnly", mutate: rpcfsOpenMutation(linux.O_TRUNC | linux.O_RDONLY), existing: true},
+		{name: "TruncateWriteOnly", mutate: rpcfsOpenMutation(linux.O_TRUNC | linux.O_WRONLY), existing: true},
+		{name: "SetStat", mutate: rpcfsSetSizeMutation, existing: true, changed: rpcfsPathState{size: 1}},
+		{name: "Unlink", mutate: rpcfsUnlinkMutation, existing: true, changed: rpcfsMissingPath},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testRPCFSMutationRemount(t, tc.mutate, tc.existing, tc.changed)
+		})
+	}
+}
+
+func TestRPCFSCreateErrorReleasesMountWriter(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "PeerError", err: linuxerr.EIO},
+		{name: "AlreadyExistsRetry", err: linuxerr.EEXIST},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newStallMount(t, 0)
+			hostPath := filepath.Join(m.dir, "target")
+			m.client.beforeCall = func(_ goContext.Context, op string) error {
+				if op != "create" {
+					return nil
+				}
+				if tc.err == linuxerr.EEXIST {
+					if err := os.WriteFile(hostPath, []byte("peer"), 0o644); err != nil {
+						return linuxerr.EIO
+					}
+				}
+				return tc.err
+			}
+			m.client.unblock()
+			wantErr, wantPath := tc.err, rpcfsMissingPath
+			if tc.err == linuxerr.EEXIST {
+				wantErr, wantPath = nil, rpcfsPathState{size: 4}
+			}
+			if err := rpcfsOpenMutation(linux.O_CREAT|linux.O_WRONLY)(m.ctx, m, "target"); err != wantErr {
+				t.Fatalf("OpenAt = %v, want %v", err, wantErr)
+			}
+			checkRPCFSPath(t, hostPath, wantPath)
+			if err := m.remountReadOnly(); err != nil {
+				t.Fatalf("read-only transition after create failure: %v", err)
+			}
+		})
+	}
+}
+
+func startMountMutation(ctx gvcontext.Context, m *stallMount, write bool) (<-chan error, func(), error) {
+	result := make(chan error, 1)
+	if !write {
+		go func() { result <- rpcfsMkdirMutation(ctx, m, "target") }()
+		return result, func() {}, nil
+	}
+	if err := os.WriteFile(filepath.Join(m.dir, "target"), nil, 0o644); err != nil {
+		return nil, nil, err
+	}
+	fd, err := m.vfsObj.OpenAt(m.ctx, m.creds, m.pop("target"), &vfs.OpenOptions{Flags: linux.O_WRONLY})
+	if err != nil {
+		return nil, nil, err
+	}
+	fd.IncRef()
+	go func() {
+		_, err := fd.Write(ctx, usermem.BytesIOSequence([]byte("data")), vfs.WriteOptions{})
+		fd.DecRef(m.ctx)
+		result <- err
+	}()
+	return result, sync.OnceFunc(func() { fd.DecRef(m.ctx) }), nil
+}
+
+func testRPCFSPendingMutation(t *testing.T, ctx gvcontext.Context, interrupt func(), write, disconnect bool) {
+	t.Helper()
+	m := newStallMount(t, 0)
+	result, closeFD, err := startMountMutation(ctx, m, write)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closeFD)
+	awaitEnter(t, m.client.entered)
+	interrupt()
+	awaitMutationResult(t, result, linuxerr.ERESTARTSYS)
+	closeFD()
+	if err := m.remountReadOnly(); err != linuxerr.EBUSY {
+		t.Fatalf("read-only transition with only peer RPC pending = %v, want EBUSY", err)
+	}
+
+	if disconnect {
+		close(m.client.disconnected)
+	} else {
+		m.client.unblock()
+	}
+	if err := m.fs.quiesceForSave(goContext.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.fs.resumeAfterSave(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.remountReadOnly(); err != nil {
+		t.Fatalf("read-only transition after peer RPC ended: %v", err)
+	}
+
+	want := rpcfsPathState{dir: true}
+	switch {
+	case write && disconnect:
+		want = rpcfsPathState{size: 0}
+	case write:
+		want = rpcfsPathState{size: 4}
+	case disconnect:
+		want = rpcfsMissingPath
+	}
+	checkRPCFSPath(t, filepath.Join(m.dir, "target"), want)
+}
+
+func TestRPCFSBoundsAbandonedMutations(t *testing.T) {
+	m := newStallMount(t, 0)
+	result := make(chan error, 1)
+	for i := range maxPendingMutations {
+		ctx := newTrackerCtx()
+		go func() { result <- rpcfsMkdirMutation(ctx, m, fmt.Sprintf("pending-%d", i)) }()
+		awaitEnter(t, m.client.entered)
+		ctx.cancel()
+		awaitMutationResult(t, result, linuxerr.ERESTARTSYS)
+	}
+
+	overflow := newTrackerCtx()
+	t.Cleanup(overflow.cancel)
+	go func() { result <- rpcfsMkdirMutation(overflow, m, "overflow") }()
+	awaitMutationResult(t, result, linuxerr.EAGAIN)
+	if overflow.HasSideEffect() {
+		t.Fatal("rejected mutation marked a side effect")
+	}
+	if got := m.client.calls.Load(); got != maxPendingMutations {
+		t.Fatalf("peer received %d mutations, want %d", got, maxPendingMutations)
+	}
+
+	m.client.unblock()
+	if err := m.fs.quiesceForSave(goContext.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.fs.resumeAfterSave(); err != nil {
+		t.Fatal(err)
+	}
+	go func() { result <- rpcfsMkdirMutation(m.ctx, m, "recovered") }()
+	awaitMutationResult(t, result, nil)
+	checkRPCFSPath(t, filepath.Join(m.dir, "recovered"), rpcfsPathState{dir: true})
+}
+
+type saveDrainContext struct {
+	goContext.Context
+	waiting chan struct{}
+}
+
+func (ctx saveDrainContext) Done() <-chan struct{} {
+	select {
+	case ctx.waiting <- struct{}{}:
+	default:
+	}
+	return ctx.Context.Done()
+}
+
+func TestRPCFSQuiesceBusyResumesRPCs(t *testing.T) {
+	m := newStallMount(t, 0)
+	if err := os.WriteFile(filepath.Join(m.dir, "probe"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mutation := newTrackerCtx()
+	result := make(chan error, 1)
+	go func() { result <- rpcfsMkdirMutation(mutation, m, "pending") }()
+	awaitEnter(t, m.client.entered)
+	mutation.cancel()
+	awaitMutationResult(t, result, linuxerr.ERESTARTSYS)
+
+	handle, ok := HandleOf(m.rootVD.Mount().Filesystem())
+	if !ok {
+		t.Fatal("missing rpcfs handle")
+	}
+	ctx, cancel := goContext.WithCancel(goContext.Background())
+	defer cancel()
+	waiting := make(chan struct{}, 1)
+	drainResult := make(chan error, 1)
+	go func() {
+		drainResult <- handle.QuiesceForSave(saveDrainContext{Context: ctx, waiting: waiting})
+	}()
+	awaitEnter(t, waiting)
+
+	probe := newTrackerCtx()
+	t.Cleanup(probe.cancel)
+	statResult := make(chan error, 1)
+	go func() {
+		_, err := m.vfsObj.StatAt(probe, m.creds, m.pop("probe"), &vfs.StatOptions{})
+		statResult <- err
+	}()
+	awaitEnter(t, probe.blocked)
+
+	cancel()
+	awaitMutationResult(t, drainResult, linuxerr.EBUSY)
+	awaitMutationResult(t, statResult, nil)
+	if err := m.remountReadOnly(); err != linuxerr.EBUSY {
+		t.Fatalf("read-only transition after failed drain = %v, want EBUSY", err)
+	}
+
+	m.client.unblock()
+	if err := handle.QuiesceForSave(goContext.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := handle.ResumeAfterSave(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.remountReadOnly(); err != nil {
+		t.Fatalf("read-only transition after reply: %v", err)
+	}
+	checkRPCFSPath(t, filepath.Join(m.dir, "pending"), rpcfsPathState{dir: true})
+}
+
+func TestRPCFSPendingMutationMountSetattr(t *testing.T) {
+	for _, op := range []struct {
+		name  string
+		write bool
+	}{
+		{name: "Mkdir"},
+		{name: "FDWrite", write: true},
+	} {
+		t.Run(op.name+"/Interrupt", func(t *testing.T) {
+			ctx := newInterruptibleCtx()
+			testRPCFSPendingMutation(t, ctx, ctx.Interrupt, op.write, false)
+		})
+		t.Run(op.name+"/Abandon", func(t *testing.T) {
+			ctx := newTrackerCtx()
+			testRPCFSPendingMutation(t, ctx, ctx.cancel, op.write, false)
+		})
+		t.Run(op.name+"/DisconnectAfterAbandon", func(t *testing.T) {
+			ctx := newTrackerCtx()
+			testRPCFSPendingMutation(t, ctx, ctx.cancel, op.write, true)
+		})
 	}
 }

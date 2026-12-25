@@ -1,0 +1,26 @@
+name: select platforms
+
+on:
+  workflow_call:
+    outputs:
+      targets:
+        description: Native test platforms and optional GPU renderer
+        value: ${{ jobs.select.outputs.targets }}
+
+permissions:
+  contents: read
+
+jobs:
+  select:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      targets: ${{ steps.select.outputs.targets }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - id: select
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: bash scripts/ci-platforms.sh >> "$GITHUB_OUTPUT"

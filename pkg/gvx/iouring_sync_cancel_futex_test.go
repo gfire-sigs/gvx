@@ -99,7 +99,7 @@ func (c *contendedFutexRing) submitStalledRead(t *testing.T) *stalledReadFD {
 			Len:              8,
 			OffOrAddrOrCmdOp: ^uint64(0),
 			UserData:         0x8810,
-		}, 0, 0); err != nil {
+		}, 0); err != nil {
 			return err
 		}
 		return c.submit(task, 1)

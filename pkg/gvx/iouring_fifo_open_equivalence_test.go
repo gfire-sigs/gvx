@@ -43,7 +43,7 @@ func fifoEquivSubmitOne(task *kernel.Task, scratch hostarch.Addr, sqe linux.IOUr
 		return linux.IOUringCqe{}, err
 	}
 	var sqTail, cqHead uint32
-	if err := q2SubmitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, sqe, opFlags); err != nil {
+	if err := newQ2RawRing(ringFD, params, ringsAddr, sqesAddr, &sqTail).submit(task, sqe, opFlags); err != nil {
 		return linux.IOUringCqe{}, err
 	}
 	return q2ReapOne(task, ringFD, params, ringsAddr, &cqHead)
@@ -155,7 +155,7 @@ func TestIOUringOpenat2ResolveBeneathRechecksAfterFIFOWait(t *testing.T) {
 		if _, err := task.CopyOutBytes(howAddr, how[:]); err != nil {
 			return err
 		}
-		return q2SubmitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, linux.IOUringSqe{
+		return newQ2RawRing(ringFD, params, ringsAddr, sqesAddr, &sqTail).submit(task, linux.IOUringSqe{
 			Opcode:           linux.IORING_OP_OPENAT2,
 			Fd:               dirFD,
 			AddrOrSpliceOff:  uint64(pathAddr),

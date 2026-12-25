@@ -16,6 +16,7 @@ package linux
 
 import (
 	"io"
+	"math"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/context"
@@ -167,10 +168,10 @@ func prepIOUringRW(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.R
 	if err := validateIOUringRWIOPrio(pc, sqe.IoPrio); err != nil {
 		return err
 	}
-	length := uint64(sqe.Len)
-	if length > maxIOUringRWCount {
-		length = maxIOUringRWCount
+	if sqe.OpFlags()&^(linux.RWF_VALID|rwfNowait) != 0 {
+		return linuxerr.EOPNOTSUPP
 	}
+	length := min(uint64(sqe.Len), maxIOUringRWCount)
 	if sqe.Flags&linux.IOSQE_BUFFER_SELECT != 0 {
 		req.SetArgs(&rwArgs{
 			Offset:       int64(sqe.OffOrAddrOrCmdOp),
@@ -183,7 +184,10 @@ func prepIOUringRW(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.R
 	var ranges []hostarch.AddrRange
 	if length > 0 {
 		addr := hostarch.Addr(sqe.AddrOrSpliceOff)
-		ar, ok := addr.ToRange(length)
+		if !pc.AccessOK(addr, length) {
+			return linuxerr.EFAULT
+		}
+		ar, ok := hostarch.UntaggedUserAddr(addr).ToRange(length)
 		if !ok {
 			return linuxerr.EFAULT
 		}
@@ -201,6 +205,9 @@ func prepIOUringRWV(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.
 	if err := validateIOUringRWIOPrio(pc, sqe.IoPrio); err != nil {
 		return err
 	}
+	if sqe.OpFlags()&^(linux.RWF_VALID|rwfNowait) != 0 {
+		return linuxerr.EOPNOTSUPP
+	}
 	if sqe.Flags&linux.IOSQE_BUFFER_SELECT != 0 {
 		// Linux v6.12 io_uring/rw.c:68-87 (io_iov_buffer_select_prep): require
 		// nr_vecs == 1 and read the single iovec's length (ignoring iov_base).
@@ -211,18 +218,14 @@ func prepIOUringRWV(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.
 		if _, err := pc.CopyInBytes(hostarch.Addr(sqe.AddrOrSpliceOff), rawIov[:]); err != nil {
 			return linuxerr.EFAULT
 		}
-		iovLen := hostarch.ByteOrder.Uint64(rawIov[8:16])
-		if int64(iovLen) < 0 {
-			return linuxerr.EINVAL
-		}
-		if iovLen > maxIOUringRWCount {
-			iovLen = maxIOUringRWCount
-		}
+		// Linux v6.18 stores iov_len in the u32 rw->len, so only its low 32
+		// bits limit the selected buffer.
+		iovLen := min(uint32(hostarch.ByteOrder.Uint64(rawIov[8:16])), maxIOUringRWCount)
 		req.SetArgs(&rwArgs{
 			Offset:       int64(sqe.OffOrAddrOrCmdOp),
 			RWFlags:      sqe.OpFlags(),
 			BufferSelect: true,
-			MaxLen:       uint32(iovLen),
+			MaxLen:       iovLen,
 		})
 		return nil
 	}
@@ -246,88 +249,151 @@ func prepIOUringRWV(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.
 	return nil
 }
 
-func issueIOUringRead(ic *iouring.IssueContext, req *iouring.Request) iouring.Result {
+// rwRequestFileArgs returns the file and the prepared rwArgs of req.
+func rwRequestFileArgs(req *iouring.Request) (*vfs.FileDescription, *rwArgs, error) {
 	file := req.File()
 	if file == nil {
-		return iouring.Result{Err: linuxerr.EBADF}
+		return nil, nil, linuxerr.EBADF
 	}
 	args, ok := req.Args().(*rwArgs)
 	if !ok || args == nil {
-		return iouring.Result{Err: linuxerr.EINVAL}
+		return nil, nil, linuxerr.EINVAL
+	}
+	return file, args, nil
+}
+
+// rwDataSequence builds the I/O sequence over the buffer ranges that prep
+// copied from the SQE.
+func rwDataSequence(req *iouring.Request, args *rwArgs) (usermem.IOSequence, error) {
+	uio := req.DataIO()
+	if uio == nil && len(args.Ranges) > 0 {
+		return usermem.IOSequence{}, linuxerr.EFAULT
+	}
+	return usermem.IOSequence{
+		IO:    uio,
+		Addrs: hostarch.AddrRangeSeqFromSlice(args.Ranges),
+	}, nil
+}
+
+// rwUseCurPos reports whether the request uses the file position. An
+// offset of -1 or a file that denies positional I/O selects the file
+// position. As in Linux v6.18 rw_verify_area, any other negative offset
+// fails with EINVAL, even on a file that denies positional I/O.
+func rwUseCurPos(offset int64, denyPositional bool) (bool, error) {
+	if offset == -1 {
+		return true, nil
+	}
+	if offset < 0 {
+		return false, linuxerr.EINVAL
+	}
+	return denyPositional, nil
+}
+
+// rwCheckEnd returns EINVAL when count bytes from a non-negative offset
+// pass math.MaxInt64, as Linux v6.18 rw_verify_area does.
+func rwCheckEnd(offset, count int64) error {
+	if offset >= 0 && count > 0 && offset > math.MaxInt64-count {
+		return linuxerr.EINVAL
+	}
+	return nil
+}
+
+// rwWouldBlock returns EAGAIN under RWF_NOWAIT and ErrWouldBlock otherwise,
+// so the engine arms a poll only for a request that may wait.
+func rwWouldBlock(nowait bool) iouring.Result {
+	if nowait {
+		return iouring.Result{Err: linuxerr.EAGAIN}
+	}
+	return iouring.Result{Err: linuxerr.ErrWouldBlock}
+}
+
+// rwTransferred returns the CQE result for n transferred bytes. ShortIO
+// marks a transfer below the requested length.
+func rwTransferred(n, requested int64) iouring.Result {
+	return iouring.Result{Res: int32(n), ShortIO: requested > 0 && n < requested}
+}
+
+// readIOUringResult maps the outcome of a read to a CQE result.
+// mapWouldBlock is false for regular files, which pass ErrWouldBlock through.
+func readIOUringResult(n, requested int64, err error, nowait, mapWouldBlock bool) iouring.Result {
+	if n > 0 {
+		return rwTransferred(n, requested)
+	}
+	// A read of 0 bytes with no error is EOF too; for example, netstack
+	// returns it for a socket whose peer has shut down.
+	if err == nil || err == io.EOF {
+		return iouring.Result{Res: 0, ShortIO: requested > 0}
+	}
+	if mapWouldBlock && linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
+		return rwWouldBlock(nowait)
+	}
+	return iouring.Result{Err: err}
+}
+
+// readIOUringFile reads into dst. A regular file reads until dst fills,
+// EOF, or an error; any other file takes one read.
+func readIOUringFile(ic *iouring.IssueContext, file *vfs.FileDescription, dst usermem.IOSequence, offset int64, useCurPos bool, opts vfs.ReadOptions) (int64, error) {
+	if ic.IsRegular {
+		return readRegularLoop(ic.Ctx, file, dst, offset, useCurPos, opts)
+	}
+	return readIOUringOnce(ic.Ctx, file, dst, offset, useCurPos, opts)
+}
+
+// readIOUringOnce issues one read at the file position or at offset.
+func readIOUringOnce(ctx context.Context, file *vfs.FileDescription, dst usermem.IOSequence, offset int64, useCurPos bool, opts vfs.ReadOptions) (int64, error) {
+	if useCurPos {
+		return file.Read(ctx, dst, opts)
+	}
+	return file.PRead(ctx, dst, offset, opts)
+}
+
+func issueIOUringRead(ic *iouring.IssueContext, req *iouring.Request) iouring.Result {
+	file, args, err := rwRequestFileArgs(req)
+	if err != nil {
+		return iouring.Result{Err: err}
+	}
+	if !file.IsReadable() {
+		return iouring.Result{Err: linuxerr.EBADF}
 	}
 	if args.BufferSelect {
 		return issueIOUringReadBufSelect(ic, req, file, args)
 	}
-	uio := req.DataIO()
-	if uio == nil && len(args.Ranges) > 0 {
-		return iouring.Result{Err: linuxerr.EFAULT}
-	}
-	dst := usermem.IOSequence{
-		IO:    uio,
-		Addrs: hostarch.AddrRangeSeqFromSlice(args.Ranges),
-	}
-	requested := dst.NumBytes()
-	nowait := args.RWFlags&rwfNowait != 0
-	opts := vfs.ReadOptions{Flags: args.RWFlags &^ rwfNowait}
-	useCurPos := args.Offset == -1 || file.Options().DenyPRead
-	if !useCurPos && args.Offset < 0 {
-		return iouring.Result{Err: linuxerr.EINVAL}
-	}
-
-	if ic.IsRegular {
-		total, err := readRegularLoop(ic.Ctx, file, dst, args.Offset, useCurPos, opts)
-		if total > 0 {
-			return iouring.Result{Res: int32(total), ShortIO: requested > 0 && total < requested}
-		}
-		if err == io.EOF {
-			return iouring.Result{Res: 0, ShortIO: requested > 0}
-		}
+	dst, err := rwDataSequence(req, args)
+	if err != nil {
 		return iouring.Result{Err: err}
 	}
+	useCurPos, err := rwUseCurPos(args.Offset, file.Options().DenyPRead)
+	if err != nil {
+		return iouring.Result{Err: err}
+	}
+	if err := rwCheckEnd(args.Offset, dst.NumBytes()); err != nil {
+		return iouring.Result{Err: err}
+	}
+	opts := vfs.ReadOptions{Flags: args.RWFlags &^ rwfNowait}
+	n, err := readIOUringFile(ic, file, dst, args.Offset, useCurPos, opts)
+	return readIOUringResult(n, dst.NumBytes(), err, args.RWFlags&rwfNowait != 0, !ic.IsRegular)
+}
 
-	var (
-		n   int64
-		err error
-	)
-	if useCurPos {
-		n, err = file.Read(ic.Ctx, dst, opts)
-	} else {
-		n, err = file.PRead(ic.Ctx, dst, args.Offset, opts)
-	}
-	if n > 0 {
-		return iouring.Result{Res: int32(n), ShortIO: requested > 0 && n < requested}
-	}
-	if err == io.EOF {
-		return iouring.Result{Res: 0, ShortIO: requested > 0}
-	}
-	if linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
-		if nowait {
-			return iouring.Result{Err: linuxerr.EAGAIN}
-		}
-		return iouring.Result{Err: linuxerr.ErrWouldBlock}
-	}
-	return iouring.Result{Err: err}
+// rwReadReady reports whether file has data, a hangup, or an error pending.
+func rwReadReady(file *vfs.FileDescription) bool {
+	const readEvents = eventMaskRead | waiter.EventHUp | waiter.EventErr
+	return file.Readiness(readEvents)&readEvents != 0
 }
 
 func issueIOUringReadBufSelect(ic *iouring.IssueContext, req *iouring.Request, file *vfs.FileDescription, args *rwArgs) iouring.Result {
 	nowait := args.RWFlags&rwfNowait != 0
 	opts := vfs.ReadOptions{Flags: args.RWFlags &^ rwfNowait}
-	useCurPos := args.Offset == -1 || file.Options().DenyPRead
-	if !useCurPos && args.Offset < 0 {
-		return iouring.Result{Err: linuxerr.EINVAL}
+	useCurPos, err := rwUseCurPos(args.Offset, file.Options().DenyPRead)
+	if err != nil {
+		return iouring.Result{Err: err}
 	}
 	uio, err := req.ActiveMM()
 	if err != nil {
 		return iouring.Result{Err: err}
 	}
-	if !ic.IsRegular {
-		const readEvents = eventMaskRead | waiter.EventHUp | waiter.EventErr
-		if file.Readiness(readEvents)&readEvents == 0 {
-			if nowait {
-				return iouring.Result{Err: linuxerr.EAGAIN}
-			}
-			return iouring.Result{Err: linuxerr.ErrWouldBlock}
-		}
+	// Select a buffer only when a non-regular file can make progress.
+	if !ic.IsRegular && !rwReadReady(file) {
+		return rwWouldBlock(nowait)
 	}
 
 	maxLen := int(args.MaxLen)
@@ -343,55 +409,26 @@ func issueIOUringReadBufSelect(ic *iouring.IssueContext, req *iouring.Request, f
 		Addrs: hostarch.AddrRangeSeqOf(ar),
 	}
 	requested := dst.NumBytes()
-
-	if ic.IsRegular {
-		total, err := readRegularLoop(ic.Ctx, file, dst, args.Offset, useCurPos, opts)
-		if total > 0 {
-			flags := ic.Ring.CommitBuffer(req)
-			return iouring.Result{Res: int32(total), Flags: flags, ShortIO: requested > 0 && total < requested}
-		}
+	if err := rwCheckEnd(args.Offset, requested); err != nil {
 		ic.Ring.RecycleBuffer(req)
-		if err == io.EOF || err == nil {
-			return iouring.Result{Res: 0, ShortIO: requested > 0}
-		}
 		return iouring.Result{Err: err}
 	}
-
-	var n int64
-	if useCurPos {
-		n, err = file.Read(ic.Ctx, dst, opts)
-	} else {
-		n, err = file.PRead(ic.Ctx, dst, args.Offset, opts)
+	n, err := readIOUringFile(ic, file, dst, args.Offset, useCurPos, opts)
+	res := readIOUringResult(n, requested, err, nowait, !ic.IsRegular)
+	if res.Err != nil {
+		ic.Ring.RecycleBuffer(req)
+		return res
 	}
-	if n > 0 {
-		flags := ic.Ring.CommitBuffer(req)
-		return iouring.Result{Res: int32(n), Flags: flags, ShortIO: requested > 0 && n < requested}
-	}
-	ic.Ring.RecycleBuffer(req)
-	if err == io.EOF || err == nil {
-		return iouring.Result{Res: 0, ShortIO: requested > 0}
-	}
-	if linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
-		if nowait {
-			return iouring.Result{Err: linuxerr.EAGAIN}
-		}
-		return iouring.Result{Err: linuxerr.ErrWouldBlock}
-	}
-	return iouring.Result{Err: err}
+	// Linux v6.18 kiocb_done consumes the buffer for any result >= 0,
+	// including 0 bytes at EOF, and reports its ID in the CQE.
+	res.Flags = ic.Ring.CommitBuffer(req)
+	return res
 }
 
 func readRegularLoop(ctx context.Context, file *vfs.FileDescription, dst usermem.IOSequence, offset int64, useCurPos bool, opts vfs.ReadOptions) (int64, error) {
 	var total int64
 	for {
-		var (
-			n   int64
-			err error
-		)
-		if useCurPos {
-			n, err = file.Read(ctx, dst, opts)
-		} else {
-			n, err = file.PRead(ctx, dst, offset+total, opts)
-		}
+		n, err := readIOUringOnce(ctx, file, dst, offset+total, useCurPos, opts)
 		total += n
 		dst = dst.DropFirst64(n)
 		if err != nil || n == 0 || dst.NumBytes() == 0 {
@@ -400,66 +437,60 @@ func readRegularLoop(ctx context.Context, file *vfs.FileDescription, dst usermem
 	}
 }
 
-func issueIOUringWrite(ic *iouring.IssueContext, req *iouring.Request) iouring.Result {
-	file := req.File()
-	if file == nil {
-		return iouring.Result{Err: linuxerr.EBADF}
-	}
-	args, ok := req.Args().(*rwArgs)
-	if !ok || args == nil {
-		return iouring.Result{Err: linuxerr.EINVAL}
-	}
-	uio := req.DataIO()
-	if uio == nil && len(args.Ranges) > 0 {
-		return iouring.Result{Err: linuxerr.EFAULT}
-	}
-	src := usermem.IOSequence{
-		IO:    uio,
-		Addrs: hostarch.AddrRangeSeqFromSlice(args.Ranges),
-	}
-	requested := src.NumBytes()
-	nowait := args.RWFlags&rwfNowait != 0
-	opts := vfs.WriteOptions{Flags: args.RWFlags &^ rwfNowait}
-	useCurPos := args.Offset == -1 || file.Options().DenyPWrite
-	if !useCurPos && args.Offset < 0 {
-		return iouring.Result{Err: linuxerr.EINVAL}
-	}
-
-	if ic.IsRegular {
-		total, err := writeRegularLoop(ic.Ctx, file, src, args.Offset, useCurPos, opts)
-		if total > 0 {
-			return iouring.Result{Res: int32(total), ShortIO: requested > 0 && total < requested}
-		}
-		if linuxerr.Equals(linuxerr.ErrExceedsFileSizeLimit, err) {
-			sendIOUringSignal(ic, linux.SIGXFSZ)
-			return iouring.Result{Err: linuxerr.EFBIG}
-		}
-		return iouring.Result{Err: err}
-	}
-
-	var (
-		n   int64
-		err error
-	)
-	if useCurPos {
-		n, err = file.Write(ic.Ctx, src, opts)
-	} else {
-		n, err = file.PWrite(ic.Ctx, src, args.Offset, opts)
-	}
+// writeIOUringResult maps the outcome of a write to a CQE result.
+// mapWouldBlock is false for regular files, which pass ErrWouldBlock through.
+func writeIOUringResult(ic *iouring.IssueContext, n, requested int64, err error, nowait, mapWouldBlock bool) iouring.Result {
 	if n > 0 {
-		return iouring.Result{Res: int32(n), ShortIO: requested > 0 && n < requested}
+		return rwTransferred(n, requested)
+	}
+	if err == nil {
+		return iouring.Result{Res: 0, ShortIO: requested > 0}
 	}
 	if linuxerr.Equals(linuxerr.ErrExceedsFileSizeLimit, err) {
 		sendIOUringSignal(ic, linux.SIGXFSZ)
 		return iouring.Result{Err: linuxerr.EFBIG}
 	}
-	if linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
-		if nowait {
-			return iouring.Result{Err: linuxerr.EAGAIN}
-		}
-		return iouring.Result{Err: linuxerr.ErrWouldBlock}
+	if mapWouldBlock && linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
+		return rwWouldBlock(nowait)
 	}
 	return iouring.Result{Err: err}
+}
+
+// writeIOUringOnce issues one write at the file position or at offset.
+func writeIOUringOnce(ctx context.Context, file *vfs.FileDescription, src usermem.IOSequence, offset int64, useCurPos bool, opts vfs.WriteOptions) (int64, error) {
+	if useCurPos {
+		return file.Write(ctx, src, opts)
+	}
+	return file.PWrite(ctx, src, offset, opts)
+}
+
+func issueIOUringWrite(ic *iouring.IssueContext, req *iouring.Request) iouring.Result {
+	file, args, err := rwRequestFileArgs(req)
+	if err != nil {
+		return iouring.Result{Err: err}
+	}
+	if !file.IsWritable() {
+		return iouring.Result{Err: linuxerr.EBADF}
+	}
+	src, err := rwDataSequence(req, args)
+	if err != nil {
+		return iouring.Result{Err: err}
+	}
+	useCurPos, err := rwUseCurPos(args.Offset, file.Options().DenyPWrite)
+	if err != nil {
+		return iouring.Result{Err: err}
+	}
+	if err := rwCheckEnd(args.Offset, src.NumBytes()); err != nil {
+		return iouring.Result{Err: err}
+	}
+	opts := vfs.WriteOptions{Flags: args.RWFlags &^ rwfNowait}
+	var n int64
+	if ic.IsRegular {
+		n, err = writeRegularLoop(ic.Ctx, file, src, args.Offset, useCurPos, opts)
+	} else {
+		n, err = writeIOUringOnce(ic.Ctx, file, src, args.Offset, useCurPos, opts)
+	}
+	return writeIOUringResult(ic, n, src.NumBytes(), err, args.RWFlags&rwfNowait != 0, !ic.IsRegular)
 }
 
 // sendIOUringSignal delivers sig only when executing synchronously on the
@@ -476,15 +507,7 @@ func sendIOUringSignal(ic *iouring.IssueContext, sig linux.Signal) {
 func writeRegularLoop(ctx context.Context, file *vfs.FileDescription, src usermem.IOSequence, offset int64, useCurPos bool, opts vfs.WriteOptions) (int64, error) {
 	var total int64
 	for {
-		var (
-			n   int64
-			err error
-		)
-		if useCurPos {
-			n, err = file.Write(ctx, src, opts)
-		} else {
-			n, err = file.PWrite(ctx, src, offset+total, opts)
-		}
+		n, err := writeIOUringOnce(ctx, file, src, offset+total, useCurPos, opts)
 		total += n
 		src = src.DropFirst64(n)
 		if err != nil || n == 0 || src.NumBytes() == 0 {

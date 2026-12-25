@@ -49,9 +49,16 @@ func (w *Walker) iterateRangeCanonical(start, end uintptr) bool {
 				continue
 			}
 
-			// Allocate a new pgd.
+			// Allocate a new pgd. Let the visitor fill it before it
+			// is published.
 			pudEntries = w.pageTables.Allocator.NewPTEs()
+			tableEnd := addrEnd(start, end, pgdSize4K)
+			filled := w.visitor.fillNew(start, tableEnd, pudEntries, pudSize4K)
 			pgdEntry.setPageTable(w.pageTables, pudEntries)
+			if filled {
+				start = tableEnd
+				continue
+			}
 		} else {
 			pudEntries = w.pageTables.Allocator.LookupPTEs(pgdEntry.Address())
 		}

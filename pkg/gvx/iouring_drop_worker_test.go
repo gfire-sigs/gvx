@@ -19,21 +19,21 @@ import (
 	"testing"
 	"time"
 
+	"context"
+	"errors"
+
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	gvcontext "z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
+	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/mm"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
-	"z.gfire.dev/gvx/pkg/waiter"
-
-	"context"
-	"errors"
-	"z.gfire.dev/gvx/pkg/sentry/iouring"
-	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/usermem"
+	"z.gfire.dev/gvx/pkg/waiter"
 )
 
 // readinessGateFD blocks the first Readiness call until gate closes, which
@@ -121,7 +121,7 @@ func TestIOUringSQPollCreatorExitMidBatchKeepsLingerOffPoller(t *testing.T) {
 			Opcode:   linux.IORING_OP_POLL_ADD,
 			Fd:       gateFD,
 			UserData: 0x7a03,
-		}, linux.POLLIN, 0); err != nil {
+		}, linux.POLLIN); err != nil {
 			return err
 		}
 		if err := ckptPutU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
@@ -279,7 +279,7 @@ func startAsyncReadOfClosedFile(t *testing.T, h *ckptTaskHarness, f *gatedRegula
 			AddrOrSpliceOff: uint64(bufAddr),
 			Len:             16,
 			UserData:        userData,
-		}, 0, 0); err != nil {
+		}, 0); err != nil {
 			return err
 		}
 		if err := ckptPutU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
