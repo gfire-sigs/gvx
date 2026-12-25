@@ -132,15 +132,15 @@ func (r *touchRig) guest() touchGuest {
 	}
 }
 
-// openGuest is the function that serve calls to get the guest.
-func (r *touchRig) openGuest() (touchGuest, func(), error) {
+// withGuest runs fn with the test guest of r.
+func (r *touchRig) withGuest(fn func(touchGuest) error) error {
 	r.opened.Add(1)
-	return r.guest(), func() {}, nil
+	return fn(r.guest())
 }
 
 // serve runs one request of sb on the guest of the rig.
 func (r *touchRig) serve(sb *Sandbox, contacts ...control.TouchContact) error {
-	return sb.inputTouch.serve(context.Background(), contacts, r.openGuest)
+	return sb.inputTouch.serve(context.Background(), contacts, r.withGuest)
 }
 
 // event returns the first device of the table, which is the touch screen.
@@ -1002,7 +1002,7 @@ func TestInputTouchWaitHonorsContext(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- sb.inputTouch.serve(ctx, nil, r.openGuest) }()
+	go func() { done <- sb.inputTouch.serve(ctx, nil, r.withGuest) }()
 	select {
 	case err := <-done:
 		if !errors.Is(err, context.DeadlineExceeded) {
@@ -1019,7 +1019,7 @@ func TestInputTouchWaitHonorsContext(t *testing.T) {
 	sb.inputTouch.order.release()
 	canceled, stop := context.WithCancel(context.Background())
 	stop()
-	if err := sb.inputTouch.serve(canceled, nil, r.openGuest); !errors.Is(err, context.Canceled) {
+	if err := sb.inputTouch.serve(canceled, nil, r.withGuest); !errors.Is(err, context.Canceled) {
 		t.Errorf("serve with a canceled context = %v, want context.Canceled", err)
 	}
 	if sb.inputTouch.screen != nil {

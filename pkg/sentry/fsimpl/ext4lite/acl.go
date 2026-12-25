@@ -251,16 +251,6 @@ func (n *node) chmodACLLocked(perm uint16, policy allocPolicy) (uint16, error) {
 	return newPerm & 0o777, nil
 }
 
-// setACLPolicy is setACLLocked for a caller that does not hold n.mu. It runs
-// inside a guest operation, as the callers of setXattrPolicy do.
-func (n *node) setACLPolicy(creds *auth.Credentials, idx uint8, acl *vfs.PosixACL, create, replace bool, policy allocPolicy) error {
-	n.v.gate.enterInner()
-	defer n.v.gate.exit()
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	return n.setACLLocked(creds, idx, acl, create, replace, policy)
-}
-
 // ownerACL returns the mode, the owner, and the access ACL of the node. The
 // ACL is nil when the node has none. A damaged ACL gives an error, so that the
 // permission check never passes on a value that it cannot read.
@@ -345,32 +335,43 @@ func isNoData(err error) bool {
 }
 
 // setPosixACLXattr sets or removes an access or default ACL of the node for
-// setxattr. The caller passes the parsed ACL from vfs.ACLSetXattr. A nil ACL
-// removes the attribute, and an absent attribute is not an error for this
-// call, because setxattr with an empty value clears an ACL.
+// setxattr. A nil ACL removes the attribute, and an absent attribute is not an
+// error for this call, because setxattr with an empty value clears an ACL.
+// Clearing a default ACL on a non-directory is a no-op without changing ctime.
 func (i *inode) setPosixACLXattr(creds *auth.Credentials, mnt *vfs.Mount, opts *vfs.SetXattrOptions) error {
 	create := opts.Flags&linux.XATTR_CREATE != 0
 	replace := opts.Flags&linux.XATTR_REPLACE != 0
 	return i.fs.writeOp(mnt, func(policy allocPolicy) error {
-		// The owner is read inside the write operation, so the owner check and
-		// the change see the same owner.
-		mode, uid, _ := i.owner()
+		n := i.n
+		n.v.gate.enterInner()
+		defer n.v.gate.exit()
+		n.mu.Lock()
+		defer n.mu.Unlock()
+
+		// Read mode and owner under n.mu so the ownership check and mutation
+		// serialize against concurrent chown/chmod.
+		mode := linux.FileMode(n.mode)
+		uid := auth.KUID(n.uid)
 		acl, aclType, err := vfs.ACLSetXattr(creds, opts, mode, uid)
 		if err != nil {
 			return err
+		}
+		if acl == nil && aclType == vfs.DefaultACL && mode.FileType() != linux.ModeDirectory {
+			return nil
 		}
 		idx := uint8(xattrIndexPosixAcc)
 		if aclType == vfs.DefaultACL {
 			idx = xattrIndexPosixDef
 		}
-		err = i.n.setACLPolicy(creds, idx, acl, create, replace, policy)
+		err = n.setACLLocked(creds, idx, acl, create, replace, policy)
 		if acl == nil && isNoData(err) {
 			err = nil
 		}
 		if err != nil {
 			return toWriteOpErr(err)
 		}
-		i.touchCtime()
+		n.ctime = i.fs.now()
+		n.markDirtyLocked()
 		return nil
 	})
 }
@@ -402,25 +403,34 @@ func (i *inode) getPosixACLXattr(creds *auth.Credentials, opts *vfs.GetXattrOpti
 }
 
 // removePosixACLXattr removes an access or default ACL for removexattr. A
-// default ACL on a file that is not a directory is a no-op, as in Linux.
+// default ACL on a file that is not a directory is a no-op, as in Linux, after
+// writeOp verifies the mount and volume are writable.
 func (i *inode) removePosixACLXattr(creds *auth.Credentials, mnt *vfs.Mount, name string) error {
-	mode, uid, _ := i.owner()
-	aclType, err := vfs.ACLRemoveXattr(creds, name, mode, uid)
-	if err != nil {
-		return err
-	}
-	if aclType == vfs.DefaultACL && mode.FileType() != linux.ModeDirectory {
-		return nil
-	}
-	idx := uint8(xattrIndexPosixAcc)
-	if aclType == vfs.DefaultACL {
-		idx = xattrIndexPosixDef
-	}
 	return i.fs.writeOp(mnt, func(policy allocPolicy) error {
-		if err := i.n.setACLPolicy(creds, idx, nil, false, false, policy); err != nil {
+		n := i.n
+		n.v.gate.enterInner()
+		defer n.v.gate.exit()
+		n.mu.Lock()
+		defer n.mu.Unlock()
+
+		mode := linux.FileMode(n.mode)
+		uid := auth.KUID(n.uid)
+		aclType, err := vfs.ACLRemoveXattr(creds, name, mode, uid)
+		if err != nil {
+			return err
+		}
+		if aclType == vfs.DefaultACL && mode.FileType() != linux.ModeDirectory {
+			return nil
+		}
+		idx := uint8(xattrIndexPosixAcc)
+		if aclType == vfs.DefaultACL {
+			idx = xattrIndexPosixDef
+		}
+		if err := n.setACLLocked(creds, idx, nil, false, false, policy); err != nil {
 			return toWriteOpErr(err)
 		}
-		i.touchCtime()
+		n.ctime = i.fs.now()
+		n.markDirtyLocked()
 		return nil
 	})
 }

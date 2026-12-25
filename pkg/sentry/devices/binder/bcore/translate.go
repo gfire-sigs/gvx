@@ -18,6 +18,7 @@ import (
 	"encoding/binary"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 )
 
 // translateLocked translates the objects of one transaction. It changes in.Data
@@ -65,6 +66,9 @@ func (t *Thread) translateBinderLocked(in *TxnInput, o Object, b *buffer, tp *Pr
 	strong := o.Type == linux.BINDER_TYPE_BINDER
 	n := p.nodes[o.Binder]
 	if n == nil {
+		if len(p.nodes) >= maxProcNodes {
+			return errNOMEM
+		}
 		n = newNodeLocked(p, o.Binder, o.Cookie, o.Flags)
 	} else if n.cookie != o.Cookie {
 		return errINVAL
@@ -73,6 +77,9 @@ func (t *Thread) translateBinderLocked(in *TxnInput, o Object, b *buffer, tp *Pr
 	// thread reads it together with its next work.
 	r, err := tp.incRefForNodeLocked(n, strong, t.enqueueDeferred)
 	if err != nil {
+		if linuxerr.Equals(linuxerr.ENOMEM, err) {
+			return errNOMEM
+		}
 		// A target is given, so the count cannot fail here.
 		return errINVAL
 	}

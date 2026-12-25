@@ -458,7 +458,7 @@ func bpfProgInfo(o *bpfObject) []byte {
 // bpfObjInfoXplat runs BPF_OBJ_GET_INFO_BY_FD. The buffer may be longer than the info
 // struct, but the bytes after the struct must be zero. The kernel writes only the copied
 // bytes, and the copied length at bpfAttrInfoLen of attr, which is at attrAddr.
-func bpfObjInfoXplat(t *kernel.Task, attr []byte, attrAddr hostarch.Addr) (uintptr, error) {
+func bpfObjInfoXplat(t *kernel.Task, attr []byte, attrAddr hostarch.Addr, size uint64) (uintptr, error) {
 	length := bpfAttrU32(attr, bpfAttrInfoLen)
 	if uint64(length) > uint64(hostarch.PageSize) {
 		return 0, linuxerr.E2BIG
@@ -491,13 +491,7 @@ func bpfObjInfoXplat(t *kernel.Task, attr []byte, attrAddr hostarch.Addr) (uintp
 	if err := bpfCopyOut(t, buf, info[:copied]); err != nil {
 		return 0, err
 	}
-	lenAddr, err := bpfAddr(attrAddr, bpfAttrInfoLen)
-	if err != nil {
-		return 0, err
-	}
-	var n [4]byte
-	binary.LittleEndian.PutUint32(n[:], uint32(copied))
-	return 0, bpfCopyOut(t, lenAddr, n[:])
+	return 0, bpfCopyOutU32(t, attrAddr, size, bpfAttrInfoLen, uint32(copied))
 }
 
 // bpfXplat is the bpf(2) system call. An Android guest gets the map, info, and program
@@ -536,7 +530,7 @@ func bpfCommandXplat(t *kernel.Task, cmd int32, attr []byte, attrAddr hostarch.A
 	case linux.BPF_MAP_FREEZE:
 		return bpfMapFreezeXplat(t, attr)
 	case linux.BPF_OBJ_GET_INFO_BY_FD:
-		return bpfObjInfoXplat(t, attr, attrAddr)
+		return bpfObjInfoXplat(t, attr, attrAddr, size)
 	case linux.BPF_PROG_LOAD:
 		return bpfProgLoadXplat(t, attr)
 	case linux.BPF_PROG_ATTACH:

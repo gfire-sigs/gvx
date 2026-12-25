@@ -29,6 +29,7 @@ import (
 	"z.gfire.dev/gvx/pkg/gvx/control"
 	"z.gfire.dev/gvx/pkg/sentry/devices/input"
 	"z.gfire.dev/gvx/pkg/sentry/devices/input/evdev"
+	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
@@ -173,38 +174,24 @@ func (s *Sandbox) handleInputTouch(ctx context.Context, stream *control.Stream, 
 	if err := decodeParams(raw, &req); err != nil {
 		return err
 	}
-	err := s.inputTouch.serve(ctx, req.Contacts, func() (touchGuest, func(), error) {
-		return s.openTouchGuest(ctx)
+	err := s.inputTouch.serve(ctx, req.Contacts, func(fn func(touchGuest) error) error {
+		if _, _, err := s.activeKernelChecked(ctx); err != nil {
+			return err
+		}
+		return s.withLockedGuestVFS(func(sctx gvcontext.Context, k *kernel.Kernel, root vfs.VirtualDentry, _ *vfs.MountNamespace, creds *auth.Credentials) error {
+			return fn(touchGuest{
+				ctx:    sctx,
+				vfsObj: k.VFS(),
+				creds:  creds,
+				root:   root,
+				clock:  input.KernelClock(k),
+			})
+		})
 	})
 	if err != nil {
 		return err
 	}
 	return stream.Reply(struct{}{})
-}
-
-// openTouchGuest returns the guest of the active kernel and the function that
-// releases it. It waits for the kernel as the other handlers do.
-func (s *Sandbox) openTouchGuest(ctx context.Context) (touchGuest, func(), error) {
-	k, _, err := s.activeKernelChecked(ctx)
-	if err != nil {
-		return touchGuest{}, nil, err
-	}
-	sctx := k.SupervisorContext()
-	root, mntns, err := s.guestRoot(sctx, k)
-	if err != nil {
-		return touchGuest{}, nil, err
-	}
-	guest := touchGuest{
-		ctx:    withGuestVFS(sctx, root, mntns),
-		vfsObj: k.VFS(),
-		creds:  auth.NewRootCredentials(k.RootUserNamespace()),
-		root:   root,
-		clock:  input.KernelClock(k),
-	}
-	return guest, func() {
-		mntns.DecRef(sctx)
-		root.DecRef(sctx)
-	}, nil
 }
 
 // validateTouchFrame returns INVALID_ARGUMENT for a frame of more than
@@ -229,10 +216,10 @@ func validateTouchFrame(contacts []control.TouchContact) error {
 }
 
 // serve runs one request. It refuses a bad frame first, and such a request takes
-// no token. It then takes a token of the bucket, gets the guest from openGuest,
-// waits for order, and writes the frame. It calls the release function that
-// openGuest returned when it is done. The wait for order ends with ctx.
-func (t *inputTouch) serve(ctx context.Context, contacts []control.TouchContact, openGuest func() (touchGuest, func(), error)) error {
+// no token. It then takes a token of the bucket, waits for order, and invokes
+// withGuest to write the frame under the sandbox's locked guest VFS scope.
+// The wait for order ends with ctx.
+func (t *inputTouch) serve(ctx context.Context, contacts []control.TouchContact, withGuest func(func(touchGuest) error) error) error {
 	if err := validateTouchFrame(contacts); err != nil {
 		return err
 	}
@@ -243,11 +230,6 @@ func (t *inputTouch) serve(ctx context.Context, contacts []control.TouchContact,
 			Retryable: true,
 		}
 	}
-	guest, release, err := openGuest()
-	if err != nil {
-		return err
-	}
-	defer release()
 	frame := make([]input.Contact, len(contacts))
 	for i, c := range contacts {
 		frame[i] = input.Contact{ID: c.ID, X: c.X, Y: c.Y}
@@ -256,7 +238,9 @@ func (t *inputTouch) serve(ctx context.Context, contacts []control.TouchContact,
 		return err
 	}
 	defer t.order.release()
-	return t.write(guest, frame)
+	return withGuest(func(guest touchGuest) error {
+		return t.write(guest, frame)
+	})
 }
 
 // write makes the touch screen at the first call. While no client has the device

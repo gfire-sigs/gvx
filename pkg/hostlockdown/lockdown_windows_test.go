@@ -572,6 +572,16 @@ func runLockedChild(mode string) error {
 		return runLoopbackBindChild()
 	case "allowed-bind":
 		return runAllowedBindChild()
+	case "many-threads":
+		return runManyThreadsChild()
+	case "end-of-last-thread":
+		return runEndOfLastThreadChild()
+	case "idle":
+		return runIdleChild()
+	case "late-threads":
+		return runLateThreadsChild()
+	case "lowering-fails":
+		return runLoweringFailsChild()
 	default:
 		return fmt.Errorf("unknown mode %q", mode)
 	}

@@ -291,7 +291,7 @@ done
 | Mode | Role |
 | :--- | :--- |
 | `-mode=resolve` | Resolves `-release=latest` or `-release=release-YYYYMMDD.N` to its matching commit on `refs/heads/go`. Lists newer unmerged tags as pending and supports `-json`. |
-| `-mode=triage` | Runs a read-only merge against `UPSTREAM_COMMIT` and classifies the delta into `ring-0` through `ring-3`. Checks reachable packages, seams, watchlists, and supports `-json`. |
+| `-mode=triage` | Runs a read-only merge against `UPSTREAM_COMMIT` and classifies the delta into `ring-0` through `ring-3`. Checks reachable packages, seams, watchlists, stale allowlist and `gostateify` rules, and advisory checkpoint, `runsc`, and `e2e-images` signals; supports `-json`. |
 | `-mode=sync` | Merges `upstream/go` in a Git fork, or runs an incremental three-way archive overlay onto a non-Git working tree. Accepts `-release`, `-resolved`, or `-ref`. |
 | `-mode=retag` | Re-applies allowlisted build tags. |
 | `-mode=restore` | Reverts unallowlisted upstream edits, then re-applies allowlisted changes. |
@@ -697,7 +697,7 @@ The Darwin core job runs storage and runtime tests on one runner after audit and
 | `android.yml`, `linux16k.yml` | `ubuntu-24.04` (KVM), `ubuntu-24.04-arm` (QEMU) | Android 16 emulator smoke + APK launch; Debian trixie `arm64-16k` QEMU suite. |
 | `pjdfstest.yml`, `e2e-images.yml` | Linux & Windows runners | POSIX `pjdfstest` against `known-failures.txt`; weekly real-registry Docker and K3s gates. |
 | `benchmark.yml`, `release.yml` | Multi-OS runners | Longitudinal `TestE2EMicroBench` (`bench-results` branch); 9-archive SLSA-attested releases and the `ghcr.io` runtime image. |
-| `upstream-sync.yml` | `ubuntu-24.04` | Twice-daily release resolution, `ring-0` through `ring-3` triage, clean sync verification via `scripts/sync-upstream.sh`, and automated PR or Ring 3 tracking issue publication. |
+| `upstream-sync.yml` | `ubuntu-24.04` | Twice-daily release resolution, `ring-0` through `ring-3` triage, clean sync, `ext/` build, and contract-test verification via `scripts/sync-upstream.sh`, and automated PR or Ring 3 tracking issue publication. |
 
 Dispatch `release.yml` on `main` to release the next patch or specify a full version. `dry_run` checks the candidate without publishing. The tag run requires full core, extension, and documentation checks regardless of the changed paths. Hosted macOS runners cannot execute nested VMs (`GVX_ALLOW_NO_HYPERVISOR=1`). Physical `hvf` verification with `scripts/test-darwin-hvf.sh` is optional and separate from the release gate ([`AGENTS.md` Section 5.3](../AGENTS.md#53-release-procedure)).
 

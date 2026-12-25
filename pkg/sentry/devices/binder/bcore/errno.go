@@ -20,6 +20,7 @@ const (
 	errPERM  int32 = 1
 	errSRCH  int32 = 3
 	errBADF  int32 = 9
+	errNOMEM int32 = 12
 	errFAULT int32 = 14
 	errINVAL int32 = 22
 	errNOSPC int32 = 28
