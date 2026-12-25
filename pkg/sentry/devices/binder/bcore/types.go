@@ -72,6 +72,14 @@ type ProcOptions struct {
 }
 
 // Proc is one open of the binder device, held by one process.
+const (
+	// Per-process object caps bound host Go-heap growth outside MemoryFile.
+	maxProcNodes      = 65536
+	maxProcRefs       = 65536
+	maxProcThreads    = 4096
+	maxProcDeathWorks = 32768
+)
+
 type Proc struct {
 	d                *Domain
 	opt              ProcOptions
@@ -93,7 +101,6 @@ type Proc struct {
 	baseSet          bool
 	buffers          map[uint64]*buffer   // key: offset
 	asyncBy          map[int32]asyncTally // async buffers of each sender PID, for the spam rule
-	nodePtrs         []uint64             // sorted keys of nodes, for NodeDebugInfo
 	frozen           bool
 	syncRecv         bool
 	asyncRecv        bool

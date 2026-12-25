@@ -8,6 +8,68 @@ import (
 	"z.gfire.dev/gvx/pkg/state"
 )
 
+func (r *rwArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.rwArgs"
+}
+
+func (r *rwArgs) StateFields() []string {
+	return []string{
+		"Ranges",
+		"Offset",
+		"RWFlags",
+		"BufferSelect",
+		"MaxLen",
+	}
+}
+
+func (r *rwArgs) beforeSave() {}
+
+// +checklocksignore
+func (r *rwArgs) StateSave(stateSinkObject state.Sink) {
+	r.beforeSave()
+	stateSinkObject.Save(0, &r.Ranges)
+	stateSinkObject.SaveInt64(1, &r.Offset)
+	stateSinkObject.SaveUint32(2, &r.RWFlags)
+	stateSinkObject.SaveBool(3, &r.BufferSelect)
+	stateSinkObject.SaveUint32(4, &r.MaxLen)
+}
+
+func (r *rwArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (r *rwArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &r.Ranges)
+	stateSourceObject.LoadInt64(1, &r.Offset)
+	stateSourceObject.LoadUint32(2, &r.RWFlags)
+	stateSourceObject.LoadBool(3, &r.BufferSelect)
+	stateSourceObject.LoadUint32(4, &r.MaxLen)
+}
+
+func (f *fsyncArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.fsyncArgs"
+}
+
+func (f *fsyncArgs) StateFields() []string {
+	return []string{
+		"DataOnly",
+	}
+}
+
+func (f *fsyncArgs) beforeSave() {}
+
+// +checklocksignore
+func (f *fsyncArgs) StateSave(stateSinkObject state.Sink) {
+	f.beforeSave()
+	stateSinkObject.SaveBool(0, &f.DataOnly)
+}
+
+func (f *fsyncArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (f *fsyncArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadBool(0, &f.DataOnly)
+}
+
 func (f *futexWaitRestartBlockXplat) StateTypeName() string {
 	return "pkg/sentry/syscalls/linux.futexWaitRestartBlockXplat"
 }
@@ -46,5 +108,7 @@ func (f *futexWaitRestartBlockXplat) StateLoad(ctx context.Context, stateSourceO
 }
 
 func init() {
+	state.RegisterNoHooks((*rwArgs)(nil))
+	state.RegisterNoHooks((*fsyncArgs)(nil))
 	state.RegisterNoHooks((*futexWaitRestartBlockXplat)(nil))
 }

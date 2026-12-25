@@ -118,9 +118,9 @@ func mountTestGuestRoot(t *testing.T, layers [][]byte, limit int64) func() linux
 
 // TestGuestRootStatfsReportsMemorySize mounts the root of a guest, as a boot
 // does, and reads statfs(2) of the root. The root is an overlay on image layers,
-// or a plain tmpfs without an image. The writes of the guest go to a tmpfs in
-// memory, so the root reports the RAM of the host as its size. A memory limit
-// above the RAM sets the size.
+// or a plain tmpfs without an image. When a memory limit is configured, that
+// limit sets the size so statfs(2) matches the sandbox limit instead of
+// exposing host RAM; without a limit, host RAM sets the size.
 func TestGuestRootStatfsReportsMemorySize(t *testing.T) {
 	ram := testHostRAM(t)
 	initRuntimeGlobals()
@@ -132,7 +132,7 @@ func TestGuestRootStatfsReportsMemorySize(t *testing.T) {
 		wantBytes uint64
 	}{
 		{"no limit", [][]byte{rawLayer}, 0, ram},
-		{"limit below the RAM", [][]byte{rawLayer}, int64(ram / 4), ram},
+		{"limit below the RAM", [][]byte{rawLayer}, int64(ram / 4), ram / 4},
 		{"limit above the RAM", [][]byte{rawLayer}, int64(ram * 2), ram * 2},
 		{"no image", nil, 0, ram},
 	} {

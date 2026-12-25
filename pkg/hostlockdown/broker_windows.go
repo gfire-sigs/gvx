@@ -141,7 +141,7 @@ type brokerStartResult struct {
 // immediately so no handle to the broker token remains in the process.
 func startFileBroker(primary windows.Token, mounts *sealedMountSet) (*winMountBroker, uint32, error) {
 	openByErr := procOpenFileByID.Find()
-	brokerTok, err := createBrokerImpersonationToken(primary)
+	brokerTok, err := createPrimaryImpersonationToken(primary)
 	if err != nil {
 		return nil, 0, err
 	}

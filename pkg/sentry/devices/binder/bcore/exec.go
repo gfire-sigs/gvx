@@ -37,6 +37,9 @@ func (p *Proc) SetContextManager(kuid uint32, ptr, cookie uint64, flags uint32) 
 	// An existing node keeps its cookie and flags.
 	n := p.nodes[ptr]
 	if n == nil {
+		if len(p.nodes) >= maxProcNodes {
+			return linuxerr.ENOMEM
+		}
 		n = newNodeLocked(p, ptr, cookie, flags)
 	}
 	n.localStrong++
@@ -76,7 +79,7 @@ func (t *Thread) Exec(c Command) error {
 	case uint32(linux.BC_EXIT_LOOPER):
 		// The looper has no exit state, so the thread keeps its flags.
 	case uint32(linux.BC_REQUEST_DEATH_NOTIFICATION):
-		t.requestDeathLocked(c.Handle, c.Cookie)
+		return t.requestDeathLocked(c.Handle, c.Cookie)
 	case uint32(linux.BC_CLEAR_DEATH_NOTIFICATION):
 		t.clearDeathLocked(c.Handle, c.Cookie)
 	case uint32(linux.BC_DEAD_BINDER_DONE):
@@ -156,16 +159,20 @@ func (t *Thread) enterLooperLocked() {
 // requestDeathLocked adds a death notice to the reference of handle. It ignores
 // a missing reference and a reference that already has a death. A notice for a
 // dead node is queued at once. It expects the lock.
-func (t *Thread) requestDeathLocked(handle uint32, cookie uint64) {
+func (t *Thread) requestDeathLocked(handle uint32, cookie uint64) error {
 	r, ok := t.p.refs[handle]
 	if !ok || r.death != nil {
-		return
+		return nil
+	}
+	if t.p.todo.l.Len()+t.todo.l.Len()+len(t.p.delivered) >= maxProcDeathWorks {
+		return linuxerr.ENOMEM
 	}
 	dt := &death{cookie: cookie, kind: deathNotify}
 	r.death = dt
 	if r.n.p == nil {
 		t.queueDeathLocked(dt)
 	}
+	return nil
 }
 
 // clearDeathLocked removes the death notice of the reference of handle. It
