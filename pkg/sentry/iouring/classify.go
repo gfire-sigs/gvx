@@ -48,6 +48,17 @@ func isMemoryBackedFS(fsName string) bool {
 	}
 }
 
+// FileMayBlock reports whether a read or write of file can wait for storage or
+// a guest daemon without a way to poll for it. It never calls Stat, which can
+// itself wait for the daemon.
+func FileMayBlock(file *vfs.FileDescription) bool {
+	mnt := file.Mount()
+	if mnt == nil || file.Epollable() {
+		return false
+	}
+	return !isMemoryBackedFS(mnt.Filesystem().FilesystemType().Name())
+}
+
 // isNowaitInlineFS reports whether fsName can execute RWF_NOWAIT regular-file
 // I/O inline on the submitter goroutine without blocking on host storage or
 // remote RPC. Memory-backed filesystems, erofs, and overlay qualify; hostfs,

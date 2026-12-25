@@ -484,6 +484,10 @@ func (req *Request) tryRequeueFromRunning() bool {
 	return req.state.CompareAndSwap(reqRunning, reqQueued)
 }
 
+func (req *Request) tryEnterIssuingFromRunning() bool {
+	return req.state.CompareAndSwap(reqRunning, reqIssuing)
+}
+
 // tryWinCompletionFromIssuing transitions reqIssuing to reqCompleting.
 func (req *Request) tryWinCompletionFromIssuing() bool {
 	return req.state.CompareAndSwap(reqIssuing, reqCompleting)
@@ -1206,6 +1210,14 @@ func resultToCQE(userData uint64, res Result) linux.IOUringCqe {
 	}
 }
 
+// setDispatchedSite records a new site of an in-flight request.
+func (req *Request) setDispatchedSite(site execSite) {
+	r := req.ring
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	req.dispatchedSite = site
+}
+
 // dispatchWorker moves req from reqIssuing to reqQueued and submits it to the
 // per-sandbox workerPool.
 func (req *Request) dispatchWorker(ctx context.Context) {
@@ -1226,9 +1238,45 @@ func (req *Request) dispatchWorker(ctx context.Context) {
 	req.ring.submitWorker(req)
 }
 
+// pollReturn names the file that a worker body found not ready.
+type pollReturn struct {
+	ctx  context.Context
+	file *vfs.FileDescription
+	mask waiter.EventMask
+}
+
+// returnToPoll arms poll for a request whose worker body returned
+// ErrWouldBlock with a PollFile, as Linux v6.18 io_wq_submit_work arms poll
+// from io-wq. The next event sends req to task work, which offloads it again.
+//
+// Invariant N1 extends to workers: req.waitEntry stays registered while req
+// is queued or runs on a worker, and runOnWorker clears req.woken before the
+// body starts. rearmPollTarget then parks req unless an event arrived since.
+// It does not test readiness, so a pipe that reports room but refuses an
+// atomic write gets one attempt per event.
+//
+// An owner that exits during the body needs no test here. The exit sweep of
+// its last thread (cancelTaskRequests) cancels each request that pins the
+// thread group, and Request.cancelled then keeps req from parking. The sweep
+// sees every pin, because an opcode that sets Result.Offload pins the
+// descriptor table at submission (OpCapNeedFDTable). A body that takes its
+// first pin of an MM or FDTable on a worker must not set Result.PollFile.
+//
+// Precondition: req is in reqRunning, its body returned, and
+// workerPool.runLoop, the only caller, removed it from runningReqs. Another
+// worker can run req before returnToPoll returns.
+func (req *Request) returnToPoll(p *pollReturn) {
+	if !req.tryEnterIssuingFromRunning() {
+		return
+	}
+	req.setDispatchedSite(sitePoll)
+	req.rearmPollTarget(p.ctx, p.file, p.mask)
+}
+
 // runOnWorker executes req on a sandbox workerPool goroutine and releases its
-// per-ring worker cap slot upon completion.
-func (req *Request) runOnWorker() {
+// per-ring worker cap slot when the body ends. A non-nil result means that req
+// did not complete, and that the caller must pass it to returnToPoll.
+func (req *Request) runOnWorker() *pollReturn {
 	r := req.ring
 	requeued := false
 	if r != nil && r.registry != nil {
@@ -1240,7 +1288,7 @@ func (req *Request) runOnWorker() {
 	}
 
 	if !req.tryStartWorkerFromQueued() {
-		return
+		return nil
 	}
 	wctx := req.workerCtx.Load()
 	if wctx == nil {
@@ -1264,7 +1312,7 @@ func (req *Request) runOnWorker() {
 			wctx.Interrupt()
 			req.workerCtx.Store(nil)
 			req.finishFromRunning(wctx, Result{Err: linuxerr.ECANCELED})
-			return
+			return nil
 		}
 		defer r.vfsfd.DecRef(wctx)
 	}
@@ -1276,7 +1324,7 @@ func (req *Request) runOnWorker() {
 			req.workerCtx.Store(nil)
 			req.finishFromRunning(wctx, Result{Err: linuxerr.ECANCELED})
 		}
-		return
+		return nil
 	}
 	tryRequeue := func() bool {
 		// Recycle any uncommitted provided buffer before requeuing so the
@@ -1310,9 +1358,10 @@ func (req *Request) runOnWorker() {
 		(r.registry.workers.isGateClosed() || wctx.quiesceRequeue.Load() != 0) &&
 		req.cancelled.Load() == 0 {
 		if tryRequeue() {
-			return
+			return nil
 		}
 	}
+	req.woken.Store(0)
 	ic := &IssueContext{
 		Ctx:       wctx,
 		Task:      nil,
@@ -1323,13 +1372,17 @@ func (req *Request) runOnWorker() {
 	if r == nil {
 		req.workerCtx.Store(nil)
 		req.state.Store(reqDone)
-		return
+		return nil
+	}
+	if res.PollFile != nil && linuxerr.Equals(linuxerr.ErrWouldBlock, res.Err) {
+		req.workerCtx.Store(nil)
+		return &pollReturn{ctx: wctx, file: res.PollFile, mask: res.PollMask}
 	}
 	if res.partner != nil {
 		req.workerCtx.Store(nil)
 		var owned bool
 		if res, owned = req.releaseParked(nil, res); !owned {
-			return
+			return nil
 		}
 	}
 	// Checkpoint quiesce soft-interrupted this body (Section 9.2). A body that
@@ -1351,7 +1404,7 @@ func (req *Request) runOnWorker() {
 	if wctx.quiesceRequeue.Load() != 0 && req.cancelled.Load() == 0 && isQuiesceInterrupt {
 		if class&quiesceClassRestartable != 0 || (class&quiesceClassTracked != 0 && !wctx.HasSideEffect()) {
 			if tryRequeue() {
-				return
+				return nil
 			}
 		} else {
 			res = Result{Err: linuxerr.EINTR}
@@ -1378,4 +1431,5 @@ func (req *Request) runOnWorker() {
 	// before the request leaves reqRunning.
 	req.workerCtx.Store(nil)
 	req.finishFromRunning(wctx, res)
+	return nil
 }

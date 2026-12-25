@@ -15,6 +15,7 @@
 package iouring
 
 import (
+	"errors"
 	"math"
 	"sync"
 	"testing"
@@ -67,19 +68,30 @@ func TestFixedBufferRangeAndAccountMath(t *testing.T) {
 		}
 	}
 
-	// ContainsRanges ignores zero-length entries and rejects any out-of-bounds range.
-	if !fb.ContainsRanges([]hostarch.AddrRange{
-		{Start: 0x2000, End: 0x2400},
-		{Start: 0x9000, End: 0x9000},
-		{Start: 0x2800, End: 0x3000},
-	}) {
-		t.Error("ContainsRanges(valid + empty) = false, want true")
+	checkSliceIovecs(t, fb)
+}
+
+// checkSliceIovecs compares SliceIovecs with Linux v6.18 io_vec_fill_bvec.
+func checkSliceIovecs(t *testing.T, fb FixedBuffer) {
+	t.Helper()
+	valid := hostarch.AddrRange{Start: 0x2000, End: 0x2400}
+	if got, err := fb.SliceIovecs([]hostarch.AddrRange{valid, {Start: 0x2800, End: 0x3000}}); err != nil || len(got) != 2 {
+		t.Errorf("SliceIovecs(valid) = (%v, %v), want 2 ranges", got, err)
 	}
-	if fb.ContainsRanges([]hostarch.AddrRange{
-		{Start: 0x2000, End: 0x2400},
-		{Start: 0x2f00, End: 0x3001},
-	}) {
-		t.Error("ContainsRanges(oob) = true, want false")
+	huge := FixedBuffer{Range: hostarch.AddrRange{Start: 0x1000, End: 0x1000 + 1<<30}}
+	for _, tc := range []struct {
+		name string
+		fb   FixedBuffer
+		iovs []hostarch.AddrRange
+		want error
+	}{
+		{"out of range", fb, []hostarch.AddrRange{valid, {Start: 0x2f00, End: 0x3001}}, linuxerr.EFAULT},
+		{"empty iovec", fb, []hostarch.AddrRange{valid, {Start: 0x2000, End: 0x2000}}, linuxerr.EFAULT},
+		{"total above MAX_RW_COUNT", huge, []hostarch.AddrRange{huge.Range, huge.Range}, linuxerr.EINVAL},
+	} {
+		if _, err := tc.fb.SliceIovecs(tc.iovs); !errors.Is(err, tc.want) {
+			t.Errorf("SliceIovecs(%s) err = %v, want %v", tc.name, err, tc.want)
+		}
 	}
 }
 

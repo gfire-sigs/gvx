@@ -237,9 +237,14 @@ func (req *Request) PollArmed() bool {
 // not re-tested on retry, so a level-writable pipe that returns ErrWouldBlock
 // parks in reqArmed with zero spinning and zero worker-pool slots held.
 //
+// The invariant also covers a request that task work offloads to a worker; see
+// Request.returnToPoll.
+//
 // Callers of retry/re-arm helpers:
 //   - Request.armPoll: Ring.dispatchSQE, Request.rearmPoll (fallback if unregistered)
-//   - Request.rearmPoll: runQueuedTaskWork
+//   - Request.rearmPoll: tests only
+//   - Request.rearmPollTarget: Request.rearmPoll, runQueuedTaskWork,
+//     Request.returnToPoll (on a worker, with its context)
 //   - pollCallback.NotifyEvent: target file waiter.Queue.Notify
 //   - Request.unregisterWaiterOnce: Request.finalize, Request.armPoll (failed CAS)
 //
