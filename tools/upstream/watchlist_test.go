@@ -17,12 +17,20 @@ func TestGroupWatchlistHitsOrderAndExactFileMatch(t *testing.T) {
 		"runsc/boot/filter/config/config.go",
 		"pkg/sentry/mm/vma.go",
 		"pkg/sentry/pgalloc/pgalloc.go",
+		"pkg/sentry/state/stateio/stateio.go",
 		"pkg/sentry/kernel/timekeeper.go",
 		"pkg/tcpip/transport/tcp/snd.go",
 		"pkg/tcpip/stack/stack.go",
+		"pkg/tcpip/link/veth/veth.go",
+		"pkg/sentry/socket/netfilter/netfilter.go",
+		"pkg/sentry/socket/netlink/socket.go",
+		"pkg/sentry/devices/tundev/tundev.go",
 		"pkg/sentry/fsimpl/overlay/overlay.go",
 		"pkg/sentry/fsimpl/erofs/erofs.go",
 		"pkg/sentry/fsimpl/memxattr/xattr.go",
+		"pkg/sentry/fsimpl/proc/tasks_sys.go",
+		"pkg/sentry/fsimpl/sys/sys.go",
+		"pkg/sentry/fsimpl/cgroup2fs/cgroup.go",
 		"./pkg/sentry/vfs/mount.go",
 		"pkg/sentry/vfs/mount.go",
 	})
@@ -40,16 +48,38 @@ func TestGroupWatchlistHitsOrderAndExactFileMatch(t *testing.T) {
 		}
 	}
 	wantVFS := []string{
+		"pkg/sentry/fsimpl/cgroup2fs/cgroup.go",
 		"pkg/sentry/fsimpl/erofs/erofs.go",
 		"pkg/sentry/fsimpl/memxattr/xattr.go",
 		"pkg/sentry/fsimpl/overlay/overlay.go",
+		"pkg/sentry/fsimpl/proc/tasks_sys.go",
+		"pkg/sentry/fsimpl/sys/sys.go",
 		"pkg/sentry/vfs/mount.go",
 	}
 	if !slices.Equal(grouped[0].Files, wantVFS) {
 		t.Errorf("vfs-security files = %v, want %v", grouped[0].Files, wantVFS)
 	}
+	wantNet := []string{
+		"pkg/sentry/devices/tundev/tundev.go",
+		"pkg/sentry/socket/netfilter/netfilter.go",
+		"pkg/sentry/socket/netlink/socket.go",
+		"pkg/tcpip/link/veth/veth.go",
+		"pkg/tcpip/stack/stack.go",
+		"pkg/tcpip/transport/tcp/snd.go",
+	}
+	if !slices.Equal(grouped[1].Files, wantNet) {
+		t.Errorf("netstack-core files = %v, want %v", grouped[1].Files, wantNet)
+	}
 	if !slices.Equal(grouped[2].Files, []string{"pkg/sentry/kernel/timekeeper.go"}) {
 		t.Errorf("time-clock files = %v, want exact timekeeper.go only", grouped[2].Files)
+	}
+	wantMM := []string{
+		"pkg/sentry/mm/vma.go",
+		"pkg/sentry/pgalloc/pgalloc.go",
+		"pkg/sentry/state/stateio/stateio.go",
+	}
+	if !slices.Equal(grouped[3].Files, wantMM) {
+		t.Errorf("mm-pgalloc files = %v, want %v", grouped[3].Files, wantMM)
 	}
 }
 
@@ -88,6 +118,36 @@ func TestFilterWatchlistPathsAndPrintNotice(t *testing.T) {
 	} {
 		if !strings.Contains(out, needle) {
 			t.Fatalf("printWatchlistNotice output %q missing %q", out, needle)
+		}
+	}
+}
+
+func TestAdvisoryRunscPolicyAndE2EImagesHelpers(t *testing.T) {
+	t.Parallel()
+
+	policy := FilterRunscPolicyPaths([]string{
+		"./runsc/boot/network.go",
+		"runsc/boot/network.go",
+		"runsc/boot/limits.go",
+		"runsc/boot/loader.go",
+		"runsc/cmd/tar.go",
+	})
+	wantPolicy := []string{"runsc/boot/limits.go", "runsc/boot/network.go"}
+	if !slices.Equal(policy, wantPolicy) {
+		t.Fatalf("FilterRunscPolicyPaths = %v, want %v", policy, wantPolicy)
+	}
+
+	if HasE2EImagesTrigger([]string{"runsc/cmd/tar.go", "pkg/sentry/vfs/mount.go"}) {
+		t.Fatalf("HasE2EImagesTrigger returned true for non-k3s paths")
+	}
+	for _, triggerPath := range []string{
+		"pkg/sentry/fsimpl/sys/sys.go",
+		"pkg/sentry/fsimpl/cgroup2fs/memory.go",
+		"pkg/sentry/socket/netfilter/netfilter.go",
+		"pkg/sentry/socket/netlink/route/protocol.go",
+	} {
+		if !HasE2EImagesTrigger([]string{triggerPath}) {
+			t.Errorf("HasE2EImagesTrigger(%q) = false, want true", triggerPath)
 		}
 	}
 }

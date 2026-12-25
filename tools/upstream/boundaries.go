@@ -1297,7 +1297,6 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/loader"}, "pkg/sentry/kernel/auth", "unit tests supply auth.NewRootCredentials to VFS"},
 	{[]string{"pkg/sentry/loader", "pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/syscalls/linux"}, "pkg/sentry/platform", "unit tests provide a minimal platform.Platform stub"},
 	{[]string{"pkg/sentry/fsimpl/devpts", "pkg/sentry/syscalls/linux"}, "pkg/sentry/fsimpl/cgroup2fs", "VFS and syscall unit tests pass cgroup2fs.NewFilesystem to Kernel.Init"},
-	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/context", "io_uring syscall tests pass Sentry contexts to VFS calls"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/fspath", "io_uring syscall tests open tmpfs files with fspath.Parse"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/fsimpl/eventfd", "io_uring syscall tests register eventfd files for completion notification"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/fsimpl/pipefs", "io_uring syscall tests poll pipes created by pipefs"},
