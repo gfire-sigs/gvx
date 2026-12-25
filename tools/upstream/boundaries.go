@@ -1079,7 +1079,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/sentry/syscalls/linux",
 		tier:      Tier2Sibling,
-		allowed:   []string{"internal/weakmap", "pkg/abi/linux", "pkg/context", "pkg/errors/linuxerr", "pkg/fspath", "pkg/hostarch", "pkg/marshal/primitive", "pkg/sentry/arch", "pkg/sentry/bpfmap", "pkg/sentry/fsimpl/sys", "pkg/sentry/iouring", "pkg/sentry/kernel", "pkg/sentry/kernel/version", "pkg/sentry/ktime", "pkg/sentry/limits", "pkg/sentry/socket", "pkg/sentry/socket/control", "pkg/sentry/syscalls", "pkg/sentry/usage", "pkg/sentry/vfs", "pkg/state", "pkg/syserr", "pkg/usermem", "pkg/waiter"},
+		allowed:   []string{"internal/weakmap", "pkg/abi/linux", "pkg/context", "pkg/errors/linuxerr", "pkg/fspath", "pkg/hostarch", "pkg/marshal/primitive", "pkg/sentry/arch", "pkg/sentry/bpfmap", "pkg/sentry/fsimpl/pipefs", "pkg/sentry/fsimpl/sys", "pkg/sentry/iouring", "pkg/sentry/kernel", "pkg/sentry/kernel/pipe", "pkg/sentry/kernel/version", "pkg/sentry/ktime", "pkg/sentry/limits", "pkg/sentry/socket", "pkg/sentry/socket/control", "pkg/sentry/syscalls", "pkg/sentry/usage", "pkg/sentry/vfs", "pkg/state", "pkg/syserr", "pkg/usermem", "pkg/waiter"},
 		forbidden: append([]string{xSysWindows}, tier2UpperBans...),
 	},
 	{
@@ -1299,7 +1299,6 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/fsimpl/devpts", "pkg/sentry/syscalls/linux"}, "pkg/sentry/fsimpl/cgroup2fs", "VFS and syscall unit tests pass cgroup2fs.NewFilesystem to Kernel.Init"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/fspath", "io_uring syscall tests open tmpfs files with fspath.Parse"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/fsimpl/eventfd", "io_uring syscall tests register eventfd files for completion notification"},
-	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/fsimpl/pipefs", "io_uring syscall tests poll pipes created by pipefs"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/kernel/auth", "io_uring syscall tests build task credentials for personalities"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/mm", "io_uring syscall tests remap ring regions in the task MemoryManager"},
 	{[]string{"pkg/sentry/loader"}, "pkg/sentry/vfs", "loader tests map synthetic ELF segments from an anonymous VFS file"},
