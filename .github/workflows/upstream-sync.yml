@@ -1,0 +1,411 @@
+name: upstream-sync
+
+# Checks google/gvisor twice daily for new release-* tags merged onto refs/heads/go,
+# classifies the delta into Ring 0..3 via tools/upstream -mode=triage, syncs clean
+# releases through scripts/sync-upstream.sh in a read-only job, and publishes either
+# a labeled PR or a Ring 3 tracking issue from a separate write-scoped job.
+#
+# Credential isolation:
+# - Job 1 (prepare) holds only contents: read, checks out with persist-credentials: false,
+#   and never receives UPSTREAM_SYNC_TOKEN. All sync, build, and verification code runs here.
+# - Job 2 (publish) never builds or executes synced repository code. It imports the single
+#   verified commit from a git bundle artifact and pushes via an ephemeral 0700 GIT_ASKPASS
+#   helper with core.hooksPath=/dev/null.
+# - PRs created with fallback github.token do not auto-trigger pull_request workflows
+#   (ci.yml, docs.yml, ext.yml, diff-lint.yml). Configure repository secret
+#   UPSTREAM_SYNC_TOKEN (fine-grained PAT or GitHub App token with contents/pull-requests/
+#   issues write scopes) for automatic PR CI runs.
+on:
+  schedule:
+    - cron: "0 7,19 * * *"
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "Upstream release tag (latest or release-YYYYMMDD.N)"
+        type: string
+        default: latest
+      dry_run:
+        description: "Resolve and triage without pushing branches, PRs, or issues"
+        type: boolean
+        default: false
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  GOFLAGS: -mod=readonly
+
+jobs:
+  prepare:
+    name: resolve, triage, and verify upstream sync
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+    outputs:
+      should_publish: ${{ steps.finalize.outputs.should_publish }}
+      publish_kind: ${{ steps.finalize.outputs.publish_kind }}
+      branch: ${{ steps.resolve.outputs.branch }}
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      go_branch_sha: ${{ steps.resolve.outputs.go_branch_sha }}
+      ring: ${{ steps.triage.outputs.ring }}
+      base_sha: ${{ steps.resolve.outputs.base_sha }}
+    steps:
+      - name: Checkout main (no persisted credentials)
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Build upstream tool once
+        run: |
+          set -euo pipefail
+          go build -trimpath -buildvcs=false -ldflags="-buildid=" -o "$RUNNER_TEMP/gvx-upstream" ./tools/upstream
+
+      - name: Resolve target upstream release
+        id: resolve
+        env:
+          INPUT_RELEASE: ${{ inputs.release || 'latest' }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$INPUT_RELEASE" =~ ^(latest|release-[0-9]{8}\.(0|[1-9][0-9]?))$ ]]; then
+            echo "::error::invalid release input: $INPUT_RELEASE"
+            exit 1
+          fi
+
+          "$RUNNER_TEMP/gvx-upstream" -mode=resolve -release="$INPUT_RELEASE" -json > "$RUNNER_TEMP/resolve.json"
+          resolved_sha=$(jq -r '.go_branch_sha // empty' "$RUNNER_TEMP/resolve.json")
+          resolved_tag=$(jq -r '.release_tag // empty' "$RUNNER_TEMP/resolve.json")
+          resolved_mode=$(jq -r '.resolution_mode // empty' "$RUNNER_TEMP/resolve.json")
+          pending_tags=$(jq -r '(.pending_tags // []) | join(", ")' "$RUNNER_TEMP/resolve.json")
+
+          if [[ -z "$resolved_sha" || -z "$resolved_tag" ]]; then
+            echo "::error::resolve output missing go_branch_sha or release_tag"
+            cat "$RUNNER_TEMP/resolve.json" >&2
+            exit 1
+          fi
+
+          base_sha=$(git rev-parse HEAD)
+          current_sha=$(tr -d '\r\n' < UPSTREAM_COMMIT)
+          current_tag=$(jq -r '.release_tag // empty' tools/upstream/sync_manifest.json)
+          sanitized_tag="${resolved_tag#release-}"
+          sanitized_tag="${sanitized_tag//./-}"
+          branch="chore/upstream-sync-${sanitized_tag}"
+
+          {
+            echo "base_sha=$base_sha"
+            echo "go_branch_sha=$resolved_sha"
+            echo "release_tag=$resolved_tag"
+            echo "resolution_mode=$resolved_mode"
+            echo "branch=$branch"
+          } >> "$GITHUB_OUTPUT"
+
+          if [[ "$resolved_sha" == "$current_sha" && "$resolved_tag" == "$current_tag" ]]; then
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "### Upstream Sync Check"
+              echo ""
+              echo "Already synced to \`$resolved_tag\` (\`${resolved_sha:0:12}\`, mode \`$resolved_mode\`)."
+              if [[ -n "$pending_tags" ]]; then
+                echo ""
+                echo "Pending upstream tags not yet on \`refs/heads/go\`: \`$pending_tags\`."
+              fi
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          echo "should_run=true" >> "$GITHUB_OUTPUT"
+
+      - name: Check existing PR or Ring 3 issue
+        id: dedup
+        if: steps.resolve.outputs.should_run == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REPO_OWNER: ${{ github.repository_owner }}
+          BRANCH: ${{ steps.resolve.outputs.branch }}
+          RESOLVED_TAG: ${{ steps.resolve.outputs.release_tag }}
+          RESOLVED_SHA: ${{ steps.resolve.outputs.go_branch_sha }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          set -euo pipefail
+          if [[ "$DRY_RUN" == "true" ]]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # On scheduled runs, also respect previously closed owner PRs for the same tag.
+          # Manual workflow_dispatch checks open PRs only so maintainers can re-open on demand.
+          pr_state="open"
+          if [[ "$EVENT_NAME" == "schedule" ]]; then
+            pr_state="all"
+          fi
+          existing_pr_url=$(gh pr list --head "$BRANCH" --state "$pr_state" --limit 20 --json url,state,headRepositoryOwner \
+            | jq -r --arg owner "$REPO_OWNER" \
+              '[.[] | select(.headRepositoryOwner.login == $owner) | .url][0] // empty')
+          if [[ -n "$existing_pr_url" ]]; then
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            echo "Existing PR already covers \`$RESOLVED_TAG\`: $existing_pr_url" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          issue_title="Upstream sync conflict: $RESOLVED_TAG"
+          existing_issue_url=$(gh issue list --state open --label "upstream:ring-3" --limit 100 --json url,title,body \
+            | jq -r --arg title "$issue_title" --arg sha "$RESOLVED_SHA" \
+              '[.[] | select(.title == $title and ((.body // "") | contains($sha))) | .url][0] // empty')
+          if [[ -n "$existing_issue_url" ]]; then
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            echo "Open Ring 3 issue already tracks \`$RESOLVED_TAG\` (\`${RESOLVED_SHA:0:12}\`): $existing_issue_url" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          echo "should_run=true" >> "$GITHUB_OUTPUT"
+
+      - name: Cache upstream archives
+        if: steps.resolve.outputs.should_run == 'true' && steps.dedup.outputs.should_run == 'true'
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/gvx/upstream
+          key: upstream-sync-${{ hashFiles('UPSTREAM_COMMIT') }}-${{ steps.resolve.outputs.go_branch_sha }}
+          restore-keys: |
+            upstream-${{ hashFiles('UPSTREAM_COMMIT') }}
+
+      - name: Triage upstream delta
+        id: triage
+        if: steps.resolve.outputs.should_run == 'true' && steps.dedup.outputs.should_run == 'true'
+        env:
+          RESOLVED_SHA: ${{ steps.resolve.outputs.go_branch_sha }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/gvx-upstream" -mode=triage -resolved="$RUNNER_TEMP/resolve.json" -timeout=10m -json > "$RUNNER_TEMP/triage.json"
+          triage_sha=$(jq -r '.go_branch_sha // empty' "$RUNNER_TEMP/triage.json")
+          if [[ "$triage_sha" != "$RESOLVED_SHA" ]]; then
+            echo "::error::triage resolved $triage_sha, want $RESOLVED_SHA"
+            exit 1
+          fi
+          ring=$(jq -r '.ring' "$RUNNER_TEMP/triage.json")
+          mkdir -p "$RUNNER_TEMP/publish-bundle"
+          jq -r '.markdown_summary' "$RUNNER_TEMP/triage.json" > "$RUNNER_TEMP/publish-bundle/triage-summary.md"
+          echo "ring=$ring" >> "$GITHUB_OUTPUT"
+
+          if [[ "$DRY_RUN" == "true" ]]; then
+            cat "$RUNNER_TEMP/publish-bundle/triage-summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Sync and verify working tree (offline from cached archives)
+        id: sync
+        if: >-
+          steps.resolve.outputs.should_run == 'true' &&
+          steps.dedup.outputs.should_run == 'true' &&
+          inputs.dry_run != true &&
+          steps.triage.outputs.ring != 'ring-3'
+        env:
+          BRANCH: ${{ steps.resolve.outputs.branch }}
+          RESOLVED_TAG: ${{ steps.resolve.outputs.release_tag }}
+          RESOLVED_SHA: ${{ steps.resolve.outputs.go_branch_sha }}
+        run: |
+          set -euo pipefail
+          # Both old and new archives are already cached by triage; -resolved + -offline
+          # avoids redundant remote fetches and prevents transient network errors from filing
+          # sticky Ring 3 issues.
+          set +e
+          bash scripts/sync-upstream.sh --skip-lint "--upstream-bin=$RUNNER_TEMP/gvx-upstream" \
+            -resolved="$RUNNER_TEMP/resolve.json" -offline 2>&1 | tee "$RUNNER_TEMP/sync-gates.log"
+          sync_rc=${PIPESTATUS[0]}
+          set -e
+
+          if [[ "$sync_rc" -ne 0 ]]; then
+            echo "outcome=ring-3-gate-failure" >> "$GITHUB_OUTPUT"
+            tail -n 200 "$RUNNER_TEMP/sync-gates.log" | tail -c 40000 > "$RUNNER_TEMP/publish-bundle/sync-gates-tail.log"
+            exit 0
+          fi
+
+          got_sha=$(tr -d '\r\n' < UPSTREAM_COMMIT)
+          if [[ "$got_sha" != "$RESOLVED_SHA" ]]; then
+            echo "outcome=ring-3-gate-failure" >> "$GITHUB_OUTPUT"
+            printf 'UPSTREAM_COMMIT mismatch after sync: got %s, want %s\n' "$got_sha" "$RESOLVED_SHA" \
+              > "$RUNNER_TEMP/publish-bundle/sync-gates-tail.log"
+            exit 0
+          fi
+
+          status=$(git status --porcelain)
+          if [[ -z "$status" ]]; then
+            echo "outcome=no-diff" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          base_sha=$(git rev-parse HEAD)
+          git checkout -B "$BRANCH"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          git commit -m "chore(upstream): sync gVisor $RESOLVED_TAG"
+          git bundle create "$RUNNER_TEMP/publish-bundle/sync.bundle" "^${base_sha}" "refs/heads/${BRANCH}"
+          echo "outcome=committed" >> "$GITHUB_OUTPUT"
+
+      - name: Finalize handoff decision
+        id: finalize
+        if: >-
+          steps.resolve.outputs.should_run == 'true' &&
+          steps.dedup.outputs.should_run == 'true' &&
+          inputs.dry_run != true
+        env:
+          RING: ${{ steps.triage.outputs.ring }}
+          SYNC_OUTCOME: ${{ steps.sync.outputs.outcome }}
+        run: |
+          set -euo pipefail
+          if [[ "$SYNC_OUTCOME" == "no-diff" ]]; then
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$RING" == "ring-3" || "$SYNC_OUTCOME" == "ring-3-gate-failure" ]]; then
+            echo "should_publish=true" >> "$GITHUB_OUTPUT"
+            echo "publish_kind=issue" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$SYNC_OUTCOME" == "committed" ]]; then
+            echo "should_publish=true" >> "$GITHUB_OUTPUT"
+            echo "publish_kind=pr" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "::error::unexpected sync outcome: $SYNC_OUTCOME"
+          exit 1
+
+      - name: Upload verified bundle for publish job
+        if: steps.finalize.outputs.should_publish == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: upstream-sync-handoff
+          path: ${{ runner.temp }}/publish-bundle
+          retention-days: 1
+
+  publish:
+    name: publish upstream sync PR or Ring 3 issue
+    needs: prepare
+    if: needs.prepare.outputs.should_publish == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Download verified handoff bundle
+        uses: actions/download-artifact@v8
+        with:
+          name: upstream-sync-handoff
+          path: ${{ runner.temp }}/publish-bundle
+
+      - name: Checkout base commit (only when publishing PR)
+        if: needs.prepare.outputs.publish_kind == 'pr'
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.base_sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Publish PR or Ring 3 tracking issue
+        env:
+          GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
+          GH_REPO: ${{ github.repository }}
+          HAS_CUSTOM_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN != '' }}
+          PUBLISH_KIND: ${{ needs.prepare.outputs.publish_kind }}
+          BRANCH: ${{ needs.prepare.outputs.branch }}
+          RESOLVED_TAG: ${{ needs.prepare.outputs.release_tag }}
+          RESOLVED_SHA: ${{ needs.prepare.outputs.go_branch_sha }}
+          RING: ${{ needs.prepare.outputs.ring }}
+          BASE_SHA: ${{ needs.prepare.outputs.base_sha }}
+        run: |
+          set -euo pipefail
+          for label in upstream-sync upstream:ring-0 upstream:ring-1 upstream:ring-2 upstream:ring-3; do
+            gh label create "$label" >/dev/null 2>&1 || true
+          done
+
+          if [[ "$PUBLISH_KIND" == "issue" ]]; then
+            issue_title="Upstream sync conflict: $RESOLVED_TAG"
+            {
+              cat "$RUNNER_TEMP/publish-bundle/triage-summary.md"
+              printf '\nUpstream commit: `%s`\n' "$RESOLVED_SHA"
+              if [[ -s "$RUNNER_TEMP/publish-bundle/sync-gates-tail.log" ]]; then
+                printf '\n### Post-Sync Gate Failure Log\n\n~~~~text\n'
+                sed 's/~~~~/~~~ ~/g' "$RUNNER_TEMP/publish-bundle/sync-gates-tail.log"
+                printf '\n~~~~\n'
+              fi
+              printf '\n### Manual Resolution\n\n```bash\nbash scripts/sync-upstream.sh -release=%s\n```\n' "$RESOLVED_TAG"
+            } > "$RUNNER_TEMP/issue-body.md"
+
+            existing_num=$(gh issue list --state open --label "upstream:ring-3" --limit 100 --json number,title \
+              | jq -r --arg title "$issue_title" \
+                '[.[] | select(.title == $title) | .number][0] // empty')
+            if [[ -n "$existing_num" ]]; then
+              gh issue edit "$existing_num" --body-file "$RUNNER_TEMP/issue-body.md"
+              echo "Updated Ring 3 tracking issue #$existing_num for \`$RESOLVED_TAG\`." >> "$GITHUB_STEP_SUMMARY"
+            else
+              issue_url=$(gh issue create --title "$issue_title" --label "upstream-sync" --label "upstream:ring-3" --body-file "$RUNNER_TEMP/issue-body.md")
+              echo "Opened Ring 3 tracking issue for \`$RESOLVED_TAG\`: $issue_url" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            exit 0
+          fi
+
+          # Verify and import the single commit from the bundle without executing any repo code.
+          git -c core.hooksPath=/dev/null fetch --no-tags "$RUNNER_TEMP/publish-bundle/sync.bundle" "refs/heads/${BRANCH}:refs/heads/${BRANCH}"
+          if [[ "$(git rev-parse "${BRANCH}^")" != "$BASE_SHA" || "$(git rev-list --count "${BASE_SHA}..${BRANCH}")" != "1" ]]; then
+            echo "::error::bundle commit does not cleanly extend expected base commit $BASE_SHA"
+            exit 1
+          fi
+
+          askpass="$RUNNER_TEMP/git-askpass.sh"
+          cat > "$askpass" <<'EOF'
+          #!/usr/bin/env bash
+          case "$1" in
+            *Username*) printf 'x-access-token\n' ;;
+            *Password*) printf '%s\n' "$GH_TOKEN" ;;
+            *) exit 1 ;;
+          esac
+          EOF
+          chmod 0700 "$askpass"
+          trap 'rm -f "$askpass"' EXIT
+
+          GIT_ASKPASS="$askpass" GIT_TERMINAL_PROMPT=0 \
+            git -c core.hooksPath=/dev/null -c credential.helper= push --force origin "refs/heads/${BRANCH}:refs/heads/${BRANCH}"
+
+          {
+            cat "$RUNNER_TEMP/publish-bundle/triage-summary.md"
+            if [[ "$HAS_CUSTOM_TOKEN" != "true" ]]; then
+              printf '\n> [!NOTE]\n> This PR was opened with the default `GITHUB_TOKEN`, so GitHub Actions will not auto-trigger `pull_request` workflows. Configure `UPSTREAM_SYNC_TOKEN` for automatic checks, or close and reopen this PR to trigger CI.\n'
+            fi
+          } > "$RUNNER_TEMP/pr-body.md"
+
+          pr_args=(
+            pr create
+            --base main
+            --head "$BRANCH"
+            --title "chore(upstream): sync gVisor $RESOLVED_TAG"
+            --label "upstream-sync"
+            --label "upstream:$RING"
+            --body-file "$RUNNER_TEMP/pr-body.md"
+          )
+          if [[ "$RING" == "ring-2" || "$HAS_CUSTOM_TOKEN" != "true" ]]; then
+            pr_args+=(--draft)
+          fi
+
+          pr_url=$(gh "${pr_args[@]}")
+          {
+            echo "Opened upstream sync PR (\`$RING\`) for \`$RESOLVED_TAG\`: $pr_url"
+            if [[ "$HAS_CUSTOM_TOKEN" != "true" ]]; then
+              echo ""
+              echo "Warning: \`UPSTREAM_SYNC_TOKEN\` is not set; PR was opened as draft with fallback \`GITHUB_TOKEN\` and requires close/reopen or a push to trigger CI."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
