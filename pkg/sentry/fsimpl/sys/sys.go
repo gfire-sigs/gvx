@@ -235,6 +235,8 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 				return nil, nil, err
 			}
 		}
+	} else if err := fs.applyTopologies(ctx, creds, topologiesOf(vfsObj), devicesSub, classSub, busSub, pciDevices, pciDrivers, charSub); err != nil {
+		return nil, nil, err
 	}
 	busSub["pci"] = fs.newBusPCIDir(ctx, creds, pciDevices, pciDrivers)
 	devicesSub["system"] = fs.newDir(ctx, creds, defaultSysDirMode, systemSub)

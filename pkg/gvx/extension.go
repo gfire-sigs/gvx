@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 
@@ -102,13 +103,43 @@ type HelperSpec struct {
 	Env []string
 	// Dir sets the worker working directory when non-empty.
 	Dir string
-	// ExtraFiles lists additional open files inherited by POSIX helpers
-	// starting at descriptor 3.
+	// ExtraFiles lists additional open files that the helper inherits. A POSIX
+	// helper gets them from descriptor 3. A Windows helper inherits exactly these
+	// handles and no other. It reads their values from the variable that
+	// package helperhandles names, in the order of this list.
 	ExtraFiles []*os.File
-	// Stdin, Stdout, and Stderr configure worker standard I/O streams.
+	// Stdin, Stdout, and Stderr configure worker standard I/O streams. On
+	// Windows each stream must be nil or an *os.File. A nil stream gives the
+	// helper no handle for it.
 	Stdin  io.Reader
 	Stdout io.Writer
 	Stderr io.Writer
+	// MaxProcesses bounds the active process count inside the helper's Windows
+	// Job Object. Zero defaults to 1 (only the helper process itself).
+	MaxProcesses uint32
+	// MemoryLimitBytes bounds committed memory inside the helper's Windows Job
+	// Object when non-zero.
+	MemoryLimitBytes uint64
+}
+
+// HelperExitError reports that a helper process ended with a non-zero exit
+// code, or that the sandbox killed it. HelperProcess.Wait returns it.
+type HelperExitError struct {
+	// Name is the diagnostic name of the helper.
+	Name string
+	// Code is the exit code of the helper process.
+	Code uint32
+	// Killed is true when Kill or Close ended the process. Code is then the
+	// code of the kill, not a code that the helper chose.
+	Killed bool
+}
+
+// Error describes the exit.
+func (e *HelperExitError) Error() string {
+	if e.Killed {
+		return fmt.Sprintf("helper %q was killed", e.Name)
+	}
+	return fmt.Sprintf("helper %q exited with status %d", e.Name, e.Code)
 }
 
 // Extension configures an optional host-backed capability for one Sandbox.

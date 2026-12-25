@@ -236,6 +236,8 @@ seam pkg/sentry/socket/netstack/packetmmap/endpoint.go
 # (addNamedBlockDir in pkg/sentry/fsimpl/sys/blockclass_xplat.go).
 # /sys/class/input, /sys/devices/virtual/input, and the links 13:N of /sys/dev/char list the input
 # devices of an Android guest (addInputDirs and newCharDir in pkg/sentry/fsimpl/sys/input_xplat.go).
+# GetFilesystem also applies VFS-registered extension topologies via topologiesOf(vfsObj)
+# (pkg/sentry/fsimpl/sys/topology_xplat.go) when InternalData is nil.
 seam pkg/sentry/fsimpl/sys/sys.go
 # /proc/diskstats and /proc/partitions list the disks of the sandbox
 # (pkg/sentry/fsimpl/proc/diskstats_xplat.go).

@@ -381,10 +381,10 @@ func TestParseHeaderRejects(t *testing.T) {
 			dir: gpuproto.FromRenderer,
 		},
 		{
-			name: "reply_with_op_13",
+			name: "reply_with_op_15",
 			raw: func() []byte {
 				h := validReply()
-				h.Op = gpuproto.Op(13)
+				h.Op = gpuproto.Op(15)
 				return gpuproto.AppendHeader(nil, h)
 			}(),
 			dir: gpuproto.FromRenderer,
@@ -456,8 +456,8 @@ func TestOpAndStatusNames(t *testing.T) {
 	if !gpuproto.OpTestConfine.IsRequest() {
 		t.Errorf("OpTestConfine.IsRequest() = false, want true")
 	}
-	if got := gpuproto.Op(13).String(); got != "OP(13)" {
-		t.Errorf("Op(13).String() = %q, want %q", got, "OP(13)")
+	if got := gpuproto.Op(15).String(); got != "OP(15)" {
+		t.Errorf("Op(15).String() = %q, want %q", got, "OP(15)")
 	}
 	if got := gpuproto.StatusNotSupported.String(); got != "EOPNOTSUPP" {
 		t.Errorf("StatusNotSupported.String() = %q, want %q", got, "EOPNOTSUPP")
@@ -484,7 +484,7 @@ func TestOpPredicates(t *testing.T) {
 		{gpuproto.OpTestConfine, "TEST_CONFINE", true, false},
 		{gpuproto.OpResCreate, "RES_CREATE", true, false},
 		{gpuproto.OpTransfer, "TRANSFER", true, false},
-		{gpuproto.Op(13), "OP(13)", false, false},
+		{gpuproto.Op(15), "OP(15)", false, false},
 	}
 	for _, tc := range cases {
 		if got := tc.op.String(); got != tc.wantName {

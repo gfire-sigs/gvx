@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -29,6 +30,7 @@ import (
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
+	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/usermem"
 	"z.gfire.dev/gvx/pkg/waiter"
@@ -130,7 +132,7 @@ func TestExecbufferRejects(t *testing.T) {
 			wantErr: linuxerr.EINVAL,
 		},
 		{
-			name:    "FENCE_FD_IN unsupported",
+			name:    "FENCE_FD_IN without a task",
 			req:     virtgpuExecbuffer{Flags: virtgpuExecbufFenceFDIn},
 			wantErr: linuxerr.EINVAL,
 		},
@@ -786,6 +788,294 @@ func TestExecbufferHandleArrayByteBound(t *testing.T) {
 		mem.put(t, structAddr, virtgpuExecbuffer{BoHandles: uint64(boAddr), NumBoHandles: handles})
 		if err := node.ioctl(fd, cmdVirtgpuExecbuffer, mem, structAddr); !linuxerr.Equals(linuxerr.ENOMEM, err) {
 			t.Fatalf("EXECBUFFER above the submit budget: got %v, want ENOMEM", err)
+		}
+	})
+}
+
+func TestExecbufferFenceFDIn(t *testing.T) {
+	const cmdAddr = hostarch.Addr(0x3000)
+	cmd := []byte{1, 2, 3, 4}
+
+	// inExec runs EXECBUFFER of fd with FENCE_FD_IN set to in and with the
+	// other flags of flags. It returns the argument after the call.
+	inExec := func(t *testing.T, node *testNode, tc *testTaskCtx, fd *vfs.FileDescription, in int32, flags uint32) (virtgpuExecbuffer, error) {
+		mem := newGuestMem()
+		mem.writeBytes(cmdAddr, cmd)
+		mem.put(t, syncArgAddr, virtgpuExecbuffer{
+			Flags:   virtgpuExecbufFenceFDIn | flags,
+			Size:    uint32(len(cmd)),
+			Command: uint64(cmdAddr),
+			FenceFD: in,
+		})
+		err := node.ioctlWithCtx(tc, fd, cmdVirtgpuExecbuffer, mem, syncArgAddr)
+		var out virtgpuExecbuffer
+		mem.get(t, syncArgAddr, &out)
+		return out, err
+	}
+	submitsOf := func(fake *fakeRenderer, ctxID uint32) []submitCall {
+		var out []submitCall
+		for _, c := range fake.submitCalls() {
+			if c.ctxID == ctxID {
+				out = append(out, c)
+			}
+		}
+		return out
+	}
+	type result struct {
+		out virtgpuExecbuffer
+		err error
+	}
+
+	t.Run("waits for a fence of another context", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			fake := newFakeRenderer()
+			node := newTestNodeWithLimits(t, fake, Limits{FenceTimeout: time.Hour})
+			fdA := node.openVenus(t)
+			defer fdA.DecRef(node.ctx)
+			fdB := node.openVenus(t)
+			defer fdB.DecRef(node.ctx)
+			calls := fake.createdCalls()
+			ctxA, ctxB := calls[0].ctxID, calls[1].ctxID
+			tc := newTestTaskCtx(t, node.ctx)
+
+			a, idA := execFenceFD(t, node, tc, fdA, 0)
+			done := make(chan result, 1)
+			go func() {
+				out, err := inExec(t, node, tc, fdB, a, 0)
+				done <- result{out, err}
+			}()
+			synctest.Wait()
+			if got := len(submitsOf(fake, ctxB)); got != 0 {
+				t.Errorf("submits of the waiting context before the retire = %d, want 0", got)
+			}
+
+			fake.emitFenceDone(ctxA, 0, idA)
+			if r := <-done; r.err != nil {
+				t.Fatalf("EXECBUFFER(FENCE_FD_IN) after the retire: %v", r.err)
+			}
+			subs := submitsOf(fake, ctxB)
+			if len(subs) != 1 || !bytes.Equal(subs[0].cmd, cmd) {
+				t.Errorf("submits of the waiting context after the retire = %+v, want one with %x", subs, cmd)
+			}
+		})
+	})
+
+	t.Run("a signal ends the wait", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			fake := newFakeRenderer()
+			node := newTestNodeWithLimits(t, fake, Limits{FenceTimeout: time.Hour})
+			fdA := node.openVenus(t)
+			defer fdA.DecRef(node.ctx)
+			fdB := node.openVenus(t)
+			defer fdB.DecRef(node.ctx)
+			calls := fake.createdCalls()
+			ctxA, ctxB := calls[0].ctxID, calls[1].ctxID
+			tc := newTestTaskCtx(t, node.ctx)
+
+			a, idA := execFenceFD(t, node, tc, fdA, 0)
+			fdsBefore := tc.fdt.GetFDs(tc)
+			done := make(chan result, 1)
+			go func() {
+				out, err := inExec(t, node, tc, fdB, a, virtgpuExecbufFenceFDOut)
+				done <- result{out, err}
+			}()
+			synctest.Wait()
+			// The wait comes before the reservation of the submit budget.
+			node.dev.submitBudget.mu.Lock()
+			usedDuring := node.dev.submitBudget.used
+			node.dev.submitBudget.mu.Unlock()
+			if usedDuring != 0 {
+				t.Errorf("submit budget during the input fence wait = %d bytes, want 0", usedDuring)
+			}
+			tc.Interrupt()
+			r := <-done
+			if !linuxerr.Equals(linuxerr.ERESTARTSYS, r.err) {
+				t.Errorf("interrupted EXECBUFFER(FENCE_FD_IN): got %v, want ERESTARTSYS", r.err)
+			}
+			if r.out.FenceFD != a {
+				t.Errorf("fence_fd after the interrupt = %d, want the input descriptor %d", r.out.FenceFD, a)
+			}
+			if got := len(submitsOf(fake, ctxB)); got != 0 {
+				t.Errorf("submits of the interrupted context = %d, want 0", got)
+			}
+			if got := tc.fdt.GetFDs(tc); !slices.Equal(got, fdsBefore) {
+				t.Errorf("descriptors after the interrupt = %v, want %v", got, fdsBefore)
+			}
+			node.dev.submitBudget.mu.Lock()
+			used := node.dev.submitBudget.used
+			node.dev.submitBudget.mu.Unlock()
+			if used != 0 {
+				t.Errorf("submit budget after the interrupt = %d bytes, want 0", used)
+			}
+			fake.emitFenceDone(ctxA, 0, idA)
+		})
+	})
+
+	// A merged input file has fences of two contexts. A retire of one of
+	// them, and a wakeup of the file queue while a fence is active, do not
+	// end the wait.
+	t.Run("a wakeup before the last fence does not end the wait", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			fake := newFakeRenderer()
+			node := newTestNodeWithLimits(t, fake, Limits{FenceTimeout: time.Hour})
+			fdA := node.openVenus(t)
+			defer fdA.DecRef(node.ctx)
+			fdB := node.openVenus(t)
+			defer fdB.DecRef(node.ctx)
+			fdC := node.openVenus(t)
+			defer fdC.DecRef(node.ctx)
+			calls := fake.createdCalls()
+			ctxA, ctxB, ctxC := calls[0].ctxID, calls[1].ctxID, calls[2].ctxID
+			tc := newTestTaskCtx(t, node.ctx)
+
+			a, idA := execFenceFD(t, node, tc, fdA, 0)
+			b, idB := execFenceFD(t, node, tc, fdB, 0)
+			m := mustSyncMerge(t, tc, a, b, "ab")
+			done := make(chan result, 1)
+			go func() {
+				out, err := inExec(t, node, tc, fdC, m, 0)
+				done <- result{out, err}
+			}()
+			synctest.Wait()
+
+			fake.emitFenceDone(ctxA, 0, idA)
+			synctest.Wait()
+			if got := len(submitsOf(fake, ctxC)); got != 0 {
+				t.Errorf("submits after the retire of one of two input fences = %d, want 0", got)
+			}
+
+			f, _ := tc.fdt.Get(m)
+			f.Impl().(*syncFileFD).queue.Notify(waiter.ReadableEvents)
+			f.DecRef(tc)
+			synctest.Wait()
+			if got := len(submitsOf(fake, ctxC)); got != 0 {
+				t.Errorf("submits after a wakeup with an active input fence = %d, want 0", got)
+			}
+
+			fake.emitFenceDone(ctxB, 0, idB)
+			if r := <-done; r.err != nil {
+				t.Fatalf("EXECBUFFER(FENCE_FD_IN) after both retires: %v", r.err)
+			}
+			if got := len(submitsOf(fake, ctxC)); got != 1 {
+				t.Errorf("submits after both retires = %d, want 1", got)
+			}
+		})
+	})
+
+	t.Run("a lost context ends the wait", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			fake := newFakeRenderer()
+			node := newTestNodeWithLimits(t, fake, Limits{FenceTimeout: time.Hour})
+			fdA := node.openVenus(t)
+			defer fdA.DecRef(node.ctx)
+			fdB := node.openVenus(t)
+			defer fdB.DecRef(node.ctx)
+			calls := fake.createdCalls()
+			ctxA, ctxB := calls[0].ctxID, calls[1].ctxID
+			tc := newTestTaskCtx(t, node.ctx)
+
+			a, _ := execFenceFD(t, node, tc, fdA, 0)
+			done := make(chan result, 1)
+			go func() {
+				out, err := inExec(t, node, tc, fdB, a, 0)
+				done <- result{out, err}
+			}()
+			synctest.Wait()
+			fake.emitContextLost(ctxA)
+			if r := <-done; r.err != nil {
+				t.Fatalf("EXECBUFFER(FENCE_FD_IN) after the loss of the fence context: %v", r.err)
+			}
+			if got := len(submitsOf(fake, ctxB)); got != 1 {
+				t.Errorf("submits of the waiting context = %d, want 1", got)
+			}
+		})
+	})
+
+	t.Run("a foreign file gives EINVAL", func(t *testing.T) {
+		fake := newFakeRenderer()
+		node := newTestNode(t, fake)
+		fd := node.openVenus(t)
+		defer fd.DecRef(node.ctx)
+		tc := newTestTaskCtx(t, node.ctx)
+
+		otherNode := newTestNode(t, newFakeRenderer())
+		otherFD := otherNode.openVenus(t)
+		defer otherFD.DecRef(otherNode.ctx)
+		foreign, _ := execFenceFD(t, otherNode, tc, otherFD, 0)
+
+		plain, err := newSyncFile(tc, node.vfs, nil, "", []*fence{{}})
+		if err != nil {
+			t.Fatalf("newSyncFile: %v", err)
+		}
+		defer plain.DecRef(tc)
+		plainFD, err := tc.fdt.NewFD(tc, 0, plain, kernel.FDFlags{})
+		if err != nil {
+			t.Fatalf("NewFD: %v", err)
+		}
+		renderFD, err := tc.fdt.NewFD(tc, 0, fd, kernel.FDFlags{})
+		if err != nil {
+			t.Fatalf("NewFD(render node): %v", err)
+		}
+		closed, _ := execFenceFD(t, node, tc, fd, 0)
+		closeTaskFD(t, tc, closed)
+
+		before := len(fake.submitCalls())
+		for _, c := range []struct {
+			name string
+			in   int32
+		}{
+			{"sync file of another device", foreign},
+			{"sync file without a device", plainFD},
+			{"render node", renderFD},
+			{"closed descriptor", closed},
+			{"negative descriptor", -1},
+		} {
+			if _, err := inExec(t, node, tc, fd, c.in, virtgpuExecbufFenceFDOut); !linuxerr.Equals(linuxerr.EINVAL, err) {
+				t.Errorf("EXECBUFFER(FENCE_FD_IN) with %s: got %v, want EINVAL", c.name, err)
+			}
+		}
+		if got := len(fake.submitCalls()); got != before {
+			t.Errorf("submits after the refusals = %d, want %d", got, before)
+		}
+	})
+
+	t.Run("both flags give a new output file", func(t *testing.T) {
+		fake := newFakeRenderer()
+		node := newTestNode(t, fake)
+		fdA := node.openVenus(t)
+		defer fdA.DecRef(node.ctx)
+		fdB := node.openVenus(t)
+		defer fdB.DecRef(node.ctx)
+		calls := fake.createdCalls()
+		ctxA, ctxB := calls[0].ctxID, calls[1].ctxID
+		tc := newTestTaskCtx(t, node.ctx)
+
+		a, idA := execFenceFD(t, node, tc, fdA, 0)
+		fake.emitFenceDone(ctxA, 0, idA)
+		out, err := inExec(t, node, tc, fdB, a, virtgpuExecbufFenceFDOut)
+		if err != nil {
+			t.Fatalf("EXECBUFFER(FENCE_FD_IN | FENCE_FD_OUT): %v", err)
+		}
+		if out.FenceFD == a || out.FenceFD < 0 {
+			t.Fatalf("fence_fd = %d, want a new descriptor other than the input %d", out.FenceFD, a)
+		}
+		if !tc.fdFlags(out.FenceFD).CloseOnExec {
+			t.Errorf("output descriptor: close-on-exec is not set")
+		}
+		subs := submitsOf(fake, ctxB)
+		if len(subs) != 1 || subs[0].fence == nil {
+			t.Fatalf("submits of context B = %+v, want one with a fence", subs)
+		}
+		info, recs := mustSyncInfo(t, tc, out.FenceFD)
+		if name, _ := cName(recs[0].objName); info.status != syncStatusActive || len(recs) != 1 || name != objName(ctxB, 0) {
+			t.Errorf("output file: status %d fences %+v, want one active fence of %q", info.status, recs, objName(ctxB, 0))
+		}
+		fake.emitFenceDone(ctxB, 0, subs[0].fence.ID)
+		if !readable(t, tc, out.FenceFD) {
+			t.Errorf("output file is not readable after its retire")
+		}
+		if !readable(t, tc, a) {
+			t.Errorf("input file is not readable")
 		}
 	})
 }
