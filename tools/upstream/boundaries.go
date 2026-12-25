@@ -461,7 +461,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:           "pkg/sentry/devices/input",
 		tier:          Tier1Additive,
-		allowed:       []string{"pkg/abi/linux", "pkg/sync", "pkg/waiter", "pkg/sentry/arch", "pkg/sentry/devices/input/evdev", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/ktime", "pkg/sentry/vfs"},
+		allowed:       []string{"internal/weakmap", "pkg/abi/linux", "pkg/sync", "pkg/waiter", "pkg/sentry/arch", "pkg/sentry/devices/input/evdev", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/ktime", "pkg/sentry/vfs"},
 		forbidden:     tier2UpperBans,
 		forbiddenProd: []string{"pkg/sentry/platform/*"},
 	},

@@ -182,25 +182,32 @@ func (s *uinputSetup) absSetup(in []byte) error {
 	}
 	s.absInfo[code] = info
 	s.absSet |= 1 << code
+	// Linux uinput_abs_setup sets the axis capability bit automatically.
+	s.abs[code/8] |= 1 << (code % 8)
 	return nil
 }
 
 // devSetup stores the IDs and the name of the 92 bytes of in. The name ends at its
-// first zero byte. A name of 80 bytes without a zero byte keeps its first 79
-// bytes, because the core allows at most evdev.NameMax-1 bytes.
-func (s *uinputSetup) devSetup(in []byte) {
+// first zero byte and must be non-empty (matching Linux uinput_dev_setup). A name
+// of 80 bytes without a zero byte keeps its first 79 bytes, because the core
+// allows at most evdev.NameMax-1 bytes.
+func (s *uinputSetup) devSetup(in []byte) error {
+	name := in[8 : 8+evdev.NameMax]
+	if i := bytes.IndexByte(name, 0); i >= 0 {
+		name = name[:i]
+	}
+	if len(name) == 0 {
+		return linuxerr.EINVAL
+	}
 	s.id = evdev.ID{
 		Bustype: binary.LittleEndian.Uint16(in[0:]),
 		Vendor:  binary.LittleEndian.Uint16(in[2:]),
 		Product: binary.LittleEndian.Uint16(in[4:]),
 		Version: binary.LittleEndian.Uint16(in[6:]),
 	}
-	name := in[8 : 8+evdev.NameMax]
-	if i := bytes.IndexByte(name, 0); i >= 0 {
-		name = name[:i]
-	}
 	s.name = string(name[:min(len(name), evdev.NameMax-1)])
 	s.named = true
+	return nil
 }
 
 // caps returns the description of the device that the setup makes. It shares the
@@ -423,8 +430,7 @@ func (fd *uinputFD) setupCall(ctx context.Context, uio usermem.IO, cmd uint32, a
 	if cmd == uinputAbsSetup {
 		return fd.setup.absSetup(in)
 	}
-	fd.setup.devSetup(in)
-	return nil
+	return fd.setup.devSetup(in)
 }
 
 // nextTurn starts the turn of a call that sends events. It returns the channel

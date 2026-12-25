@@ -218,28 +218,47 @@ func validateContacts(contacts []Contact) error {
 // apply returns the state after the frame and the events of the frame. The
 // contacts must pass validateContacts, and there are at most TouchSlots of them.
 // The events are in this order: the lifts, the kept contacts, the new contacts,
-// the key, and SYN_REPORT. The receiver stays as it is.
+// the key, and SYN_REPORT. A slot lifted in the current frame is not reused
+// before a SYN_REPORT boundary (MT Protocol B). When all TouchSlots were
+// occupied and lifted slots must be reused, apply flushes an intermediate
+// SYN_REPORT before allocating the lifted slots. The receiver stays as it is.
 func (s touchState) apply(contacts []Contact) (touchState, []evdev.Event, error) {
-	evs := make([]evdev.Event, 0, 4*TouchSlots+2)
+	evs := make([]evdev.Event, 0, 4*TouchSlots+4)
+	var lifted [TouchSlots]bool
 	for slot, held := range s.slots {
 		if held.used && !hasContact(contacts, held.id) {
 			evs = append(evs, absEvent(evdev.AbsMTSlot, int32(slot)), absEvent(evdev.AbsMTTrackingID, -1))
 			s.slots[slot] = touchSlot{}
+			lifted[slot] = true
 		}
 	}
 
 	var fresh []Contact
+	kept := 0
 	for _, c := range contacts {
 		slot := s.slotOf(c.ID)
 		if slot < 0 {
 			fresh = append(fresh, c)
 			continue
 		}
+		kept++
 		evs = append(evs, absEvent(evdev.AbsMTSlot, int32(slot)), absEvent(absMTPositionX, c.X), absEvent(absMTPositionY, c.Y))
 	}
 
-	for _, c := range fresh {
-		slot := s.freeSlot()
+	for i, c := range fresh {
+		slot := s.freeSlotExcluding(&lifted)
+		if slot < 0 {
+			// All slots were either kept, newly placed, or lifted in this frame.
+			// Flush with SYN_REPORT before reusing any lifted slot. Emit
+			// BTN_TOUCH=0 only when zero contacts remain active at this boundary.
+			if kept == 0 && i == 0 && s.count > 0 {
+				evs = append(evs, evdev.Event{Type: evdev.EvKey, Code: btnTouch, Value: 0})
+				s.count = 0
+			}
+			evs = append(evs, evdev.Event{Type: evdev.EvSyn, Code: evdev.SynReport})
+			lifted = [TouchSlots]bool{}
+			slot = s.freeSlot()
+		}
 		if slot < 0 {
 			// The frame validation bounds the contacts by the slots, so this is unreachable.
 			return s, nil, linuxerr.EINVAL
@@ -306,6 +325,17 @@ func (s *touchState) slotOf(id uint32) int {
 func (s *touchState) freeSlot() int {
 	for slot, held := range s.slots {
 		if !held.used {
+			return slot
+		}
+	}
+	return -1
+}
+
+// freeSlotExcluding returns the lowest free slot not marked in excluded, or -1
+// when none is available.
+func (s *touchState) freeSlotExcluding(excluded *[TouchSlots]bool) int {
+	for slot, held := range s.slots {
+		if !held.used && !excluded[slot] {
 			return slot
 		}
 	}
