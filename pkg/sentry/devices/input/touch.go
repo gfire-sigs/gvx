@@ -248,15 +248,7 @@ func (s touchState) apply(contacts []Contact) (touchState, []evdev.Event, error)
 	for i, c := range fresh {
 		slot := s.freeSlotExcluding(&lifted)
 		if slot < 0 {
-			// All slots were either kept, newly placed, or lifted in this frame.
-			// Flush with SYN_REPORT before reusing any lifted slot. Emit
-			// BTN_TOUCH=0 only when zero contacts remain active at this boundary.
-			if kept == 0 && i == 0 && s.count > 0 {
-				evs = append(evs, evdev.Event{Type: evdev.EvKey, Code: btnTouch, Value: 0})
-				s.count = 0
-			}
-			evs = append(evs, evdev.Event{Type: evdev.EvSyn, Code: evdev.SynReport})
-			lifted = [TouchSlots]bool{}
+			evs = s.flushLiftedSlots(evs, &lifted, kept == 0 && i == 0)
 			slot = s.freeSlot()
 		}
 		if slot < 0 {
@@ -272,15 +264,33 @@ func (s touchState) apply(contacts []Contact) (touchState, []evdev.Event, error)
 			absEvent(absMTPositionY, c.Y))
 	}
 
-	switch {
-	case s.count == 0 && len(contacts) > 0:
-		evs = append(evs, evdev.Event{Type: evdev.EvKey, Code: btnTouch, Value: 1})
-	case s.count > 0 && len(contacts) == 0:
-		evs = append(evs, evdev.Event{Type: evdev.EvKey, Code: btnTouch, Value: 0})
-	}
+	evs = s.appendTouchKey(evs, len(contacts))
 	s.count = len(contacts)
 	evs = append(evs, evdev.Event{Type: evdev.EvSyn, Code: evdev.SynReport})
 	return s, evs, nil
+}
+
+// flushLiftedSlots emits an intermediate SYN_REPORT before reusing any slot
+// lifted in the current frame, releasing BTN_TOUCH only when zero contacts are
+// active at that boundary.
+func (s *touchState) flushLiftedSlots(evs []evdev.Event, lifted *[TouchSlots]bool, noneActive bool) []evdev.Event {
+	if noneActive && s.count > 0 {
+		evs = append(evs, evdev.Event{Type: evdev.EvKey, Code: btnTouch, Value: 0})
+		s.count = 0
+	}
+	*lifted = [TouchSlots]bool{}
+	return append(evs, evdev.Event{Type: evdev.EvSyn, Code: evdev.SynReport})
+}
+
+func (s *touchState) appendTouchKey(evs []evdev.Event, nextCount int) []evdev.Event {
+	switch {
+	case s.count == 0 && nextCount > 0:
+		return append(evs, evdev.Event{Type: evdev.EvKey, Code: btnTouch, Value: 1})
+	case s.count > 0 && nextCount == 0:
+		return append(evs, evdev.Event{Type: evdev.EvKey, Code: btnTouch, Value: 0})
+	default:
+		return evs
+	}
 }
 
 // takeTrackingID returns the next tracking ID that no held contact uses, and it
