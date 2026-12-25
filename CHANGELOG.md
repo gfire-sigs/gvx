@@ -4,14 +4,17 @@ This file records the observable changes of each `gvx` release. The release work
 
 ## [Unreleased]
 
-This change adds the binder driver and the ashmem device for Android guests. Both devices are off by default, and `-android-devices` enables them.
-
-### Features
-
+- On Windows, an idle sandbox uses much less processor time: about 0.04 instead of 0.6 of one core for a guest that only sleeps. The thread sweeper of the host lockdown visits new threads each 2 ms and all threads each 20 ms. Before, it visited all threads each 2 ms, often with a snapshot of all threads of the host. A new thread before the last visited thread now gets its restricted token after up to about 20 ms, and so does a new thread that dropped its token. Each failed attach adds up to about 20 ms. Each of these times was 2 ms before.
+- On Windows, each thread that starts while the host lockdown runs now gets the restricted token if `Apply` can open it. The broker threads and the sweeper thread are exceptions. Before, a thread that started in the last steps of the lockdown kept the primary token.
 - **Android guest binder, binderfs, and ashmem devices (`pkg/sentry/devices/binder`, `pkg/sentry/fsimpl/binderfs`, `pkg/sentry/devices/ashmem`, `pkg/rungvx`, `pkg/gvx`)**: Adds `-android-devices` on `rungvx run` and `Config.AndroidDevices`, which register `binderfs` and the `ashmem` device. Checkpoint and restore refuse such a sandbox with `ErrCheckpointAndroidDevices`.
   - The binder core passes 60 probe cases. Its 184 compared lines match a Linux 7.0.0-44 reference trace on WHPX and systrap.
   - The unmodified `servicemanager` and `service` programs of `redroid/redroid:16.0.0_64only-latest` run over binder (`GVX_E2E_ANDROID=1`).
   - Known differences from Linux remain, such as the lack of priority inheritance. See `docs/android-guest.md` for the list.
+
+## [v0.43.10042026122500] - 2026-12-25
+
+- Updated gVisor to `release-20261225.0` (`b1507870c4`). Only unlinked `runsc/cmd` files changed, so checkpoints from `v0.43.10032026122400` stay load-compatible.
+- Added upstream release resolution (`-mode=resolve`) and reachability triage (`-mode=triage`) in `tools/upstream`, along with the scheduled `.github/workflows/upstream-sync.yml` workflow.
 
 ## [v0.43.10032026122400] - 2026-12-24
 
