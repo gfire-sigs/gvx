@@ -51,7 +51,7 @@ type helperSpawnExtension struct {
 	hp   *gvx.HelperProcess
 }
 
-func (*helperSpawnExtension) Name() string               { return "exttest-spawn" }
+func (*helperSpawnExtension) Name() string                     { return "exttest-spawn" }
 func (*helperSpawnExtension) Validate(gvx.ValidationEnv) error { return nil }
 func (e *helperSpawnExtension) OpenPreLockdown(ctx context.Context, env gvx.PreLockdownEnv) (gvx.BoundExtension, error) {
 	hp, err := env.SpawnHelper(ctx, e.spec)
@@ -64,12 +64,12 @@ func (e *helperSpawnExtension) OpenPreLockdown(ctx context.Context, env gvx.PreL
 
 type helperSpawnBound struct{}
 
-func (helperSpawnBound) NeedsHelperSpawn() bool                  { return true }
-func (helperSpawnBound) LockdownRequirements() gvx.ExtensionLockdown { return gvx.ExtensionLockdown{} }
-func (helperSpawnBound) CheckpointPolicy() gvx.CheckpointPolicy  { return gvx.CheckpointUnsupported }
-func (helperSpawnBound) SysfsTopologies() []sys.TopologyAddition { return nil }
+func (helperSpawnBound) NeedsHelperSpawn() bool                             { return true }
+func (helperSpawnBound) LockdownRequirements() gvx.ExtensionLockdown        { return gvx.ExtensionLockdown{} }
+func (helperSpawnBound) CheckpointPolicy() gvx.CheckpointPolicy             { return gvx.CheckpointUnsupported }
+func (helperSpawnBound) SysfsTopologies() []sys.TopologyAddition            { return nil }
 func (helperSpawnBound) AttachKernel(context.Context, *gvx.KernelEnv) error { return nil }
-func (helperSpawnBound) AbortPending()                           {}
-func (helperSpawnBound) Close(bool) error                        { return nil }
-func (helperSpawnBound) Inspect() (json.RawMessage, error)       { return nil, nil }
-func (helperSpawnBound) Stats() (json.RawMessage, error)         { return nil, nil }
+func (helperSpawnBound) AbortPending()                                      {}
+func (helperSpawnBound) Close(bool) error                                   { return nil }
+func (helperSpawnBound) Inspect() (json.RawMessage, error)                  { return nil, nil }
+func (helperSpawnBound) Stats() (json.RawMessage, error)                    { return nil, nil }

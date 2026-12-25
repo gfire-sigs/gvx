@@ -23,6 +23,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -261,6 +262,56 @@ func (c *clientChild) saw(want string) bool {
 	return slices.ContainsFunc(c.seen, func(l string) bool { return strings.Contains(l, want) })
 }
 
+var compilerTestProcCreateRestrictedToken = windows.NewLazySystemDLL("advapi32.dll").NewProc("CreateRestrictedToken")
+
+func withPrivilegeStrippedSameUserToken(t *testing.T, fn func()) {
+	t.Helper()
+	var primary windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_DUPLICATE|windows.TOKEN_QUERY, &primary); err != nil {
+		t.Fatalf("OpenProcessToken: %v", err)
+	}
+	defer primary.Close()
+
+	var restricted windows.Token
+	r1, _, callErr := compilerTestProcCreateRestrictedToken.Call(
+		uintptr(primary),
+		uintptr(0x1), // DISABLE_MAX_PRIVILEGE
+		0, 0,
+		0, 0,
+		0, 0,
+		uintptr(unsafe.Pointer(&restricted)),
+	)
+	if r1 == 0 {
+		t.Fatalf("CreateRestrictedToken(DISABLE_MAX_PRIVILEGE): %v", callErr)
+	}
+	defer restricted.Close()
+
+	var imp windows.Token
+	if err := windows.DuplicateTokenEx(
+		restricted,
+		windows.TOKEN_IMPERSONATE|windows.TOKEN_QUERY,
+		nil,
+		windows.SecurityImpersonation,
+		windows.TokenImpersonation,
+		&imp,
+	); err != nil {
+		t.Fatalf("DuplicateTokenEx(TokenImpersonation): %v", err)
+	}
+	defer imp.Close()
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := windows.SetThreadToken(nil, imp); err != nil {
+		t.Fatalf("SetThreadToken: %v", err)
+	}
+	defer func() {
+		if err := windows.RevertToSelf(); err != nil {
+			t.Fatalf("RevertToSelf: %v", err)
+		}
+	}()
+	fn()
+}
+
 // TestCompilerEndsWithItsWorker ends a worker with TerminateProcess while its compiler process is in a
 // compile. The compiler role reads no request, so the end of its input does not end it. Only the close of
 // the last handle of its job ends it.
@@ -276,20 +327,24 @@ func TestCompilerEndsWithItsWorker(t *testing.T) {
 	} else if _, err := fmt.Sscanf(rest, "%d started", &pid); err != nil {
 		t.Fatalf("no process ID in %q: %v", line, err)
 	}
-	for _, access := range []uint32{windows.WRITE_DAC, windows.PROCESS_TERMINATE | windows.PROCESS_VM_WRITE} {
-		h, openErr := windows.OpenProcess(access, false, pid)
-		if openErr == nil {
-			_ = windows.CloseHandle(h)
-			t.Fatalf("OpenProcess(%#x) succeeded on confined compiler %d, want ERROR_ACCESS_DENIED", access, pid)
+	var proc windows.Handle
+	withPrivilegeStrippedSameUserToken(t, func() {
+		for _, access := range []uint32{windows.WRITE_DAC, windows.PROCESS_TERMINATE | windows.PROCESS_VM_WRITE} {
+			h, openErr := windows.OpenProcess(access, false, pid)
+			if openErr == nil {
+				_ = windows.CloseHandle(h)
+				t.Fatalf("OpenProcess(%#x) succeeded on confined compiler %d, want ERROR_ACCESS_DENIED", access, pid)
+			}
+			if !errors.Is(openErr, windows.ERROR_ACCESS_DENIED) {
+				t.Errorf("OpenProcess(%#x) err = %v, want ERROR_ACCESS_DENIED", access, openErr)
+			}
 		}
-		if !errors.Is(openErr, windows.ERROR_ACCESS_DENIED) {
-			t.Errorf("OpenProcess(%#x) err = %v, want ERROR_ACCESS_DENIED", access, openErr)
+		var err error
+		proc, err = windows.OpenProcess(windows.SYNCHRONIZE, false, pid)
+		if err != nil {
+			t.Fatalf("open the compiler process with SYNCHRONIZE: %v", err)
 		}
-	}
-	proc, err := windows.OpenProcess(windows.SYNCHRONIZE, false, pid)
-	if err != nil {
-		t.Fatalf("open the compiler process: %v", err)
-	}
+	})
 	defer windows.CloseHandle(proc)
 
 	if err := c.cmd.Process.Kill(); err != nil {

@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -436,6 +437,57 @@ func startCompilerProcess(cfg compilerConfig) (_ *compilerProcess, ferr error) {
 	}, nil
 }
 
+func buildCompilerSecurityAttrs() (procSD, threadSD *windows.SECURITY_DESCRIPTOR, procSA, threadSA *windows.SecurityAttributes, err error) {
+	procSD, err = windows.SecurityDescriptorFromString(compilerRestrictedProcessSDDL)
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("build compiler process security descriptor: %w", err)
+	}
+	threadSD, err = windows.SecurityDescriptorFromString(compilerRestrictedThreadSDDL)
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("build compiler thread security descriptor: %w", err)
+	}
+	procSA = &windows.SecurityAttributes{
+		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
+		SecurityDescriptor: procSD,
+	}
+	threadSA = &windows.SecurityAttributes{
+		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
+		SecurityDescriptor: threadSD,
+	}
+	return procSD, threadSD, procSA, threadSA, nil
+}
+
+func applyCompilerObjectDACL(handle windows.Handle, sd *windows.SECURITY_DESCRIPTOR) error {
+	dacl, defaulted, err := sd.DACL()
+	if err != nil {
+		return err
+	}
+	if defaulted || dacl == nil {
+		return errors.New("restricted security descriptor has no explicit DACL")
+	}
+	err = windows.SetSecurityInfo(
+		handle,
+		windows.SE_KERNEL_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		nil,
+		nil,
+		dacl,
+		nil,
+	)
+	runtime.KeepAlive(sd)
+	return err
+}
+
+func applyCompilerProcessAndThreadDACL(pi windows.ProcessInformation, procSD, threadSD *windows.SECURITY_DESCRIPTOR) error {
+	if err := applyCompilerObjectDACL(pi.Process, procSD); err != nil {
+		return fmt.Errorf("set compiler process DACL: %w", err)
+	}
+	if err := applyCompilerObjectDACL(pi.Thread, threadSD); err != nil {
+		return fmt.Errorf("set compiler thread DACL: %w", err)
+	}
+	return nil
+}
+
 // createSuspended creates the suspended compiler process with an untrusted token. Its standard input is
 // stdin, its standard output is stdout, and it has no standard error. The handle list of the start holds
 // only inheritable copies of stdin and stdout. So the process inherits no other handle of the worker.
@@ -498,25 +550,22 @@ func createSuspended(cfg compilerConfig, stdin, stdout *os.File) (windows.Proces
 	si.Cb = uint32(unsafe.Sizeof(si))
 	si.Flags = windows.STARTF_USESTDHANDLES
 	si.StdInput, si.StdOutput = in, out
-	procSD, err := windows.SecurityDescriptorFromString(compilerRestrictedProcessSDDL)
+	procSD, threadSD, procSA, threadSA, err := buildCompilerSecurityAttrs()
 	if err != nil {
-		return pi, fmt.Errorf("build compiler process security descriptor: %w", err)
-	}
-	procSA := &windows.SecurityAttributes{
-		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
-		SecurityDescriptor: procSD,
-	}
-	threadSD, err := windows.SecurityDescriptorFromString(compilerRestrictedThreadSDDL)
-	if err != nil {
-		return pi, fmt.Errorf("build compiler thread security descriptor: %w", err)
-	}
-	threadSA := &windows.SecurityAttributes{
-		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
-		SecurityDescriptor: threadSD,
+		return pi, err
 	}
 	flags := uint32(windows.CREATE_SUSPENDED | windows.CREATE_NO_WINDOW | windows.CREATE_UNICODE_ENVIRONMENT | windows.EXTENDED_STARTUPINFO_PRESENT)
-	if err := windows.CreateProcessAsUser(token, app, cmdLine, procSA, threadSA, true, flags, &block[0], dir, &si.StartupInfo, &pi); err != nil {
+	err = windows.CreateProcessAsUser(token, app, cmdLine, procSA, threadSA, true, flags, &block[0], dir, &si.StartupInfo, &pi)
+	runtime.KeepAlive(procSD)
+	runtime.KeepAlive(threadSD)
+	if err != nil {
 		return pi, err
+	}
+	if err := applyCompilerProcessAndThreadDACL(pi, procSD, threadSD); err != nil {
+		_ = windows.TerminateProcess(pi.Process, compilerKillExitCode)
+		_ = windows.CloseHandle(pi.Thread)
+		_ = windows.CloseHandle(pi.Process)
+		return windows.ProcessInformation{}, err
 	}
 	return pi, nil
 }

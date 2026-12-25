@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -231,6 +232,57 @@ func spawnHelperProcess(ctx context.Context, spec HelperSpec) (*HelperProcess, e
 	return hp, nil
 }
 
+func buildRestrictedSecurityAttrs(procSDDL, threadSDDL string) (procSD, threadSD *windows.SECURITY_DESCRIPTOR, procSA, threadSA *windows.SecurityAttributes, err error) {
+	procSD, err = windows.SecurityDescriptorFromString(procSDDL)
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("build helper process security descriptor: %w", err)
+	}
+	threadSD, err = windows.SecurityDescriptorFromString(threadSDDL)
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("build helper thread security descriptor: %w", err)
+	}
+	procSA = &windows.SecurityAttributes{
+		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
+		SecurityDescriptor: procSD,
+	}
+	threadSA = &windows.SecurityAttributes{
+		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
+		SecurityDescriptor: threadSD,
+	}
+	return procSD, threadSD, procSA, threadSA, nil
+}
+
+func applyRestrictedObjectDACL(handle windows.Handle, sd *windows.SECURITY_DESCRIPTOR) error {
+	dacl, defaulted, err := sd.DACL()
+	if err != nil {
+		return err
+	}
+	if defaulted || dacl == nil {
+		return errors.New("restricted security descriptor has no explicit DACL")
+	}
+	err = windows.SetSecurityInfo(
+		handle,
+		windows.SE_KERNEL_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		nil,
+		nil,
+		dacl,
+		nil,
+	)
+	runtime.KeepAlive(sd)
+	return err
+}
+
+func applyRestrictedProcessAndThreadDACL(pi windows.ProcessInformation, procSD, threadSD *windows.SECURITY_DESCRIPTOR) error {
+	if err := applyRestrictedObjectDACL(pi.Process, procSD); err != nil {
+		return fmt.Errorf("set helper process DACL: %w", err)
+	}
+	if err := applyRestrictedObjectDACL(pi.Thread, threadSD); err != nil {
+		return fmt.Errorf("set helper thread DACL: %w", err)
+	}
+	return nil
+}
+
 // createHelperProcess starts the suspended helper. The child inherits the
 // handles of files and no other handle. The handle list of the spawn is what
 // keeps every other handle of this process from the child. The original files
@@ -239,21 +291,9 @@ func spawnHelperProcess(ctx context.Context, spec HelperSpec) (*HelperProcess, e
 // steps for helper spawns in this process.
 func createHelperProcess(tok windows.Token, appName, cmdLine, dirPtr *uint16, base []string, files helperFiles) (windows.ProcessInformation, error) {
 	var pi windows.ProcessInformation
-	procSD, err := windows.SecurityDescriptorFromString(helperRestrictedProcessSDDL)
+	procSD, threadSD, procSA, threadSA, err := buildRestrictedSecurityAttrs(helperRestrictedProcessSDDL, helperRestrictedThreadSDDL)
 	if err != nil {
-		return pi, fmt.Errorf("build helper process security descriptor: %w", err)
-	}
-	procSA := &windows.SecurityAttributes{
-		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
-		SecurityDescriptor: procSD,
-	}
-	threadSD, err := windows.SecurityDescriptorFromString(helperRestrictedThreadSDDL)
-	if err != nil {
-		return pi, fmt.Errorf("build helper thread security descriptor: %w", err)
-	}
-	threadSA := &windows.SecurityAttributes{
-		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
-		SecurityDescriptor: threadSD,
+		return pi, err
 	}
 
 	helperSpawnMu.Lock()
@@ -331,7 +371,7 @@ func createHelperProcess(tok windows.Token, appName, cmdLine, dirPtr *uint16, ba
 		si.Cb = uint32(unsafe.Sizeof(si))
 		flags |= windows.EXTENDED_STARTUPINFO_PRESENT
 	}
-	if err := windows.CreateProcessAsUser(
+	err = windows.CreateProcessAsUser(
 		tok,
 		appName,
 		cmdLine,
@@ -343,8 +383,17 @@ func createHelperProcess(tok windows.Token, appName, cmdLine, dirPtr *uint16, ba
 		dirPtr,
 		&si.StartupInfo,
 		&pi,
-	); err != nil {
+	)
+	runtime.KeepAlive(procSD)
+	runtime.KeepAlive(threadSD)
+	if err != nil {
 		return pi, fmt.Errorf("CreateProcessAsUser: %w", err)
+	}
+	if err := applyRestrictedProcessAndThreadDACL(pi, procSD, threadSD); err != nil {
+		_ = windows.TerminateProcess(pi.Process, HelperKillExitCode)
+		_ = windows.CloseHandle(pi.Thread)
+		_ = windows.CloseHandle(pi.Process)
+		return windows.ProcessInformation{}, err
 	}
 	return pi, nil
 }
