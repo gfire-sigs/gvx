@@ -34,13 +34,17 @@ type GitSyncConfig struct {
 	// Branch is the upstream branch to merge. Empty selects "go".
 	Branch string
 	// TargetRef optionally pins the commit to merge instead of the branch tip.
-	TargetRef            string
-	MaxRatio             float64
-	Mask                 *FileMask
-	Patches              *PatchSet
-	RegenStateify        bool
-	StateifyPackagesFile string
-	Source               ArchiveSource
+	TargetRef string
+	// ResolvedReleaseTag and ResolvedReleaseTagSHA optionally carry an already-resolved
+	// upstream release tag (for example from -release) so the manifest records it directly.
+	ResolvedReleaseTag    string
+	ResolvedReleaseTagSHA string
+	MaxRatio              float64
+	Mask                  *FileMask
+	Patches               *PatchSet
+	RegenStateify         bool
+	StateifyPackagesFile  string
+	Source                ArchiveSource
 	// Log receives one line per completed step. Nil discards them.
 	Log func(format string, args ...any)
 }
@@ -175,7 +179,18 @@ func GitSync(ctx context.Context, cfg GitSyncConfig) (SyncManifest, error) {
 	}
 	if oldSHA != "" {
 		if changed, diffErr := git(ctx, cfg.RootDir, "diff", "--name-only", oldSHA, target); diffErr == nil && changed != "" {
-			manifest.WatchlistHits = FilterWatchlistPaths(strings.Split(changed, "\n"))
+			var filtered []string
+			for p := range strings.SplitSeq(changed, "\n") {
+				p = strings.TrimSpace(p)
+				if p == "" || isTestFile(p) {
+					continue
+				}
+				if cfg.Mask != nil && cfg.Mask.Decide(p) != MaskInclude {
+					continue
+				}
+				filtered = append(filtered, p)
+			}
+			manifest.WatchlistHits = FilterWatchlistPaths(filtered)
 		}
 	}
 	manifest.ReleaseTag, manifest.ReleaseTagSHA = releaseTagFor(ctx, cfg)
@@ -192,6 +207,9 @@ func GitSync(ctx context.Context, cfg GitSyncConfig) (SyncManifest, error) {
 // for the newest release-* tag, as the archive sync does. A pinned TargetRef, or
 // a remote that does not answer, keeps the values that the manifest holds now.
 func releaseTagFor(ctx context.Context, cfg GitSyncConfig) (tag, sha string) {
+	if cfg.ResolvedReleaseTag != "" && cfg.ResolvedReleaseTag != "pinned" {
+		return cfg.ResolvedReleaseTag, cfg.ResolvedReleaseTagSHA
+	}
 	if cfg.TargetRef == "" {
 		out, err := git(ctx, cfg.RootDir, "ls-remote", upstreamRemoteName, "refs/tags/release-*")
 		if err == nil {
@@ -250,11 +268,4 @@ func auditAgainst(ctx context.Context, cfg GitSyncConfig, sha string) error {
 		MaxRatio: cfg.MaxRatio,
 	})
 	return err
-}
-
-func cmpOr(a, b string) string {
-	if a != "" {
-		return a
-	}
-	return b
 }
