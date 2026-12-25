@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"testing"
 	"time"
+	"z.gfire.dev/gvx/pkg/hostarch"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
@@ -69,6 +70,96 @@ func TestIOUringSQPollAsyncPollableMakesFirstAttempt(t *testing.T) {
 		}
 		if want := -int32(linuxerr.EBADF.Errno()); cqe.UserData != 9 || cqe.Res != want {
 			return fmt.Errorf("READ on pipe write end with SQPOLL and IOSQE_ASYNC = %+v, want user_data 9 and res %d", cqe, want)
+		}
+		return nil
+	})
+}
+
+func waitOneBounded(r *taskRingHelper, d time.Duration) (linux.IOUringCqe, error) {
+	if _, err := ioUringEnterWithin(r.task, r.ringFD, 0, 1, 0, d); err != nil {
+		return linux.IOUringCqe{}, err
+	}
+	cqe, err := getUserCQE(r.task, r.ringsAddr, r.params, r.cqHead)
+	if err != nil {
+		return linux.IOUringCqe{}, err
+	}
+	r.cqHead++
+	return cqe, putUserU32(r.task, r.ringsAddr+hostarch.Addr(r.params.CqOff.Head), r.cqHead)
+}
+
+// TestIOUringAsyncPollableMakesFirstAttempt verifies that IOSQE_ASYNC on a
+// pollable file makes one non-blocking attempt before it waits for readiness,
+// as Linux io_wq_submit_work does. Before the fix, the engine armed readiness
+// first, so an operation that fails at once on a file that never becomes
+// ready (ACCEPT on an eventfd, READ on a pipe write end) waited until
+// cancellation instead of completing with its errno.
+func TestIOUringAsyncPollableMakesFirstAttempt(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-async-first-attempt")
+	h.run(t, func(task *kernel.Task) error {
+		ring, err := newTaskRingHelper(task, h.scratch, 8, 0)
+		if err != nil {
+			return err
+		}
+		efd, _, err := Eventfd2(task, 0, arch.SyscallArguments{{Value: 0}, {Value: 0}})
+		if err != nil {
+			return fmt.Errorf("eventfd2: %w", err)
+		}
+		rfd, wfd, err := makeFileOpsPipeFDs(task, h.scratch+512)
+		if err != nil {
+			return err
+		}
+		buf := h.scratch + 1024
+
+		for _, tc := range []struct {
+			name string
+			sqe  rawIOUringSQE
+			want int32
+		}{
+			{"ACCEPT on eventfd", liburingPrepAccept(int32(efd), 0, 0, 0), -int32(linuxerr.ENOTSOCK.Errno())},
+			{"RECV on eventfd", liburingPrepRecv(int32(efd), buf, 8, 0), -int32(linuxerr.ENOTSOCK.Errno())},
+			{"READ on pipe write end", liburingPrepRead(wfd, buf, 8, ^uint64(0)), -int32(linuxerr.EBADF.Errno())},
+		} {
+			sqe := tc.sqe
+			sqe.flags |= linux.IOSQE_ASYNC
+			sqe.userData = 7
+			if err := ring.submitOnly(sqe); err != nil {
+				return fmt.Errorf("%s: %w", tc.name, err)
+			}
+			cqe, err := waitOneBounded(ring, asyncFirstAttemptBound)
+			if err != nil {
+				return fmt.Errorf("%s with IOSQE_ASYNC: no CQE within %v: %w", tc.name, asyncFirstAttemptBound, err)
+			}
+			if cqe.Res != tc.want {
+				return fmt.Errorf("%s with IOSQE_ASYNC: res = %d, want %d", tc.name, cqe.Res, tc.want)
+			}
+		}
+
+		// An attempt that would block still waits for readiness and then
+		// completes with the data.
+		read := liburingPrepRead(rfd, buf, 8, ^uint64(0))
+		read.flags |= linux.IOSQE_ASYNC
+		read.userData = 8
+		if err := ring.submitOnly(read); err != nil {
+			return err
+		}
+		if cqe, err := waitOneBounded(ring, 50*time.Millisecond); err == nil {
+			return fmt.Errorf("READ on empty pipe with IOSQE_ASYNC completed early: %+v", cqe)
+		}
+		w := task.GetFile(wfd)
+		if w == nil {
+			return linuxerr.EBADF
+		}
+		_, err = w.Write(task, writeBytesIOSeq("abc"), vfsWriteOpts())
+		w.DecRef(task)
+		if err != nil {
+			return err
+		}
+		cqe, err := waitOneBounded(ring, asyncFirstAttemptBound)
+		if err != nil {
+			return fmt.Errorf("READ on pipe with IOSQE_ASYNC after write: %w", err)
+		}
+		if cqe.UserData != 8 || cqe.Res != 3 {
+			return fmt.Errorf("READ on pipe with IOSQE_ASYNC = %+v, want user_data 8 and res 3", cqe)
 		}
 		return nil
 	})

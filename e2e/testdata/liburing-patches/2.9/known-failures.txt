@@ -1,0 +1,22 @@
+# Known failures for the upstream liburing conformance gate on liburing 2.9
+# with the patch set in this directory applied. Releases without a patch set
+# use ../../liburing-known-failures.txt.
+#
+# Format: <test-name> <reason>
+# Every entry must reference a documented Section 11.7 divergence or refused
+# feature in docs/components/io-uring.md, or a host/guest Linux kernel feature
+# outside gvx io_uring scope. Engine defects do not belong in this file.
+
+# Section 11.7 refused feature: IORING_SETUP_IOPOLL
+500f9fbadef8 Section 11.7 refused feature: IORING_SETUP_IOPOLL
+iopoll Section 11.7 refused feature: IORING_SETUP_IOPOLL
+iopoll-overflow Section 11.7 refused feature: IORING_SETUP_IOPOLL
+
+# Non-io_uring guest network stack scope. These failures also stop later
+# subcases. Where a later subcase is reachable without a refused feature, a
+# required variant <test>-gvx-sub (patch in this directory) bypasses only the
+# named cause, keyed on a plain-syscall probe, and must pass.
+connect-rep Non-io_uring netstack scope: pkg/tcpip TCP reconnect after ECONNREFUSED returns ECONNABORTED (reproduced with plain connect(2); test(0) and test(IORING_SETUP_SQPOLL) run in the required variant connect-rep-gvx-sub, which compares each io_uring CONNECT on the reused socket with plain connect(2) on a parallel reused socket)
+poll Non-io_uring unix transport scope: pkg/sentry/socket/unix/transport/unix.go clamps SO_SNDBUF=1 to 4096 with payload-only accounting so 2-byte send leaves POLLOUT ready in test_missing_events (reproduced with plain send(2)+poll(2); the required variant poll-gvx-sub runs test_missing_events after filling the sender until plain poll(2) clears POLLOUT, and runs the later subcases)
+send-zerocopy Non-io_uring netstack scope: pkg/netbackend NewLoopbackStack omits the IPv6 ::1 route (EADDRNOTAVAIL; reproduced with plain connect(2) on AF_INET6 ::1), and pkg/tcpip/transport/internal/network/endpoint.go rejects UDP MSG_MORE with EINVAL (cork subcases); the remaining subcases run in the required variant send-zerocopy-gvx-sub
+socket-getsetsock-cmd Non-io_uring netstack scope: pkg/sentry/socket/netstack/netstack.go GetSockOptSocket has no SO_PEERNAME case, so the plain getsockopt(2) in run_get_peername returns ENOPROTOOPT and aborts on assert(err == 0) at line 148 before the first IORING_OP_URING_CMD; every later subcase submits the refused IORING_OP_URING_CMD (Section 11.7), so no supported subcase is hidden

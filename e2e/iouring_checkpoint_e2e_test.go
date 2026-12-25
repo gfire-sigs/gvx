@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -366,3 +367,114 @@ const (
 	ioUringFreshRestoreCacheEnv  = "GVX_E2E_IOURING_FRESH_RESTORE_CACHE"
 	ioUringFreshRestorePlatEnv   = "GVX_E2E_IOURING_FRESH_RESTORE_PLAT"
 )
+
+func TestE2EIOUringCheckpointRestoreArmedAllClasses(t *testing.T) {
+	bin := acceptprog.BuildIOUringProbe(t, runtime.GOARCH)
+	for _, b := range fixedAddressBackends() {
+		t.Run(b.name, func(t *testing.T) {
+			requireFixedAddressBackend(t, b)
+			runIOUringCheckpointRestoreScenario(t, b, bin, ioUringCheckpointScenario{
+				mode:                  "checkpoint-armed",
+				readyMarker:           "READY:armed",
+				verifyMarker:          "VERIFIED:armed",
+				alsoCheckLeaveRunning: true,
+			})
+		})
+	}
+}
+
+func TestE2EIOUringCheckpointFIFOWorkerRequeue(t *testing.T) {
+	bin := acceptprog.BuildIOUringProbe(t, runtime.GOARCH)
+	for _, b := range fixedAddressBackends() {
+		t.Run(b.name, func(t *testing.T) {
+			requireFixedAddressBackend(t, b)
+			runIOUringCheckpointRestoreScenario(t, b, bin, ioUringCheckpointScenario{
+				mode:                  "checkpoint-fifo-worker",
+				readyMarker:           "READY:fifo-worker",
+				verifyMarker:          "VERIFIED:fifo-worker",
+				alsoCheckLeaveRunning: true,
+			})
+		})
+	}
+}
+
+// TestE2EIOUringCheckpointFIFOCreateWorker verifies that a guest
+// OPENAT(O_WRONLY|O_CREAT|O_TRUNC) blocked on a FIFO without a reader no longer
+// vetoes checkpoint: both the LeaveRunning and the final checkpoint succeed.
+// READY proves only the submission, so after restore the guest opens a reader
+// and accepts one CQE with EINTR or a descriptor. No other file is truncated,
+// and no writer is left on the FIFO. The rename and name reuse case requires
+// EINTR and runs in pkg/gvx, where the test waits for the FIFO wait
+// (TestIOUringCheckpointFIFOCreateOpenCompletesEINTR).
+func TestE2EIOUringCheckpointFIFOCreateWorker(t *testing.T) {
+	bin := acceptprog.BuildIOUringProbe(t, runtime.GOARCH)
+	for _, b := range fixedAddressBackends() {
+		t.Run(b.name, func(t *testing.T) {
+			requireFixedAddressBackend(t, b)
+			runIOUringCheckpointRestoreScenario(t, b, bin, ioUringCheckpointScenario{
+				mode:                  "checkpoint-fifo-create-worker",
+				readyMarker:           "READY:fifo-create-worker",
+				verifyMarker:          "VERIFIED:fifo-create-worker",
+				alsoCheckLeaveRunning: true,
+			})
+		})
+	}
+}
+
+// TestE2EIOUringCheckpointConcurrentSandboxes covers Required Test 10: two
+// sandboxes in one host process where one checkpoints and restores while the
+// other runs continuous io_uring load without cross-sandbox interference.
+func TestE2EIOUringCheckpointConcurrentSandboxes(t *testing.T) {
+	bin := acceptprog.BuildIOUringProbe(t, runtime.GOARCH)
+	for _, b := range fixedAddressBackends() {
+		t.Run(b.name, func(t *testing.T) {
+			if b.plat == gvx.PlatformWHPX {
+				t.Skip("WHPX allows one partition per host process")
+			}
+			requireFixedAddressBackend(t, b)
+			var wg sync.WaitGroup
+			errCh := make(chan error, 2)
+
+			// Sandbox A: checkpoint (LeaveRunning + stop + restore) armed workload.
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				runIOUringCheckpointRestoreScenario(t, b, bin, ioUringCheckpointScenario{
+					mode:                  "checkpoint-armed",
+					readyMarker:           "READY:armed",
+					verifyMarker:          "VERIFIED:armed",
+					alsoCheckLeaveRunning: true,
+				})
+			}()
+
+			// Sandbox B: continuous io_uring core + sqpoll load in the same process.
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for _, area := range []string{"core", "sqpoll"} {
+					code, out := runIOUringProbe(t, b, bin, gvx.IOUringConfig{Enabled: true}, area)
+					if code != 0 || !strings.Contains(out, "DONE\n") {
+						errCh <- &concurrentLoadError{area: area, code: code, out: out}
+						return
+					}
+				}
+			}()
+
+			wg.Wait()
+			close(errCh)
+			for err := range errCh {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+type concurrentLoadError struct {
+	area string
+	code int
+	out  string
+}
+
+func (e *concurrentLoadError) Error() string {
+	return "concurrent sandbox " + e.area + " failed:\n" + e.out
+}

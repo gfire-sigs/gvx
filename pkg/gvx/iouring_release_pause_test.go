@@ -1124,3 +1124,43 @@ func TestIOUringRingCloseWithBlockedWorkerDoesNotBlockPause(t *testing.T) {
 	waitDrained(t, h, 0, "after ring teardown")
 	quiesceAfterTeardown(t, h)
 }
+
+// TestIOUringPreQuiesceBusyOnActiveRingTeardown closes a ring whose parked
+// shared FUTEX_WAIT cannot finish fm.WaitComplete, because another process
+// holds the futex bucket mutex in a blocked page fault. The close settles
+// the watcher, which stays blocked and holds the ring's teardown reference.
+// No worker runs, and ring snapshots skip the closed ring. Phase 1 must
+// report busy at its deadline, so Kernel.Pause does not freeze the guest for
+// the whole phase 2 timeout. Once the fault returns, the teardown finishes
+// and phase 1 succeeds.
+func TestIOUringPreQuiesceBusyOnActiveRingTeardown(t *testing.T) {
+	c := setupContendedFutexRing(t, "iouring-prequiesce-teardown", 0, false)
+	page := uint64(hostarch.PageSize)
+	c.owner.run(t, func(task *kernel.Task) error {
+		mm := task.MemoryManager()
+		if err := mm.MUnmap(task, c.ringsAddr, page); err != nil {
+			return fmt.Errorf("munmap rings: %w", err)
+		}
+		if err := mm.MUnmap(task, c.sqesAddr, page); err != nil {
+			return fmt.Errorf("munmap sqes: %w", err)
+		}
+		_, err := ckptInvokeSyscall(task, ckptSysClose, arch.SyscallArguments{{Value: uintptr(c.ringFD)}})
+		return err
+	})
+	if st := iouring.SandboxStats(c.h.k); st.Workers != 0 {
+		t.Fatalf("stats after close = %+v, want Workers=0", st)
+	}
+	if err := iouring.PreQuiesceForSave(context.Background(), c.h.k, 100*time.Millisecond); !errors.Is(err, iouring.ErrBusy) {
+		if err == nil {
+			iouring.ResumeAfterSave(c.h.k)
+		}
+		c.release()
+		t.Fatalf("PreQuiesceForSave with a pending ring teardown = %v, want ErrBusy", err)
+	}
+
+	c.release()
+	if err := iouring.PreQuiesceForSave(context.Background(), c.h.k, 5*time.Second); err != nil {
+		t.Fatalf("PreQuiesceForSave after the teardown can finish = %v, want nil", err)
+	}
+	iouring.ResumeAfterSave(c.h.k)
+}

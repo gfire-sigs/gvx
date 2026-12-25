@@ -84,6 +84,17 @@ func registerIOUringOp(task *kernel.Task, ringFD int32, op uint32, arg hostarch.
 	return err
 }
 
+// registerIOUringOpN is registerIOUringOp that also returns the result.
+func registerIOUringOpN(task *kernel.Task, ringFD int32, op uint32, arg hostarch.Addr, nrArgs uint32) (int, error) {
+	ret, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+		{Value: uintptr(ringFD)},
+		{Value: uintptr(op)},
+		{Value: uintptr(arg)},
+		{Value: uintptr(nrArgs)},
+	})
+	return int(ret), err
+}
+
 // registerFiles2 writes reg at regAddr and calls IORING_REGISTER_FILES2 with
 // nrArgs as the argument size.
 func registerFiles2(task *kernel.Task, ringFD int32, regAddr hostarch.Addr, reg linux.IOUringRsrcRegister, nrArgs uint32) error {
@@ -486,6 +497,384 @@ func TestIOUringConcurrentUnregisterAndSubmitRace(t *testing.T) {
 		// Ensure at least the armed request (or all submitted) complete cleanly.
 		if _, err := ioUringEnterBounded(task, ringFD, 0, 1, 0); err != nil {
 			return fmt.Errorf("wait after unregister race: %w", err)
+		}
+		return nil
+	})
+}
+
+func TestIOUringRegisterFilesAndFixedIO(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-reg-files")
+	h.run(t, func(task *kernel.Task) error {
+		ringFD, params, ringAddr, sqesAddr, err := setupRingForTask(task, h.scratch, 8, linux.IORING_SETUP_NO_SQARRAY, 0)
+		if err != nil {
+			return err
+		}
+
+		// Unregister before registration returns ENXIO.
+		if err := registerIOUringOp(task, ringFD, linux.IORING_UNREGISTER_FILES, 0, 0); !linuxerr.Equals(linuxerr.ENXIO, err) {
+			return fmt.Errorf("UNREGISTER_FILES(no table) err = %v, want ENXIO", err)
+		}
+
+		// Registering the ring fd itself fails with EBADF.
+		fdsAddr := h.scratch + 512
+		if err := putInt32Slice(task, fdsAddr, []int32{ringFD}); err != nil {
+			return err
+		}
+		if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_FILES, fdsAddr, 1); !linuxerr.Equals(linuxerr.EBADF, err) {
+			return fmt.Errorf("REGISTER_FILES(ring fd) err = %v, want EBADF", err)
+		}
+
+		// Register one regular file in slot 0 and a sparse (-1) entry in slot 1.
+		regFD, err := createTaskRegularFD(task, "/fixed_rw.txt", []byte("initial-fixed-data"))
+		if err != nil {
+			return err
+		}
+		if err := putInt32Slice(task, fdsAddr, []int32{regFD, -1}); err != nil {
+			return err
+		}
+		if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_FILES, fdsAddr, 2); err != nil {
+			return fmt.Errorf("REGISTER_FILES: %w", err)
+		}
+
+		// Re-registering while table exists returns EBUSY.
+		if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_FILES, fdsAddr, 2); !linuxerr.Equals(linuxerr.EBUSY, err) {
+			return fmt.Errorf("second REGISTER_FILES err = %v, want EBUSY", err)
+		}
+
+		// Close the regular fd; fixed slot 0 retains its own FileDescription ref.
+		if _, _, err := Close(task, 3, arch.SyscallArguments{{Value: uintptr(regFD)}}); err != nil {
+			return fmt.Errorf("Close(regFD): %w", err)
+		}
+
+		// Issue fixed READ, WRITE, FSYNC on slot 0 and READ on empty slot 1.
+		bufAddr := h.scratch + 1024
+		if err := putUserSQE(task, sqesAddr, 0, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_READ,
+			Flags:           linux.IOSQE_FIXED_FILE,
+			Fd:              0,
+			AddrOrSpliceOff: uint64(bufAddr),
+			Len:             32,
+			UserData:        11,
+		}); err != nil {
+			return err
+		}
+		if err := putUserSQE(task, sqesAddr, 1, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_READ,
+			Flags:           linux.IOSQE_FIXED_FILE,
+			Fd:              1,
+			AddrOrSpliceOff: uint64(bufAddr),
+			Len:             32,
+			UserData:        12,
+		}); err != nil {
+			return err
+		}
+		if err := putUserSQE(task, sqesAddr, 2, linux.IOUringSqe{
+			Opcode:   linux.IORING_OP_FSYNC,
+			Flags:    linux.IOSQE_FIXED_FILE,
+			Fd:       0,
+			UserData: 13,
+		}); err != nil {
+			return err
+		}
+		if err := putUserU32(task, ringAddr+hostarch.Addr(params.SqOff.Tail), 3); err != nil {
+			return err
+		}
+		n, err := ioUringEnterBounded(task, ringFD, 3, 3, 0)
+		if err != nil || n != 3 {
+			return fmt.Errorf("enter = (%d, %v), want (3, nil)", n, err)
+		}
+
+		results := map[uint64]int32{}
+		for i := range uint32(3) {
+			cqe, err := getUserCQE(task, ringAddr, params, i)
+			if err != nil {
+				return err
+			}
+			results[cqe.UserData] = cqe.Res
+		}
+		if err := putUserU32(task, ringAddr+hostarch.Addr(params.CqOff.Head), 3); err != nil {
+			return err
+		}
+		if results[11] != int32(len("initial-fixed-data")) {
+			return fmt.Errorf("fixed READ slot 0 res = %d, want %d", results[11], len("initial-fixed-data"))
+		}
+		got := make([]byte, results[11])
+		if _, err := task.CopyInBytes(bufAddr, got); err != nil {
+			return err
+		}
+		if string(got) != "initial-fixed-data" {
+			return fmt.Errorf("fixed READ data = %q, want initial-fixed-data", string(got))
+		}
+		if results[12] != -int32(linuxerr.EBADF.Errno()) {
+			return fmt.Errorf("empty slot 1 READ res = %d, want -EBADF", results[12])
+		}
+		if results[13] != 0 {
+			return fmt.Errorf("fixed FSYNC slot 0 res = %d, want 0", results[13])
+		}
+
+		// Nonzero arg or nrArgs on UNREGISTER_FILES returns EINVAL.
+		if err := registerIOUringOp(task, ringFD, linux.IORING_UNREGISTER_FILES, 0, 1); !linuxerr.Equals(linuxerr.EINVAL, err) {
+			return fmt.Errorf("UNREGISTER_FILES(nr=1) err = %v, want EINVAL", err)
+		}
+		if err := registerIOUringOp(task, ringFD, linux.IORING_UNREGISTER_FILES, 0, 0); err != nil {
+			return fmt.Errorf("UNREGISTER_FILES: %w", err)
+		}
+		if err := registerIOUringOp(task, ringFD, linux.IORING_UNREGISTER_FILES, 0, 0); !linuxerr.Equals(linuxerr.ENXIO, err) {
+			return fmt.Errorf("second UNREGISTER_FILES err = %v, want ENXIO", err)
+		}
+		return nil
+	})
+}
+
+func TestIOUringFilesUpdateAllocRangeCloseAndInstall(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-fd-ops")
+	h.run(t, func(task *kernel.Task) error {
+		ringFD, params, ringAddr, sqesAddr, err := setupRingForTask(task, h.scratch, 16, linux.IORING_SETUP_NO_SQARRAY, 0)
+		if err != nil {
+			return err
+		}
+
+		// Register sparse table of 6 slots.
+		regAddr := h.scratch + 512
+		var regBuf [32]byte
+		(&linux.IOUringRsrcRegister{Nr: 6, Flags: linux.IORING_RSRC_REGISTER_SPARSE}).MarshalBytes(regBuf[:])
+		if _, err := task.CopyOutBytes(regAddr, regBuf[:]); err != nil {
+			return err
+		}
+		if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_FILES2, regAddr, 32); err != nil {
+			return fmt.Errorf("FILES2(SPARSE): %w", err)
+		}
+
+		// Set alloc range [2, 4) and reject overflow and out-of-bounds ranges.
+		rngAddr := h.scratch + 576
+		writeRng := func(off, length uint32) error {
+			var b [16]byte
+			(&linux.IOUringFileIndexRange{Off: off, Len: length}).MarshalBytes(b[:])
+			_, err := task.CopyOutBytes(rngAddr, b[:])
+			return err
+		}
+		if err := writeRng(0xffffffff, 2); err != nil {
+			return err
+		}
+		if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_FILE_ALLOC_RANGE, rngAddr, 0); !linuxerr.Equals(linuxerr.EOVERFLOW, err) {
+			return fmt.Errorf("ALLOC_RANGE overflow err = %v, want EOVERFLOW", err)
+		}
+		if err := writeRng(4, 3); err != nil {
+			return err
+		}
+		if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_FILE_ALLOC_RANGE, rngAddr, 0); !linuxerr.Equals(linuxerr.EINVAL, err) {
+			return fmt.Errorf("ALLOC_RANGE oob err = %v, want EINVAL", err)
+		}
+		if err := writeRng(2, 2); err != nil {
+			return err
+		}
+		if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_FILE_ALLOC_RANGE, rngAddr, 1); !linuxerr.Equals(linuxerr.EINVAL, err) {
+			return fmt.Errorf("ALLOC_RANGE(nrArgs=1) err = %v, want EINVAL", err)
+		}
+		if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_FILE_ALLOC_RANGE, rngAddr, 0); err != nil {
+			return fmt.Errorf("ALLOC_RANGE([2,4)): %w", err)
+		}
+
+		fdA, err := createTaskRegularFD(task, "/a.txt", []byte("file-A"))
+		if err != nil {
+			return err
+		}
+		fdB, err := createTaskRegularFD(task, "/b.txt", []byte("file-B"))
+		if err != nil {
+			return err
+		}
+
+		// IORING_OP_FILES_UPDATE with IORING_FILE_INDEX_ALLOC fills slots 2 and 3.
+		fdsAddr := h.scratch + 640
+		if err := putInt32Slice(task, fdsAddr, []int32{fdA, fdB}); err != nil {
+			return err
+		}
+		if err := putUserSQE(task, sqesAddr, 0, linux.IOUringSqe{
+			Opcode:           linux.IORING_OP_FILES_UPDATE,
+			Fd:               -1,
+			OffOrAddrOrCmdOp: linux.IORING_FILE_INDEX_ALLOC,
+			AddrOrSpliceOff:  uint64(fdsAddr),
+			Len:              2,
+			UserData:         1,
+		}); err != nil {
+			return err
+		}
+		if err := putUserU32(task, ringAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
+			return err
+		}
+		if _, err := ioUringEnterBounded(task, ringFD, 1, 1, 0); err != nil {
+			return err
+		}
+		cqe, err := getUserCQE(task, ringAddr, params, 0)
+		if err != nil {
+			return err
+		}
+		if cqe.Res != 2 {
+			return fmt.Errorf("FILES_UPDATE(ALLOC) res = %d, want 2", cqe.Res)
+		}
+		allocOut, err := getInt32Slice(task, fdsAddr, 2)
+		if err != nil {
+			return err
+		}
+		if allocOut[0] != 2 || allocOut[1] != 3 {
+			return fmt.Errorf("allocated slots = %v, want [2 3]", allocOut)
+		}
+
+		// Install fixed slot 2 into the regular FDTable with default O_CLOEXEC
+		// and with IORING_FIXED_FD_NO_CLOEXEC.
+		sqe1 := linux.IOUringSqe{
+			Opcode:   linux.IORING_OP_FIXED_FD_INSTALL,
+			Flags:    linux.IOSQE_FIXED_FILE,
+			Fd:       2,
+			UserData: 2,
+		}
+		sqe2 := linux.IOUringSqe{
+			Opcode:   linux.IORING_OP_FIXED_FD_INSTALL,
+			Flags:    linux.IOSQE_FIXED_FILE,
+			Fd:       3,
+			UserData: 3,
+		}
+		// Set OpFlags = IORING_FIXED_FD_NO_CLOEXEC at SQE byte offset 28.
+		var rawSQE2 [64]byte
+		sqe2.MarshalBytes(rawSQE2[:])
+		binary.LittleEndian.PutUint32(rawSQE2[28:32], linux.IORING_FIXED_FD_NO_CLOEXEC)
+		if _, err := task.CopyOutBytes(sqesAddr+64, rawSQE2[:]); err != nil {
+			return err
+		}
+		// Copy sqe1 to slot 1 and sqe2 to slot 2 of SQEs; also submit CLOSE direct on slot 2.
+		if err := putUserSQE(task, sqesAddr, 1, sqe1); err != nil {
+			return err
+		}
+		if _, err := task.CopyOutBytes(sqesAddr+2*64, rawSQE2[:]); err != nil {
+			return err
+		}
+		// Direct close slot 2 (1-based file_index = 3 at SQE byte offset 44).
+		var rawClose [64]byte
+		(&linux.IOUringSqe{Opcode: linux.IORING_OP_CLOSE, UserData: 4}).MarshalBytes(rawClose[:])
+		binary.LittleEndian.PutUint32(rawClose[44:48], 3)
+		if _, err := task.CopyOutBytes(sqesAddr+3*64, rawClose[:]); err != nil {
+			return err
+		}
+		if err := putUserU32(task, ringAddr+hostarch.Addr(params.SqOff.Tail), 4); err != nil {
+			return err
+		}
+		if _, err := ioUringEnterBounded(task, ringFD, 3, 3, 0); err != nil {
+			return err
+		}
+		got := map[uint64]int32{}
+		for i := uint32(1); i < 4; i++ {
+			c, err := getUserCQE(task, ringAddr, params, i)
+			if err != nil {
+				return err
+			}
+			got[c.UserData] = c.Res
+		}
+		if got[2] < 0 || got[3] < 0 || got[4] != 0 {
+			return fmt.Errorf("install/close results = %v, want {2:>=0 3:>=0 4:0}", got)
+		}
+		f1, flags1 := task.FDTable().Get(got[2])
+		if f1 == nil || !flags1.CloseOnExec {
+			return fmt.Errorf("default install fd %d flags = %+v, want CloseOnExec=true", got[2], flags1)
+		}
+		f1.DecRef(task)
+
+		f2, flags2 := task.FDTable().Get(got[3])
+		if f2 == nil || flags2.CloseOnExec {
+			return fmt.Errorf("NO_CLOEXEC install fd %d flags = %+v, want CloseOnExec=false", got[3], flags2)
+		}
+		f2.DecRef(task)
+		return nil
+	})
+}
+
+func TestIOUringFilesUpdatePartialProgressAndAsyncOps(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-ff-partial-async")
+	h.run(t, func(task *kernel.Task) error {
+		ringFD, params, ringAddr, sqesAddr, err := setupRingForTask(task, h.scratch, 16, linux.IORING_SETUP_NO_SQARRAY, 0)
+		if err != nil {
+			return err
+		}
+
+		regFD, err := createTaskRegularFD(task, "/partial.txt", []byte("partial-ok"))
+		if err != nil {
+			return err
+		}
+
+		// Register 3 sparse slots.
+		regAddr := h.scratch + 512
+		var regBuf [32]byte
+		(&linux.IOUringRsrcRegister{Nr: 3, Flags: linux.IORING_RSRC_REGISTER_SPARSE}).MarshalBytes(regBuf[:])
+		if _, err := task.CopyOutBytes(regAddr, regBuf[:]); err != nil {
+			return err
+		}
+		if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_FILES2, regAddr, 32); err != nil {
+			return err
+		}
+
+		// Partial progress: slot 0 is valid and slot 1 is invalid; update returns 1.
+		fdsAddr := h.scratch + 576
+		if err := putInt32Slice(task, fdsAddr, []int32{regFD, 9999}); err != nil {
+			return err
+		}
+		upAddr := h.scratch + 640
+		var upBuf [16]byte
+		(&linux.IOUringFilesUpdate{Offset: 0, Fds: uint64(fdsAddr)}).MarshalBytes(upBuf[:])
+		if _, err := task.CopyOutBytes(upAddr, upBuf[:]); err != nil {
+			return err
+		}
+		n, err := registerIOUringOpN(task, ringFD, linux.IORING_REGISTER_FILES_UPDATE, upAddr, 2)
+		if err != nil || n != 1 {
+			return fmt.Errorf("partial FILES_UPDATE = (%d, %v), want (1, nil)", n, err)
+		}
+
+		// Exercise IOSQE_ASYNC on FIXED_FD_INSTALL and CLOSE (worker path with captured FDTable).
+		if err := putUserSQE(task, sqesAddr, 0, linux.IOUringSqe{
+			Opcode:   linux.IORING_OP_FIXED_FD_INSTALL,
+			Flags:    linux.IOSQE_FIXED_FILE | linux.IOSQE_ASYNC,
+			Fd:       0,
+			UserData: 1,
+		}); err != nil {
+			return err
+		}
+		if err := putUserU32(task, ringAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
+			return err
+		}
+		if _, err := ioUringEnterBounded(task, ringFD, 1, 1, 0); err != nil {
+			return err
+		}
+		c0, err := getUserCQE(task, ringAddr, params, 0)
+		if err != nil || c0.Res < 0 {
+			return fmt.Errorf("async FIXED_FD_INSTALL cqe = (%+v, %v), want fd >= 0", c0, err)
+		}
+
+		// Close the installed fd via IOSQE_ASYNC IORING_OP_CLOSE.
+		if err := putUserSQE(task, sqesAddr, 1, linux.IOUringSqe{
+			Opcode:   linux.IORING_OP_CLOSE,
+			Flags:    linux.IOSQE_ASYNC,
+			Fd:       c0.Res,
+			UserData: 2,
+		}); err != nil {
+			return err
+		}
+		if err := putUserU32(task, ringAddr+hostarch.Addr(params.SqOff.Tail), 2); err != nil {
+			return err
+		}
+		if _, err := ioUringEnterBounded(task, ringFD, 1, 1, 0); err != nil {
+			return err
+		}
+		c1, err := getUserCQE(task, ringAddr, params, 1)
+		if err != nil || c1.Res != 0 {
+			return fmt.Errorf("async CLOSE cqe = (%+v, %v), want 0", c1, err)
+		}
+
+		// Clear slot 0 with dataAddr == 0 via REGISTER_FILES_UPDATE.
+		(&linux.IOUringFilesUpdate{Offset: 0, Fds: 0}).MarshalBytes(upBuf[:])
+		if _, err := task.CopyOutBytes(upAddr, upBuf[:]); err != nil {
+			return err
+		}
+		n, err = registerIOUringOpN(task, ringFD, linux.IORING_REGISTER_FILES_UPDATE, upAddr, 1)
+		if err != nil || n != 1 {
+			return fmt.Errorf("clear FILES_UPDATE(data=0) = (%d, %v), want (1, nil)", n, err)
 		}
 		return nil
 	})

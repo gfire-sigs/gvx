@@ -1024,8 +1024,8 @@ The tables below record each item moved between "implement" and "refuse", and ea
 | Zero copy on other socket providers | The zero-copy test reads the protocol from `Socket.Type`. The runsc `hostinet` and network plugin providers report the requested protocol, so they refuse TCP and UDP sockets created with protocol 0. gvx does not build them. | Linux also allows zero copy on UDP-Lite and on eligible `AF_VSOCK` connections, which gvx does not provide. |
 | Stalled `CheckpointStream(LeaveRunning=false)` writer during `Sandbox.Close` | `CheckpointStream` holds `ckptMu` across the writer and checks `streamAbort` between writes. If a `Write` call wedges, `Close` times out at `stopTimeout`. It keeps memory, mounts, and the platform until the `Write` returns and `Close` is retried. | Not applicable: this is a host SDK boundary with no Linux counterpart. |
 | `READ_MULTISHOT` on a blocking pollable file after its buffers run out | On a pollable file without `O_NONBLOCK` or `FMODE_NOWAIT`, the engine keeps multishot mode, inline or with `IOSQE_ASYNC`. Once the buffer group runs out, the issue loop can fail the request with a final `ENOBUFS` while the file is empty. | An issue that no multishot poll drives posts one `IORING_CQE_F_MORE` result and returns `-EAGAIN` (`io_uring/rw.c:992-1002`). With `IOSQE_ASYNC`, `io_wq_submit_work` also clears `REQ_F_APOLL_MULTISHOT` (`io_uring/io_uring.c:1834`), so the poll is one-shot (`io_uring/poll.c:733`). The request then waits for the next readiness event, so the guest can replenish or cancel first. |
-| Pollable request whose `EventRegister` fails twice | After one more issue that would block, the request completes with the registration error, such as `EPERM` on an unmounted `/dev/fuse`. | The `io-wq` retry blocks in the operation. |
-| Level-triggered `POLL_ADD` on an unmounted `/dev/fuse` | The upstream FUSE device refuses `EventRegister` with `EPERM`. An edge-triggered `POLL_ADD` completes with the sampled `POLLERR` in every mode, and socket opcodes fail with `ENOTSOCK`. A `POLL_ADD` with `IORING_POLL_ADD_LEVEL` that registers a waiter (multishot, or with `IOSQE_ASYNC`) completes with `EPERM`. | `fuse_dev_poll` reports `EPOLLERR` without a waiter. `__io_arm_poll_handler` completes an edge-triggered poll with that mask and fails a level-triggered one with `EINVAL`. |
+| Pollable request whose `EventRegister` fails twice | After one more issue that would block, the request completes with the registration error. | The `io-wq` retry blocks in the operation. |
+| Requests on an unmounted `/dev/fuse` | The FUSE device accepts `EventRegister` and reports `POLLERR`. Every `POLL_ADD` completes with `POLLERR`, also a level-triggered one. Every socket opcode fails with `ENOTSOCK`. | `fuse_dev_poll` reports `EPOLLERR` without a waiter. `__io_arm_poll_handler` fails a level-triggered poll with `EINVAL`. A multishot request that arms first fails with `ECANCELED`. |
 | Explicit cancel CQE ordering | When a cancellation claims its target, the target CQE posts before the `ASYNC_CANCEL`, `POLL_REMOVE`, or `LINK_TIMEOUT` CQE. Under futex bucket contention, both CQEs wait together (Section 6). | Target completions run through `task_work`, without a general target-before-cancel order. |
 | Task exit, `execve`, and ring close with a non-interruptible host call | Exit, `execve`, and `close` of a ring return at once, so `Kernel.Pause` never stalls. A worker, SQPOLL batch, or `laneDrop` job in a non-interruptible host call pins only its own operands. Quiesce then returns `ErrCheckpointIOUringBusy`. | `io_uring_cancel_generic` sleeps in the exiting task until its inflight count reaches zero. |
 | `SO_LINGER` on a request drop | A drop on a verified task goroutine blocks under that task; a signal or `Kernel.Pause` interrupts it. An off-task drop runs on `laneDrop` under `dropContext` and ends early on quiesce or `Shutdown`. | Runs in `__fput` through `task_work` or a delayed workqueue. Linger is skipped when `PF_EXITING` is set (not verified). |
@@ -1035,7 +1035,7 @@ The tables below record each item moved between "implement" and "refuse", and ea
 
 ## 12. Test Strategy
 
-Tests obey the AGENTS.md rule "Real producers in tests". Cross-boundary data comes from a guest program or from liburing, never from fixtures built with the engine's own layout. This section lists the test layers and the guest probe. The liburing gate, the engine benchmarks, and the off-task matrix land with the opcode groups (Section 1.1).
+Tests obey the AGENTS.md rule "Real producers in tests". Cross-boundary data comes from a guest program or from liburing, never from fixtures built with the engine's own layout. This section lists the layers, the guest probe, the conformance gate, and the performance harnesses.
 
 ### 12.1 Test Layers
 
@@ -1051,6 +1051,286 @@ The probe transcribes layouts independently from `pkg/abi/linux` on purpose. A s
 ### 12.2 Guest Probe
 
 `iouringprobe` uses raw `syscall.Syscall6`, maps the three regions from the returned `io_uring_params`, and accesses ring words with `sync/atomic` on the mapped memory. Each area file registers named subtests from `init`. The program prints `PASS <name>`, `FAIL <name>: <detail>`, and a final `DONE`. Every wait in the probe carries a timeout, so a hang becomes a `FAIL` line. `acceptprog.BuildIOUringProbe(tb, goarch)` builds it, and a helper `runIOUringProbe` in `e2e/iouring_core_e2e_test.go` runs it with `Config.IOUring.Enabled` set.
+
+---
+
+### 12.3 liburing Conformance Gate
+
+`TestE2ELiburingConformance` runs only with `GVX_E2E_LIBURING=1`. It builds liburing inside an `alpine:3.20` guest, modeled on the `buildCStatic` precedent in `e2e/gate_etexec_test.go`. No host C toolchain is needed.
+
+1. Run `apk add build-base linux-headers patch` in an `alpine:3.20` guest with `-net=nat`.
+2. Download `liburing-<version>.tar.gz` from the `axboe/liburing` GitHub release with `wget`.
+3. Copy `test/<base>.c` to `test/<base>-gvx-sub.c` for each variant patch.
+4. Apply each patch of the release with GNU `patch --fuzz=0`; a patch that does not apply fails the gate.
+5. Run `./configure`, `make -C src`, `make -k -C test`, and `make -C test <base>-gvx-sub.t` for each variant.
+6. Verify that the built binaries match the release profile; a missing or unlisted binary fails the gate before the build is cached.
+7. Cache the `test/` binaries in `sharedCacheDir` keyed by version, architecture, and a digest of the patch set.
+8. Run each test binary in an `alpine:3.20` guest with `IOUring.Enabled`, any per-test limit override, and a 60-second timeout unless the profile sets a per-test timeout.
+9. Compare failures with the expectation file of the release.
+
+`GVX_E2E_LIBURING_VERSION` selects the release (default `2.9`), and `GVX_E2E_LIBURING_TESTS` selects a comma-separated subset. No CI workflow sets `GVX_E2E_LIBURING=1`; run the gate on demand.
+
+The gate accepts a release only as a dotted decimal version (`^[0-9]+(\.[0-9]+)*$`) before it builds a cache path or a URL. The guest builds into a private staging directory. A complete build is published with one rename into `<cache>/<version>-<arch>/<key>`, where `key` digests the release and its patch set. Two gates that share `GVX_E2E_LIBURING_CACHE_DIR` therefore never see a partly replaced build. A gate never moves or removes a published key directory. When the key holds a mismatched build, the gate runs from its own staging tree and removes that tree at cleanup.
+
+#### Release Profiles
+
+A liburing program stops at its first failed subcase. An expected failure therefore hides every later subcase of that program. A release profile removes this blind spot for one liburing release.
+
+| Profile Part | Release with a Patch Set (2.9) | Release without a Patch Set (for example 2.5) |
+| :--- | :--- | :--- |
+| Patches | `e2e/testdata/liburing-patches/<version>/*.patch` | None |
+| Expectations | `e2e/testdata/liburing-patches/<version>/known-failures.txt` | `e2e/testdata/liburing-known-failures.txt` |
+| Limit overrides | `liburingLimitOverrides[<version>]` | None; an override without a patch set fails the gate |
+| Required binaries | Exactly the names in `e2e/testdata/liburing-patches/<version>/tests.txt`, which must include every patched, variant, overridden, and expected-fail test | None beyond the build itself |
+
+A patched release also derives a must-pass set. It holds every patched test, every variant, every limit-override test, and every expected failure of the unpatched list that the patch set unmasks. A whole-program skip (exit 77) of a must-pass test is an unexpected failure, because a skip would hide the unmasked subcases. Other upstream skips stay skips.
+
+The reduced expectation list lives inside the patch set directory, so an unpatched release cannot run against it. A patch set directory without a patch or without `known-failures.txt` fails the gate. The gate loads patches with LF line endings, and `.gitattributes` keeps them LF in a Windows checkout.
+
+#### Patch Rules
+
+Two patch kinds exist. A refused-feature patch edits a test in place. A variant patch builds `<base>-gvx-sub` from a copy of an expected-fail test and must pass.
+
+| Rule | Refused-Feature Patch | Variant Patch |
+| :--- | :--- | :--- |
+| Scope | Turns only a subcase that needs a refused Section 11.7 feature into a skip. | Bypasses only the documented non-io_uring cause of its base test. |
+| Detection | Skips only when the kernel refuses the feature (`-EINVAL` from `io_uring_queue_init` for `IORING_SETUP_IOPOLL`, or a probe result without the opcode). | Bypasses only when a plain-syscall probe shows the cause. |
+| Assertions | Never changes an assertion of a supported subcase. | Never changes an assertion of another subcase. |
+| Marker | Prints a `gvx-skip:` line for each skip; the gate logs it beside `PASS`. | Same. |
+| Header | Names the refused feature and its Section 11.7 row. | Names the non-io_uring cause. |
+| Expectations | The test must pass; it is not an expected failure. | The base is an expected failure; the variant must pass. |
+
+`TestLiburingPatchesValid` verifies the header, target file, marker, and expectation rules of every patch. `TestLiburingPatchValidationRejects` verifies that each rule rejects a violating patch.
+
+| Refused-Feature Patch (2.9) | Refused Feature | Skipped Subcases |
+| :--- | :--- | :--- |
+| `cq-overflow` | `IORING_SETUP_IOPOLL` | `test_overflow_handling` with `poll=1` |
+| `defer` | `IORING_SETUP_IOPOLL` | `test_canceled_userdata`, `test_thread_link_cancel` |
+| `link` | `IORING_SETUP_IOPOLL` | `test_single_link_fail` |
+| `msg-ring` | `IORING_SETUP_IOPOLL` | `test_own` on the `IOPOLL` ring |
+| `msg-ring-overflow` | `IORING_SETUP_IOPOLL` | `test` with an `IOPOLL` destination ring |
+| `read-before-exit` | `IORING_SETUP_IOPOLL` | The `test(IORING_SETUP_IOPOLL)` loop |
+| `rsrc_tags` | `IORING_SETUP_IOPOLL` | `test_files` on the `IOPOLL` ring |
+| `bind-listen` | `IORING_OP_URING_CMD` | The `SOCKET_URING_OP_SETSOCKOPT` link step in `setup_srv` |
+
+| Variant Patch (2.9) | Non-io_uring Cause and Probe | Bypass |
+| :--- | :--- | :--- |
+| `poll-gvx-sub` | A 2-byte `send(2)` with `SO_SNDBUF=1` leaves the `AF_UNIX` sender writable (`poll(2)`). | Keeps the multishot `POLL_ADD`, its completion loop, and the `POLLIN\|POLLOUT` assertion of `test_missing_events`. Fills the sender with plain `send(2)` until plain `poll(2)` clears `POLLOUT`, then drains the fill after the original `recv(2)`. |
+| `connect-rep-gvx-sub` | A second `connect(2)` after `ECONNREFUSED` returns `ECONNABORTED`. | Keeps the reused client socket for all 32 `IORING_OP_CONNECT` submissions per mode. It repeats each step with plain `connect(2)` on a parallel reused socket. Both results must be `ECONNREFUSED`. Only on a retry may both be the documented `ECONNABORTED`. |
+| `send-zerocopy-gvx-sub` | `connect(2)` to `::1` returns `EADDRNOTAVAIL`; a UDP `sendto(2)` with `MSG_MORE` returns `EINVAL`. | Skips IPv6 and UDP cork cases of `test_inet_send`; runs IPv6-only socket pairs over IPv4. |
+
+`socket-getsetsock-cmd` has no variant. Its first failure is a plain `getsockopt(2)` with `SO_PEERNAME`, which `GetSockOptSocket` in `pkg/sentry/socket/netstack/netstack.go` does not implement (`ENOPROTOOPT`). Every later subcase submits the refused `IORING_OP_URING_CMD`, so no supported subcase is hidden.
+
+#### Limit Overrides
+
+Two 2.9 tests exceed a documented sandbox limit without using a refused feature. The gate raises the limit for that test only.
+
+| Test | Override | Reason |
+| :--- | :--- | :--- |
+| `sq-poll-dup` | `MaxSQPollRings` 5 | `test(fd, 0, 0)` duplicates `rings[0].ring_fd` and never closes the original, so one `SQPOLL` ring stays live while later subcases create four more. Linux shares one thread across `IORING_SETUP_ATTACH_WQ`; `gvx` runs one goroutine per ring (Section 7). |
+| `poll-gvx-sub` | `MaxInflight` 131,072 | `test_self_poll` keeps 65,536 `POLL_ADD` requests pending and then submits a `NOP`. Linux bounds pending requests only by memory. |
+
+The `sq-poll-dup` override runs the unmodified source, including the leaked live ring. A patch that closed the leaked descriptor would remove that coverage.
+
+The profile also sets a 180-second timeout for `send-zerocopy-gvx-sub`. It runs every remaining `test_inet_send` case over IPv4 loopback. It takes about 31 seconds on an idle `darwin/arm64` host and reached 53 to 60 seconds during concurrent guest builds. Other tests keep the 60-second timeout.
+
+### 12.4 liburing Test Map
+
+The table assigns liburing 2.9 `test/` programs to the milestone that must make them pass. A program not listed is expected to pass once all milestones merge.
+
+| Milestone | liburing Tests |
+| :--- | :--- |
+| M1, M2 | `nop`, `probe`, `io_uring_setup`, `io_uring_enter`, `io_uring_register`, `cq-full`, `cq-overflow`, `cq-size`, `eventfd`, `eventfd-disable`, `eventfd-reg` |
+| M3 | `read-write`, `fsync`, `defer-taskrun`, `submit-reuse`, `sq-full` |
+| M4 | `exit-no-cleanup`, `ring-leak` |
+| M5 | `link`, `submit-link`, `link-timeout`, `link_drain`, `defer`, `multicqes_drain`, `timeout` |
+| M6 | `poll`, `poll-cancel`, `poll-mshot-update`, `poll-many`, `poll-ring` |
+| M7a | `file-register`, `file-update`, `fd-install` |
+| M7b | `fixed-buf-iter`, `fixed-link`, `rsrc_tags` |
+| M7c | `personality`, `register-restrictions` |
+| M8 | `buf-ring`, `read-mshot` |
+| M9 | `send_recv`, `send_recvmsg`, `send-zerocopy`, `recv-multishot`, `accept`, `accept-link`, `connect`, `shutdown`, `socket`, `bind-listen` |
+| M10a | `openat2`, `open-close`, `statx`, `rename`, `unlink`, `mkdir`, `symlink`, `hardlink`, `xattr` |
+| M10b | `fallocate`, `fadvise`, `madvise`, `splice`, `truncate` |
+| M11 | `msg-ring`, `futex`, `waitid` |
+| M12 | `sq-poll-kthread`, `sq-poll-share`, `sqpoll-sleep`, `sqpoll-exec` |
+
+### 12.5 Performance Measurement
+
+Two harnesses measure what enabling `io_uring` costs and saves. In-process engine benchmarks isolate Sentry work; guest micro-benchmark pairs include guest traps and host CPU. Results are not yet recorded.
+
+#### Metrics
+
+An `io_uring` request saves guest traps: one `io_uring_enter` call submits and reaps 32 SQEs, where `pread64` traps 32 times. It can add host work: a worker goroutine handoff, an SQPOLL goroutine, and Go heap allocations for each SQE. Worker and SQPOLL goroutines run outside the `cpu.max` enforcement of guest tasks (Section 7).
+
+| Metric | Harness | Meaning in `gvx` |
+| :--- | :--- | :--- |
+| `ns/op` | Engine | Wall time for one SQE or one system call, measured by the Go benchmark loop. No guest trap is included. |
+| `B/op`, `allocs/op` | Engine | Go heap allocations for each op, from all goroutines (worker and SQPOLL goroutines included). |
+| `ns_per_op` (`guest_ns/op`) | Guest | Guest wall time for one op, with traps included. For a batch case, one op is one SQE. |
+| `host_user_ms`, `host_sys_ms` | Guest | Host CPU time of the whole test process during the measured guest pass. |
+| `cpu_pct` | Guest | Host CPU time divided by wall time. Worker and SQPOLL goroutines raise it while the guest waits. |
+| `host_new`, `host_run_exit`, `host_close` | Guest | Cold start of a guest that exits at once. A difference between `iouring=off` and `iouring=on` is the cost of the enable path. |
+
+Each guest case except `shm_sparse_idle` first calibrates its operation count. It then prints `MICROBENCH_WINDOW_START`, runs one measured pass of about the case duration, and prints the result. The case duration is 400 ms or 600 ms, and 1.5 s for `fork_wait` and `fork_exec_true`. Fixtures (files, rings, registrations, and mapped buffers) are set up before calibration.
+
+`shm_sparse_idle` does not calibrate: it touches its mapping, prints the marker, and times a fixed 2 s sleep. In every case, `ns_per_op` and the host CPU columns cover the span from the marker to the result line. The host columns also include a small cost to print the marker and format the result.
+
+For every case except `shm_sparse_idle`, host CPU history recorded before the measured-pass change covered the sandbox from guest start, including calibration. Do not compare `cpu_pct` or `host_*_ms` of those cases across that change. `shm_sparse_idle` printed the marker before that change too, so its history stays comparable. Except for `pipe_pingpong` (see below), `ns_per_op` keeps its meaning: one pass of about the case duration after warm-up.
+
+`pipe_pingpong` changed its `ns_per_op` meaning in the same series. It now creates its pipes before calibration and closes them after the result, as `uring_pipe_pingpong` does. Each side also verifies all 64 bytes of every message. Earlier `pipe_pingpong` history includes two pipe creations and four closes in each pass and no content check. Do not compare `pipe_pingpong` across that change.
+
+The SQPOLL poller has three phases (Section 7). After its last SQE, it yields with `runtime.Gosched` until 50 µs pass or 64 yields end (`sqPollActiveSpinMax`, `sqPollActiveMaxYields`). It then rechecks `sq.tail` on a Go timer with a nominal 1 ms interval (`sqPollInterval`) until `sq_thread_idle` elapses. A batch that arrives in the timer phase waits for the next tick. That wait is up to 1 ms plus host scheduling delay, which grows on a loaded host. `IORING_ENTER_SQ_WAKEUP` wakes the poller at once, but liburing and these benchmarks pass it only while `IORING_SQ_NEED_WAKEUP` is set.
+
+#### Engine Benchmarks
+
+`pkg/sentry/syscalls/linux/iouring_bench_xplat_test.go` boots one real kernel with a tmpfs root and one task for each test binary. The kernel has no complete shutdown path, so all benchmarks share it. The task writes SQEs and reads CQEs through pinned host mappings of the ring pages, as a guest does with plain loads and stores. Each benchmark reports `ns/op` and `allocs/op`.
+
+| Benchmark | Sub-benchmarks | Baseline |
+| :--- | :--- | :--- |
+| `BenchmarkIOUringNop` | `mode={enter,sqpoll}`, `batch={1,8,32}`; one op is one SQE. | None (a direct call has no trap to save). |
+| `BenchmarkIOUringFile4K` | `op={read,write}`, `qd={1,32}`, `issue={inline,async,sqpoll}`, `res={fd,regfile,fixedbuf}`; SQPOLL for reads only. | `BenchmarkSyscallFile4K` (`op={pread,pwrite}`). |
+| `BenchmarkIOUringRoundTrip` | `file={pipe,eventfd}`, `order={read_first,write_first}`; one op is one write and one read. | `BenchmarkSyscallRoundTrip` (`write` and `read`). |
+
+Op `i` of every file case uses block, buffer, and fixed buffer `i mod 32` of a 128 KiB file. This holds at every queue depth and matches the baselines. With `order=read_first`, the READ finds no data and arms a readiness wait. The WRITE then wakes it, and task work completes it. With `order=write_first`, both complete inline.
+
+#### Guest Benchmarks
+
+`internal/acceptprog/microbench` drives the ring with raw system calls and its own uapi transcription. `TestE2EMicroBench` runs every backend twice: `iouring=off` (backend `hvf`) and `iouring=on` (backend `hvf+uring`). A `uring_` case prints `MICROBENCH_SKIP` when `io_uring_setup` returns `ENOSYS`; the harness records `MBSKIP` with `iouring=off` and fails with `iouring=on`.
+
+`io_uring_enter` can return before a batch completes: a short submission returns at once, and an interrupted wait returns the submitted count, as on Linux. The guest then reads the SQ head and CQ tail, submits the pending SQEs, and waits again. It prints the counts of such early returns as `MICROBENCH_DIAG`, which the harness logs as `MBDIAG`. A nonzero `empty_success` count marks an engine defect. It counts returns of 0 with no SQE passed and no CQE visible; Linux returns `EINTR` or restarts there.
+
+| Case | Work for each op | Baseline |
+| :--- | :--- | :--- |
+| `uring_nop_b1` | One NOP, one `io_uring_enter`. | `getpid` |
+| `uring_nop_b32` | One NOP of a 32-SQE batch. | `getpid` |
+| `uring_pread4k_qd1` | One 4 KiB `READ` at a fixed offset of a tmpfs file. | `pread4k` |
+| `uring_pread4k_qd32` | One 4 KiB `READ` of a 32-SQE batch. | `pread4k` |
+| `uring_pwrite4k_qd1` | One 4 KiB `WRITE` at a fixed offset. | `pwrite4k` |
+| `uring_sqpoll_pread4k_qd32` | As `uring_pread4k_qd32` on an SQPOLL ring. | `pread4k` |
+| `uring_fixed_pread4k_qd32` | As `uring_pread4k_qd32` with a registered file and `READ_FIXED`. | `pread4k` |
+| `uring_pipe_pingpong` | One round trip between two threads; each thread links two SQEs in one `io_uring_enter` and verifies the echoed 64 bytes. | `pipe_pingpong` |
+
+The 4 KiB file cases use `/dev/shm/mb.io`, which is tmpfs in a `gvx` guest. Op `i` of each file case uses block and buffer `i mod 32` of the 128 KiB file at every queue depth. Each buffer is anonymous mapped memory, as in a C program, so the Go runtime cannot move a buffer that the engine still uses. The baseline cases also run with `iouring=on`. Compare their `iouring=on` and `iouring=off` rows to verify that an unused engine costs nothing.
+
+#### Filesystem Caveats
+
+The filesystem of the target file decides the issue site of `READ` and `WRITE` without `IOSQE_ASYNC` (`classifyTarget` in `classify.go`). Measure each filesystem separately; a tmpfs result does not predict the others.
+
+| Filesystem | Guest Path | Issue Site | Effect on Results |
+| :--- | :--- | :--- | :--- |
+| `tmpfs` | `/dev/shm`, engine benchmark root | Inline in `io_uring_enter` | Lowest engine cost; batching saves traps directly. |
+| `overlay` over `tmpfs` | `/`, `/tmp` | Worker (inline with `RWF_NOWAIT`) | Adds a goroutine handoff for each SQE. |
+| `ext4lite` | Volume mounts | Worker | Host file I/O dominates; workers overlap it at queue depth above 1. |
+| `hostfs` | `/workspace` | Worker | Host system calls dominate; host latency varies with the host filesystem. |
+| `rpcfs` | `rpcfs` mounts | Worker | Remote calls dominate; a blocked call holds one of `MaxWorkers` (64) slots. |
+
+#### Measurement Procedure
+
+> [!CAUTION]
+> Run measurements on an idle host. Other `hvf` or `whpx` VMs, builds, and test runs share CPUs with worker goroutines and move results by more than the effect.
+
+1. Stop other VMs, builds, and test runs on the host.
+2. Run the engine benchmarks 10 times and save the output.
+3. Compare two saved outputs with `benchstat`.
+4. Collect a CPU profile of one engine benchmark when a result needs an explanation.
+5. Run the guest benchmarks with `scripts/bench/iouring-compare.sh`.
+6. Read Table 1 for `uring_` cases against baselines and Table 2 for `iouring=on` against `iouring=off`.
+
+```bash
+# 2-3. Engine benchmarks (no hypervisor); compare two runs with benchstat
+go test -count=10 -run '^$' -bench 'IOUring|Syscall' -benchmem \
+  -exec "$PWD/scripts/codesign-exec.sh" ./pkg/sentry/syscalls/linux/ | tee new.txt
+benchstat old.txt new.txt
+
+# 4. CPU profile of one engine benchmark
+go test -run '^$' -bench 'IOUringFile4K/op=read/qd=32/issue=async' -benchtime=2s \
+  -cpuprofile=cpu.out -exec "$PWD/scripts/codesign-exec.sh" ./pkg/sentry/syscalls/linux/
+go tool pprof -top linux.test cpu.out
+
+# 5-6. Guest benchmarks on every backend, io_uring off and on, 5 runs each
+GVX_E2E_BENCH_REPEAT=5 scripts/bench/iouring-compare.sh -o iouring-bench.log
+scripts/bench/iouring-compare.sh -f iouring-bench.log
+```
+
+`GVX_E2E_BENCH_ONLY` selects cases, and `GVX_E2E_BENCH_IOURING=off|on|both` selects configurations. On a push and in the weekly run, the `benchmark` workflow runs the seven legacy cases with `off`, so CI time stays unchanged. Only a manual run uses every case. Its `iouring` input selects `off`, `on`, or `both` (default `both`). `BenchmarkE2EGuestMicroBench` reports the same metrics in `go test -bench` format for `benchstat`.
+
+#### Layout Sensitivity
+
+The SQPOLL benchmarks with one SQE in flight react to the code and data layout of the test binary. Two build-only changes moved them by 18% to 30% with no change to engine behavior. Compare such results only between binaries built from the same test files. Confirm a regression with a variant that keeps the layout change and drops the behavior change.
+
+| Change | Affected Benchmarks | Evidence |
+| :--- | :--- | :--- |
+| PR 7 added the test-only file `iouring_ordered_publish_xplat_test.go` to the syscalls test package. | `BenchmarkIOUringFile4K`, `op=read`, `qd=1`, `issue=sqpoll`, every `res` | With the file: +26% to +30% (p at most 0.003). Without it: -9.2% to +5.8% (p 0.13 to 0.20). The file has no `init`, package variable, or `linkname`. `go list -deps -test` lists the same 398 packages. 8 rotating rounds, `-test.cpu=8`. |
+| A PR 9 fix added the test hook `testSQPollBusyHook`, a package function variable read in `consumeOnce`. | `BenchmarkIOUringNop`, `mode=sqpoll`, `batch=1` | Variant X7 adds only a read of an unrelated package function variable in a cold function to base `2b84b570`: +18.2% (p=0.000, 12 rounds). The `pollerActive` counter without the hook, struct padding, and a cold `noinline` helper stayed within noise. A later commit moved the hook into `sqPoll.busyHook` and removed the global. The delta stayed: +20.3% against `2b84b570` (p=0.005, 8 rounds, host load 18 to 35). |
+
+#### Later Steps
+
+Real workloads come after the micro-benchmarks. Planned runs are `fio` with the `io_uring` engine on tmpfs, `ext4lite`, and `hostfs`, and PostgreSQL 18 with `io_method=io_uring` against `io_method=worker`.
+
+#### Results
+
+Results are not yet recorded.
+
+### 12.6 Off-Task Matrix
+
+`TestIOUringOffTaskMatrix` runs every registered opcode against every file kind that the test kernel can produce, in every execution mode. Off-task paths include SQPOLL, `io-wq` workers, task work, linked successors, and personalities. The matrix executes them, so it replaces code search as the evidence that they tolerate a nil task and a fail-closed `workerContext`.
+
+| Axis | Source | Size on `darwin/arm64` |
+| :--- | :--- | ---: |
+| Opcode | `IORING_REGISTER_PROBE` on a live ring. `TestIOUringOffTaskMatrixBuilderCoverage` fails when an opcode has no entry in `offTaskBuilders`. | 61 opcodes, 73 SQE variants |
+| File kind | `socket(2)` probes over every family, type, and candidate protocol. Directory walks of `/proc`, `/proc/[pid]`, `/sys`, `/dev`, cgroup2, and `bpf`, plus one directory cell for `/proc/[pid]/task/[tid]`. The manual list in `offTaskStaticKinds`, and the host-backed kinds in `iouring_offtask_hostfs_xplat_test.go`. | 368 kinds |
+| Mode | `offTaskModes`: inline, `IOSQE_ASYNC`, SQPOLL, SQPOLL with `IOSQE_ASYNC`, a linked chain with `IOSQE_ASYNC`, a linked chain under SQPOLL, and a registered personality with `IOSQE_ASYNC`. | 7 modes |
+
+One run executes 26,816 cells per mode and 187,712 cells in total, in about 10 seconds under `-race`. Each mode boots its own kernel and runs as a parallel subtest.
+
+#### Cell Contract
+
+Each cell opens a fresh instance of its kind, submits its SQE chain, and obeys the rules below.
+
+| Rule | Failure Condition |
+| :--- | :--- |
+| One terminal CQE per SQE | A missing, duplicated, or unexpected `user_data`. `user_data` carries the batch, so a CQE of an earlier batch fails. |
+| Correct setup | A setup step fails, or a CQE that setup did not submit arrives. Each batch clears the fixed-file slots, so no cell reads a file from an earlier batch. |
+| Independent inputs | Each cell owns its buffer groups and its xattr name, so its result does not depend on the order of other cells. |
+| Linux-plausible result | A negative result below `-133`, the largest Linux errno. |
+| Required result | A cell that names its result gets another. `FIXED_FD_INSTALL` requires `EBADF` for an `io_uring` file and `EPERM` under a personality. |
+| No Sentry panic | Any panic in the engine, an opcode, or a filesystem. |
+| Bounded completion | A request that ignores `ASYNC_CANCEL` with `CANCEL_ANY` and `CANCEL_ALL` for 5 seconds. The batch is idle once every SQE is consumed and two 5 ms reaps return nothing with zero workers. Requests still pending then are cancelled, and `ECANCELED` is a valid result. |
+| No wait for deterministic opcodes | An opcode in `offTaskDeterministicOps` (`NOP`, `CLOSE`, `FILES_UPDATE`, and others that never wait) is still pending when the batch is cancelled, although its predecessors completed. |
+
+`FUTEX_WAIT` completes with `ECANCELED` by design, as do reads, receives, and polls on kinds that never become ready. The `LINK_TIMEOUT` cell races a 1 ms timer against a `POLL_ADD`. The timer cancels the poll on a kind that is not ready, and the poll cancels the timer on a ready kind. A kind that becomes ready within 1 ms can produce either outcome.
+
+The harness releases what it creates after each test. It drops the root network namespace, which destroys the netstack, and releases the VFS. It then closes the borrowed hostfs workspace and `os.Root`, removes the host directories, and reports any error. `Kernel.Release` needs mounts that only the loader creates, so the harness does not call it. The CPU clock ticker of `Kernel.Start` has no stop function and stays parked. `TestIOUringHarnessReleasesHostResources` verifies that no TCP processor or workspace loop survives the cleanup.
+
+#### Registry Guards
+
+The kind axis is derived from registries where possible. The guards below fail when a registry grows beyond the matrix or a fixture drifts. `testdata/offtask_registry.txt` is the one list of covered filesystem types, aliases, devices, socket providers, and netlink protocols. Both registry guards read it. They read `vfs.FilesystemTypes`, which includes types registered without `AllowUserList`, and `socket.ProviderTypes` and `netlink.Protocols`, which list the providers that the test binary links.
+
+| Guard | Location | Failure Condition |
+| :--- | :--- | :--- |
+| `TestIOUringOffTaskMatrixSocketGuard` | `iouring_offtask_kinds_xplat_test.go` | A protocol below 256, or its byte-swapped form, finds a socket implementation that the candidate protocols miss. A family at or above `offTaskAFMax` that succeeds also fails it. An `AF_INET` or `AF_INET6` socket is keyed by the protocol that `Socket.Type` reports, so UDP and ICMP datagram sockets are distinct kinds. |
+| `TestIOUringOffTaskMatrixRegistries` | `iouring_offtask_kinds_xplat_test.go` | The matrix kernel registers a filesystem type, device, socket provider, or netlink protocol that differs from the fixture. |
+| `TestOffTaskMatrixCoversKernelVFS` | `pkg/gvx/offtask_matrix_coverage_test.go` | `registerKernelVFS`, or a provider that `pkg/gvx` links, registers an entry that the fixture lacks. An alias must resolve to the same implementation as its target. `TestOffTaskMatrixGapsDetectsUnlistedRegistration` proves that an unlisted dummy registration, a false alias, and a missing provider fail it. |
+| `TestOffTaskMatrixEROFSFixture` | `pkg/oci/offtask_fixture_test.go` | `testdata/offtask_slots.erofs.gz` differs from the output of `oci.CompileTarToEROFS`. |
+
+#### Exclusions
+
+The matrix skips directory entries that it cannot open, `/proc` entries of other processes, and the `/proc/self` and `/proc/thread-self` aliases. It also skips entries below the walk depth: 4 for `/proc`, 3 for `/sys`, 2 for `/dev`, and 1 for cgroup2 and `bpf`. `/dev/net/tun` is present only when the netstack supports it. Refused opcodes (Section 11.7) are absent from the probe and therefore from the matrix.
+
+#### Extending the Matrix
+
+Follow these steps to extend the matrix or to diagnose a divergence.
+
+1. Add a builder to `offTaskBuilders` for each new opcode; the coverage test names any opcode that lacks one.
+2. Add a kind to `offTaskStaticKinds` for each new anonymous file type.
+3. Register a new filesystem type or device in `setupOffTaskFilesystems`.
+4. Add the new entry to `testdata/offtask_registry.txt`.
+5. Add protocols to `offTaskCandidateProtocols` when the socket guard reports a missing implementation.
+6. Set `GVX_IOURING_MATRIX_DUMP` to a directory to write one `<mode>.tsv` result table per mode.
+7. Compare the off-task tables with `inline.tsv` to find divergences from inline execution.
+8. Set `GVX_IOURING_MATRIX_KINDS` to a regular expression to run only the matching kinds.
+9. Run `GVX_UPDATE_OFFTASK_FIXTURE=1 go test ./pkg/oci -run TestOffTaskMatrixEROFSFixture` after a change to the EROFS compiler.
 
 ---
 

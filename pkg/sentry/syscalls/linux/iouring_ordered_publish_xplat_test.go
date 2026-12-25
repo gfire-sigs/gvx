@@ -16,8 +16,12 @@ package linux
 
 import (
 	"fmt"
+	"sync"
 	"testing"
 	"time"
+	"z.gfire.dev/gvx/pkg/context"
+	"z.gfire.dev/gvx/pkg/sentry/iouring"
+	"z.gfire.dev/gvx/pkg/sentry/memmap"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
@@ -446,4 +450,270 @@ func linkTimeoutUpdateFollowUpOrder(task *kernel.Task, scratch hostarch.Addr) er
 		}
 	}
 	return nil
+}
+
+// blockingFaultMappable models host-backed memory whose page fault blocks
+// in a host call that cannot be interrupted. Translate closes started and
+// returns EFAULT only after release closes. It runs on whichever goroutine
+// touches the page.
+type blockingFaultMappable struct {
+	startOnce sync.Once
+	started   chan struct{}
+	release   chan struct{}
+}
+
+func (*blockingFaultMappable) AddMapping(context.Context, memmap.MappingSpace, hostarch.AddrRange, uint64, bool) error {
+	return nil
+}
+
+func (*blockingFaultMappable) RemoveMapping(context.Context, memmap.MappingSpace, hostarch.AddrRange, uint64, bool) {
+}
+
+func (*blockingFaultMappable) CopyMapping(context.Context, memmap.MappingSpace, hostarch.AddrRange, hostarch.AddrRange, uint64, bool) error {
+	return nil
+}
+
+func (m *blockingFaultMappable) Translate(context.Context, memmap.MappableRange, memmap.MappableRange, hostarch.AccessType) ([]memmap.Translation, error) {
+	m.startOnce.Do(func() { close(m.started) })
+	<-m.release
+	return nil, linuxerr.EFAULT
+}
+
+func (*blockingFaultMappable) MayUseHugepages() bool { return false }
+
+func (*blockingFaultMappable) InvalidateUnsavable(context.Context) error { return nil }
+
+// fillTCPSendBuffer sends on fd with MSG_DONTWAIT until the socket stays
+// full across a short pause, so a later blocking send parks.
+func fillTCPSendBuffer(task *kernel.Task, fd int32) error {
+	chunk := 4 * hostarch.PageSize
+	buf, err := mmapTaskAnonPages(task, 4)
+	if err != nil {
+		return err
+	}
+	for full, total := 0, 0; full < 3; {
+		n, _, err := SendTo(task, 0, arch.SyscallArguments{
+			{Value: uintptr(fd)},
+			{Value: uintptr(buf)},
+			{Value: uintptr(chunk)},
+			{Value: linux.MSG_DONTWAIT},
+			{Value: 0},
+			{Value: 0},
+		})
+		switch {
+		case err == nil:
+			full = 0
+			if total += int(n); total > 256<<20 {
+				return fmt.Errorf("the TCP socket took %d bytes without filling", total)
+			}
+		case linuxerr.Equals(linuxerr.ErrWouldBlock, err):
+			// Loopback delivery can free room after a short delay.
+			full++
+			time.Sleep(20 * time.Millisecond)
+		default:
+			return fmt.Errorf("send(MSG_DONTWAIT): %w", err)
+		}
+	}
+	return nil
+}
+
+// TestIOUringSendZCCancelOnNonSQPollOffloadsCountTimeoutFollowUp shares a
+// non-SQPOLL ring between process P1, which parks a SEND_ZC on a full TCP
+// socket, and process P2, which arms TIMEOUT(count=1) linked to a tmpfs
+// READ into a page whose fault blocks. Exit of P1 cancels the SEND_ZC on
+// its task goroutine. Its CQE pair [-ECANCELED|F_MORE, F_NOTIF] fires the
+// count timeout. The exit must not run that follow-up, or the linked READ,
+// itself: Kernel.Pause would wait for it. The CQEs must also keep the pair
+// together: [SEND_ZC F_MORE, SEND_ZC F_NOTIF, TIMEOUT, READ].
+func TestIOUringSendZCCancelOnNonSQPollOffloadsCountTimeoutFollowUp(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-sendzc-cancel-follow-up", withIOUringTestNetwork(t))
+	bm := &blockingFaultMappable{started: make(chan struct{}), release: make(chan struct{})}
+	var releaseOnce sync.Once
+	releaseFault := func() { releaseOnce.Do(func() { close(bm.release) }) }
+	t.Cleanup(releaseFault)
+
+	const (
+		sendUD    = 0x7c01
+		timeoutUD = 0x7c02
+		readUD    = 0x7c03
+	)
+	var (
+		ringFD              int32
+		params              linux.IOUringParams
+		ringsAddr, sqesAddr hostarch.Addr
+		client              int32
+	)
+	h.run(t, func(task *kernel.Task) error {
+		var err error
+		ringFD, params, ringsAddr, sqesAddr, err = setupRingForTask(task, h.scratch, 8, linux.IORING_SETUP_NO_SQARRAY, 0)
+		if err != nil {
+			return err
+		}
+		page, err := mmapTaskAnonPages(task, 1)
+		if err != nil {
+			return err
+		}
+		if client, _, err = loopbackTCPPair(task, page); err != nil {
+			return err
+		}
+		return fillTCPSendBuffer(task, client)
+	})
+
+	// P1 shares the descriptor table, maps the ring, and parks a SEND_ZC
+	// that it owns.
+	p1 := spawnPeerTaskWithFDTable(t, h, h.task.Credentials(), h.task.FDTable())
+	p1.run(t, func(task *kernel.Task) error {
+		p1Rings, p1SQEs, err := mapRingForTask(task, ringFD, params, linux.IORING_SETUP_NO_SQARRAY)
+		if err != nil {
+			return err
+		}
+		payload, err := mmapTaskAnonPages(task, 1)
+		if err != nil {
+			return err
+		}
+		if err := putUserSQE(task, p1SQEs, 0, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_SEND_ZC,
+			Fd:              client,
+			AddrOrSpliceOff: uint64(payload),
+			Len:             64,
+			UserData:        sendUD,
+		}); err != nil {
+			return err
+		}
+		if err := putUserU32(task, p1Rings+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
+			return err
+		}
+		if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: 1},
+		}); err != nil || n != 1 {
+			return fmt.Errorf("enter(SEND_ZC) = (%d, %v), want 1", n, err)
+		}
+		return nil
+	})
+
+	// P2 arms TIMEOUT(count=1) linked to a READ into the blocking page.
+	h.run(t, func(task *kernel.Task) error {
+		if tail, err := getUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Tail)); err != nil || tail != 0 {
+			return fmt.Errorf("CQ tail after SEND_ZC = (%d, %v), want 0: the SEND_ZC did not park", tail, err)
+		}
+		fileFD, err := openTmpfsFileFD(task, "/sendzc-follow-up", linux.O_RDWR|linux.O_CREAT)
+		if err != nil {
+			return err
+		}
+		file := task.GetFile(fileFD)
+		if file == nil {
+			return fmt.Errorf("GetFile(%d) returned nil", fileFD)
+		}
+		_, err = file.PWrite(task, usermem.BytesIOSequence([]byte("follow-up")), 0, vfs.WriteOptions{})
+		file.DecRef(task)
+		if err != nil {
+			return err
+		}
+		blockAddr, err := task.MemoryManager().MMap(task, memmap.MMapOpts{
+			Length:   uint64(hostarch.PageSize),
+			Perms:    hostarch.ReadWrite,
+			MaxPerms: hostarch.AnyAccess,
+			Mappable: bm,
+		})
+		if err != nil {
+			return err
+		}
+		ts := linux.Timespec{Sec: 60}
+		tsAddr := h.scratch + 2048
+		if _, err := ts.CopyOut(task, tsAddr); err != nil {
+			return err
+		}
+		if err := putUserSQE(task, sqesAddr, 1, linux.IOUringSqe{
+			Opcode:           linux.IORING_OP_TIMEOUT,
+			Flags:            linux.IOSQE_IO_LINK,
+			Fd:               -1,
+			AddrOrSpliceOff:  uint64(tsAddr),
+			Len:              1,
+			OffOrAddrOrCmdOp: 1,
+			UserData:         timeoutUD,
+		}); err != nil {
+			return err
+		}
+		if err := putUserSQE(task, sqesAddr, 2, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_READ,
+			Fd:              fileFD,
+			AddrOrSpliceOff: uint64(blockAddr),
+			Len:             8,
+			UserData:        readUD,
+		}); err != nil {
+			return err
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 3); err != nil {
+			return err
+		}
+		if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: 2},
+		}); err != nil || n != 2 {
+			return fmt.Errorf("enter(TIMEOUT, READ) = (%d, %v), want 2", n, err)
+		}
+		return nil
+	})
+
+	// Exit of P1 cancels its SEND_ZC on the P1 task goroutine.
+	if err := h.k.SendExternalSignalThreadGroup(p1.task.ThreadGroup(), &linux.SignalInfo{Signo: int32(linux.SIGKILL)}); err != nil {
+		t.Fatalf("SIGKILL P1: %v", err)
+	}
+	select {
+	case <-bm.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the linked READ never faulted on the blocking page")
+	}
+	exited := make(chan struct{})
+	go func() {
+		p1.task.ThreadGroup().WaitExited()
+		close(exited)
+	}()
+	select {
+	case <-exited:
+	case <-time.After(3 * time.Second):
+		releaseFault()
+		<-exited
+		t.Fatal("exit of P1 ran the count timeout follow-up and its linked READ inline (Kernel.Pause waits for this goroutine)")
+	}
+	pauseDone := make(chan struct{})
+	go func() {
+		h.k.Pause()
+		close(pauseDone)
+	}()
+	select {
+	case <-pauseDone:
+		h.k.Unpause()
+	case <-time.After(5 * time.Second):
+		releaseFault()
+		<-pauseDone
+		h.k.Unpause()
+		t.Fatal("Kernel.Pause blocked behind the follow-up of the SEND_ZC cancel")
+	}
+	releaseFault()
+
+	notifFlags := uint32(linux.IORING_CQE_F_NOTIF)
+	want := []linux.IOUringCqe{
+		{UserData: sendUD, Res: -int32(linuxerr.ECANCELED.Errno()), Flags: linux.IORING_CQE_F_MORE},
+		{UserData: sendUD, Res: 0, Flags: notifFlags},
+		{UserData: timeoutUD, Res: 0},
+		{UserData: readUD, Res: -int32(linuxerr.EFAULT.Errno())},
+	}
+	h.run(t, func(task *kernel.Task) error {
+		if _, err := ioUringEnterBounded(task, ringFD, 0, uint32(len(want)), 0); err != nil {
+			return err
+		}
+		for i, w := range want {
+			got, err := getUserCQE(task, ringsAddr, params, uint32(i))
+			if err != nil {
+				return err
+			}
+			if got.UserData != w.UserData || got.Res != w.Res || got.Flags != w.Flags {
+				return fmt.Errorf("CQE %d = {%#x %d %#x}, want {%#x %d %#x}", i, got.UserData, got.Res, got.Flags, w.UserData, w.Res, w.Flags)
+			}
+		}
+		return nil
+	})
+	if st := iouring.SandboxStats(h.k); st.Inflight != 0 {
+		t.Fatalf("stats after the follow-ups = %+v, want nothing inflight", st)
+	}
 }

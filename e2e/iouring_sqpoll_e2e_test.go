@@ -171,3 +171,42 @@ func TestE2EIOUringSQPollKillTerminatesBounded(t *testing.T) {
 		})
 	}
 }
+
+func TestE2EIOUringSQPoll(t *testing.T) {
+	bin := acceptprog.BuildIOUringProbe(t, runtime.GOARCH)
+	want := []string{
+		"submit-without-enter",
+		"need-wakeup",
+		"sq-wait",
+		"nonfixed-file",
+		"socket-op",
+		"task-bound-op",
+		"attach-wq",
+		"sq-aff",
+		"limit-eperm",
+		"close-stops-poller",
+		"exit-stops-poller",
+		"creator-thread-exit-transfer",
+		"exec-eownerdead",
+		"idle-transition-stress",
+		"setup-flag-combinations",
+	}
+	for _, b := range fixedAddressBackends() {
+		t.Run(b.name, func(t *testing.T) {
+			requireFixedAddressBackend(t, b)
+			code, out := runIOUringProbe(t, b, bin, gvx.IOUringConfig{Enabled: true}, "sqpoll")
+			t.Logf("iouringprobe sqpoll output:\n%s", out)
+			if code != 0 || !strings.Contains(out, "DONE") {
+				t.Fatalf("iouringprobe sqpoll exited with %d\n%s", code, out)
+			}
+			for _, name := range want {
+				if !strings.Contains(out, "PASS "+name+"\n") {
+					t.Errorf("subtest %s did not pass\n%s", name, out)
+				}
+			}
+			if strings.Contains(out, "FAIL ") {
+				t.Errorf("failed subtests:\n%s", out)
+			}
+		})
+	}
+}

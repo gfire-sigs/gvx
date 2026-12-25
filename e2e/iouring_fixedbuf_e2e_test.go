@@ -100,3 +100,38 @@ func TestE2EIOUringBufferBytesArePerSandbox(t *testing.T) {
 		})
 	}
 }
+
+func TestE2EIOUringBuffers(t *testing.T) {
+	bin := acceptprog.BuildIOUringProbe(t, runtime.GOARCH)
+	want := []string{
+		"read-fixed",
+		"write-fixed",
+		"readv-fixed",
+		"buffers-update",
+		"clone-buffers",
+		"fixed-after-munmap-efault",
+		"memlock-enomem",
+		"rsrc-tags-buffers",
+		"fixed-fork-sharer",
+		"fixed-sqpoll",
+		"fixed-exit-inflight",
+	}
+	for _, b := range fixedAddressBackends() {
+		t.Run(b.name, func(t *testing.T) {
+			requireFixedAddressBackend(t, b)
+			code, out := runIOUringProbe(t, b, bin, gvx.IOUringConfig{Enabled: true}, "buffers")
+			t.Logf("iouringprobe buffers output:\n%s", out)
+			if code != 0 || !strings.Contains(out, "DONE") {
+				t.Fatalf("iouringprobe buffers exited with %d\n%s", code, out)
+			}
+			for _, name := range want {
+				if !strings.Contains(out, "PASS "+name+"\n") {
+					t.Errorf("subtest %s did not pass\n%s", name, out)
+				}
+			}
+			if strings.Contains(out, "FAIL ") {
+				t.Errorf("failed subtests:\n%s", out)
+			}
+		})
+	}
+}

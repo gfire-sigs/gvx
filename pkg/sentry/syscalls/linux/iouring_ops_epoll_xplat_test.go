@@ -28,6 +28,10 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/usermem"
+
+	"math"
+	"z.gfire.dev/gvx/pkg/fspath"
+	"z.gfire.dev/gvx/pkg/sentry/fsimpl/eventfd"
 )
 
 func putUserSQEWithOpFlags(task *kernel.Task, sqesAddr hostarch.Addr, idx uint32, sqe linux.IOUringSqe, opFlags uint32) error {
@@ -681,6 +685,291 @@ func TestIOUringPollRingFDCloseNotifiesHUp(t *testing.T) {
 		}
 		if cqe.UserData != 500 || cqe.Res&linux.POLLHUP == 0 || cqe.Flags != 0 {
 			return fmt.Errorf("ringA cqe[1] = %+v, want POLLHUP with Flags=0", cqe)
+		}
+		return nil
+	})
+}
+
+func TestIOUringEpollCtlAndWait(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-epoll")
+	h.run(t, func(task *kernel.Task) error {
+		ringFD, params, ringsAddr, sqesAddr, err := setupRingForTask(task, h.scratch, 16, linux.IORING_SETUP_NO_SQARRAY, 32)
+		if err != nil {
+			return err
+		}
+
+		epFDVal, _, err := EpollCreate1(task, 0, arch.SyscallArguments{{Value: linux.EPOLL_CLOEXEC}})
+		if err != nil {
+			return fmt.Errorf("EpollCreate1: %w", err)
+		}
+		epFD := int32(epFDVal)
+
+		rFD, _, rFile, wFile, err := makePipeFDs(task, h.scratch)
+		if err != nil {
+			return err
+		}
+		defer rFile.DecRef(task)
+		defer wFile.DecRef(task)
+
+		efdFile, err := eventfd.New(task, h.k.VFS(), 0, false, 0)
+		if err != nil {
+			return err
+		}
+		defer efdFile.DecRef(task)
+		efdFD, err := task.NewFDFrom(0, efdFile, kernel.FDFlags{})
+		if err != nil {
+			return err
+		}
+
+		// Regular tmpfs file for EPERM test on EPOLL_CTL_ADD.
+		root := task.FSContext().RootDirectory()
+		defer root.DecRef(task)
+		regFile, err := h.k.VFS().OpenAt(task, task.Credentials(), &vfs.PathOperation{
+			Root: root, Start: root, Path: fspath.Parse("/regular-epoll-test"),
+		}, &vfs.OpenOptions{Flags: linux.O_CREAT | linux.O_RDWR, Mode: 0o644})
+		if err != nil {
+			return err
+		}
+		defer regFile.DecRef(task)
+		regFD, err := task.NewFDFrom(0, regFile, kernel.FDFlags{})
+		if err != nil {
+			return err
+		}
+
+		var sqSeq, cqSeq uint32
+		evAddr := h.scratch + 1024
+		outAddr := h.scratch + 1536
+
+		submitOne := func(sqe linux.IOUringSqe) (linux.IOUringCqe, error) {
+			if err := putUserSQE(task, sqesAddr, sqSeq&(params.SqEntries-1), sqe); err != nil {
+				return linux.IOUringCqe{}, err
+			}
+			sqSeq++
+			if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), sqSeq); err != nil {
+				return linux.IOUringCqe{}, err
+			}
+			if _, err := enterWithTimeout(task, ringFD, h.scratch, 1, 1, 5*time.Second); err != nil {
+				return linux.IOUringCqe{}, err
+			}
+			cqe, err := getUserCQE(task, ringsAddr, params, cqSeq)
+			if err != nil {
+				return linux.IOUringCqe{}, err
+			}
+			cqSeq++
+			if err := putUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Head), cqSeq); err != nil {
+				return linux.IOUringCqe{}, err
+			}
+			return cqe, nil
+		}
+
+		writeEv := func(ev linux.EpollEvent) error {
+			_, err := ev.CopyOut(task, evAddr)
+			return err
+		}
+
+		// EPOLL_CTL_ADD pipe read fd.
+		wantData := [2]int32{0x11223344, 0x556677}
+		if err := writeEv(linux.EpollEvent{Events: linux.EPOLLIN, Data: wantData}); err != nil {
+			return err
+		}
+		cqe, err := submitOne(linux.IOUringSqe{
+			Opcode:           linux.IORING_OP_EPOLL_CTL,
+			Fd:               epFD,
+			OffOrAddrOrCmdOp: uint64(rFD),
+			AddrOrSpliceOff:  uint64(evAddr),
+			Len:              linux.EPOLL_CTL_ADD,
+			UserData:         1,
+		})
+		if err != nil || cqe.Res != 0 {
+			return fmt.Errorf("EPOLL_CTL_ADD pipe = (%+v, %v), want Res=0", cqe, err)
+		}
+
+		// Duplicate EPOLL_CTL_ADD returns EEXIST.
+		cqe, err = submitOne(linux.IOUringSqe{
+			Opcode:           linux.IORING_OP_EPOLL_CTL,
+			Fd:               epFD,
+			OffOrAddrOrCmdOp: uint64(rFD),
+			AddrOrSpliceOff:  uint64(evAddr),
+			Len:              linux.EPOLL_CTL_ADD,
+			UserData:         2,
+		})
+		if err != nil || cqe.Res != -int32(linuxerr.EEXIST.Errno()) {
+			return fmt.Errorf("duplicate EPOLL_CTL_ADD = (%+v, %v), want -EEXIST", cqe, err)
+		}
+
+		// Non-epollable regular file returns EPERM.
+		cqe, err = submitOne(linux.IOUringSqe{
+			Opcode:           linux.IORING_OP_EPOLL_CTL,
+			Fd:               epFD,
+			OffOrAddrOrCmdOp: uint64(regFD),
+			AddrOrSpliceOff:  uint64(evAddr),
+			Len:              linux.EPOLL_CTL_ADD,
+			UserData:         3,
+		})
+		if err != nil || cqe.Res != -int32(linuxerr.EPERM.Errno()) {
+			return fmt.Errorf("regular file EPOLL_CTL_ADD = (%+v, %v), want -EPERM", cqe, err)
+		}
+
+		// Adding epFD to itself returns EINVAL.
+		cqe, err = submitOne(linux.IOUringSqe{
+			Opcode:           linux.IORING_OP_EPOLL_CTL,
+			Fd:               epFD,
+			OffOrAddrOrCmdOp: uint64(epFD),
+			AddrOrSpliceOff:  uint64(evAddr),
+			Len:              linux.EPOLL_CTL_ADD,
+			UserData:         4,
+		})
+		if err != nil || cqe.Res != -int32(linuxerr.EINVAL.Errno()) {
+			return fmt.Errorf("self EPOLL_CTL_ADD = (%+v, %v), want -EINVAL", cqe, err)
+		}
+
+		// EPOLL_CTL_ADD with IOSQE_ASYNC (worker path via req.GetFile).
+		efdData := [2]int32{0x77, 0x88}
+		if err := writeEv(linux.EpollEvent{Events: linux.EPOLLIN, Data: efdData}); err != nil {
+			return err
+		}
+		cqe, err = submitOne(linux.IOUringSqe{
+			Opcode:           linux.IORING_OP_EPOLL_CTL,
+			Flags:            linux.IOSQE_ASYNC,
+			Fd:               epFD,
+			OffOrAddrOrCmdOp: uint64(efdFD),
+			AddrOrSpliceOff:  uint64(evAddr),
+			Len:              linux.EPOLL_CTL_ADD,
+			UserData:         5,
+		})
+		if err != nil || cqe.Res != 0 {
+			return fmt.Errorf("async EPOLL_CTL_ADD eventfd = (%+v, %v), want Res=0", cqe, err)
+		}
+
+		// Arm IORING_OP_EPOLL_WAIT on empty epoll instance, then write to the pipe.
+		if err := putUserSQE(task, sqesAddr, sqSeq&(params.SqEntries-1), linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_EPOLL_WAIT,
+			Fd:              epFD,
+			AddrOrSpliceOff: uint64(outAddr),
+			Len:             4,
+			UserData:        10,
+		}); err != nil {
+			return err
+		}
+		sqSeq++
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), sqSeq); err != nil {
+			return err
+		}
+		if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: 1}, {Value: 0}, {Value: 0},
+		}); err != nil || n != 1 {
+			return fmt.Errorf("arm EPOLL_WAIT = (%d, %v)", n, err)
+		}
+
+		doneWr := make(chan error, 1)
+		go func() {
+			_, werr := wFile.Write(h.k.SupervisorContext(), usermem.BytesIOSequence([]byte("ep")), vfs.WriteOptions{})
+			doneWr <- werr
+		}()
+		if _, err := enterWithTimeout(task, ringFD, h.scratch, 0, 1, 5*time.Second); err != nil {
+			return fmt.Errorf("wait armed EPOLL_WAIT: %w", err)
+		}
+		select {
+		case werr := <-doneWr:
+			if werr != nil {
+				return fmt.Errorf("pipe write for epoll: %w", werr)
+			}
+		case <-time.After(5 * time.Second):
+			return fmt.Errorf("timed out waiting for pipe write for epoll goroutine")
+		}
+		cqe, err = getUserCQE(task, ringsAddr, params, cqSeq)
+		if err != nil {
+			return err
+		}
+		if cqe.UserData != 10 || cqe.Res != 1 {
+			return fmt.Errorf("armed EPOLL_WAIT cqe = %+v, want UserData=10 Res=1", cqe)
+		}
+		cqSeq++
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Head), cqSeq); err != nil {
+			return err
+		}
+		var gotEv linux.EpollEvent
+		if _, err := gotEv.CopyIn(task, outAddr); err != nil {
+			return err
+		}
+		if gotEv.Events&linux.EPOLLIN == 0 || gotEv.Data != wantData {
+			return fmt.Errorf("EPOLL_WAIT event = %+v, want EPOLLIN Data=%v", gotEv, wantData)
+		}
+
+		// EPOLL_CTL_MOD pipe data, EPOLL_CTL_DEL eventfd, verify immediate EPOLL_WAIT sees modified data.
+		modData := [2]int32{0x99, 0xaa}
+		if err := writeEv(linux.EpollEvent{Events: linux.EPOLLIN, Data: modData}); err != nil {
+			return err
+		}
+		cqe, err = submitOne(linux.IOUringSqe{
+			Opcode:           linux.IORING_OP_EPOLL_CTL,
+			Fd:               epFD,
+			OffOrAddrOrCmdOp: uint64(rFD),
+			AddrOrSpliceOff:  uint64(evAddr),
+			Len:              linux.EPOLL_CTL_MOD,
+			UserData:         11,
+		})
+		if err != nil || cqe.Res != 0 {
+			return fmt.Errorf("EPOLL_CTL_MOD = (%+v, %v), want Res=0", cqe, err)
+		}
+		cqe, err = submitOne(linux.IOUringSqe{
+			Opcode:           linux.IORING_OP_EPOLL_CTL,
+			Fd:               epFD,
+			OffOrAddrOrCmdOp: uint64(efdFD),
+			Len:              linux.EPOLL_CTL_DEL,
+			UserData:         12,
+		})
+		if err != nil || cqe.Res != 0 {
+			return fmt.Errorf("EPOLL_CTL_DEL = (%+v, %v), want Res=0", cqe, err)
+		}
+		cqe, err = submitOne(linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_EPOLL_WAIT,
+			Fd:              epFD,
+			AddrOrSpliceOff: uint64(outAddr),
+			Len:             4,
+			UserData:        13,
+		})
+		if err != nil || cqe.Res != 1 {
+			return fmt.Errorf("immediate EPOLL_WAIT = (%+v, %v), want Res=1", cqe, err)
+		}
+		if _, err := gotEv.CopyIn(task, outAddr); err != nil {
+			return err
+		}
+		if gotEv.Data != modData {
+			return fmt.Errorf("modified EPOLL_WAIT data = %v, want %v", gotEv.Data, modData)
+		}
+
+		// EPOLL_WAIT error cases: maxevents=0, overflow maxevents, non-epoll fd, bad fd.
+		for _, tc := range []struct {
+			name    string
+			sqe     linux.IOUringSqe
+			wantRes int32
+		}{
+			{
+				name:    "maxevents=0",
+				sqe:     linux.IOUringSqe{Opcode: linux.IORING_OP_EPOLL_WAIT, Fd: epFD, AddrOrSpliceOff: uint64(outAddr), Len: 0, UserData: 20},
+				wantRes: -int32(linuxerr.EINVAL.Errno()),
+			},
+			{
+				name:    "maxevents>EP_MAX_EVENTS",
+				sqe:     linux.IOUringSqe{Opcode: linux.IORING_OP_EPOLL_WAIT, Fd: epFD, AddrOrSpliceOff: uint64(outAddr), Len: uint32(math.MaxInt32/sizeofEpollEvent) + 1, UserData: 21},
+				wantRes: -int32(linuxerr.EINVAL.Errno()),
+			},
+			{
+				name:    "non-epoll fd",
+				sqe:     linux.IOUringSqe{Opcode: linux.IORING_OP_EPOLL_WAIT, Fd: rFD, AddrOrSpliceOff: uint64(outAddr), Len: 1, UserData: 22},
+				wantRes: -int32(linuxerr.EINVAL.Errno()),
+			},
+			{
+				name:    "bad fd",
+				sqe:     linux.IOUringSqe{Opcode: linux.IORING_OP_EPOLL_WAIT, Fd: 9999, AddrOrSpliceOff: uint64(outAddr), Len: 1, UserData: 23},
+				wantRes: -int32(linuxerr.EBADF.Errno()),
+			},
+		} {
+			cqe, err := submitOne(tc.sqe)
+			if err != nil || cqe.Res != tc.wantRes {
+				return fmt.Errorf("EPOLL_WAIT(%s) = (%+v, %v), want Res=%d", tc.name, cqe, err, tc.wantRes)
+			}
 		}
 		return nil
 	})

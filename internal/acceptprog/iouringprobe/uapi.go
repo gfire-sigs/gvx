@@ -32,11 +32,12 @@ const (
 
 // io_uring_setup flags.
 const (
-	ioRingSetupIOPoll    = 1 << 0
-	ioRingSetupCQSize    = 1 << 3
-	ioRingSetupClamp     = 1 << 4
-	ioRingSetupRDisabled = 1 << 6
-
+	ioRingSetupIOPoll       = 1 << 0
+	ioRingSetupCQSize       = 1 << 3
+	ioRingSetupClamp        = 1 << 4
+	ioRingSetupRDisabled    = 1 << 6
+	ioRingSetupSubmitAll    = 1 << 7
+	ioRingSetupCoopTaskrun  = 1 << 8
 	ioRingSetupTaskrunFlag  = 1 << 9
 	ioRingSetupSingleIssuer = 1 << 12
 	ioRingSetupDeferTaskrun = 1 << 13
@@ -45,10 +46,15 @@ const (
 
 // io_uring_params.features bits.
 const (
-	ioRingFeatSingleMMap = 1 << 0
-	ioRingFeatNoDrop     = 1 << 1
-
-	ioRingFeatExtArg = 1 << 8
+	ioRingFeatSingleMMap     = 1 << 0
+	ioRingFeatNoDrop         = 1 << 1
+	ioRingFeatSubmitStable   = 1 << 2
+	ioRingFeatRWCurPos       = 1 << 3
+	ioRingFeatCurPersonality = 1 << 4
+	ioRingFeatFastPoll       = 1 << 5
+	ioRingFeatExtArg         = 1 << 8
+	ioRingFeatNativeWorkers  = 1 << 9
+	ioRingFeatCQESkip        = 1 << 11
 )
 
 // io_uring_enter flags.
@@ -71,26 +77,74 @@ const (
 	ioRingCQEventFDDisabled = 1 << 0
 )
 
+// SQE flags.
+const (
+	ioSQEIODrain        = 1 << 1
+	ioSQEIOLink         = 1 << 2
+	ioSQEIOHardlink     = 1 << 3
+	ioSQEAsync          = 1 << 4
+	ioSQECQESkipSuccess = 1 << 6
+)
+
+// CQE flags.
+const (
+	ioRingCQEFMore = 1 << 1
+)
+
 // io_uring_op values.
 const (
-	ioRingOpNOP = 0
-
+	ioRingOpNOP           = 0
+	ioRingOpReadv         = 1
+	ioRingOpWritev        = 2
+	ioRingOpFsync         = 3
+	ioRingOpSyncFileRange = 8
 	ioRingOpTimeout       = 11
 	ioRingOpTimeoutRemove = 12
 	ioRingOpAsyncCancel   = 14
 	ioRingOpLinkTimeout   = 15
+	ioRingOpFallocate     = 17
+	ioRingOpRead          = 22
+	ioRingOpWrite         = 23
+	ioRingOpFadvise       = 24
+	ioRingOpMadvise       = 25
+	ioRingOpSplice        = 30
+	ioRingOpTee           = 33
+	ioRingOpFtruncate     = 55
+	ioRingOpPipe          = 62
+	ioRingOpLast          = 63
+)
 
-	ioRingOpPipe = 62
-	ioRingOpLast = 63
+// Opcode-specific flags.
+const (
+	ioRingFsyncDatasync = 1 << 0
+	rwfNowait           = 0x00000008
+	spliceFFdInFixed    = 1 << 31
+
+	ioRingTimeoutAbs          = 1 << 0
+	ioRingTimeoutUpdate       = 1 << 1
+	ioRingTimeoutBoottime     = 1 << 2
+	ioRingTimeoutRealtime     = 1 << 3
+	ioRingLinkTimeoutUpdate   = 1 << 4
+	ioRingTimeoutEtimeSuccess = 1 << 5
+	ioRingTimeoutMultishot    = 1 << 6
+
+	ioRingAsyncCancelAll      = 1 << 0
+	ioRingAsyncCancelFD       = 1 << 1
+	ioRingAsyncCancelAny      = 1 << 2
+	ioRingAsyncCancelFDFixed  = 1 << 3
+	ioRingAsyncCancelUserdata = 1 << 4
+	ioRingAsyncCancelOp       = 1 << 5
 )
 
 // io_uring_register opcodes and probe flags.
 const (
-	ioRingRegisterEventFD   = 4
-	ioRingUnregisterEventFD = 5
-
-	ioRingRegisterProbe       = 8
-	ioRingRegisterEnableRings = 12
+	ioRingRegisterEventFD      = 4
+	ioRingUnregisterEventFD    = 5
+	ioRingRegisterEventFDAsync = 7
+	ioRingRegisterProbe        = 8
+	ioRingRegisterEnableRings  = 12
+	ioRingRegisterSyncCancel   = 24
+	ioRingRegisterClock        = 29
 
 	ioUringOpSupported = 1 << 0
 )
@@ -186,6 +240,21 @@ type kernelTimespec struct {
 	Nsec int64
 }
 
+type ioUringSyncCancelReg struct {
+	Addr    uint64
+	FD      int32
+	Flags   uint32
+	Timeout kernelTimespec
+	Opcode  uint8
+	Pad     [7]uint8
+	Pad2    [3]uint64
+}
+
+type ioUringClockRegister struct {
+	ClockID uint32
+	Resv    [3]uint32
+}
+
 func rawSetup(entries uint32, params *ioUringParams) (int, syscall.Errno) {
 	r1, _, e := syscall.Syscall6(
 		sysIOUringSetup,
@@ -220,69 +289,3 @@ func rawRegister(fd int, op uint32, arg unsafe.Pointer, nrArgs uint32) (int, sys
 	)
 	return int(r1), e
 }
-
-// SQE flags.
-const (
-	ioSQEIODrain        = 1 << 1
-	ioSQEIOLink         = 1 << 2
-	ioSQEIOHardlink     = 1 << 3
-	ioSQEAsync          = 1 << 4
-	ioSQECQESkipSuccess = 1 << 6
-)
-
-// CQE flags.
-const (
-	ioRingCQEFMore = 1 << 1
-)
-
-// Opcode-specific flags.
-const (
-	ioRingFsyncDatasync = 1 << 0
-	rwfNowait           = 0x00000008
-
-	ioRingTimeoutAbs          = 1 << 0
-	ioRingTimeoutUpdate       = 1 << 1
-	ioRingTimeoutRealtime     = 1 << 3
-	ioRingLinkTimeoutUpdate   = 1 << 4
-	ioRingTimeoutEtimeSuccess = 1 << 5
-	ioRingTimeoutMultishot    = 1 << 6
-
-	ioRingAsyncCancelAll = 1 << 0
-	ioRingAsyncCancelFD  = 1 << 1
-	ioRingAsyncCancelAny = 1 << 2
-	ioRingAsyncCancelOp  = 1 << 5
-)
-
-type ioUringSyncCancelReg struct {
-	Addr    uint64
-	FD      int32
-	Flags   uint32
-	Timeout kernelTimespec
-	Opcode  uint8
-	Pad     [7]uint8
-	Pad2    [3]uint64
-}
-
-type ioUringClockRegister struct {
-	ClockID uint32
-	Resv    [3]uint32
-}
-
-// Constants for the rw opcode group from include/uapi/linux/io_uring.h.
-const (
-	ioRingFeatCQESkip        = 1 << 11
-	ioRingFeatCurPersonality = 1 << 4
-	ioRingFeatFastPoll       = 1 << 5
-	ioRingFeatNativeWorkers  = 1 << 9
-	ioRingFeatRWCurPos       = 1 << 3
-	ioRingFeatSubmitStable   = 1 << 2
-	ioRingOpFsync            = 3
-	ioRingOpRead             = 22
-	ioRingOpReadv            = 1
-	ioRingOpWrite            = 23
-	ioRingOpWritev           = 2
-	ioRingRegisterClock      = 29
-	ioRingRegisterSyncCancel = 24
-	ioRingSetupCoopTaskrun   = 1 << 8
-	ioRingSetupSubmitAll     = 1 << 7
-)

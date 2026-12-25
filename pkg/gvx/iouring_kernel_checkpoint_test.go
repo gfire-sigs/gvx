@@ -577,6 +577,18 @@ func ckptPutSQE(task *kernel.Task, sqesAddr hostarch.Addr, idx uint32, sqe linux
 	return err
 }
 
+// ckptPutSQEOpt is ckptPutSQE with bytes 44 to 47 (splice_fd_in, file_index,
+// or optlen) set to spliceOrOpt.
+func ckptPutSQEOpt(task *kernel.Task, sqesAddr hostarch.Addr, idx uint32, sqe linux.IOUringSqe, specialFlags, spliceOrOpt uint32) error {
+	if err := ckptPutSQE(task, sqesAddr, idx, sqe, specialFlags); err != nil {
+		return err
+	}
+	var b [4]byte
+	hostarch.ByteOrder.PutUint32(b[:], spliceOrOpt)
+	_, err := task.CopyOutBytes(sqesAddr+hostarch.Addr(idx)*64+44, b[:])
+	return err
+}
+
 func ckptPutU32(task *kernel.Task, addr hostarch.Addr, v uint32) error {
 	var b [4]byte
 	hostarch.ByteOrder.PutUint32(b[:], v)
@@ -831,4 +843,294 @@ func waitRingsAndMMReleased(t *testing.T, k *kernel.Kernel, m *mm.MemoryManager)
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+}
+
+// TestIOUringReadyBetweenQuiesceAndSaveAllArmedClasses covers Required Test 1
+// (M-1 and M-2): socket RECV, pipe READ, POLL_ADD, multishot ACCEPT, and WAITID
+// child exit all become ready AFTER QuiesceForSave begins and BEFORE SaveTo.
+// Both LeaveRunning=true (ResumeAfterSave) and the restored kernel
+// (StartAfterRestore) must deliver all 5 CQEs with zero further target events.
+func TestIOUringReadyBetweenQuiesceAndSaveAllArmedClasses(t *testing.T) {
+	h := bootCkptIOUringKernel(t, "iouring-ready-between-quiesce-save")
+
+	var (
+		ringFD        int32
+		params        linux.IOUringParams
+		ringsAddr     hostarch.Addr
+		sqesAddr      hostarch.Addr
+		recvBufAddr   hostarch.Addr
+		pipeBufAddr   hostarch.Addr
+		sigInfoAddr   hostarch.Addr
+		svPeerFile    *vfs.FileDescription
+		pReadWrFile   *vfs.FileDescription
+		pPollWrFile   *vfs.FileDescription
+		clientSockFD  int32
+		sockAddrBytes []byte
+		childPID      int32
+		childPctx     *ckptTestPlatformContext
+	)
+
+	h.run(t, func(task *kernel.Task) error {
+		var err error
+		ringFD, params, ringsAddr, sqesAddr, err = ckptSetupRing(task, h.scratch, 16, linux.IORING_SETUP_NO_SQARRAY)
+		if err != nil {
+			return err
+		}
+		bufPage, err := task.MemoryManager().MMap(task, memmap.MMapOpts{
+			Length:   uint64(hostarch.PageSize),
+			Private:  true,
+			Perms:    hostarch.ReadWrite,
+			MaxPerms: hostarch.ReadWrite,
+		})
+		if err != nil {
+			return err
+		}
+		recvBufAddr = bufPage
+		pipeBufAddr = bufPage + 128
+		sigInfoAddr = bufPage + 256
+
+		// 1. AF_UNIX stream socketpair for RECV.
+		svAddr := bufPage + 512
+		if _, _, err := slinux.SocketPair(task, 53, arch.SyscallArguments{
+			{Value: linux.AF_UNIX}, {Value: uintptr(linux.SOCK_STREAM)}, {Value: 0}, {Value: uintptr(svAddr)},
+		}); err != nil {
+			return fmt.Errorf("SocketPair: %w", err)
+		}
+		svRaw := make([]byte, 8)
+		if _, err := task.CopyInBytes(svAddr, svRaw); err != nil {
+			return err
+		}
+		sv0 := int32(hostarch.ByteOrder.Uint32(svRaw[0:4]))
+		sv1 := int32(hostarch.ByteOrder.Uint32(svRaw[4:8]))
+		svPeerFile = task.GetFile(sv1)
+
+		// 2. Pipes for READ and POLL_ADD.
+		pReadFD, _, pReadR, pReadW, err := ckptMakePipeFDs(task, bufPage+640)
+		if err != nil {
+			return err
+		}
+		pReadR.DecRef(task)
+		pReadWrFile = pReadW
+
+		pPollFD, _, pPollR, pPollW, err := ckptMakePipeFDs(task, bufPage+704)
+		if err != nil {
+			return err
+		}
+		pPollR.DecRef(task)
+		pPollWrFile = pPollW
+
+		// 3. Abstract AF_UNIX listener for multishot ACCEPT + client socket.
+		lfdVal, _, err := slinux.Socket(task, 41, arch.SyscallArguments{
+			{Value: linux.AF_UNIX}, {Value: uintptr(linux.SOCK_STREAM)}, {Value: 0},
+		})
+		if err != nil {
+			return fmt.Errorf("Socket(listener): %w", err)
+		}
+		lfd := int32(lfdVal)
+		const absName = "\x00iouring-ckpt-accept-ready"
+		sockAddrBytes = make([]byte, 2+len(absName))
+		hostarch.ByteOrder.PutUint16(sockAddrBytes[0:2], linux.AF_UNIX)
+		copy(sockAddrBytes[2:], absName)
+		saAddr := bufPage + 768
+		if _, err := task.CopyOutBytes(saAddr, sockAddrBytes); err != nil {
+			return err
+		}
+		if _, _, err := slinux.Bind(task, 49, arch.SyscallArguments{
+			{Value: uintptr(lfd)}, {Value: uintptr(saAddr)}, {Value: uintptr(len(sockAddrBytes))},
+		}); err != nil {
+			return fmt.Errorf("Bind: %w", err)
+		}
+		if _, _, err := slinux.Listen(task, 50, arch.SyscallArguments{
+			{Value: uintptr(lfd)}, {Value: 8},
+		}); err != nil {
+			return fmt.Errorf("Listen: %w", err)
+		}
+		cfdVal, _, err := slinux.Socket(task, 41, arch.SyscallArguments{
+			{Value: linux.AF_UNIX}, {Value: uintptr(linux.SOCK_STREAM | linux.SOCK_NONBLOCK)}, {Value: 0},
+		})
+		if err != nil {
+			return fmt.Errorf("Socket(client): %w", err)
+		}
+		clientSockFD = int32(cfdVal)
+
+		// 4. Child process for WAITID.
+		plat := task.Kernel().Platform.(*ckptTestPlatform)
+		plat.mu.Lock()
+		before := len(plat.contexts)
+		plat.mu.Unlock()
+		ntid, _, err := slinux.Fork(task, 57, arch.SyscallArguments{})
+		if err != nil {
+			return fmt.Errorf("Fork: %w", err)
+		}
+		childPID = int32(ntid)
+		plat.mu.Lock()
+		if len(plat.contexts) > before {
+			childPctx = plat.contexts[len(plat.contexts)-1]
+		}
+		plat.mu.Unlock()
+
+		// Submit all 5 armed SQEs.
+		if err := ckptPutSQE(task, sqesAddr, 0, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_RECV,
+			Fd:              sv0,
+			AddrOrSpliceOff: uint64(recvBufAddr),
+			Len:             4,
+			UserData:        1,
+		}, 0); err != nil {
+			return err
+		}
+		if err := ckptPutSQE(task, sqesAddr, 1, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_READ,
+			Fd:              pReadFD,
+			AddrOrSpliceOff: uint64(pipeBufAddr),
+			Len:             4,
+			UserData:        2,
+		}, 0); err != nil {
+			return err
+		}
+		if err := ckptPutSQE(task, sqesAddr, 2, linux.IOUringSqe{
+			Opcode:   linux.IORING_OP_POLL_ADD,
+			Fd:       pPollFD,
+			UserData: 3,
+		}, linux.POLLIN); err != nil {
+			return err
+		}
+		if err := ckptPutSQE(task, sqesAddr, 3, linux.IOUringSqe{
+			Opcode:   linux.IORING_OP_ACCEPT,
+			Fd:       lfd,
+			IoPrio:   linux.IORING_ACCEPT_MULTISHOT,
+			UserData: 4,
+		}, 0); err != nil {
+			return err
+		}
+		if err := ckptPutSQEOpt(task, sqesAddr, 4, linux.IOUringSqe{
+			Opcode:           linux.IORING_OP_WAITID,
+			Fd:               childPID,
+			Len:              linux.P_PID,
+			OffOrAddrOrCmdOp: uint64(sigInfoAddr),
+			UserData:         5,
+		}, 0, linux.WEXITED); err != nil {
+			return err
+		}
+		if err := ckptPutU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 5); err != nil {
+			return err
+		}
+		if n, err := ckptInvokeSyscall(task, 426, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: 5}, {Value: 0}, {Value: 0},
+		}); err != nil || n != 5 {
+			return fmt.Errorf("submit 5 armed ops = (%d, %v)", n, err)
+		}
+		return nil
+	})
+	defer svPeerFile.DecRef(h.k.SupervisorContext())
+	defer pReadWrFile.DecRef(h.k.SupervisorContext())
+	defer pPollWrFile.DecRef(h.k.SupervisorContext())
+
+	sctx := h.k.SupervisorContext()
+	if err := iouring.QuiesceForSave(sctx, h.k, time.Second); err != nil {
+		t.Fatalf("QuiesceForSave: %v", err)
+	}
+
+	// Make all 5 targets ready while quiesced BEFORE Kernel.SaveTo.
+	if _, err := svPeerFile.Write(sctx, usermem.BytesIOSequence([]byte("RECV")), vfs.WriteOptions{}); err != nil {
+		t.Fatalf("write svPeerFile: %v", err)
+	}
+	if _, err := pReadWrFile.Write(sctx, usermem.BytesIOSequence([]byte("PIPE")), vfs.WriteOptions{}); err != nil {
+		t.Fatalf("write pReadWrFile: %v", err)
+	}
+	if _, err := pPollWrFile.Write(sctx, usermem.BytesIOSequence([]byte("P")), vfs.WriteOptions{}); err != nil {
+		t.Fatalf("write pPollWrFile: %v", err)
+	}
+	h.run(t, func(task *kernel.Task) error {
+		saAddr := recvBufAddr + 768
+		if _, _, err := slinux.Connect(task, 42, arch.SyscallArguments{
+			{Value: uintptr(clientSockFD)}, {Value: uintptr(saAddr)}, {Value: uintptr(len(sockAddrBytes))},
+		}); err != nil {
+			return fmt.Errorf("Connect while quiesced: %w", err)
+		}
+		return nil
+	})
+	childTask := h.k.TaskSet().Root.TaskWithID(kernel.ThreadID(childPID))
+	if childTask == nil {
+		t.Fatalf("child task pid=%d not found", childPID)
+	}
+	childTG := childTask.ThreadGroup()
+	if err := h.k.SendExternalSignalThreadGroup(childTG, &linux.SignalInfo{Signo: int32(linux.SIGKILL)}); err != nil {
+		t.Fatalf("SIGKILL child: %v", err)
+	}
+	if childPctx != nil {
+		childPctx.Interrupt()
+	}
+	childTG.WaitExited()
+
+	h.k.Pause()
+	if err := h.k.ReceiveTaskStatesChecked(); err != nil {
+		h.k.Unpause()
+		t.Fatalf("ReceiveTaskStatesChecked: %v", err)
+	}
+	var stateBuf, pagesMetaBuf, pagesBuf bufWriteCloser
+	if err := h.k.SaveTo(
+		sctx,
+		&stateBuf,
+		&pagesMetaBuf,
+		stateio.NewIOWriter(&pagesBuf, 256<<10, 64, 4),
+		true,
+		true,
+		nil,
+		vfs.PrepareSaveOptions{},
+		nil,
+	); err != nil {
+		h.k.Unpause()
+		t.Fatalf("SaveTo: %v", err)
+	}
+
+	// M-2: LeaveRunning=true resumes and delivers all 5 CQEs with no new event.
+	h.k.BeforeResume(sctx)
+	iouring.ResumeAfterSave(h.k)
+	h.k.Unpause()
+	h.k.OnCheckpointAttempt(nil)
+
+	verifyAll5 := func(label string, target *ckptTaskHarness) {
+		t.Helper()
+		target.run(t, func(task *kernel.Task) error {
+			cqes, err := ckptReapCQEs(task, ringFD, params, ringsAddr, 5)
+			if err != nil {
+				return fmt.Errorf("%s ckptReapCQEs(5): %w", label, err)
+			}
+			got := make(map[uint64]linux.IOUringCqe, len(cqes))
+			for _, c := range cqes {
+				got[c.UserData] = c
+			}
+			if c := got[1]; c.Res != 4 {
+				return fmt.Errorf("%s RECV cqe = %+v, want Res=4", label, c)
+			}
+			var rbuf [4]byte
+			if _, err := task.CopyInBytes(recvBufAddr, rbuf[:]); err != nil || string(rbuf[:]) != "RECV" {
+				return fmt.Errorf("%s RECV data = %q (%v)", label, string(rbuf[:]), err)
+			}
+			if c := got[2]; c.Res != 4 {
+				return fmt.Errorf("%s pipe READ cqe = %+v, want Res=4", label, c)
+			}
+			var pbuf [4]byte
+			if _, err := task.CopyInBytes(pipeBufAddr, pbuf[:]); err != nil || string(pbuf[:]) != "PIPE" {
+				return fmt.Errorf("%s pipe READ data = %q (%v)", label, string(pbuf[:]), err)
+			}
+			if c := got[3]; c.Res < 0 || uint32(c.Res)&linux.POLLIN == 0 {
+				return fmt.Errorf("%s POLL_ADD cqe = %+v", label, c)
+			}
+			if c := got[4]; c.Res < 0 || c.Flags&linux.IORING_CQE_F_MORE == 0 {
+				return fmt.Errorf("%s multishot ACCEPT cqe = %+v", label, c)
+			}
+			if c := got[5]; c.Res != 0 {
+				return fmt.Errorf("%s WAITID cqe = %+v, want Res=0", label, c)
+			}
+			return nil
+		})
+	}
+
+	verifyAll5("LeaveRunning=true (M-2)", h)
+
+	// M-1: Restored kernel delivers all 5 CQEs with no further target event.
+	restored := restoreCkptTestKernel(t, "iouring-ready-between-quiesce-save", stateBuf.Bytes(), pagesMetaBuf.Bytes(), pagesBuf.Bytes())
+	verifyAll5("Restored (M-1)", restored)
 }

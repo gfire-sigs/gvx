@@ -196,6 +196,185 @@ func TestCheckpointIOUringRollbackAndSecondCheckpointSucceeds(t *testing.T) {
 	verifyIOUringBundleRestores(t, cacheDir, ckptDir)
 }
 
+// TestRestoreV1BundleIOUringDisabled covers Required Test 9 and C-7: a v1
+// bundle saved by this build with io_uring disabled restores cleanly with
+// io_uring disabled and fails preflight when restored with io_uring enabled.
+func TestRestoreV1BundleIOUringDisabled(t *testing.T) {
+	layer := buildTestCatLayer(t)
+	cacheDir := t.TempDir()
+	ckptDir := filepath.Join(t.TempDir(), "bundle-v1")
+
+	stdinR, stdinW := net.Pipe()
+	defer stdinR.Close()
+	defer stdinW.Close()
+	stdout := newNotifyBuffer()
+
+	cfg := newCheckpointTestConfig(t, cacheDir)
+	cfg.NetworkMode = NetModeNone
+	cfg.OCILayerTars = [][]byte{layer}
+	cfg.CheckpointDir = ckptDir
+	cfg.IOUring = IOUringConfig{Enabled: false}
+	cfg.Argv = []string{"/bin/cat", "/proc/self/fd/0"}
+	cfg.Stdin = stdinR
+	cfg.Stdout = stdout
+
+	sb, err := New(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer sb.Close()
+
+	runDone := make(chan error, 1)
+	go func() {
+		_, rErr := sb.Run(context.Background())
+		runDone <- rErr
+	}()
+	go func() {
+		_, _ = io.WriteString(stdinW, "v1-live\n")
+	}()
+	stdout.waitForSubstring(t, "v1-live\n", 15*time.Second)
+
+	if err := sb.Checkpoint(context.Background(), CheckpointOptions{LeaveRunning: false}); err != nil {
+		t.Fatalf("Checkpoint(v1): %v", err)
+	}
+	<-runDone
+	// Release the original VM before Restore opens another one. Windows WHPX
+	// allows one partition per process.
+	if err := sb.Close(); err != nil {
+		t.Fatalf("Close original sandbox: %v", err)
+	}
+
+	manifest, err := readAndParseManifest(ckptDir)
+	if err != nil {
+		t.Fatalf("readAndParseManifest: %v", err)
+	}
+	if manifest.Version != CheckpointManifestVersion || manifest.IOUring {
+		t.Fatalf("manifest = (v=%d io_uring=%v), want (v=1 io_uring=false)", manifest.Version, manifest.IOUring)
+	}
+
+	// Restoring with IOUring enabled must be rejected preflight.
+	badCfg := newCheckpointTestConfig(t, cacheDir)
+	badCfg.NetworkMode = NetModeNone
+	badCfg.IOUring = IOUringConfig{Enabled: true}
+	if badSB, err := Restore(context.Background(), badCfg, RestoreOptions{Dir: ckptDir}); !errors.Is(err, ErrInvalidConfig) {
+		if badSB != nil {
+			_ = badSB.Close()
+		}
+		t.Fatalf("Restore(IOUring=true on v1 bundle) = %v, want ErrInvalidConfig", err)
+	}
+
+	// Restoring with IOUring disabled succeeds cleanly.
+	rStdinR, rStdinW := net.Pipe()
+	defer rStdinR.Close()
+	defer rStdinW.Close()
+	rStdout := newNotifyBuffer()
+
+	rCfg := newCheckpointTestConfig(t, cacheDir)
+	rCfg.NetworkMode = NetModeNone
+	rCfg.IOUring = IOUringConfig{Enabled: false}
+	rCfg.Stdin = rStdinR
+	rCfg.Stdout = rStdout
+
+	rsb, err := Restore(context.Background(), rCfg, RestoreOptions{Dir: ckptDir})
+	if err != nil {
+		t.Fatalf("Restore(IOUring=false on v1 bundle): %v", err)
+	}
+	defer rsb.Close()
+
+	rDone := make(chan error, 1)
+	go func() {
+		_, rErr := rsb.Run(context.Background())
+		rDone <- rErr
+	}()
+	go func() {
+		_, _ = io.WriteString(rStdinW, "v1-restored\n")
+		_ = rStdinW.Close()
+	}()
+	if err := <-rDone; err != nil {
+		t.Fatalf("restored v1 Run: %v", err)
+	}
+	if got := rStdout.String(); got != "v1-restored\n" {
+		t.Fatalf("restored v1 stdout = %q, want %q", got, "v1-restored\n")
+	}
+}
+
+// TestRejectPreM13CommittedFixtureBundle verifies D-4 / C-7: a real v1 bundle
+// generated at pre-M13 commit 7ffda0ee with io_uring disabled cannot be
+// restored by this build and is rejected cleanly by manifest preflight or
+// pkg/state's schema fingerprint check.
+func TestRejectPreM13CommittedFixtureBundle(t *testing.T) {
+	fixtureDir := filepath.Join("testdata", "prem13_v1_arm64")
+	manifest, err := readAndParseManifest(fixtureDir)
+	if err != nil {
+		t.Fatalf("readAndParseManifest(pre-M13 fixture): %v", err)
+	}
+	if manifest.Version != CheckpointManifestVersion || manifest.IOUring {
+		t.Fatalf("pre-M13 fixture manifest = (v=%d io_uring=%v), want (v=1 io_uring=false)", manifest.Version, manifest.IOUring)
+	}
+
+	// Preflight rejection with IOUring=true must hold on every host OS/arch.
+	if err := validateManifestIOUring(manifest, true); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("validateManifestIOUring(pre-M13 fixture, enabled=true) = %v, want ErrInvalidConfig", err)
+	}
+	if err := validateManifestIOUring(manifest, false); err != nil {
+		t.Fatalf("validateManifestIOUring(pre-M13 fixture, enabled=false) = %v, want nil", err)
+	}
+
+	// Full live sandbox restore of the darwin/arm64 hvf bundle runs on darwin/arm64.
+	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
+		return
+	}
+
+	// Populate cacheDir with the deterministic guest cat layer matching the
+	// digest recorded in the pre-M13 manifest.
+	layer := buildTestCatLayer(t)
+	cacheDir := t.TempDir()
+	primeCfg := newCheckpointTestConfig(t, cacheDir)
+	primeCfg.NetworkMode = NetModeNone
+	primeCfg.OCILayerTars = [][]byte{layer}
+	primeCfg.IOUring = IOUringConfig{Enabled: false}
+	primeCfg.Argv = []string{"/bin/cat", "/proc/self/fd/0"}
+	primeSB, err := New(context.Background(), primeCfg)
+	if err != nil {
+		t.Fatalf("prime cache New: %v", err)
+	}
+	_ = primeSB.Close()
+
+	// Restore with IOUring enabled must fail preflight with ErrInvalidConfig.
+	badCfg := newCheckpointTestConfig(t, cacheDir)
+	badCfg.NetworkMode = NetModeNone
+	badCfg.IOUring = IOUringConfig{Enabled: true}
+	if badSB, err := Restore(context.Background(), badCfg, RestoreOptions{Dir: fixtureDir}); !errors.Is(err, ErrInvalidConfig) {
+		if badSB != nil {
+			_ = badSB.Close()
+		}
+		t.Fatalf("Restore(pre-M13 fixture, IOUring=true) = %v, want ErrInvalidConfig", err)
+	}
+
+	// Restore with IOUring disabled passes manifest preflight (v1, io_uring=false)
+	// and fails cleanly inside pkg/state with an explicit schemaFingerprint
+	// mismatch error because M13 registered new savable io_uring types in the
+	// binary.
+	rStdinR, rStdinW := net.Pipe()
+	defer rStdinR.Close()
+	defer rStdinW.Close()
+	rStdout := newNotifyBuffer()
+
+	rCfg := newCheckpointTestConfig(t, cacheDir)
+	rCfg.NetworkMode = NetModeNone
+	rCfg.IOUring = IOUringConfig{Enabled: false}
+	rCfg.Stdin = rStdinR
+	rCfg.Stdout = rStdout
+
+	rsb, err := Restore(context.Background(), rCfg, RestoreOptions{Dir: fixtureDir})
+	if rsb != nil {
+		_ = rsb.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "saved by a binary with different types (fingerprint ") {
+		t.Fatalf("Restore(pre-M13 7ffda0ee fixture, IOUring=false) = %v, want explicit schemaFingerprint mismatch error", err)
+	}
+}
+
 // injectIOUringCheckpointFailures fails one checkpoint in Kernel.SaveTo and
 // one after the save. It verifies that each failure rolls back and leaves the
 // guest running.

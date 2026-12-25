@@ -467,11 +467,11 @@ func TestVerifyBoundariesFailsClosedOnUncoveredPackages(t *testing.T) {
 	upstream := &UpstreamTree{
 		SHA: testSHA,
 		Files: map[string][]byte{
-			"pkg/rand/rng.go":              []byte("package rand\n"),
-			"pkg/sentry/kernel/kernel.go":  []byte("package kernel\n"),
-			"pkg/sentry/kernel/pipe/p.go":  []byte("package pipe\n"),
-			"pkg/sync/mutex.go":            []byte("package sync\n"),
-			"tools/checklocks/analyzer.go": []byte("package checklocks\n"),
+			"pkg/rand/rng.go":                 []byte("package rand\n"),
+			"pkg/sentry/kernel/kernel.go":     []byte("package kernel\n"),
+			"pkg/sentry/kernel/msgqueue/m.go": []byte("package msgqueue\n"),
+			"pkg/sync/mutex.go":               []byte("package sync\n"),
+			"tools/checklocks/analyzer.go":    []byte("package checklocks\n"),
 		},
 	}
 
@@ -517,10 +517,10 @@ func TestVerifyBoundariesFailsClosedOnUncoveredPackages(t *testing.T) {
 		{
 			name: "unlisted Tier 2 windows sibling under parent subtree rule",
 			files: map[string]string{
-				"pkg/sentry/kernel/pipe/p.go":         "package pipe\n",
-				"pkg/sentry/kernel/pipe/p_windows.go": "package pipe\n",
+				"pkg/sentry/kernel/msgqueue/m.go":         "package msgqueue\n",
+				"pkg/sentry/kernel/msgqueue/m_windows.go": "package msgqueue\n",
 			},
-			wantPkg:  "pkg/sentry/kernel/pipe",
+			wantPkg:  "pkg/sentry/kernel/msgqueue",
 			wantTier: Tier2Sibling,
 		},
 		{

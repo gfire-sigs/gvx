@@ -618,7 +618,7 @@ Verification spans three test layers from single-package invariants to full OS-a
 | :--- | :--- | :--- |
 | Host primitive & contract unit tests | `pkg/sync`, `memutil`, `fd`, `hostlockdown`, `platform/*`, `fsimpl/*`, `oci`, `ipset` | Verifies OS syscalls, binary patchers, crash recovery, and layout invariants. |
 | Zero-dependency guest probes | `internal/acceptprog` (`acceptprog`, `lockdownprobe`, `checkpointprobe`, `cpumaxprobe`, `nodeprobe`, `microbench`, `warmhttp`, `iouringprobe`) | Static `GOOS=linux` probes exercising syscalls, signals, `io_uring`, cgroups, and C/R offline. |
-| Black-box E2E & POSIX suites | `e2e/` (`TestE2E*`), `scripts/pjdfstest` | Identical assertions across Windows, macOS, Linux (4/16 KiB), and Android, plus POSIX conformance. |
+| Black-box E2E & POSIX suites | `e2e/` (`TestE2E*`, opt-in `TestE2ELiburingConformance`), `scripts/pjdfstest` | Identical assertions across Windows, macOS, Linux (4/16 KiB), and Android, plus POSIX and liburing conformance. |
 
 ### 4.2 Continuous Integration Matrix
 

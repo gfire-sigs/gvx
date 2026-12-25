@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Run the gVisor analyzers (checklocks, checkconst, checklinkname) on every package.
+# Run the gVisor analyzers (checklocks, checkconst, checklinkname) and the gvx
+# checkquiesce analyzer on every package.
 #
 # Usage: scripts/gvisorlint.sh [os/arch ...]
 # Without arguments, the script checks the five supported targets. Build files

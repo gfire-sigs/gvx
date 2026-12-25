@@ -37,6 +37,7 @@ const (
 	ioRingEnterRegisteredRing = 1 << 4
 
 	ioRingRegisterPersonality        = 9
+	ioRingUnregisterPersonality      = 10
 	ioRingRegisterRestrictions       = 11
 	ioRingRegisterIOWQAff            = 17
 	ioRingUnregisterIOWQAff          = 18
@@ -68,6 +69,7 @@ type ioUringRsrcUpdate struct {
 }
 
 var identitySubtests = []subtest{
+	{"personality", testIdentityPersonality},
 	{"cur-personality-after-setuid", testIdentityCurPersonalityAfterSetuid},
 	{"restrictions", testIdentityRestrictions},
 	{"restrictions-once", testIdentityRestrictionsOnce},
@@ -712,6 +714,194 @@ func testIdentityIOWQAff() error {
 	}
 	if _, errno := r.register(ioRingUnregisterIOWQAff, nil, 0); errno != 0 {
 		return fmt.Errorf("UNREGISTER_IOWQ_AFF: %w", errno)
+	}
+	return nil
+}
+
+func testIdentityPersonality() error {
+	cmd := exec.Command("/proc/self/exe", "identity-personality-child")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("identity-personality-child failed: %v\n%s", err, string(out))
+	}
+	return nil
+}
+
+func runIdentityPersonalityChild() error {
+	// Starts as root (CAP_SYS_ADMIN). Open /proc/sys/kernel/dmesg_restrict so
+	// subsequent writes test real CAP_SYS_ADMIN credential enforcement.
+	dmesgFD, err := unix.Open("/proc/sys/kernel/dmesg_restrict", unix.O_RDWR, 0)
+	if err != nil {
+		return fmt.Errorf("open dmesg_restrict: %w", err)
+	}
+	defer unix.Close(dmesgFD)
+
+	r1, err := openRing(8, ioRingSetupNoSQArray, 0)
+	if err != nil {
+		return err
+	}
+	defer r1.Close()
+
+	r2, err := openRing(4, ioRingSetupNoSQArray, 0)
+	if err != nil {
+		return err
+	}
+	defer r2.Close()
+
+	// Register root personality on r1.
+	persRoot, errno := r1.register(ioRingRegisterPersonality, nil, 0)
+	if errno != 0 || persRoot < 1 {
+		return fmt.Errorf("REGISTER_PERSONALITY(root) = (%d, %v)", persRoot, errno)
+	}
+
+	// Drop all privileges to uid/gid 65534 in this child process.
+	if err := unix.Setresgid(65534, 65534, 65534); err != nil {
+		return fmt.Errorf("setresgid: %w", err)
+	}
+	if err := unix.Setresuid(65534, 65534, 65534); err != nil {
+		return fmt.Errorf("setresuid: %w", err)
+	}
+	if uid := unix.Geteuid(); uid != 65534 {
+		return fmt.Errorf("geteuid after drop = %d, want 65534", uid)
+	}
+
+	persUnpriv, errno := r1.register(ioRingRegisterPersonality, nil, 0)
+	if errno != 0 || persUnpriv < 1 || persUnpriv == persRoot {
+		return fmt.Errorf("REGISTER_PERSONALITY(unpriv) = (%d, %v)", persUnpriv, errno)
+	}
+
+	one := []byte("1\n")
+	zero := []byte("0\n")
+
+	submitOne := func(r *probeRing, sqe ioUringSQE) (ioUringCQE, error) {
+		r.pushSQE(sqe)
+		if n, e := r.enter(1, 1, ioRingEnterGetEvents, nil, 0); e != 0 || n != 1 {
+			return ioUringCQE{}, fmt.Errorf("enter = (%d, %v)", n, e)
+		}
+		cqes, err := probeWaitCQE(r, 1)
+		if err != nil {
+			return ioUringCQE{}, err
+		}
+		return cqes[0], nil
+	}
+
+	// 1. Default personality (0) runs as unprivileged UID 65534 and returns EPERM.
+	cqe, err := submitOne(r1, ioUringSQE{
+		Opcode:   ioRingOpWrite,
+		FD:       int32(dmesgFD),
+		Addr:     uint64(uintptr(unsafe.Pointer(&one[0]))),
+		Len:      uint32(len(one)),
+		UserData: 1,
+	})
+	if err != nil {
+		return err
+	}
+	if cqe.Res != -int32(unix.EPERM) {
+		return fmt.Errorf("write dmesg_restrict (pers=0) res=%d, want -EPERM", cqe.Res)
+	}
+
+	// 2. persRoot grants CAP_SYS_ADMIN on inline site.
+	cqe, err = submitOne(r1, ioUringSQE{
+		Opcode:      ioRingOpWrite,
+		FD:          int32(dmesgFD),
+		Addr:        uint64(uintptr(unsafe.Pointer(&one[0]))),
+		Len:         uint32(len(one)),
+		Personality: uint16(persRoot),
+		UserData:    2,
+	})
+	if err != nil {
+		return err
+	}
+	if cqe.Res != int32(len(one)) {
+		return fmt.Errorf("write dmesg_restrict (persRoot inline) res=%d, want %d", cqe.Res, len(one))
+	}
+
+	// 3. persRoot grants CAP_SYS_ADMIN on worker site (IOSQE_ASYNC) and restores 0.
+	cqe, err = submitOne(r1, ioUringSQE{
+		Opcode:      ioRingOpWrite,
+		Flags:       ioSQEAsync,
+		FD:          int32(dmesgFD),
+		Addr:        uint64(uintptr(unsafe.Pointer(&zero[0]))),
+		Len:         uint32(len(zero)),
+		Personality: uint16(persRoot),
+		UserData:    3,
+	})
+	if err != nil {
+		return err
+	}
+	if cqe.Res != int32(len(zero)) {
+		return fmt.Errorf("write dmesg_restrict (persRoot async) res=%d, want %d", cqe.Res, len(zero))
+	}
+
+	// 4. persUnpriv fails EPERM.
+	cqe, err = submitOne(r1, ioUringSQE{
+		Opcode:      ioRingOpWrite,
+		FD:          int32(dmesgFD),
+		Addr:        uint64(uintptr(unsafe.Pointer(&one[0]))),
+		Len:         uint32(len(one)),
+		Personality: uint16(persUnpriv),
+		UserData:    4,
+	})
+	if err != nil {
+		return err
+	}
+	if cqe.Res != -int32(unix.EPERM) {
+		return fmt.Errorf("write dmesg_restrict (persUnpriv) res=%d, want -EPERM", cqe.Res)
+	}
+
+	// 5. IORING_OP_PIPE reflects personality UID/GID on fstat.
+	var pfds [2]int32
+	cqe, err = submitOne(r1, ioUringSQE{
+		Opcode:      ioRingOpPipe,
+		Addr:        uint64(uintptr(unsafe.Pointer(&pfds[0]))),
+		Personality: uint16(persRoot),
+		UserData:    5,
+	})
+	if err != nil || cqe.Res != 0 {
+		return fmt.Errorf("pipe (persRoot) = (%+v, %v)", cqe, err)
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(int(pfds[0]), &st); err != nil {
+		return err
+	}
+	unix.Close(int(pfds[0]))
+	unix.Close(int(pfds[1]))
+	if st.Uid != 0 || st.Gid != 0 {
+		return fmt.Errorf("pipe (persRoot) uid/gid = (%d, %d), want (0, 0)", st.Uid, st.Gid)
+	}
+
+	// 6. Personality from r1 is invalid on r2 (-EINVAL).
+	cqe, err = submitOne(r2, ioUringSQE{
+		Opcode:      ioRingOpNOP,
+		Personality: uint16(persRoot),
+		UserData:    6,
+	})
+	if err != nil {
+		return err
+	}
+	if cqe.Res != -int32(unix.EINVAL) {
+		return fmt.Errorf("cross-ring personality res=%d, want -EINVAL", cqe.Res)
+	}
+
+	// 7. Unknown and unregistered personalities fail -EINVAL.
+	cqe, err = submitOne(r1, ioUringSQE{
+		Opcode:      ioRingOpNOP,
+		Personality: 4242,
+		UserData:    7,
+	})
+	if err != nil || cqe.Res != -int32(unix.EINVAL) {
+		return fmt.Errorf("unknown personality = (%+v, %v), want -EINVAL", cqe, err)
+	}
+	if _, errno := r1.register(ioRingUnregisterPersonality, nil, uint32(persRoot)); errno != 0 {
+		return fmt.Errorf("UNREGISTER_PERSONALITY(persRoot): %v", errno)
+	}
+	cqe, err = submitOne(r1, ioUringSQE{
+		Opcode:      ioRingOpNOP,
+		Personality: uint16(persRoot),
+		UserData:    8,
+	})
+	if err != nil || cqe.Res != -int32(unix.EINVAL) {
+		return fmt.Errorf("unregistered personality = (%+v, %v), want -EINVAL", cqe, err)
 	}
 	return nil
 }

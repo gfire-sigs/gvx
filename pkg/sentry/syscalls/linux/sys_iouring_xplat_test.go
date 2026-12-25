@@ -26,6 +26,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"z.gfire.dev/gvx/pkg/sentry/inet"
 
 	"z.gfire.dev/gvx/pkg/abi"
 	"z.gfire.dev/gvx/pkg/abi/linux"
@@ -318,9 +319,13 @@ func ioUringEnterWithin(task *kernel.Task, ringFD int32, toSubmit, minComplete, 
 	return rval, err
 }
 
-func bootIOUringTestTask(t *testing.T, name string) *ioUringTaskHarness {
+func bootIOUringTestTask(t *testing.T, name string, opts ...ioUringBootOption) *ioUringTaskHarness {
 	t.Helper()
 	ensureIOUringTestEnv()
+	var bootOpts ioUringBootOptions
+	for _, opt := range opts {
+		opt(&bootOpts)
+	}
 
 	// The first cleanup runs last, after the kernel is released.
 	h := &ioUringTaskHarness{}
@@ -361,18 +366,23 @@ func bootIOUringTestTask(t *testing.T, name string) *ioUringTaskHarness {
 
 	userNS := auth.NewRootUserNamespace()
 	creds := auth.NewRootCredentials(userNS)
+	var rootNetNS *inet.Namespace
+	if bootOpts.rootNetworkNamespace != nil {
+		rootNetNS = bootOpts.rootNetworkNamespace(userNS)
+	}
 	if err := k.Init(kernel.InitKernelArgs{
-		FeatureSet:        cpuid.HostFeatureSet(),
-		Timekeeper:        tk,
-		RootUserNamespace: userNS,
-		ApplicationCores:  1,
-		Vdso:              vdso,
-		VdsoParams:        vdsoParams,
-		RootUTSNamespace:  kernel.NewUTSNamespace("host", "domain", userNS),
-		RootIPCNamespace:  kernel.NewIPCNamespace(userNS),
-		RootPIDNamespace:  kernel.NewRootPIDNamespace(userNS),
-		MaxFDLimit:        kernel.MaxFdLimit,
-		Cgroup2FSInit:     cgroup2fs.NewFilesystem,
+		FeatureSet:           cpuid.HostFeatureSet(),
+		Timekeeper:           tk,
+		RootUserNamespace:    userNS,
+		ApplicationCores:     1,
+		Vdso:                 vdso,
+		VdsoParams:           vdsoParams,
+		RootUTSNamespace:     kernel.NewUTSNamespace("host", "domain", userNS),
+		RootIPCNamespace:     kernel.NewIPCNamespace(userNS),
+		RootPIDNamespace:     kernel.NewRootPIDNamespace(userNS),
+		RootNetworkNamespace: rootNetNS,
+		MaxFDLimit:           kernel.MaxFdLimit,
+		Cgroup2FSInit:        cgroup2fs.NewFilesystem,
 	}); err != nil {
 		t.Fatalf("Kernel.Init: %v", err)
 	}
@@ -4008,4 +4018,1074 @@ func startForkedInitProcess(t *testing.T, h *ioUringTaskHarness) (*kernel.Thread
 	childTask := childTG.Leader()
 	childTask.Start(childTID)
 	return childTG, childTask
+}
+
+// ioUringBootOptions configures optional kernel state for
+// bootIOUringTestTask.
+type ioUringBootOptions struct {
+	// rootNetworkNamespace, when set, returns the root network namespace that
+	// Kernel.Init installs. The default kernel has no network stack.
+	rootNetworkNamespace func(userNS *auth.UserNamespace) *inet.Namespace
+}
+
+// ioUringBootOption sets one field of ioUringBootOptions.
+type ioUringBootOption func(*ioUringBootOptions)
+
+func TestIOUringDeferAndCoopWithEpollAndEventFD(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		flags     uint32
+		deferMode bool
+	}{
+		{"defer_taskrun", linux.IORING_SETUP_SINGLE_ISSUER | linux.IORING_SETUP_DEFER_TASKRUN | linux.IORING_SETUP_TASKRUN_FLAG | linux.IORING_SETUP_NO_SQARRAY, true},
+		{"coop_taskrun", linux.IORING_SETUP_COOP_TASKRUN | linux.IORING_SETUP_TASKRUN_FLAG | linux.IORING_SETUP_NO_SQARRAY, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := bootIOUringTestTask(t, "iouring-"+tc.name)
+			var (
+				ringFD    int32
+				params    linux.IOUringParams
+				ringsAddr hostarch.Addr
+				sqesAddr  hostarch.Addr
+				efdFD     int32
+				epFD      int32
+			)
+			h.run(t, func(task *kernel.Task) error {
+				var err error
+				ringFD, params, ringsAddr, sqesAddr, err = setupRingForTask(task, h.scratch, 4, tc.flags, 0)
+				if err != nil {
+					return err
+				}
+
+				// Register eventfd on ring.
+				efdFile, err := eventfd.New(task, h.k.VFS(), 0, false, linux.EFD_NONBLOCK)
+				if err != nil {
+					return err
+				}
+				defer efdFile.DecRef(task)
+				efdFD, err = task.NewFDFrom(0, efdFile, kernel.FDFlags{})
+				if err != nil {
+					return err
+				}
+				efdArgAddr := h.scratch + 128
+				if err := putUserU32(task, efdArgAddr, uint32(efdFD)); err != nil {
+					return err
+				}
+				if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+					{Value: uintptr(ringFD)}, {Value: linux.IORING_REGISTER_EVENTFD}, {Value: uintptr(efdArgAddr)}, {Value: 1},
+				}); err != nil {
+					return fmt.Errorf("REGISTER_EVENTFD: %w", err)
+				}
+
+				// Create epoll watching ringFD for EPOLLIN.
+				epFDVal, _, err := EpollCreate1(task, 0, arch.SyscallArguments{{Value: 0}})
+				if err != nil {
+					return fmt.Errorf("EpollCreate1: %w", err)
+				}
+				epFD = int32(epFDVal)
+				evAddr := h.scratch + 192
+				var ev linux.EpollEvent
+				ev.Events = linux.EPOLLIN
+				ev.Data = [2]int32{ringFD, 0}
+				if _, err := ev.CopyOut(task, evAddr); err != nil {
+					return err
+				}
+				if _, _, err := EpollCtl(task, 0, arch.SyscallArguments{
+					{Value: uintptr(epFD)}, {Value: linux.EPOLL_CTL_ADD}, {Value: uintptr(ringFD)}, {Value: uintptr(evAddr)},
+				}); err != nil {
+					return fmt.Errorf("EpollCtl: %w", err)
+				}
+
+				// Arm a pipe read.
+				pipeFDsAddr := h.scratch + 256
+				if err := pipe2(task, pipeFDsAddr, 0); err != nil {
+					return err
+				}
+				var pipeFDsBuf [8]byte
+				if _, err := task.CopyInBytes(pipeFDsAddr, pipeFDsBuf[:]); err != nil {
+					return err
+				}
+				readFD := int32(hostarch.ByteOrder.Uint32(pipeFDsBuf[0:4]))
+				writeFD := int32(hostarch.ByteOrder.Uint32(pipeFDsBuf[4:8]))
+				wFile := task.GetFile(writeFD)
+				defer wFile.DecRef(task)
+
+				readBuf := h.scratch + 512
+				if err := putUserSQE(task, sqesAddr, 0, linux.IOUringSqe{
+					Opcode:          linux.IORING_OP_READ,
+					Fd:              readFD,
+					AddrOrSpliceOff: uint64(readBuf),
+					Len:             16,
+					UserData:        401,
+				}); err != nil {
+					return err
+				}
+				if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
+					return err
+				}
+				if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+					{Value: uintptr(ringFD)}, {Value: 1},
+				}); err != nil || n != 1 {
+					return fmt.Errorf("submit pipe read = (%d, %v), want (1, nil)", n, err)
+				}
+
+				// Write to pipe asynchronously while the task sleeps in EpollWait.
+				sctx := h.k.SupervisorContext()
+				wFile.IncRef()
+				go func() {
+					defer wFile.DecRef(sctx)
+					time.Sleep(20 * time.Millisecond)
+					_, _ = wFile.Write(sctx, usermem.BytesIOSequence([]byte("wake-ok")), vfs.WriteOptions{})
+				}()
+
+				outEvAddr := h.scratch + 640
+				nEv, _, err := EpollWait(task, 0, arch.SyscallArguments{
+					{Value: uintptr(epFD)}, {Value: uintptr(outEvAddr)}, {Value: 1}, {Value: 2000},
+				})
+				if !tc.deferMode && linuxerr.Equals(linuxerr.ErrInterrupted, err) {
+					// COOP_TASKRUN interrupts a blocked owner independent of
+					// pollers; wait for the async ring-poller wakeup and verify
+					// readiness/eventfd after leaving this syscall turn.
+					return nil
+				}
+				if err != nil || nEv != 1 {
+					return fmt.Errorf("EpollWait(ringFD) = (%d, %v), want (1, nil)", nEv, err)
+				}
+				var gotEv linux.EpollEvent
+				if _, err := gotEv.CopyIn(task, outEvAddr); err != nil {
+					return err
+				}
+				if gotEv.Events&linux.EPOLLIN == 0 {
+					return fmt.Errorf("EpollWait events = %#x, want EPOLLIN", gotEv.Events)
+				}
+				return nil
+			})
+
+			// In a real guest, runApp runs between the interrupted epoll_wait
+			// and the retry (clearing interruptChan and running COOP TaskWork).
+			// Verify epoll_wait returns EPOLLIN, eventfd is signaled, and the
+			// CQE completes with the pipe bytes.
+			h.run(t, func(task *kernel.Task) error {
+				outEvAddr := h.scratch + 640
+				nEv, _, err := EpollWait(task, 0, arch.SyscallArguments{
+					{Value: uintptr(epFD)}, {Value: uintptr(outEvAddr)}, {Value: 1}, {Value: 2000},
+				})
+				if err != nil || nEv != 1 {
+					return fmt.Errorf("EpollWait(ringFD) post-wake = (%d, %v), want (1, nil)", nEv, err)
+				}
+				var gotEv linux.EpollEvent
+				if _, err := gotEv.CopyIn(task, outEvAddr); err != nil {
+					return err
+				}
+				if gotEv.Events&linux.EPOLLIN == 0 {
+					return fmt.Errorf("EpollWait post-wake events = %#x, want EPOLLIN", gotEv.Events)
+				}
+
+				// Eventfd must also have been signaled.
+				efdFile := task.GetFile(efdFD)
+				defer efdFile.DecRef(task)
+				deadline := time.Now().Add(2 * time.Second)
+				var efdOut [8]byte
+				for {
+					_, err := efdFile.Read(task, usermem.BytesIOSequence(efdOut[:]), vfs.ReadOptions{})
+					if err == nil {
+						break
+					}
+					if time.Now().After(deadline) {
+						return fmt.Errorf("eventfd read after wake: %w", err)
+					}
+					time.Sleep(time.Millisecond)
+				}
+				if v := hostarch.ByteOrder.Uint64(efdOut[:]); v == 0 {
+					return fmt.Errorf("eventfd value = 0, want > 0")
+				}
+
+				// Drain completion via GETEVENTS and confirm data.
+				if _, err := ioUringEnterBounded(task, ringFD, 0, 1, 0); err != nil {
+					return fmt.Errorf("enter(GETEVENTS): %w", err)
+				}
+				cqe, err := getUserCQE(task, ringsAddr, params, 0)
+				if err != nil {
+					return err
+				}
+				if cqe.UserData != 401 || cqe.Res != 7 {
+					return fmt.Errorf("cqe = %+v, want UserData=401 Res=7", cqe)
+				}
+				return nil
+			})
+		})
+	}
+}
+
+func TestIOUringRLimitFSizeEISDIRWriteOnlyAndRingTarget(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-m1-m6")
+	h.run(t, func(task *kernel.Task) error {
+		ringFD, params, ringsAddr, sqesAddr, err := setupRingForTask(task, h.scratch, 8, linux.IORING_SETUP_NO_SQARRAY, 0)
+		if err != nil {
+			return err
+		}
+
+		root := task.FSContext().RootDirectory()
+		defer root.DecRef(task)
+
+		// 1. RLIMIT_FSIZE exceeded on inline and IOSQE_ASYNC write posts -EFBIG
+		// and delivers SIGXFSZ.
+		pop := &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("/fsize")}
+		fFile, err := h.k.VFS().OpenAt(task, task.Credentials(), pop, &vfs.OpenOptions{
+			Flags: linux.O_CREAT | linux.O_RDWR | linux.O_TRUNC,
+			Mode:  0o644,
+		})
+		if err != nil {
+			return err
+		}
+		defer fFile.DecRef(task)
+		fFD, err := task.NewFDFrom(0, fFile, kernel.FDFlags{})
+		if err != nil {
+			return err
+		}
+
+		// Block SIGXFSZ so we can observe it in task.PendingSignals without killing the task.
+		task.SetSignalMask(linux.MakeSignalSet(linux.SIGXFSZ))
+		task.Limits().SetUnchecked(limits.FileSize, limits.Limit{Cur: 16, Max: 16})
+
+		writeBuf := h.scratch + 512
+		if _, err := task.CopyOutBytes(writeBuf, bytes.Repeat([]byte("Z"), 32)); err != nil {
+			return err
+		}
+		// Inline write past RLIMIT_FSIZE (offset 16, len 16).
+		if err := putUserSQE(task, sqesAddr, 0, linux.IOUringSqe{
+			Opcode:           linux.IORING_OP_WRITE,
+			Fd:               fFD,
+			OffOrAddrOrCmdOp: 16,
+			AddrOrSpliceOff:  uint64(writeBuf),
+			Len:              16,
+			UserData:         701,
+		}); err != nil {
+			return err
+		}
+		// Worker (IOSQE_ASYNC) write past RLIMIT_FSIZE.
+		if err := putUserSQE(task, sqesAddr, 1, linux.IOUringSqe{
+			Opcode:           linux.IORING_OP_WRITE,
+			Flags:            linux.IOSQE_ASYNC,
+			Fd:               fFD,
+			OffOrAddrOrCmdOp: 16,
+			AddrOrSpliceOff:  uint64(writeBuf),
+			Len:              16,
+			UserData:         702,
+		}); err != nil {
+			return err
+		}
+
+		// 2. EISDIR on reading directory "/".
+		dirFile, err := h.k.VFS().OpenAt(task, task.Credentials(), &vfs.PathOperation{
+			Root: root, Start: root, Path: fspath.Parse("/"),
+		}, &vfs.OpenOptions{Flags: linux.O_RDONLY | linux.O_DIRECTORY})
+		if err != nil {
+			return err
+		}
+		defer dirFile.DecRef(task)
+		dirFD, err := task.NewFDFrom(0, dirFile, kernel.FDFlags{})
+		if err != nil {
+			return err
+		}
+		if err := putUserSQE(task, sqesAddr, 2, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_READ,
+			Fd:              dirFD,
+			AddrOrSpliceOff: uint64(writeBuf),
+			Len:             16,
+			UserData:        703,
+		}); err != nil {
+			return err
+		}
+
+		// 3. EBADF on reading a write-only file descriptor.
+		woFile, err := h.k.VFS().OpenAt(task, task.Credentials(), &vfs.PathOperation{
+			Root: root, Start: root, Path: fspath.Parse("/wonly"),
+		}, &vfs.OpenOptions{Flags: linux.O_CREAT | linux.O_WRONLY, Mode: 0o644})
+		if err != nil {
+			return err
+		}
+		defer woFile.DecRef(task)
+		woFD, err := task.NewFDFrom(0, woFile, kernel.FDFlags{})
+		if err != nil {
+			return err
+		}
+		if err := putUserSQE(task, sqesAddr, 3, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_READ,
+			Fd:              woFD,
+			AddrOrSpliceOff: uint64(writeBuf),
+			Len:             16,
+			UserData:        704,
+		}); err != nil {
+			return err
+		}
+
+		// 4. m6: READ | IOSQE_ASYNC targeting a fresh ring's own fd (with an
+		// empty CQ so Readiness is 0) returns -EINVAL immediately instead of
+		// arming on itself and leaking a reference cycle.
+		selfFD, selfParams, selfRingsAddr, selfSQEsAddr, err := setupRingForTask(task, h.scratch+1536, 4, linux.IORING_SETUP_NO_SQARRAY, 0)
+		if err != nil {
+			return err
+		}
+		if err := putUserSQE(task, selfSQEsAddr, 0, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_READ,
+			Flags:           linux.IOSQE_ASYNC,
+			Fd:              selfFD,
+			AddrOrSpliceOff: uint64(writeBuf),
+			Len:             16,
+			UserData:        705,
+		}); err != nil {
+			return err
+		}
+		if err := putUserU32(task, selfRingsAddr+hostarch.Addr(selfParams.SqOff.Tail), 1); err != nil {
+			return err
+		}
+		if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(selfFD)}, {Value: 1},
+		}); err != nil || n != 1 {
+			return fmt.Errorf("submit READ|ASYNC on self ringFD = (%d, %v), want (1, nil)", n, err)
+		}
+		selfCQE, err := getUserCQE(task, selfRingsAddr, selfParams, 0)
+		if err != nil {
+			return err
+		}
+		if selfCQE.UserData != 705 || selfCQE.Res != -int32(linuxerr.EINVAL.Errno()) {
+			return fmt.Errorf("READ|ASYNC on self ringFD cqe = %+v, want UserData=705 Res=-EINVAL (%d)", selfCQE, -int32(linuxerr.EINVAL.Errno()))
+		}
+
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 4); err != nil {
+			return err
+		}
+		if n, err := ioUringEnterBounded(task, ringFD, 4, 4, 0); err != nil || n != 4 {
+			return fmt.Errorf("submit 4 error cases = (%d, %v), want (4, nil)", n, err)
+		}
+
+		gotByUD := make(map[uint64]int32, 4)
+		for i := range uint32(4) {
+			cqe, err := getUserCQE(task, ringsAddr, params, i)
+			if err != nil {
+				return err
+			}
+			gotByUD[cqe.UserData] = cqe.Res
+		}
+		if got := gotByUD[701]; got != -int32(linuxerr.EFBIG.Errno()) {
+			return fmt.Errorf("inline RLIMIT_FSIZE Res = %d, want -EFBIG (%d)", got, -int32(linuxerr.EFBIG.Errno()))
+		}
+		if got := gotByUD[702]; got != -int32(linuxerr.EFBIG.Errno()) {
+			return fmt.Errorf("worker RLIMIT_FSIZE Res = %d, want -EFBIG (%d)", got, -int32(linuxerr.EFBIG.Errno()))
+		}
+		if task.PendingSignals()&linux.MakeSignalSet(linux.SIGXFSZ) == 0 {
+			return fmt.Errorf("SIGXFSZ not pending after RLIMIT_FSIZE write (pending=%#x)", task.PendingSignals())
+		}
+		if got := gotByUD[703]; got != -int32(linuxerr.EISDIR.Errno()) {
+			return fmt.Errorf("EISDIR Res = %d, want -EISDIR (%d)", got, -int32(linuxerr.EISDIR.Errno()))
+		}
+		if got := gotByUD[704]; got != -int32(linuxerr.EBADF.Errno()) {
+			return fmt.Errorf("write-only READ Res = %d, want -EBADF (%d)", got, -int32(linuxerr.EBADF.Errno()))
+		}
+
+		// Close both ring FDs and unmap regions; confirm zero reference cycle leaks.
+		page := uint64(hostarch.PageSize)
+		for _, r := range []struct {
+			fd    int32
+			rings hostarch.Addr
+			sqes  hostarch.Addr
+		}{
+			{ringFD, ringsAddr, sqesAddr},
+			{selfFD, selfRingsAddr, selfSQEsAddr},
+		} {
+			if err := task.MemoryManager().MUnmap(task, r.rings, page); err != nil {
+				return err
+			}
+			if err := task.MemoryManager().MUnmap(task, r.sqes, page); err != nil {
+				return err
+			}
+			if file := task.FDTable().Remove(task, r.fd); file != nil {
+				file.DecRef(task)
+			}
+		}
+		if st := iouring.SandboxStats(h.k); st.Rings != 0 || st.Workers != 0 {
+			return fmt.Errorf("rings still active after ring close (possible ring-on-ring leak): %+v", st)
+		}
+		return nil
+	})
+}
+
+func TestIOUringRWIOPrioValidationAndSubmitAll(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-rw-ioprio")
+	h.run(t, func(task *kernel.Task) error {
+		ringFD, params, ringsAddr, sqesAddr, err := setupRingForTask(
+			task, h.scratch, 8, linux.IORING_SETUP_NO_SQARRAY, 0,
+		)
+		if err != nil {
+			return err
+		}
+
+		// Submit 2 valid NOPs followed by 2 READs with invalid ioprio=0xffff.
+		// Without SUBMIT_ALL, submission stops after the first invalid prep (3).
+		for i := range uint32(2) {
+			if err := putUserSQE(task, sqesAddr, i, linux.IOUringSqe{
+				Opcode:   linux.IORING_OP_NOP,
+				UserData: uint64(7300 + i),
+			}); err != nil {
+				return err
+			}
+		}
+		for i := uint32(2); i < 4; i++ {
+			if err := putUserSQE(task, sqesAddr, i, linux.IOUringSqe{
+				Opcode:          linux.IORING_OP_READ,
+				IoPrio:          0xffff,
+				Fd:              128,
+				AddrOrSpliceOff: uint64(h.scratch + 0x400),
+				Len:             16,
+				UserData:        uint64(7300 + i),
+			}); err != nil {
+				return err
+			}
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 4); err != nil {
+			return err
+		}
+		n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: 4}, {Value: 0}, {Value: 0},
+		})
+		if err != nil || n != 3 {
+			return fmt.Errorf("submit without SUBMIT_ALL = (%d, %v), want (3, nil)", n, err)
+		}
+		cqe2, err := getUserCQE(task, ringsAddr, params, 2)
+		if err != nil {
+			return err
+		}
+		if cqe2.UserData != 7302 || cqe2.Res != -int32(linuxerr.EINVAL.Errno()) {
+			return fmt.Errorf("cqe[2] = %+v, want UserData=7302 Res=-EINVAL", cqe2)
+		}
+
+		// A HARDLINK chain whose first SQE fails ioprio prep must cancel the
+		// linked follower with -ECANCELED rather than running it.
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Head), 3); err != nil {
+			return err
+		}
+		// Consume the 4th SQE left in the SQ by replacing it cleanly on a new ring.
+		ring2FD, params2, rings2Addr, sqes2Addr, err := setupRingForTask(
+			task, h.scratch+0x800, 8, linux.IORING_SETUP_NO_SQARRAY, 0,
+		)
+		if err != nil {
+			return err
+		}
+		if err := putUserSQE(task, sqes2Addr, 0, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_READ,
+			Flags:           linux.IOSQE_IO_HARDLINK,
+			IoPrio:          0xffff,
+			Fd:              128,
+			AddrOrSpliceOff: uint64(h.scratch + 0x400),
+			Len:             1,
+			UserData:        7310,
+		}); err != nil {
+			return err
+		}
+		if err := putUserSQE(task, sqes2Addr, 1, linux.IOUringSqe{
+			Opcode:   linux.IORING_OP_NOP,
+			UserData: 7311,
+		}); err != nil {
+			return err
+		}
+		if err := putUserU32(task, rings2Addr+hostarch.Addr(params2.SqOff.Tail), 2); err != nil {
+			return err
+		}
+		n2, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(ring2FD)}, {Value: 2}, {Value: 0}, {Value: 0},
+		})
+		if err != nil || n2 != 2 {
+			return fmt.Errorf("submit hardlink invalid ioprio = (%d, %v), want (2, nil)", n2, err)
+		}
+		lc0, err := getUserCQE(task, rings2Addr, params2, 0)
+		if err != nil {
+			return err
+		}
+		lc1, err := getUserCQE(task, rings2Addr, params2, 1)
+		if err != nil {
+			return err
+		}
+		if lc0.UserData != 7310 || lc0.Res != -int32(linuxerr.EINVAL.Errno()) {
+			return fmt.Errorf("link cqe[0] = %+v, want UserData=7310 Res=-EINVAL", lc0)
+		}
+		if lc1.UserData != 7311 || lc1.Res != -int32(linuxerr.ECANCELED.Errno()) {
+			return fmt.Errorf("link cqe[1] = %+v, want UserData=7311 Res=-ECANCELED", lc1)
+		}
+		if err := putUserU32(task, rings2Addr+hostarch.Addr(params2.CqOff.Head), 2); err != nil {
+			return err
+		}
+
+		// IOPRIO_CLASS_NONE rejects only nonzero low-3-bit level (1) and accepts
+		// hint bits (1<<3) with level 0 on both READ and READ_MULTISHOT
+		// (Linux block/ioprio.c:36,57-60, io_uring/rw.c:271-275,376).
+		if err := putUserSQE(task, sqes2Addr, 2, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_READ,
+			IoPrio:          1 << 3, // IOPRIO_CLASS_NONE, hint=1, level=0 -> passes prep (EBADF on fd 128)
+			Fd:              128,
+			AddrOrSpliceOff: uint64(h.scratch + 0x400),
+			Len:             1,
+			UserData:        7320,
+		}); err != nil {
+			return err
+		}
+		if err := putUserSQE(task, sqes2Addr, 3, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_READ,
+			IoPrio:          1, // IOPRIO_CLASS_NONE, level=1 -> -EINVAL
+			Fd:              128,
+			AddrOrSpliceOff: uint64(h.scratch + 0x400),
+			Len:             1,
+			UserData:        7321,
+		}); err != nil {
+			return err
+		}
+		if err := putUserSQE(task, sqes2Addr, 4, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_READ_MULTISHOT,
+			Flags:           linux.IOSQE_BUFFER_SELECT,
+			IoPrio:          1 << 3, // hint=1, level=0 -> passes prep (EBADF on fd 128)
+			Fd:              128,
+			BufIndexOrGroup: 0,
+			UserData:        7322,
+		}); err != nil {
+			return err
+		}
+		if err := putUserSQE(task, sqes2Addr, 5, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_READ_MULTISHOT,
+			Flags:           linux.IOSQE_BUFFER_SELECT,
+			IoPrio:          1, // IOPRIO_CLASS_NONE, level=1 -> -EINVAL
+			Fd:              128,
+			BufIndexOrGroup: 0,
+			UserData:        7323,
+		}); err != nil {
+			return err
+		}
+		if err := putUserU32(task, rings2Addr+hostarch.Addr(params2.SqOff.Tail), 6); err != nil {
+			return err
+		}
+		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(ring2FD)}, {Value: 4}, {Value: 0}, {Value: 0},
+		}); err != nil {
+			return fmt.Errorf("submit ioprio hint/mshot: %w", err)
+		}
+		// Without SUBMIT_ALL, submission stops at 7321 (-EINVAL), then resume for 7322..7323.
+		if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(ring2FD)}, {Value: 2}, {Value: 0}, {Value: 0},
+		}); err != nil {
+			return fmt.Errorf("submit ioprio mshot: %w", err)
+		}
+		want := map[uint64]int32{
+			7320: -int32(linuxerr.EBADF.Errno()),
+			7321: -int32(linuxerr.EINVAL.Errno()),
+			7322: -int32(linuxerr.EBADF.Errno()),
+			7323: -int32(linuxerr.EINVAL.Errno()),
+		}
+		for i := uint32(2); i < 6; i++ {
+			c, err := getUserCQE(task, rings2Addr, params2, i)
+			if err != nil {
+				return err
+			}
+			if c.Res != want[c.UserData] {
+				return fmt.Errorf("ioprio cqe[%d] = %+v, want Res=%d", i, c, want[c.UserData])
+			}
+		}
+		return nil
+	})
+}
+
+func TestIOUringLinkTimeoutCancelReturnByOpcode(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-ltimeout-cancel-ret")
+	h.run(t, func(task *kernel.Task) error {
+		ringFD, params, ringsAddr, sqesAddr, err := setupRingForTask(
+			task, h.scratch, 8, linux.IORING_SETUP_NO_SQARRAY, 0,
+		)
+		if err != nil {
+			return err
+		}
+		futexAddr := h.scratch + 0x400
+		if err := putUserU32(task, futexAddr, 0); err != nil {
+			return err
+		}
+		tsAddr := h.scratch + 0x420
+		var tsBuf [16]byte
+		ts := linux.Timespec{Sec: 0, Nsec: int64(15 * time.Millisecond)}
+		ts.MarshalBytes(tsBuf[:])
+		if _, err := task.CopyOutBytes(tsAddr, tsBuf[:]); err != nil {
+			return err
+		}
+
+		// FUTEX_WAIT -> LINK_TIMEOUT: Linux io_futex_cancel returns 1, so
+		// io_req_task_link_timeout posts ret ?: -ETIME == 1 (while FUTEX_WAIT
+		// posts -ECANCELED).
+		sqe := linux.IOUringSqe{
+			Opcode:           linux.IORING_OP_FUTEX_WAIT,
+			Flags:            linux.IOSQE_IO_LINK,
+			Fd:               linux.FUTEX2_SIZE_U32,
+			AddrOrSpliceOff:  uint64(futexAddr),
+			OffOrAddrOrCmdOp: 0,
+			UserData:         7601,
+		}
+		var rawFutex [64]byte
+		sqe.MarshalBytes(rawFutex[:])
+		hostarch.ByteOrder.PutUint64(rawFutex[48:56], linux.FUTEX_BITSET_MATCH_ANY)
+		if _, err := task.CopyOutBytes(sqesAddr, rawFutex[:]); err != nil {
+			return err
+		}
+		if err := putUserSQE(task, sqesAddr, 1, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_LINK_TIMEOUT,
+			AddrOrSpliceOff: uint64(tsAddr),
+			Len:             1,
+			UserData:        7602,
+		}); err != nil {
+			return err
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 2); err != nil {
+			return err
+		}
+		if _, err := ioUringEnterBounded(task, ringFD, 2, 2, 0); err != nil {
+			return fmt.Errorf("submit FUTEX_WAIT -> LINK_TIMEOUT: %w", err)
+		}
+		got := make(map[uint64]int32, 2)
+		for i := range uint32(2) {
+			cqe, err := getUserCQE(task, ringsAddr, params, i)
+			if err != nil {
+				return err
+			}
+			got[cqe.UserData] = cqe.Res
+		}
+		wantCanceled := -int32(linuxerr.ECANCELED.Errno())
+		if got[7601] != wantCanceled || got[7602] != 1 {
+			return fmt.Errorf("futex link-timeout cqes = %v, want 7601:%d 7602:1", got, wantCanceled)
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Head), 2); err != nil {
+			return err
+		}
+
+		// IORING_REGISTER_SYNC_CANCEL on a pending FUTEX_WAIT must return 1
+		// (Linux io_uring/futex.c:138-139 returns nr even without CANCEL_ALL).
+		sqe2 := linux.IOUringSqe{
+			Opcode:           linux.IORING_OP_FUTEX_WAIT,
+			Fd:               linux.FUTEX2_SIZE_U32,
+			AddrOrSpliceOff:  uint64(futexAddr),
+			OffOrAddrOrCmdOp: 0,
+			UserData:         7603,
+		}
+		sqe2.MarshalBytes(rawFutex[:])
+		hostarch.ByteOrder.PutUint64(rawFutex[48:56], linux.FUTEX_BITSET_MATCH_ANY)
+		if _, err := task.CopyOutBytes(sqesAddr+2*64, rawFutex[:]); err != nil {
+			return err
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 3); err != nil {
+			return err
+		}
+		if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: 1}, {Value: 0}, {Value: 0},
+		}); err != nil || n != 1 {
+			return fmt.Errorf("submit FUTEX_WAIT = (%d, %v), want (1, nil)", n, err)
+		}
+		scAddr := h.scratch + 0x500
+		var scBuf [64]byte
+		sc := linux.IOUringSyncCancelReg{
+			Addr:    7603,
+			Timeout: linux.Timespec{Sec: -1, Nsec: -1},
+		}
+		sc.MarshalBytes(scBuf[:])
+		if _, err := task.CopyOutBytes(scAddr, scBuf[:]); err != nil {
+			return err
+		}
+		ret, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: linux.IORING_REGISTER_SYNC_CANCEL}, {Value: uintptr(scAddr)}, {Value: 1},
+		})
+		if err != nil || ret != 1 {
+			return fmt.Errorf("SYNC_CANCEL(FUTEX_WAIT) = (%d, %v), want (1, nil)", ret, err)
+		}
+		return nil
+	})
+}
+
+func TestIOUringFixedFDInstallRejectsPersonality(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-fd-install-creds")
+	h.run(t, func(task *kernel.Task) error {
+		ringFD, params, ringsAddr, sqesAddr, err := setupRingForTask(
+			task, h.scratch, 8, linux.IORING_SETUP_NO_SQARRAY, 0,
+		)
+		if err != nil {
+			return err
+		}
+		if err := pipe2(task, h.scratch+0x400, 0); err != nil {
+			return err
+		}
+		var pBuf [8]byte
+		if _, err := task.CopyInBytes(h.scratch+0x400, pBuf[:]); err != nil {
+			return err
+		}
+		rFD := int32(hostarch.ByteOrder.Uint32(pBuf[0:4]))
+		wFD := int32(hostarch.ByteOrder.Uint32(pBuf[4:8]))
+		defer task.FDTable().Remove(task, rFD)
+		defer task.FDTable().Remove(task, wFD)
+
+		fdArrAddr := h.scratch + 0x420
+		if err := putUserU32(task, fdArrAddr, uint32(rFD)); err != nil {
+			return err
+		}
+		if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: linux.IORING_REGISTER_FILES}, {Value: uintptr(fdArrAddr)}, {Value: 1},
+		}); err != nil {
+			return fmt.Errorf("REGISTER_FILES: %w", err)
+		}
+		credID, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: linux.IORING_REGISTER_PERSONALITY}, {Value: 0}, {Value: 0},
+		})
+		if err != nil || credID == 0 {
+			return fmt.Errorf("REGISTER_PERSONALITY = (%d, %v)", credID, err)
+		}
+
+		var rawSQE [64]byte
+		sqe := linux.IOUringSqe{
+			Opcode:   linux.IORING_OP_FIXED_FD_INSTALL,
+			Flags:    linux.IOSQE_FIXED_FILE,
+			Fd:       0,
+			UserData: 7901,
+		}
+		sqe.MarshalBytes(rawSQE[:])
+		hostarch.ByteOrder.PutUint16(rawSQE[42:44], uint16(credID))
+		if _, err := task.CopyOutBytes(sqesAddr, rawSQE[:]); err != nil {
+			return err
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
+			return err
+		}
+		if _, err := ioUringEnterBounded(task, ringFD, 1, 1, 0); err != nil {
+			return fmt.Errorf("enter FIXED_FD_INSTALL with personality: %w", err)
+		}
+		cqe, err := getUserCQE(task, ringsAddr, params, 0)
+		if err != nil {
+			return err
+		}
+		if cqe.UserData != 7901 || cqe.Res != -int32(linuxerr.EPERM.Errno()) {
+			return fmt.Errorf("cqe = %+v, want UserData=7901 Res=-EPERM", cqe)
+		}
+		return nil
+	})
+}
+
+func TestIOUringReadvBufferSelect(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-readv-bufsel")
+	h.run(t, func(task *kernel.Task) error {
+		ringFD, params, ringsAddr, sqesAddr, err := setupRingForTask(
+			task, h.scratch, 8, linux.IORING_SETUP_NO_SQARRAY, 0,
+		)
+		if err != nil {
+			return err
+		}
+		if err := pipe2(task, h.scratch+0x400, 0); err != nil {
+			return err
+		}
+		var pBuf [8]byte
+		if _, err := task.CopyInBytes(h.scratch+0x400, pBuf[:]); err != nil {
+			return err
+		}
+		rFD := int32(hostarch.ByteOrder.Uint32(pBuf[0:4]))
+		wFD := int32(hostarch.ByteOrder.Uint32(pBuf[4:8]))
+		defer task.FDTable().Remove(task, rFD)
+		defer task.FDTable().Remove(task, wFD)
+
+		// Provide 1 buffer of 16 bytes in group 3.
+		pbufAddr := h.scratch + 0x500
+		if err := putUserSQE(task, sqesAddr, 0, linux.IOUringSqe{
+			Opcode:           linux.IORING_OP_PROVIDE_BUFFERS,
+			AddrOrSpliceOff:  uint64(pbufAddr),
+			Len:              16,
+			Fd:               1,
+			BufIndexOrGroup:  3,
+			OffOrAddrOrCmdOp: 7,
+			UserData:         8001,
+		}); err != nil {
+			return err
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
+			return err
+		}
+		if _, err := ioUringEnterBounded(task, ringFD, 1, 1, 0); err != nil {
+			return fmt.Errorf("PROVIDE_BUFFERS: %w", err)
+		}
+		cqe0, err := getUserCQE(task, ringsAddr, params, 0)
+		if err != nil || cqe0.Res != 0 {
+			return fmt.Errorf("PROVIDE_BUFFERS cqe = (%+v, %v)", cqe0, err)
+		}
+
+		wFile := task.GetFile(wFD)
+		defer wFile.DecRef(task)
+		if _, err := wFile.Write(task, usermem.BytesIOSequence([]byte("vecbuf")), vfs.WriteOptions{}); err != nil {
+			return err
+		}
+
+		// READV with IOSQE_BUFFER_SELECT, iov_base=NULL, iov_len=16, nr_vecs=1.
+		iovAddr := h.scratch + 0x540
+		var iovBuf [16]byte
+		hostarch.ByteOrder.PutUint64(iovBuf[0:8], 0)
+		hostarch.ByteOrder.PutUint64(iovBuf[8:16], 16)
+		if _, err := task.CopyOutBytes(iovAddr, iovBuf[:]); err != nil {
+			return err
+		}
+		if err := putUserSQE(task, sqesAddr, 1, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_READV,
+			Flags:           linux.IOSQE_BUFFER_SELECT,
+			Fd:              rFD,
+			AddrOrSpliceOff: uint64(iovAddr),
+			Len:             1,
+			BufIndexOrGroup: 3,
+			UserData:        8002,
+		}); err != nil {
+			return err
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 2); err != nil {
+			return err
+		}
+		if _, err := ioUringEnterBounded(task, ringFD, 1, 2, 0); err != nil {
+			return fmt.Errorf("READV buf select: %w", err)
+		}
+		cqe1, err := getUserCQE(task, ringsAddr, params, 1)
+		if err != nil {
+			return err
+		}
+		if cqe1.UserData != 8002 || cqe1.Res != 6 || cqe1.Flags&linux.IORING_CQE_F_BUFFER == 0 || (cqe1.Flags>>linux.IORING_CQE_BUFFER_SHIFT) != 7 {
+			return fmt.Errorf("READV buf select cqe = %+v, want Res=6 F_BUFFER bid=7", cqe1)
+		}
+		got := make([]byte, 6)
+		if _, err := task.CopyInBytes(pbufAddr, got); err != nil {
+			return err
+		}
+		if string(got) != "vecbuf" {
+			return fmt.Errorf("read data = %q, want %q", got, "vecbuf")
+		}
+		return nil
+	})
+}
+
+// TestIOUringCancelAllReturnsTrueCountAcrossFutexWaitidAndWorker pins the
+// Section 11.7 contract that IORING_ASYNC_CANCEL_ALL returns the exact count N
+// of cancelled requests across futex, waitid, and worker targets (and in
+// IORING_REGISTER_SYNC_CANCEL).
+func TestIOUringCancelAllReturnsTrueCountAcrossFutexWaitidAndWorker(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-cancel-all-counts")
+	var childPctx *ioUringTestPlatformContext
+	h.run(t, func(task *kernel.Task) error {
+		ringFD, params, ringsAddr, sqesAddr, err := setupRingForTask(
+			task, h.scratch, 16, linux.IORING_SETUP_NO_SQARRAY, 32,
+		)
+		if err != nil {
+			return err
+		}
+		var sq, cq uint32
+		putCancel := func(udTarget, udSelf uint64, flags uint32) error {
+			sqe := linux.IOUringSqe{
+				Opcode:          linux.IORING_OP_ASYNC_CANCEL,
+				AddrOrSpliceOff: udTarget,
+				UserData:        udSelf,
+			}
+			var raw [64]byte
+			sqe.MarshalBytes(raw[:])
+			hostarch.ByteOrder.PutUint32(raw[28:32], flags)
+			_, err := task.CopyOutBytes(sqesAddr+hostarch.Addr((sq&(params.SqEntries-1))*64), raw[:])
+			return err
+		}
+		submitN := func(n uint32, minComp uint32) error {
+			if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), sq); err != nil {
+				return err
+			}
+			_, err := enterWithTimeout(task, ringFD, h.scratch+1024, n, minComp, 5*time.Second)
+			return err
+		}
+		drainCQEs := func(n uint32) ([]linux.IOUringCqe, error) {
+			out := make([]linux.IOUringCqe, n)
+			for i := range n {
+				c, err := getUserCQEByMask(task, ringsAddr, params, cq)
+				if err != nil {
+					return nil, err
+				}
+				out[i] = c
+				cq++
+			}
+			if err := putUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Head), cq); err != nil {
+				return nil, err
+			}
+			return out, nil
+		}
+
+		// 1. Two parked FUTEX_WAIT requests -> ASYNC_CANCEL_ALL returns Res=2.
+		futexAddr := h.scratch + 512
+		if err := putUserU32(task, futexAddr, 9); err != nil {
+			return err
+		}
+		for range 2 {
+			if err := putUserFutexSQE(task, sqesAddr, sq&(params.SqEntries-1), linux.IOUringSqe{
+				Opcode:           linux.IORING_OP_FUTEX_WAIT,
+				Fd:               int32(linux.FUTEX2_SIZE_U32 | linux.FUTEX2_PRIVATE),
+				AddrOrSpliceOff:  uint64(futexAddr),
+				OffOrAddrOrCmdOp: 9,
+				UserData:         8100,
+			}, linux.FUTEX_BITSET_MATCH_ANY); err != nil {
+				return err
+			}
+			sq++
+		}
+		if err := putCancel(8100, 8101, linux.IORING_ASYNC_CANCEL_ALL); err != nil {
+			return err
+		}
+		sq++
+		if err := submitN(3, 3); err != nil {
+			return fmt.Errorf("futex CANCEL_ALL: %w", err)
+		}
+		cqes, err := drainCQEs(3)
+		if err != nil {
+			return err
+		}
+		var cancelRes int32 = -1
+		var cancelled int
+		for _, c := range cqes {
+			switch c.UserData {
+			case 8101:
+				cancelRes = c.Res
+			case 8100:
+				if c.Res == -int32(linuxerr.ECANCELED.Errno()) {
+					cancelled++
+				}
+			}
+		}
+		if cancelRes != 2 || cancelled != 2 {
+			return fmt.Errorf("futex CANCEL_ALL: cancelRes=%d cancelled=%d, want 2/2 (cqes=%+v)", cancelRes, cancelled, cqes)
+		}
+
+		// 2. Two parked FUTEX_WAIT requests -> REGISTER_SYNC_CANCEL(ALL) returns 2.
+		for range 2 {
+			if err := putUserFutexSQE(task, sqesAddr, sq&(params.SqEntries-1), linux.IOUringSqe{
+				Opcode:           linux.IORING_OP_FUTEX_WAIT,
+				Fd:               int32(linux.FUTEX2_SIZE_U32 | linux.FUTEX2_PRIVATE),
+				AddrOrSpliceOff:  uint64(futexAddr),
+				OffOrAddrOrCmdOp: 9,
+				UserData:         8150,
+			}, linux.FUTEX_BITSET_MATCH_ANY); err != nil {
+				return err
+			}
+			sq++
+		}
+		if err := submitN(2, 0); err != nil {
+			return fmt.Errorf("submit futex for SYNC_CANCEL: %w", err)
+		}
+		scReg := linux.IOUringSyncCancelReg{
+			Addr:    8150,
+			Flags:   linux.IORING_ASYNC_CANCEL_ALL,
+			Timeout: linux.Timespec{Sec: -1, Nsec: -1},
+		}
+		var scBuf [64]byte
+		scReg.MarshalBytes(scBuf[:])
+		scAddr := h.scratch + 640
+		if _, err := task.CopyOutBytes(scAddr, scBuf[:]); err != nil {
+			return err
+		}
+		scRet, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: linux.IORING_REGISTER_SYNC_CANCEL}, {Value: uintptr(scAddr)}, {Value: 1},
+		})
+		if err != nil || scRet != 2 {
+			return fmt.Errorf("SYNC_CANCEL(ALL, 2 futex) = (%d, %v), want (2, nil)", scRet, err)
+		}
+		if _, err := drainCQEs(2); err != nil {
+			return err
+		}
+
+		// 3. Two parked WAITID requests -> ASYNC_CANCEL_ALL returns Res=2.
+		var childPID int32
+		childPID, childPctx, err = forkTestChild(task)
+		if err != nil {
+			return err
+		}
+		sigAddr := h.scratch + 768
+		for range 2 {
+			if err := putUserWaitidSQE(task, sqesAddr, sq&(params.SqEntries-1), linux.IOUringSqe{
+				Opcode:           linux.IORING_OP_WAITID,
+				Fd:               childPID,
+				Len:              linux.P_PID,
+				OffOrAddrOrCmdOp: uint64(sigAddr),
+				UserData:         8200,
+			}, linux.WEXITED); err != nil {
+				return err
+			}
+			sq++
+		}
+		if err := putCancel(8200, 8201, linux.IORING_ASYNC_CANCEL_ALL); err != nil {
+			return err
+		}
+		sq++
+		if err := submitN(3, 3); err != nil {
+			return fmt.Errorf("waitid CANCEL_ALL: %w", err)
+		}
+		cqes, err = drainCQEs(3)
+		if err != nil {
+			return err
+		}
+		cancelRes = -1
+		cancelled = 0
+		for _, c := range cqes {
+			switch c.UserData {
+			case 8201:
+				cancelRes = c.Res
+			case 8200:
+				if c.Res == -int32(linuxerr.ECANCELED.Errno()) {
+					cancelled++
+				}
+			}
+		}
+		if cancelRes != 2 || cancelled != 2 {
+			return fmt.Errorf("waitid CANCEL_ALL: cancelRes=%d cancelled=%d, want 2/2 (cqes=%+v)", cancelRes, cancelled, cqes)
+		}
+
+		// 4. Two parked worker/poll READs on a pipe -> ASYNC_CANCEL_ALL returns Res=2.
+		rfd, _, rFile, wFile, err := makePipeFDs(task, h.scratch+900)
+		if err != nil {
+			return err
+		}
+		defer rFile.DecRef(task)
+		defer wFile.DecRef(task)
+		for range 2 {
+			if err := putUserSQE(task, sqesAddr, sq&(params.SqEntries-1), linux.IOUringSqe{
+				Opcode:          linux.IORING_OP_READ,
+				Flags:           linux.IOSQE_ASYNC,
+				Fd:              rfd,
+				AddrOrSpliceOff: uint64(h.scratch + 960),
+				Len:             8,
+				UserData:        8300,
+			}); err != nil {
+				return err
+			}
+			sq++
+		}
+		if err := putCancel(8300, 8301, linux.IORING_ASYNC_CANCEL_ALL); err != nil {
+			return err
+		}
+		sq++
+		if err := submitN(3, 3); err != nil {
+			return fmt.Errorf("worker read CANCEL_ALL: %w", err)
+		}
+		cqes, err = drainCQEs(3)
+		if err != nil {
+			return err
+		}
+		cancelRes = -1
+		cancelled = 0
+		for _, c := range cqes {
+			switch c.UserData {
+			case 8301:
+				cancelRes = c.Res
+			case 8300:
+				if c.Res == -int32(linuxerr.ECANCELED.Errno()) {
+					cancelled++
+				}
+			}
+		}
+		if cancelRes != 2 || cancelled != 2 {
+			return fmt.Errorf("worker read CANCEL_ALL: cancelRes=%d cancelled=%d, want 2/2 (cqes=%+v)", cancelRes, cancelled, cqes)
+		}
+		return nil
+	})
+	_ = childPctx
 }

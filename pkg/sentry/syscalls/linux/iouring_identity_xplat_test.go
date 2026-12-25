@@ -29,6 +29,9 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/limits"
 	"z.gfire.dev/gvx/pkg/sentry/memmap"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
+
+	"z.gfire.dev/gvx/pkg/context"
+	"z.gfire.dev/gvx/pkg/usermem"
 )
 
 func getUserCQEByMask(task *kernel.Task, ringsAddr hostarch.Addr, params linux.IOUringParams, seq uint32) (linux.IOUringCqe, error) {
@@ -45,6 +48,13 @@ func getUserCQEByMask(task *kernel.Task, ringsAddr hostarch.Addr, params linux.I
 
 func spawnPeerTaskWithCreds(t *testing.T, h *ioUringTaskHarness, creds *auth.Credentials) *ioUringTaskHarness {
 	t.Helper()
+	return spawnPeerTaskWithFDTable(t, h, creds, nil)
+}
+
+// spawnPeerTaskWithFDTable is spawnPeerTaskWithCreds with the FD table
+// sharedFDTable, or a new one if it is nil.
+func spawnPeerTaskWithFDTable(t *testing.T, h *ioUringTaskHarness, creds *auth.Credentials, sharedFDTable *kernel.FDTable) *ioUringTaskHarness {
+	t.Helper()
 	k := h.k
 	sctx := k.SupervisorContext()
 	plat := k.Platform.(*ioUringTestPlatform)
@@ -57,8 +67,11 @@ func spawnPeerTaskWithCreds(t *testing.T, h *ioUringTaskHarness, creds *auth.Cre
 
 	mntns := h.task.MountNamespace()
 	mntns.IncRef()
-	fdTable := k.NewFDTable()
-	defer fdTable.DecRef(sctx)
+	fdTable := sharedFDTable
+	if fdTable == nil {
+		fdTable = k.NewFDTable()
+		defer fdTable.DecRef(sctx)
+	}
 	tg, tid, err := k.CreateProcess(kernel.CreateProcessArgs{
 		Filename:             "/init",
 		Argv:                 []string{"/init"},
@@ -101,6 +114,437 @@ func spawnPeerTaskWithCreds(t *testing.T, h *ioUringTaskHarness, creds *auth.Cre
 		return nil
 	})
 	return peer
+}
+
+// credCheckedFile is an anonymous VFS file description that enforces root
+// write permissions via vfs.GenericCheckPermissions on every Write/PWrite,
+// exercising real Sentry VFS credential evaluation across inline and worker
+// io_uring sites without importing pkg/sentry/fsimpl/proc.
+type credCheckedFile struct {
+	vfsfd vfs.FileDescription
+	vfs.FileDescriptionDefaultImpl
+	vfs.DentryMetadataFileDescriptionImpl
+	vfs.NoLockFD
+}
+
+func (f *credCheckedFile) Release(context.Context) {}
+
+func (f *credCheckedFile) PWrite(ctx context.Context, src usermem.IOSequence, _ int64, _ vfs.WriteOptions) (int64, error) {
+	creds := auth.CredentialsFromContext(ctx)
+	if creds == nil {
+		return 0, linuxerr.EPERM
+	}
+	if err := vfs.GenericCheckPermissions(creds, vfs.MayWrite, 0o600, nil, auth.RootKUID, auth.RootKGID); err != nil {
+		return 0, err
+	}
+	return src.NumBytes(), nil
+}
+
+func (f *credCheckedFile) Write(ctx context.Context, src usermem.IOSequence, opts vfs.WriteOptions) (int64, error) {
+	return f.PWrite(ctx, src, 0, opts)
+}
+
+func openCredCheckedFileForTest(t *testing.T, k *kernel.Kernel) *vfs.FileDescription {
+	t.Helper()
+	sctx := k.SupervisorContext()
+	vfsObj := k.VFS()
+	rootCreds := auth.NewRootCredentials(k.RootUserNamespace())
+	vd := vfsObj.NewAnonVirtualDentry("[cred-checked]")
+	defer vd.DecRef(sctx)
+
+	impl := &credCheckedFile{}
+	if err := impl.vfsfd.Init(impl, uint32(linux.O_RDWR), rootCreds, vd.Mount(), vd.Dentry(), &vfs.FileDescriptionOptions{
+		UseDentryMetadata: true,
+	}); err != nil {
+		t.Fatalf("credCheckedFile.Init: %v", err)
+	}
+	t.Cleanup(func() { impl.vfsfd.DecRef(sctx) })
+	return &impl.vfsfd
+}
+
+func TestIOUringPersonalityCredentialsAndIsolation(t *testing.T) {
+	hRoot := bootIOUringTestTask(t, "iouring-personality")
+	dmesgFile := openCredCheckedFileForTest(t, hRoot.k)
+
+	unprivCreds := auth.NewUserCredentials(1000, 1000, nil, &auth.TaskCapabilities{}, hRoot.k.RootUserNamespace())
+	hUser := spawnPeerTaskWithCreds(t, hRoot, unprivCreds)
+
+	var (
+		ring1File *vfs.FileDescription
+		ring2File *vfs.FileDescription
+		persRoot  uint16
+		persUser  uint16
+	)
+
+	// Root creates two rings, installs dmesg_restrict, and registers a root personality on ring 1.
+	hRoot.run(t, func(task *kernel.Task) error {
+		r1FD, _, _, _, err := setupRingForTask(task, hRoot.scratch, 8, linux.IORING_SETUP_NO_SQARRAY, 0)
+		if err != nil {
+			return err
+		}
+		r2FD, _, _, _, err := setupRingForTask(task, hRoot.scratch+256, 8, linux.IORING_SETUP_NO_SQARRAY, 0)
+		if err != nil {
+			return err
+		}
+		ring1File = task.GetFile(r1FD)
+		ring2File = task.GetFile(r2FD)
+
+		// Nonzero arg or nrArgs must fail with EINVAL.
+		if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+			{Value: uintptr(r1FD)},
+			{Value: linux.IORING_REGISTER_PERSONALITY},
+			{Value: uintptr(hRoot.scratch)},
+			{Value: 0},
+		}); !linuxerr.Equals(linuxerr.EINVAL, err) {
+			return fmt.Errorf("REGISTER_PERSONALITY(nonzero arg) = %v, want EINVAL", err)
+		}
+		if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+			{Value: uintptr(r1FD)},
+			{Value: linux.IORING_REGISTER_PERSONALITY},
+			{Value: 0},
+			{Value: 1},
+		}); !linuxerr.Equals(linuxerr.EINVAL, err) {
+			return fmt.Errorf("REGISTER_PERSONALITY(nonzero nrArgs) = %v, want EINVAL", err)
+		}
+
+		rval, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+			{Value: uintptr(r1FD)},
+			{Value: linux.IORING_REGISTER_PERSONALITY},
+			{Value: 0},
+			{Value: 0},
+		})
+		if err != nil || rval < 1 {
+			return fmt.Errorf("REGISTER_PERSONALITY(root) = (%d, %v), want (>=1, nil)", rval, err)
+		}
+		persRoot = uint16(rval)
+		return nil
+	})
+	defer ring1File.DecRef(hRoot.k.SupervisorContext())
+	defer ring2File.DecRef(hRoot.k.SupervisorContext())
+
+	// Unprivileged task (UID 1000, no CAP_SYS_ADMIN) shares ring 1, ring 2, and dmesg_restrict.
+	hUser.run(t, func(task *kernel.Task) error {
+		r1FD, err := task.NewFDFrom(0, ring1File, kernel.FDFlags{})
+		if err != nil {
+			return err
+		}
+		r2FD, err := task.NewFDFrom(0, ring2File, kernel.FDFlags{})
+		if err != nil {
+			return err
+		}
+		dmesgFD, err := task.NewFDFrom(0, dmesgFile, kernel.FDFlags{})
+		if err != nil {
+			return err
+		}
+
+		// Register unprivileged personality on ring 1.
+		rval, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+			{Value: uintptr(r1FD)},
+			{Value: linux.IORING_REGISTER_PERSONALITY},
+			{Value: 0},
+			{Value: 0},
+		})
+		if err != nil || rval < 1 {
+			return fmt.Errorf("REGISTER_PERSONALITY(user) = (%d, %v)", rval, err)
+		}
+		persUser = uint16(rval)
+		if persUser == persRoot {
+			return fmt.Errorf("user personality id %d collides with root id %d", persUser, persRoot)
+		}
+
+		// Map ring 1 and ring 2 into user task's address space.
+		mapExistingRing := func(fd int32, sqEntries, cqEntries uint32) (linux.IOUringParams, hostarch.Addr, hostarch.Addr, error) {
+			f := task.GetFile(fd)
+			defer f.DecRef(task)
+			params := linux.IOUringParams{
+				SqEntries: sqEntries,
+				CqEntries: cqEntries,
+				SqOff:     linux.PreComputedIOSqRingOffsets(),
+				CqOff:     linux.PreComputedIOCqRingOffsets(),
+			}
+			cqesOff, _ := hostarch.CacheLineRoundUp(uint64((*linux.IORings)(nil).SizeBytes()))
+			params.CqOff.Cqes = uint32(cqesOff)
+			ringsLen, _ := hostarch.Addr(cqesOff + uint64(cqEntries)*16).RoundUp()
+			sqesLen, _ := hostarch.Addr(uint64(sqEntries) * 64).RoundUp()
+
+			ringsOpts := memmap.MMapOpts{Length: uint64(ringsLen), Offset: linux.IORING_OFF_SQ_RING, Perms: hostarch.ReadWrite, MaxPerms: hostarch.ReadWrite}
+			if err := f.ConfigureMMap(task, &ringsOpts); err != nil {
+				return params, 0, 0, err
+			}
+			ringsAddr, err := task.MemoryManager().MMap(task, ringsOpts)
+			if ringsOpts.MappingIdentity != nil {
+				ringsOpts.MappingIdentity.DecRef(task)
+			}
+			if err != nil {
+				return params, 0, 0, err
+			}
+			sqesOpts := memmap.MMapOpts{Length: uint64(sqesLen), Offset: linux.IORING_OFF_SQES, Perms: hostarch.ReadWrite, MaxPerms: hostarch.ReadWrite}
+			if err := f.ConfigureMMap(task, &sqesOpts); err != nil {
+				return params, 0, 0, err
+			}
+			sqesAddr, err := task.MemoryManager().MMap(task, sqesOpts)
+			if sqesOpts.MappingIdentity != nil {
+				sqesOpts.MappingIdentity.DecRef(task)
+			}
+			return params, ringsAddr, sqesAddr, err
+		}
+
+		p1, rings1, sqes1, err := mapExistingRing(r1FD, 8, 16)
+		if err != nil {
+			return fmt.Errorf("map ring1: %w", err)
+		}
+		p2, rings2, sqes2, err := mapExistingRing(r2FD, 8, 16)
+		if err != nil {
+			return fmt.Errorf("map ring2: %w", err)
+		}
+
+		oneAddr := hUser.scratch + 512
+		zeroAddr := hUser.scratch + 528
+		pipeFDsAddr := hUser.scratch + 544
+		if _, err := task.CopyOutBytes(oneAddr, []byte("1\n")); err != nil {
+			return err
+		}
+		if _, err := task.CopyOutBytes(zeroAddr, []byte("0\n")); err != nil {
+			return err
+		}
+
+		submitOne := func(fd int32, params linux.IOUringParams, ringsAddr, sqesAddr hostarch.Addr, seq uint32, sqe linux.IOUringSqe, pers uint16) (linux.IOUringCqe, error) {
+			if err := putSQEWithPersonality(task, sqesAddr, seq&(params.SqEntries-1), sqe, pers); err != nil {
+				return linux.IOUringCqe{}, err
+			}
+			if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), seq+1); err != nil {
+				return linux.IOUringCqe{}, err
+			}
+			if _, err := ioUringEnterBounded(task, fd, 1, 1, 0); err != nil {
+				return linux.IOUringCqe{}, err
+			}
+			cqe, err := getUserCQEByMask(task, ringsAddr, params, seq)
+			if err != nil {
+				return cqe, err
+			}
+			if err := putUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Head), seq+1); err != nil {
+				return cqe, err
+			}
+			return cqe, nil
+		}
+
+		// 1. Unprivileged task with personality=0 fails EACCES on root-owned file.
+		cqe, err := submitOne(r1FD, p1, rings1, sqes1, 0, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_WRITE,
+			Fd:              dmesgFD,
+			AddrOrSpliceOff: uint64(oneAddr),
+			Len:             2,
+			UserData:        101,
+		}, 0)
+		if err != nil {
+			return err
+		}
+		if cqe.Res != -int32(linuxerr.EACCES.Errno()) {
+			return fmt.Errorf("unpriv write with pers=0: res=%d, want -EACCES", cqe.Res)
+		}
+
+		// 2. Same unprivileged task with persRoot succeeds (inline site).
+		cqe, err = submitOne(r1FD, p1, rings1, sqes1, 1, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_WRITE,
+			Fd:              dmesgFD,
+			AddrOrSpliceOff: uint64(oneAddr),
+			Len:             2,
+			UserData:        102,
+		}, persRoot)
+		if err != nil {
+			return err
+		}
+		if cqe.Res != 2 {
+			return fmt.Errorf("unpriv write with persRoot (inline): res=%d, want 2", cqe.Res)
+		}
+
+		// 3. Same unprivileged task with persRoot + IOSQE_ASYNC succeeds (worker site).
+		cqe, err = submitOne(r1FD, p1, rings1, sqes1, 2, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_WRITE,
+			Flags:           linux.IOSQE_ASYNC,
+			Fd:              dmesgFD,
+			AddrOrSpliceOff: uint64(zeroAddr),
+			Len:             2,
+			UserData:        103,
+		}, persRoot)
+		if err != nil {
+			return err
+		}
+		if cqe.Res != 2 {
+			return fmt.Errorf("unpriv write with persRoot (worker): res=%d, want 2", cqe.Res)
+		}
+
+		// 4. IORING_OP_PIPE with persRoot creates pipe owned by UID 0; with pers=0 owned by UID 1000.
+		cqe, err = submitOne(r1FD, p1, rings1, sqes1, 3, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_PIPE,
+			AddrOrSpliceOff: uint64(pipeFDsAddr),
+			UserData:        104,
+		}, persRoot)
+		if err != nil || cqe.Res != 0 {
+			return fmt.Errorf("PIPE(persRoot) = (%+v, %v), want Res=0", cqe, err)
+		}
+		var pipeBuf [8]byte
+		if _, err := task.CopyInBytes(pipeFDsAddr, pipeBuf[:]); err != nil {
+			return err
+		}
+		pR := int32(hostarch.ByteOrder.Uint32(pipeBuf[0:4]))
+		pf := task.GetFile(pR)
+		if pf == nil {
+			return fmt.Errorf("pipe fd %d missing", pR)
+		}
+		st, err := pf.Stat(task, vfs.StatOptions{Mask: linux.STATX_UID | linux.STATX_GID})
+		pf.DecRef(task)
+		if err != nil {
+			return err
+		}
+		if st.UID != 0 || st.GID != 0 {
+			return fmt.Errorf("PIPE(persRoot) uid/gid = (%d, %d), want (0, 0)", st.UID, st.GID)
+		}
+
+		// 5. Personality ID registered on ring 1 is invalid on ring 2 (-EINVAL).
+		cqe, err = submitOne(r2FD, p2, rings2, sqes2, 0, linux.IOUringSqe{
+			Opcode:   linux.IORING_OP_NOP,
+			UserData: 105,
+		}, persRoot)
+		if err != nil {
+			return err
+		}
+		if cqe.Res != -int32(linuxerr.EINVAL.Errno()) {
+			return fmt.Errorf("cross-ring personality on ring2: res=%d, want -EINVAL", cqe.Res)
+		}
+
+		// 6. Unknown personality ID fails with -EINVAL.
+		cqe, err = submitOne(r1FD, p1, rings1, sqes1, 4, linux.IOUringSqe{
+			Opcode:   linux.IORING_OP_NOP,
+			UserData: 106,
+		}, 9999)
+		if err != nil {
+			return err
+		}
+		if cqe.Res != -int32(linuxerr.EINVAL.Errno()) {
+			return fmt.Errorf("unknown personality: res=%d, want -EINVAL", cqe.Res)
+		}
+
+		// 7. Unregister persRoot and verify subsequent submission fails with -EINVAL.
+		if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+			{Value: uintptr(r1FD)},
+			{Value: linux.IORING_UNREGISTER_PERSONALITY},
+			{Value: 0},
+			{Value: uintptr(persRoot)},
+		}); err != nil {
+			return fmt.Errorf("UNREGISTER_PERSONALITY(persRoot): %w", err)
+		}
+		if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+			{Value: uintptr(r1FD)},
+			{Value: linux.IORING_UNREGISTER_PERSONALITY},
+			{Value: 0},
+			{Value: uintptr(persRoot)},
+		}); !linuxerr.Equals(linuxerr.EINVAL, err) {
+			return fmt.Errorf("second UNREGISTER_PERSONALITY = %v, want EINVAL", err)
+		}
+		cqe, err = submitOne(r1FD, p1, rings1, sqes1, 5, linux.IOUringSqe{
+			Opcode:   linux.IORING_OP_NOP,
+			UserData: 107,
+		}, persRoot)
+		if err != nil {
+			return err
+		}
+		if cqe.Res != -int32(linuxerr.EINVAL.Errno()) {
+			return fmt.Errorf("unregistered personality: res=%d, want -EINVAL", cqe.Res)
+		}
+		return nil
+	})
+
+	// Root submitting with persUser fails EPERM on dmesg_restrict, while pers=0 succeeds.
+	hRoot.run(t, func(task *kernel.Task) error {
+		dmesgFD, err := task.NewFDFrom(0, dmesgFile, kernel.FDFlags{})
+		if err != nil {
+			return err
+		}
+		r1FD, err := task.NewFDFrom(0, ring1File, kernel.FDFlags{})
+		if err != nil {
+			return err
+		}
+		// Unregistering invalid personality id 0 fails EINVAL.
+		if _, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+			{Value: uintptr(r1FD)},
+			{Value: linux.IORING_UNREGISTER_PERSONALITY},
+			{Value: 0},
+			{Value: 0},
+		}); !linuxerr.Equals(linuxerr.EINVAL, err) {
+			return fmt.Errorf("UNREGISTER_PERSONALITY(0) = %v, want EINVAL", err)
+		}
+
+		// Map ring 1 on root task and submit using persUser (unprivileged) vs pers=0 (root).
+		params := linux.IOUringParams{
+			SqEntries: 8,
+			CqEntries: 16,
+			SqOff:     linux.PreComputedIOSqRingOffsets(),
+			CqOff:     linux.PreComputedIOCqRingOffsets(),
+		}
+		cqesOff, _ := hostarch.CacheLineRoundUp(uint64((*linux.IORings)(nil).SizeBytes()))
+		params.CqOff.Cqes = uint32(cqesOff)
+		ringsLen, _ := hostarch.Addr(cqesOff + uint64(params.CqEntries)*16).RoundUp()
+		sqesLen, _ := hostarch.Addr(uint64(params.SqEntries) * 64).RoundUp()
+
+		ringsOpts := memmap.MMapOpts{Length: uint64(ringsLen), Offset: linux.IORING_OFF_SQ_RING, Perms: hostarch.ReadWrite, MaxPerms: hostarch.ReadWrite}
+		if err := ring1File.ConfigureMMap(task, &ringsOpts); err != nil {
+			return err
+		}
+		ringsAddr, err := task.MemoryManager().MMap(task, ringsOpts)
+		if ringsOpts.MappingIdentity != nil {
+			ringsOpts.MappingIdentity.DecRef(task)
+		}
+		if err != nil {
+			return err
+		}
+		sqesOpts := memmap.MMapOpts{Length: uint64(sqesLen), Offset: linux.IORING_OFF_SQES, Perms: hostarch.ReadWrite, MaxPerms: hostarch.ReadWrite}
+		if err := ring1File.ConfigureMMap(task, &sqesOpts); err != nil {
+			return err
+		}
+		sqesAddr, err := task.MemoryManager().MMap(task, sqesOpts)
+		if sqesOpts.MappingIdentity != nil {
+			sqesOpts.MappingIdentity.DecRef(task)
+		}
+		if err != nil {
+			return err
+		}
+
+		var tailBuf [4]byte
+		if _, err := task.CopyInBytes(ringsAddr+hostarch.Addr(params.SqOff.Tail), tailBuf[:]); err != nil {
+			return err
+		}
+		seq := hostarch.ByteOrder.Uint32(tailBuf[:])
+
+		zeroAddr := hRoot.scratch + 1024
+		if _, err := task.CopyOutBytes(zeroAddr, []byte("0\n")); err != nil {
+			return err
+		}
+		// Root task with unprivileged persUser must fail with -EACCES.
+		if err := putSQEWithPersonality(task, sqesAddr, seq&(params.SqEntries-1), linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_WRITE,
+			Fd:              dmesgFD,
+			AddrOrSpliceOff: uint64(zeroAddr),
+			Len:             2,
+			UserData:        108,
+		}, persUser); err != nil {
+			return err
+		}
+		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), seq+1); err != nil {
+			return err
+		}
+		if _, err := ioUringEnterBounded(task, r1FD, 1, 1, 0); err != nil {
+			return err
+		}
+		cqe, err := getUserCQEByMask(task, ringsAddr, params, seq)
+		if err != nil {
+			return err
+		}
+		if cqe.Res != -int32(linuxerr.EACCES.Errno()) {
+			return fmt.Errorf("root write with unpriv persUser: res=%d, want -EACCES", cqe.Res)
+		}
+		return nil
+	})
 }
 
 func TestIOUringRegisteredRingFDReleasedOnTaskExit(t *testing.T) {
@@ -948,4 +1392,13 @@ func TestIOUringIdentityConcurrentAccess(t *testing.T) {
 		})
 	}()
 	wg.Wait()
+}
+
+func putSQEWithPersonality(task *kernel.Task, sqesAddr hostarch.Addr, idx uint32, sqe linux.IOUringSqe, pers uint16) error {
+	var buf [64]byte
+	sqe.MarshalBytes(buf[:])
+	// Byte offset 42 holds sqe.personality in struct io_uring_sqe.
+	hostarch.ByteOrder.PutUint16(buf[42:44], pers)
+	_, err := task.CopyOutBytes(sqesAddr+hostarch.Addr(idx)*64, buf[:])
+	return err
 }
