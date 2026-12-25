@@ -444,6 +444,27 @@ var boundaryRules = []importRule{
 		forbidden:     tier2UpperBans,
 		forbiddenProd: []string{"pkg/sentry/platform/*"},
 	},
+	// The evdev core holds the input devices, the clients, and the event queues.
+	// It is pure Go and never imports the Sentry. The event files and uinput are
+	// in the package pkg/sentry/devices/input, which has its own rule.
+	// The core is not in sentryAPIUsers, because that list adds the exceptions
+	// of a Sentry package, such as pkg/context and pkg/log.
+	{
+		pkg:       "pkg/sentry/devices/input/evdev",
+		tier:      Tier1Additive,
+		allowed:   []string{"pkg/errors/linuxerr", "pkg/sync"},
+		forbidden: append([]string{pkgSentryAll}, tier2UpperBans...),
+	},
+	// The event files copy bytes between guest memory and the evdev core. Each
+	// VFS has its own table of input devices. The package registers the minors of
+	// the event files and holds no host handle.
+	{
+		pkg:           "pkg/sentry/devices/input",
+		tier:          Tier1Additive,
+		allowed:       []string{"internal/weakmap", "pkg/abi/linux", "pkg/sync", "pkg/waiter", "pkg/sentry/arch", "pkg/sentry/devices/input/evdev", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/ktime", "pkg/sentry/vfs"},
+		forbidden:     tier2UpperBans,
+		forbiddenProd: []string{"pkg/sentry/platform/*"},
+	},
 	{
 		pkg:           "pkg/sentry/devices/loopdev",
 		tier:          Tier1Additive,
@@ -910,7 +931,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/sentry/fsimpl/sys",
 		tier:      Tier2Sibling,
-		allowed:   []string{"internal/weakmap", "pkg/abi/linux", "pkg/atomicbitops", "pkg/context", "pkg/errors/linuxerr", "pkg/fspath", "pkg/hostarch", "pkg/ipset", "pkg/sentry/blockdev", "pkg/sentry/fsimpl/kernfs", "pkg/sentry/inet", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/socket/netfilter", "pkg/sentry/socket/netstack", "pkg/sentry/vfs", "pkg/tcpip/*", "pkg/usermem"},
+		allowed:   []string{"internal/weakmap", "pkg/abi/linux", "pkg/atomicbitops", "pkg/context", "pkg/errors/linuxerr", "pkg/fspath", "pkg/hostarch", "pkg/ipset", "pkg/sentry/blockdev", "pkg/sentry/devices/input", "pkg/sentry/fsimpl/kernfs", "pkg/sentry/inet", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/socket/netfilter", "pkg/sentry/socket/netstack", "pkg/sentry/vfs", "pkg/tcpip/*", "pkg/usermem"},
 		forbidden: append([]string{xSysWindows, "pkg/sentry/platform/*"}, tier2UpperBans...),
 	},
 	{
@@ -1141,6 +1162,7 @@ var sentryAPIUsers = []string{
 	"pkg/sentry/devices/binder",
 	"pkg/sentry/devices/ashmem",
 	"pkg/sentry/devices/dmaheap",
+	"pkg/sentry/devices/input",
 	"pkg/sentry/devices/loopdev",
 	"pkg/sentry/fsimpl/binderfs",
 	"pkg/sentry/platform/whpx",
@@ -1235,6 +1257,8 @@ var boundaryExceptions = []importException{
 	{[]string{"pkg/sentry/fsimpl/binderfs"}, "pkg/refs", "binderfs directory nodes count references with refs.RefCounter"},
 	// Android guest netlink: the SO_TIMESTAMP getter returns the result type of GetSockOpt.
 	{[]string{"pkg/sentry/socket/netlink"}, "pkg/marshal", "the Android SO_TIMESTAMP getter returns marshal.Marshallable, as GetSockOpt does"},
+	// The read progress of a uevent socket reads the readiness mask of Readiness.
+	{[]string{"pkg/sentry/socket/netlink"}, "pkg/waiter", "the read progress of a uevent socket reads the waiter.EventMask of Readiness"},
 }
 
 // boundaryTestExceptions apply to _test.go files only.
@@ -1291,6 +1315,8 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/fsimpl/overlay"}, "pkg/sentry/fsimpl/tmpfs", "overlay save and restore tests mount tmpfs layers"},
 	{[]string{"pkg/sentry/devices/memdev", "pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/fsimpl/overlay", "pkg/sentry/fsimpl/proc", "pkg/sentry/fsimpl/sys", "pkg/sentry/mm", "pkg/sentry/loader"}, "pkg/sentry/limits", "unit tests attach a limits.LimitSet to test contexts"},
 	{[]string{"pkg/sentry/fsimpl/sys"}, "pkg/syserr", "sysfs unit tests compare syserr error codes"},
+	{[]string{"pkg/sentry/fsimpl/sys"}, "pkg/sentry/devices/input/evdev", "input sysfs tests describe each device with evdev.Caps"},
+	{[]string{"pkg/sentry/fsimpl/sys"}, "pkg/refs", "input sysfs tests turn on the leak checker for the reference counts of the folders"},
 	{[]string{"pkg/sentry/mm", "pkg/sentry/loader", "pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts"}, "pkg/sentry/arch", "unit tests construct arch.Context64 address spaces or syscall tables"},
 	{[]string{"pkg/sentry/loader", "pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/syscalls/linux"}, "pkg/abi", "unit tests pass abi.Linux to arch or syscall table registration"},
 	{[]string{"pkg/sentry/loader", "pkg/sentry/mm"}, "pkg/abi/linux", "unit tests construct Linux ABI headers and exercise marshal CopyIn/CopyOut paths"},
@@ -1327,6 +1353,7 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/socket/netlink/uevent"}, "pkg/sentry/vfs", "uevent kernel fixture mounts the root file system through the VFS"},
 	{[]string{"pkg/sentry/socket/netlink/uevent"}, "pkg/sentry/ktime", "uevent unit tests pass a zero deadline to RecvMsg"},
 	{[]string{"pkg/sentry/socket/netlink/uevent"}, "pkg/abi/linux/errno", "uevent unit tests assert Linux errno constants"},
+	{[]string{"pkg/sentry/socket/netlink/uevent"}, "pkg/waiter", "uevent unit tests poll a socket with Readiness"},
 	{[]string{"pkg/sentry/socket/netfilter", "pkg/tcpip/transport/tcp", "tools/gostateify"}, "pkg/state", "stateify round-trip unit tests serialize and restore structs with pkg/state"},
 	{[]string{"pkg/sentry/pgalloc"}, "pkg/sentry/state/stateio", "save and restore unit tests construct stateio async page streams"},
 	{[]string{"pkg/sentry/pgalloc"}, "pkg/compressio", "save and restore unit tests round-trip streams through compressio"},
@@ -1402,7 +1429,7 @@ var boundaryTestExceptions = []importException{
 }
 
 // androidDevicePkgs lists the Android guest device packages that have unit tests.
-var androidDevicePkgs = []string{"pkg/sentry/devices/binder", "pkg/sentry/devices/ashmem", "pkg/sentry/devices/dmaheap", "pkg/sentry/devices/loopdev", "pkg/sentry/fsimpl/binderfs", "pkg/sentry/fsimpl/ext4ro"}
+var androidDevicePkgs = []string{"pkg/sentry/devices/binder", "pkg/sentry/devices/ashmem", "pkg/sentry/devices/dmaheap", "pkg/sentry/devices/input", "pkg/sentry/devices/loopdev", "pkg/sentry/fsimpl/binderfs", "pkg/sentry/fsimpl/ext4ro"}
 
 // kernelFixturePkgs lists the packages that have a copy of the kernel task fixture of ashmem.
 var kernelFixturePkgs = []string{"pkg/sentry/syscalls/linux", "pkg/sentry/fsimpl/proc", "pkg/sentry/socket/netlink", "pkg/sentry/socket/netlink/uevent"}

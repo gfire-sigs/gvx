@@ -182,6 +182,10 @@ type Sandbox struct {
 	closed               bool
 	closeAttempt         *closeAttempt
 	closeErr             error
+
+	// inputTouch is the touch screen and the rate limit of input.touch. The
+	// zero value is ready for use.
+	inputTouch inputTouch
 }
 
 type closeAttempt struct {
