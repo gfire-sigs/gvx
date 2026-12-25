@@ -16,8 +16,8 @@ github.com/opencontainers/go-digest v1.0.0 h1:apOUWs51W5PlhuyGyz9FCeeBIOUDA/6nW8
 github.com/opencontainers/go-digest v1.0.0/go.mod h1:0JzlMkj0TRzQZfJkVvzbP0HBR3IKzErnv2BNG4W4MAM=
 github.com/opencontainers/image-spec v1.1.1 h1:y0fUlFfIZhPF1W537XOLg0/fcx6zcHCJwooC2xJA040=
 github.com/opencontainers/image-spec v1.1.1/go.mod h1:qpqAh3Dmcf36wStyyWU+kCeDgrGnAve2nCC8+7h8Q0M=
-github.com/rabbitson87/ggfx v0.0.0-20261221115251-36e4083521cd h1:SazVw85gCmwIK2Bmc62gRtP2spkNk/7c7B8nMVg/KW0=
-github.com/rabbitson87/ggfx v0.0.0-20261221115251-36e4083521cd/go.mod h1:zagvQSSorff4/616A4SNwr1IDy7RspBhYqWoKFxZg4k=
+github.com/rabbitson87/ggfx v0.0.0-20261222164218-832fa653fd76 h1:w87J7dXx6tlhZYY8bQi7ovG8K1XycExFmcNw1oQrnlo=
+github.com/rabbitson87/ggfx v0.0.0-20261222164218-832fa653fd76/go.mod h1:zagvQSSorff4/616A4SNwr1IDy7RspBhYqWoKFxZg4k=
 golang.org/x/arch v0.32.0 h1:NjGf8/xGf5JgAJ4dw4NtME5R1L7xatagqAg95T3LgII=
 golang.org/x/arch v0.32.0/go.mod h1:KcJSod3cqT2dKcjBxqTyGfbumNikqU9p5tHJinPJnuY=
 golang.org/x/crypto v0.59.0 h1:xS2jhqYbzNrpvkWP2YTDf4TJwBy3ykR03i8vFDxEc7c=

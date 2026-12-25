@@ -1225,9 +1225,11 @@ var boundaryExceptions = []importException{
 	{[]string{"pkg/sentry/platform/systrap"}, "pkg/sentry/platform/systrap/rseqarea", "Linux systrap siblings reference rseqarea layout definitions"},
 	{[]string{"pkg/sentry/platform/systrap"}, "pkg/sentry/platform/systrap/stubfilter", "Linux stub seccomp builder imports stubfilter"},
 	{[]string{"pkg/sentry/platform/systrap"}, "pkg/hostsyscall", "the mseal probe child makes raw system calls after beforeFork, as forkStub does"},
+	{[]string{"pkg/sentry/arch"}, "pkg/cpuid", "ptrace_amd64_xplat.go passes the CPU feature set to PtraceSetRegSet"},
 	{[]string{"pkg/sentry/kernel"}, "pkg/hostarch", "addrhole_xplat.go returns platform address holes as hostarch.AddrRange"},
 	{[]string{"pkg/sentry/kernel"}, "pkg/errors/linuxerr", "kmsg_xplat.go returns EINVAL for /dev/kmsg writes above 1024 bytes"},
 	{[]string{"pkg/sentry/kernel"}, "pkg/waiter", "kmsg_xplat.go wakes /dev/kmsg and syslog readers via waiter.Queue"},
+	{[]string{"pkg/sentry/kernel"}, "pkg/metric", "seccomp_vsyscall_xplat.go counts each vsyscall in the weirdness metric"},
 	{[]string{"pkg/cpuid"}, "pkg/log", "arm64 feature discovery logs unrecognized CPU register fields"},
 	{[]string{"pkg/cpuid"}, "pkg/sentry/platform/hvcommon", "windows arm64 reads guest MIDR_EL1 and ID register definitions from hvcommon"},
 
@@ -1279,6 +1281,17 @@ var boundaryExceptions = []importException{
 
 // boundaryTestExceptions apply to _test.go files only.
 var boundaryTestExceptions = []importException{
+	{[]string{"pkg/sentry/kernel"}, "pkg/bpf", "seccomp order tests build a syscall filter"},
+	{[]string{"pkg/sentry/kernel"}, "pkg/cpuid", "seccomp order tests initialize the CPU features of the arch context"},
+	{[]string{"pkg/sentry/kernel"}, "pkg/sentry/arch", "seccomp order tests build the registers of a task"},
+	{[]string{"pkg/sentry/kernel"}, "pkg/context", "vsyscall tests build the memory manager of a task"},
+	{[]string{"pkg/sentry/kernel"}, "pkg/memutil", "vsyscall tests create the memory file that backs the stack of a task"},
+	{[]string{"pkg/sentry/kernel"}, "pkg/sentry/limits", "vsyscall tests give the memory manager its limits"},
+	{[]string{"pkg/sentry/kernel"}, "pkg/sentry/memmap", "vsyscall tests map the stack of a task"},
+	{[]string{"pkg/sentry/kernel"}, "pkg/sentry/mm", "vsyscall tests read the return address from the stack of a task"},
+	{[]string{"pkg/sentry/kernel"}, "pkg/sentry/pgalloc", "vsyscall tests allocate the pages of the stack of a task"},
+	{[]string{"pkg/sentry/kernel"}, "pkg/usermem", "vsyscall tests write the return address to the stack of a task"},
+	{[]string{"pkg/sentry/kernel"}, "pkg/sentry/usage", "group exit tests give each task and thread group the I/O usage record that the exit path accumulates into"},
 	{[]string{"pkg/sentry/devices/loopdev"}, "pkg/sentry/fsimpl/sys", "loop tests read the loop folder through the sysfs mount"},
 	{[]string{"pkg/sentry/fsimpl/proc", "pkg/sentry/vfs", "pkg/sentry/iouring"}, "pkg/sentry/fsimpl/nsfs", "sysctl, mount and worker identity tests use reference-counted namespace inodes"},
 	{[]string{"pkg/sentry/vfs"}, "pkg/refs", "the mount namespace clone fixture implements NamespaceInodeGetter"},

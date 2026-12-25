@@ -819,6 +819,9 @@ func (t *Task) exitNotifyLocked(fromPtraceDetach bool) {
 			}
 		}
 	}
+	if fromPtraceDetach {
+		t.ignoreParentNoticeLocked()
+	}
 	if t.exitTracerAcked && t.exitParentAcked {
 		t.advanceExitStateLocked(TaskExitZombie, TaskExitDead)
 		for ns := t.tg.pidns; ns != nil; ns = ns.parent {
@@ -834,9 +837,7 @@ func (t *Task) exitNotifyLocked(fromPtraceDetach bool) {
 		if t != t.tg.leader {
 			t.notifyPIDFDsOnDeathLocked()
 			if tc == 1 {
-				// Our fromPtraceDetach doesn't matter here (in Linux terms, this
-				// is via a call to release_task()).
-				t.tg.leader.exitNotifyLocked(false)
+				t.tg.leader.notifyLeaderOnLastSiblingReapLocked()
 			}
 		} else if tc == 0 {
 			t.tg.pidWithinNS.Store(0)
