@@ -474,6 +474,17 @@ func TestPressureTriggerLimitIsPerSandbox(t *testing.T) {
 	defer pressureReleaseAll(ctxB, fdsB)
 }
 
+func assertEpollEventOnce(t *testing.T, ep *vfs.EpollInstance, label string) {
+	t.Helper()
+	events := ep.ReadEvents(nil, 4)
+	if len(events) != 1 || events[0].Events&linux.EPOLLPRI == 0 {
+		t.Fatalf("ReadEvents after %s = %+v, want 1 EPOLLPRI event", label, events)
+	}
+	if again := ep.ReadEvents(nil, 4); len(again) != 0 {
+		t.Fatalf("second ReadEvents after %s = %+v, want 0 events", label, again)
+	}
+}
+
 // TestPressureEpollDeliversEventFiredBeforeAddAndMod verifies that a trigger
 // event fired before EPOLL_CTL_ADD or EPOLL_CTL_MOD is not consumed and lost
 // during interest registration, and that epoll_wait delivers it exactly once.
@@ -492,12 +503,15 @@ func TestPressureEpollDeliversEventFiredBeforeAddAndMod(t *testing.T) {
 		t.Fatalf("trigger write: %v", err)
 	}
 
-	// Fire the trigger before adding fd to an epoll instance.
 	base := time.Now()
-	for i := 1; i <= 6; i++ {
-		pressureStateOf(f.k).sample(base.Add(time.Duration(i) * pressureSampleInterval))
+	sampleRange := func(from, to int) {
+		for i := from; i <= to; i++ {
+			pressureStateOf(f.k).sample(base.Add(time.Duration(i) * pressureSampleInterval))
+		}
 	}
 
+	// Fire the trigger before adding fd to an epoll instance.
+	sampleRange(1, 6)
 	epFD, err := f.k.VFS().NewEpollInstanceFD(ctx)
 	if err != nil {
 		t.Fatalf("NewEpollInstanceFD: %v", err)
@@ -509,40 +523,18 @@ func TestPressureEpollDeliversEventFiredBeforeAddAndMod(t *testing.T) {
 	if err := ep.AddInterest(fd, 1, ev); err != nil {
 		t.Fatalf("AddInterest: %v", err)
 	}
-	events := ep.ReadEvents(nil, 4)
-	if len(events) != 1 || events[0].Events&linux.EPOLLPRI == 0 {
-		t.Fatalf("ReadEvents after fire-before-ADD = %+v, want 1 EPOLLPRI event", events)
-	}
-	if again := ep.ReadEvents(nil, 4); len(again) != 0 {
-		t.Fatalf("second ReadEvents after fire-before-ADD = %+v, want 0 events", again)
-	}
+	assertEpollEventOnce(t, ep, "fire-before-ADD")
 
 	// Fire a second trigger before EPOLL_CTL_MOD and verify delivery.
-	for i := 7; i <= 16; i++ {
-		pressureStateOf(f.k).sample(base.Add(time.Duration(i) * pressureSampleInterval))
-	}
+	sampleRange(7, 16)
 	if err := ep.ModifyInterest(fd, 1, ev); err != nil {
 		t.Fatalf("ModifyInterest: %v", err)
 	}
-	events = ep.ReadEvents(nil, 4)
-	if len(events) != 1 || events[0].Events&linux.EPOLLPRI == 0 {
-		t.Fatalf("ReadEvents after fire-before-MOD = %+v, want 1 EPOLLPRI event", events)
-	}
-	if again := ep.ReadEvents(nil, 4); len(again) != 0 {
-		t.Fatalf("second ReadEvents after fire-before-MOD = %+v, want 0 events", again)
-	}
+	assertEpollEventOnce(t, ep, "fire-before-MOD")
 
 	// Fire a third trigger with epoll interest already registered.
-	for i := 17; i <= 26; i++ {
-		pressureStateOf(f.k).sample(base.Add(time.Duration(i) * pressureSampleInterval))
-	}
-	events = ep.ReadEvents(nil, 4)
-	if len(events) != 1 || events[0].Events&linux.EPOLLPRI == 0 {
-		t.Fatalf("ReadEvents after normal fire = %+v, want 1 EPOLLPRI event", events)
-	}
-	if again := ep.ReadEvents(nil, 4); len(again) != 0 {
-		t.Fatalf("second ReadEvents after normal fire = %+v, want 0 events", again)
-	}
+	sampleRange(17, 26)
+	assertEpollEventOnce(t, ep, "normal fire")
 }
 
 // TestPressurePollRegisterUnregisterConsumesOnce verifies the poll(2) sequence
