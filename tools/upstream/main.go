@@ -160,6 +160,13 @@ func validateOptionFlags(o options) error {
 	if o.tag != "" && o.mode != "versioncheck" {
 		return fmt.Errorf("-tag applies to -mode=versioncheck only, not to -mode=%s", o.mode)
 	}
+	if o.jsonOut && o.mode != "resolve" && o.mode != "triage" {
+		return fmt.Errorf("-json applies to resolve and triage only, not to -mode=%s", o.mode)
+	}
+	return validateTargetFlags(o)
+}
+
+func validateTargetFlags(o options) error {
 	if o.release != "" {
 		if o.mode != "resolve" && o.mode != "triage" && o.mode != "sync" {
 			return fmt.Errorf("-release applies to resolve, triage, and sync only, not to -mode=%s", o.mode)
@@ -176,9 +183,6 @@ func validateOptionFlags(o options) error {
 			return errConflictingResolved
 		}
 	}
-	if o.jsonOut && o.mode != "resolve" && o.mode != "triage" {
-		return fmt.Errorf("-json applies to resolve and triage only, not to -mode=%s", o.mode)
-	}
 	return nil
 }
 
@@ -194,9 +198,9 @@ func resolveMode(ctx context.Context, o options, stdout io.Writer) error {
 	if len(refs.PendingTags) > 0 {
 		pendingSuffix = " pending=" + strings.Join(refs.PendingTags, ",")
 	}
-	fmt.Fprintf(stdout, "go_branch=%s latest_release=%s (%s) mode=%s%s\n",
+	_, err = fmt.Fprintf(stdout, "go_branch=%s latest_release=%s (%s) mode=%s%s\n",
 		refs.GoBranchSHA, refs.ReleaseTag, refs.ReleaseTagSHA, refs.ResolutionMode, pendingSuffix)
-	return nil
+	return err
 }
 
 func triageMode(ctx context.Context, o options, patches *PatchSet, mask *FileMask, stdout io.Writer) error {

@@ -180,7 +180,7 @@ func GitSync(ctx context.Context, cfg GitSyncConfig) (SyncManifest, error) {
 	if oldSHA != "" {
 		if changed, diffErr := git(ctx, cfg.RootDir, "diff", "--name-only", oldSHA, target); diffErr == nil && changed != "" {
 			var filtered []string
-			for _, p := range strings.Split(changed, "\n") {
+			for p := range strings.SplitSeq(changed, "\n") {
 				p = strings.TrimSpace(p)
 				if p == "" || isTestFile(p) {
 					continue

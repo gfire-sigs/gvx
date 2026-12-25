@@ -103,7 +103,14 @@ func RunTriage(ctx context.Context, cfg TriageConfig) (TriageReport, error) {
 		}
 	}
 
-	manifest, delta, err := mergeMaskedTreeWithOptions(ctx, oldTree, newTree, cfg.RootDir, cfg.Mask, cfg.Patches, mergeOptions{dryRun: true})
+	manifest, delta, err := mergeMaskedTreeWithOptions(ctx, mergeRequest{
+		oldTree:  oldTree,
+		newTree:  newTree,
+		destRoot: cfg.RootDir,
+		mask:     cfg.Mask,
+		patches:  cfg.Patches,
+		opts:     mergeOptions{dryRun: true},
+	})
 	if err != nil {
 		return TriageReport{}, err
 	}
@@ -117,15 +124,35 @@ func RunTriage(ctx context.Context, cfg TriageConfig) (TriageReport, error) {
 		return TriageReport{}, fmt.Errorf("compute reachable packages: %w", err)
 	}
 
-	report := buildTriageReport(oldSHA, refs, delta, manifest.Conflicts, newTree, cfg.Mask, cfg.Patches, reachable)
+	report := buildTriageReport(triageBuildInput{
+		oldSHA:    oldSHA,
+		refs:      refs,
+		delta:     delta,
+		conflicts: manifest.Conflicts,
+		newTree:   newTree,
+		mask:      cfg.Mask,
+		patches:   cfg.Patches,
+		reachable: reachable,
+	})
 	return report, nil
 }
 
-func buildTriageReport(oldSHA string, refs UpstreamRefInfo, delta mergeDelta, conflicts []string, newTree *UpstreamTree, mask *FileMask, patches *PatchSet, reachable map[string]bool) TriageReport {
-	allChanged := make([]string, 0, len(delta.added)+len(delta.modified)+len(delta.deleted))
-	allChanged = append(allChanged, delta.added...)
-	allChanged = append(allChanged, delta.modified...)
-	allChanged = append(allChanged, delta.deleted...)
+type triageBuildInput struct {
+	oldSHA    string
+	refs      UpstreamRefInfo
+	delta     mergeDelta
+	conflicts []string
+	newTree   *UpstreamTree
+	mask      *FileMask
+	patches   *PatchSet
+	reachable map[string]bool
+}
+
+func buildTriageReport(in triageBuildInput) TriageReport {
+	allChanged := make([]string, 0, len(in.delta.added)+len(in.delta.modified)+len(in.delta.deleted))
+	allChanged = append(allChanged, in.delta.added...)
+	allChanged = append(allChanged, in.delta.modified...)
+	allChanged = append(allChanged, in.delta.deleted...)
 	slices.Sort(allChanged)
 	allChanged = slices.Compact(allChanged)
 
@@ -134,36 +161,34 @@ func buildTriageReport(oldSHA string, refs UpstreamRefInfo, delta mergeDelta, co
 	seams := make([]string, 0)
 
 	for _, rel := range allChanged {
-		if isLinkedFile(rel, reachable) {
+		if isLinkedFile(rel, in.reachable) {
 			linked = append(linked, rel)
 		} else {
 			unlinked = append(unlinked, rel)
 		}
-		if patches != nil {
-			if rule, ok := patches.Lookup(rel); ok && rule.Kind == PatchSeam {
+		if in.patches != nil {
+			if rule, ok := in.patches.Lookup(rel); ok && rule.Kind == PatchSeam {
 				seams = append(seams, rel)
 			}
 		}
 	}
 
-	staleRules := findStaleRulesForDeleted(delta.deleted, newTree, mask, patches)
-	watchlistHits := GroupWatchlistHits(collectNonTestChanged(delta))
-	if conflicts == nil {
-		conflicts = make([]string, 0)
-	}
+	staleRules := findStaleRulesForDeleted(in.delta.deleted, in.newTree, in.mask, in.patches)
+	watchlistHits := GroupWatchlistHits(collectNonTestChanged(in.delta))
+	conflicts := nonNilSlice(in.conflicts)
 
 	ring := classifyTriageRing(linked, seams, watchlistHits, conflicts, staleRules)
 	report := TriageReport{
 		Ring:           ring,
-		OldSHA:         oldSHA,
-		GoBranchSHA:    refs.GoBranchSHA,
-		ReleaseTag:     refs.ReleaseTag,
-		ReleaseTagSHA:  refs.ReleaseTagSHA,
-		ResolutionMode: refs.ResolutionMode,
-		PendingTags:    refs.PendingTags,
-		AddedFiles:     nonNilSlice(delta.added),
-		ModifiedFiles:  nonNilSlice(delta.modified),
-		DeletedFiles:   nonNilSlice(delta.deleted),
+		OldSHA:         in.oldSHA,
+		GoBranchSHA:    in.refs.GoBranchSHA,
+		ReleaseTag:     in.refs.ReleaseTag,
+		ReleaseTagSHA:  in.refs.ReleaseTagSHA,
+		ResolutionMode: in.refs.ResolutionMode,
+		PendingTags:    in.refs.PendingTags,
+		AddedFiles:     nonNilSlice(in.delta.added),
+		ModifiedFiles:  nonNilSlice(in.delta.modified),
+		DeletedFiles:   nonNilSlice(in.delta.deleted),
 		LinkedFiles:    linked,
 		UnlinkedFiles:  unlinked,
 		SeamFiles:      seams,
@@ -197,37 +222,10 @@ func findStaleRulesForDeleted(deleted []string, newTree *UpstreamTree, mask *Fil
 	if patches == nil || len(deleted) == 0 {
 		return stale
 	}
-	candidateDirs := make(map[string]Patch)
-	candidateTrees := make(map[string]Patch)
-	for _, rel := range deleted {
-		if _, ok := patches.files[rel]; ok {
-			stale = append(stale, rel)
-			continue
-		}
-		dirKey := path.Dir(rel) + "/"
-		if rule, ok := patches.dirs[dirKey]; ok {
-			candidateDirs[dirKey] = rule
-		}
-		for dir := path.Dir(rel); dir != "." && dir != "/"; dir = path.Dir(dir) {
-			treeKey := dir + "/"
-			if rule, ok := patches.trees[treeKey]; ok {
-				candidateTrees[treeKey] = rule
-			}
-		}
-	}
+	fileStale, candidateDirs, candidateTrees := collectDeletedRuleCandidates(deleted, patches)
+	stale = append(stale, fileStale...)
 	if newTree != nil && (len(candidateDirs) > 0 || len(candidateTrees) > 0) {
-		for rel := range newTree.Files {
-			if !isGoSource(rel) || ClassifyFile(rel) != Tier3Upstream {
-				continue
-			}
-			if mask != nil && mask.Decide(rel) != MaskInclude {
-				continue
-			}
-			delete(candidateDirs, path.Dir(rel)+"/")
-			for dir := path.Dir(rel); dir != "." && dir != "/"; dir = path.Dir(dir) {
-				delete(candidateTrees, dir+"/")
-			}
-		}
+		pruneLiveDirTreeRules(newTree, mask, candidateDirs, candidateTrees)
 		for _, rule := range candidateDirs {
 			stale = append(stale, rule.Path)
 		}
@@ -237,6 +235,43 @@ func findStaleRulesForDeleted(deleted []string, newTree *UpstreamTree, mask *Fil
 	}
 	slices.Sort(stale)
 	return slices.Compact(stale)
+}
+
+func collectDeletedRuleCandidates(deleted []string, patches *PatchSet) (fileStale []string, dirs, trees map[string]Patch) {
+	dirs = make(map[string]Patch)
+	trees = make(map[string]Patch)
+	for _, rel := range deleted {
+		if _, ok := patches.files[rel]; ok {
+			fileStale = append(fileStale, rel)
+			continue
+		}
+		dirKey := path.Dir(rel) + "/"
+		if rule, ok := patches.dirs[dirKey]; ok {
+			dirs[dirKey] = rule
+		}
+		for dir := path.Dir(rel); dir != "." && dir != "/"; dir = path.Dir(dir) {
+			treeKey := dir + "/"
+			if rule, ok := patches.trees[treeKey]; ok {
+				trees[treeKey] = rule
+			}
+		}
+	}
+	return fileStale, dirs, trees
+}
+
+func pruneLiveDirTreeRules(newTree *UpstreamTree, mask *FileMask, dirs, trees map[string]Patch) {
+	for rel := range newTree.Files {
+		if !isGoSource(rel) || ClassifyFile(rel) != Tier3Upstream {
+			continue
+		}
+		if mask != nil && mask.Decide(rel) != MaskInclude {
+			continue
+		}
+		delete(dirs, path.Dir(rel)+"/")
+		for dir := path.Dir(rel); dir != "." && dir != "/"; dir = path.Dir(dir) {
+			delete(trees, dir+"/")
+		}
+	}
 }
 
 func classifyTriageRing(linked, seams []string, watchlist []WatchlistDomainHit, conflicts, staleRules []string) string {
@@ -407,43 +442,58 @@ func runGoListQuery(ctx context.Context, absRoot string, q goListQuery) ([]strin
 	if err := cmd.Run(); err != nil {
 		return nil, fmt.Errorf("go list (%s/%s tags=%q dir=%s): %w: %s", q.goos, q.goarch, q.tags, q.dir, err, strings.TrimSpace(stderr.String()))
 	}
+	return decodeGoListPackages(&stdout, absRoot, q)
+}
 
-	dec := json.NewDecoder(&stdout)
+func decodeGoListPackages(r io.Reader, absRoot string, q goListQuery) ([]string, error) {
+	dec := json.NewDecoder(r)
 	var relDirs []string
 	for {
 		var pkg goListPackage
 		if err := dec.Decode(&pkg); err != nil {
 			if errors.Is(err, io.EOF) {
-				break
+				return relDirs, nil
 			}
 			return nil, fmt.Errorf("decode go list JSON (%s/%s): %w", q.goos, q.goarch, err)
 		}
-		if pkg.Error != nil && !isBenignGoListError(pkg.Error.Err) {
-			return nil, fmt.Errorf("go list package error (%s/%s %s): %s", q.goos, q.goarch, pkg.ImportPath, pkg.Error.Err)
+		if err := checkGoListPackageErrors(pkg, q); err != nil {
+			return nil, err
 		}
-		for _, depErr := range pkg.DepsErrors {
-			if !isBenignGoListError(depErr.Err) {
-				return nil, fmt.Errorf("go list dep error (%s/%s %s): %s", q.goos, q.goarch, pkg.ImportPath, depErr.Err)
-			}
+		if relSlash, ok := packageRelDir(absRoot, pkg.Dir); ok {
+			relDirs = append(relDirs, relSlash)
 		}
-		if pkg.Dir == "" {
-			continue
-		}
-		pkgDir, err := canonicalPath(pkg.Dir)
-		if err != nil {
-			continue
-		}
-		rel, err := filepath.Rel(absRoot, pkgDir)
-		if err != nil {
-			continue
-		}
-		relSlash := filepath.ToSlash(rel)
-		if relSlash == ".." || strings.HasPrefix(relSlash, "../") {
-			continue
-		}
-		relDirs = append(relDirs, relSlash)
 	}
-	return relDirs, nil
+}
+
+func checkGoListPackageErrors(pkg goListPackage, q goListQuery) error {
+	if pkg.Error != nil && !isBenignGoListError(pkg.Error.Err) {
+		return fmt.Errorf("go list package error (%s/%s %s): %s", q.goos, q.goarch, pkg.ImportPath, pkg.Error.Err)
+	}
+	for _, depErr := range pkg.DepsErrors {
+		if !isBenignGoListError(depErr.Err) {
+			return fmt.Errorf("go list dep error (%s/%s %s): %s", q.goos, q.goarch, pkg.ImportPath, depErr.Err)
+		}
+	}
+	return nil
+}
+
+func packageRelDir(absRoot, dir string) (string, bool) {
+	if dir == "" {
+		return "", false
+	}
+	pkgDir, err := canonicalPath(dir)
+	if err != nil {
+		return "", false
+	}
+	rel, err := filepath.Rel(absRoot, pkgDir)
+	if err != nil {
+		return "", false
+	}
+	relSlash := filepath.ToSlash(rel)
+	if relSlash == ".." || strings.HasPrefix(relSlash, "../") {
+		return "", false
+	}
+	return relSlash, true
 }
 
 func isBenignGoListError(msg string) bool {
@@ -457,11 +507,10 @@ func canonicalPath(p string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	resolved, err := filepath.EvalSymlinks(abs)
-	if err != nil {
-		return filepath.Clean(abs), nil
+	if resolved, evalErr := filepath.EvalSymlinks(abs); evalErr == nil {
+		abs = resolved
 	}
-	return filepath.Clean(resolved), nil
+	return filepath.Clean(abs), nil
 }
 
 func fileExists(p string) bool {

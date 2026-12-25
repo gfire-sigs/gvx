@@ -10,7 +10,6 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -271,27 +270,10 @@ func resolveLatestTagInWindows(ctx context.Context, bareDir, repoURL string, tag
 		if err != nil {
 			return UpstreamRefInfo{}, err
 		}
-		var pending []string
-		var matchedRef *UpstreamRefInfo
-		for i := len(tags) - 1; i >= 0; i-- {
-			tag := tags[i]
-			goSHA, mode, matched, err := matchTagOnGo(ctx, bareDir, commits, tag.sha, reachable)
-			if err != nil {
-				return UpstreamRefInfo{}, err
-			}
-			if matched {
-				matchedRef = &UpstreamRefInfo{
-					GoBranchSHA:    goSHA,
-					ReleaseTag:     tag.name,
-					ReleaseTagSHA:  tag.sha,
-					ResolutionMode: mode,
-					PendingTags:    pending,
-				}
-				break
-			}
-			pending = append(pending, tag.name)
+		matchedRef, err := matchLatestInWindow(ctx, bareDir, commits, tags, reachable)
+		if err != nil {
+			return UpstreamRefInfo{}, err
 		}
-
 		hasLargerWindow := wIdx+1 < len(windows) && len(commits) == window
 		if matchedRef != nil {
 			if len(matchedRef.PendingTags) == 0 || !hasLargerWindow {
@@ -312,6 +294,27 @@ func resolveLatestTagInWindows(ctx context.Context, bareDir, repoURL string, tag
 	return UpstreamRefInfo{}, fmt.Errorf("%w: %s (%s)", errReleaseNotOnGoBranch, newest.name, newest.sha)
 }
 
+func matchLatestInWindow(ctx context.Context, bareDir string, commits []goHistoryCommit, tags []remoteTag, reachable map[string]bool) (*UpstreamRefInfo, error) {
+	var pending []string
+	for _, tag := range slices.Backward(tags) {
+		goSHA, mode, matched, err := matchTagOnGo(ctx, bareDir, commits, tag.sha, reachable)
+		if err != nil {
+			return nil, err
+		}
+		if matched {
+			return &UpstreamRefInfo{
+				GoBranchSHA:    goSHA,
+				ReleaseTag:     tag.name,
+				ReleaseTagSHA:  tag.sha,
+				ResolutionMode: mode,
+				PendingTags:    pending,
+			}, nil
+		}
+		pending = append(pending, tag.name)
+	}
+	return nil, nil
+}
+
 func initTempBareRepo(ctx context.Context) (string, func() error, error) {
 	bareDir, err := os.MkdirTemp("", "gvx-upstream-resolve-*")
 	if err != nil {
@@ -326,19 +329,23 @@ func initTempBareRepo(ctx context.Context) (string, func() error, error) {
 	return bareDir, cleanup, nil
 }
 
-// removeWritableTree clears read-only bits on packfiles before removing dir so cleanup succeeds on Windows.
+// removeWritableTree clears read-only bits on packfiles via a root-scoped handle
+// before removing dir so cleanup succeeds on Windows without symlink traversal.
 func removeWritableTree(dir string) error {
-	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
+	if root, err := os.OpenRoot(dir); err == nil {
+		_ = fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			mode := fs.FileMode(0o600)
+			if d.IsDir() {
+				mode = 0o700
+			}
+			_ = root.Chmod(rel, mode)
 			return nil
-		}
-		mode := fs.FileMode(0o600)
-		if d.IsDir() {
-			mode = 0o700
-		}
-		_ = os.Chmod(p, mode)
-		return nil
-	})
+		})
+		_ = root.Close()
+	}
 	if err := os.RemoveAll(dir); err != nil {
 		return fmt.Errorf("remove temp bare repo %s: %w", dir, err)
 	}
@@ -429,8 +436,8 @@ func matchTagOnGo(ctx context.Context, bareDir string, commits []goHistoryCommit
 		return "", "", false, nil
 	}
 	// Walk oldest to newest to find the earliest first-parent go commit containing tagSHA.
-	for i := len(commits) - 1; i >= 0; i-- {
-		ok, err := gitIsAncestor(ctx, bareDir, tagSHA, commits[i].sha)
+	for i, c := range slices.Backward(commits) {
+		ok, err := gitIsAncestor(ctx, bareDir, tagSHA, c.sha)
 		if err != nil {
 			return "", "", false, err
 		}
@@ -439,10 +446,10 @@ func matchTagOnGo(ctx context.Context, bareDir string, commits []goHistoryCommit
 		}
 		// At the oldest commit of a truncated window, the first parent is a shallow graft on
 		// remote fetches, so widen to the next window instead of trusting an ambiguous boundary hit.
-		if i == len(commits)-1 && len(commits[i].parents) > 0 {
+		if i == len(commits)-1 && len(c.parents) > 0 {
 			return "", "", false, nil
 		}
-		return commits[i].sha, ResolutionFirstContaining, true, nil
+		return c.sha, ResolutionFirstContaining, true, nil
 	}
 	return "", "", false, nil
 }
@@ -484,7 +491,8 @@ func hardenedGitCmd(ctx context.Context, dir string, args ...string) *exec.Cmd {
 		}
 		env = append(env, kv)
 	}
-	cmd.Env = append(env, "GIT_TERMINAL_PROMPT=0")
+	env = append(env, "GIT_TERMINAL_PROMPT=0")
+	cmd.Env = env
 	return cmd
 }
 

@@ -174,10 +174,9 @@ func TestResolveTargetPendingAndPointReleases(t *testing.T) {
 	}
 }
 
-func TestResolveTargetEdgeCasesAndValidation(t *testing.T) {
-	isolateGit(t)
+func TestResolveTargetValidationAndParsing(t *testing.T) {
+	t.Parallel()
 
-	// Pinned ref requires no remote access.
 	pinned, err := ResolveTarget(t.Context(), "", testSHA, "")
 	if err != nil {
 		t.Fatalf("ResolveTarget(pinned): %v", err)
@@ -186,14 +185,12 @@ func TestResolveTargetEdgeCasesAndValidation(t *testing.T) {
 		t.Fatalf("pinned = %+v", pinned)
 	}
 
-	// Malformed release specs fail before touching git.
 	for _, bad := range []string{"release-20261207.01", "release-20261207.100", "release-99999999.0", "v1.0.0"} {
 		if _, err := ResolveTarget(t.Context(), "/nonexistent", "", bad); !errors.Is(err, errInvalidReleaseSpec) {
 			t.Fatalf("ResolveTarget(%q) err = %v, want %v", bad, err, errInvalidReleaseSpec)
 		}
 	}
 
-	// parseLsRemoteRefs ignores malformed SHAs and malformed release tags.
 	raw := "not-a-sha\trefs/tags/release-20261225.0\n" +
 		testSHA + "\trefs/heads/go\n" +
 		testSHA + "\trefs/tags/release-20261225.00\n" +
@@ -202,8 +199,11 @@ func TestResolveTargetEdgeCasesAndValidation(t *testing.T) {
 	if parsed.goTipSHA != testSHA || len(parsed.tags) != 1 || parsed.tags[0].name != "release-20261225.0" {
 		t.Fatalf("parseLsRemoteRefs = %+v", parsed)
 	}
+}
 
-	// Remote with refs/heads/go and zero release-* tags.
+func TestResolveTargetNoTagsAndMissingGoBranch(t *testing.T) {
+	isolateGit(t)
+
 	noTagsRepo := newGitRepo(t, map[string]string{"go.mod": "module gvisor.dev/gvisor\n"})
 	runGit(t, noTagsRepo, "branch", "-m", "go")
 	tip := gitCommitAll(t, noTagsRepo, "tip")
@@ -219,7 +219,6 @@ func TestResolveTargetEdgeCasesAndValidation(t *testing.T) {
 		t.Fatalf("ResolveTarget(missing tag) err = %v, want %v", err, errReleaseTagNotFound)
 	}
 
-	// Remote lacking refs/heads/go returns errUpstreamRefNotFound.
 	noGoRepo := newGitRepo(t, map[string]string{"README.md": "hi\n"})
 	runGit(t, noGoRepo, "branch", "-m", "main")
 	gitCommitAll(t, noGoRepo, "main")

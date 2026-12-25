@@ -372,7 +372,13 @@ func SyncUpstream(ctx context.Context, cfg SyncConfig) (SyncManifest, error) {
 	if err := os.MkdirAll(destRoot, 0o755); err != nil {
 		return SyncManifest{}, fmt.Errorf("mkdir %s: %w", destRoot, err)
 	}
-	manifest, delta, err := mergeMaskedTreeWithOptions(ctx, oldTree, tree, destRoot, cfg.Mask, cfg.Patches, mergeOptions{})
+	manifest, delta, err := mergeMaskedTreeWithOptions(ctx, mergeRequest{
+		oldTree:  oldTree,
+		newTree:  tree,
+		destRoot: destRoot,
+		mask:     cfg.Mask,
+		patches:  cfg.Patches,
+	})
 	if err != nil {
 		return SyncManifest{}, err
 	}
@@ -457,8 +463,18 @@ func ExtractMasked(tree *UpstreamTree, destRoot string, mask *FileMask) (SyncMan
 	return mergeMaskedTree(context.Background(), nil, tree, destRoot, mask, nil)
 }
 
+type mergeRequest struct {
+	oldTree  *UpstreamTree
+	newTree  *UpstreamTree
+	destRoot string
+	mask     *FileMask
+	patches  *PatchSet
+	opts     mergeOptions
+}
+
 type treeMerger struct {
 	destRoot string
+	mask     *FileMask
 	patches  *PatchSet
 	opts     mergeOptions
 	manifest *SyncManifest
@@ -486,17 +502,24 @@ func (m *treeMerger) close() error {
 }
 
 func mergeMaskedTree(ctx context.Context, oldTree, newTree *UpstreamTree, destRoot string, mask *FileMask, patches *PatchSet) (SyncManifest, error) {
-	manifest, _, err := mergeMaskedTreeWithOptions(ctx, oldTree, newTree, destRoot, mask, patches, mergeOptions{})
+	manifest, _, err := mergeMaskedTreeWithOptions(ctx, mergeRequest{
+		oldTree:  oldTree,
+		newTree:  newTree,
+		destRoot: destRoot,
+		mask:     mask,
+		patches:  patches,
+	})
 	return manifest, err
 }
 
-func mergeMaskedTreeWithOptions(ctx context.Context, oldTree, newTree *UpstreamTree, destRoot string, mask *FileMask, patches *PatchSet, opts mergeOptions) (_ SyncManifest, _ mergeDelta, err error) {
+func mergeMaskedTreeWithOptions(ctx context.Context, req mergeRequest) (_ SyncManifest, _ mergeDelta, err error) {
 	var manifest SyncManifest
 	var delta mergeDelta
 	merger := &treeMerger{
-		destRoot: destRoot,
-		patches:  patches,
-		opts:     opts,
+		destRoot: req.destRoot,
+		mask:     req.mask,
+		patches:  req.patches,
+		opts:     req.opts,
 		manifest: &manifest,
 		delta:    &delta,
 	}
@@ -504,6 +527,27 @@ func mergeMaskedTreeWithOptions(ctx context.Context, oldTree, newTree *UpstreamT
 		err = errors.Join(err, merger.close())
 	}()
 
+	if err := merger.mergeNewTree(ctx, req.oldTree, req.newTree); err != nil {
+		return SyncManifest{}, mergeDelta{}, err
+	}
+	if err := merger.removeDeletedFiles(req.oldTree, req.newTree); err != nil {
+		return SyncManifest{}, mergeDelta{}, err
+	}
+	slices.Sort(manifest.Conflicts)
+	slices.Sort(delta.added)
+	slices.Sort(delta.modified)
+	slices.Sort(delta.deleted)
+	return manifest, delta, nil
+}
+
+func (m *treeMerger) decide(rel string) MaskDecision {
+	if m.mask == nil {
+		return MaskInclude
+	}
+	return m.mask.Decide(rel)
+}
+
+func (m *treeMerger) mergeNewTree(ctx context.Context, oldTree, newTree *UpstreamTree) error {
 	paths := make([]string, 0, len(newTree.Files))
 	for rel := range newTree.Files {
 		paths = append(paths, rel)
@@ -511,52 +555,45 @@ func mergeMaskedTreeWithOptions(ctx context.Context, oldTree, newTree *UpstreamT
 	slices.Sort(paths)
 
 	for _, rel := range paths {
-		decision := MaskInclude
-		if mask != nil {
-			decision = mask.Decide(rel)
-		}
-		switch decision {
+		switch m.decide(rel) {
 		case MaskProtect:
-			manifest.ProtectedSkips++
+			m.manifest.ProtectedSkips++
 			continue
 		case MaskExclude:
-			manifest.ExcludedSkips++
+			m.manifest.ExcludedSkips++
 			continue
 		case MaskInclude:
 		}
-		if err := merger.mergeFile(ctx, oldTree, newTree.Files[rel], rel); err != nil {
-			return SyncManifest{}, mergeDelta{}, err
+		if err := m.mergeFile(ctx, oldTree, newTree.Files[rel], rel); err != nil {
+			return err
 		}
 	}
+	return nil
+}
 
-	if oldTree != nil {
-		oldPaths := make([]string, 0, len(oldTree.Files))
-		for rel := range oldTree.Files {
-			oldPaths = append(oldPaths, rel)
+func (m *treeMerger) removeDeletedFiles(oldTree, newTree *UpstreamTree) error {
+	if oldTree == nil {
+		return nil
+	}
+	oldPaths := make([]string, 0, len(oldTree.Files))
+	for rel := range oldTree.Files {
+		oldPaths = append(oldPaths, rel)
+	}
+	slices.Sort(oldPaths)
+
+	for _, rel := range oldPaths {
+		if _, inNew := newTree.Files[rel]; inNew {
+			continue
 		}
-		slices.Sort(oldPaths)
-		for _, rel := range oldPaths {
-			if _, inNew := newTree.Files[rel]; inNew {
-				continue
-			}
-			decision := MaskInclude
-			if mask != nil {
-				decision = mask.Decide(rel)
-			}
-			if decision != MaskInclude || ClassifyFile(rel) != Tier3Upstream {
-				continue
-			}
-			delta.deleted = append(delta.deleted, rel)
-			if err := merger.removeDeleted(oldTree.Files[rel], rel); err != nil {
-				return SyncManifest{}, mergeDelta{}, err
-			}
+		if m.decide(rel) != MaskInclude || ClassifyFile(rel) != Tier3Upstream {
+			continue
+		}
+		m.delta.deleted = append(m.delta.deleted, rel)
+		if err := m.removeDeleted(oldTree.Files[rel], rel); err != nil {
+			return err
 		}
 	}
-	slices.Sort(manifest.Conflicts)
-	slices.Sort(delta.added)
-	slices.Sort(delta.modified)
-	slices.Sort(delta.deleted)
-	return manifest, delta, nil
+	return nil
 }
 
 func collectNonTestChanged(delta mergeDelta) []string {
@@ -617,21 +654,9 @@ func (m *treeMerger) mergeFile(ctx context.Context, oldTree *UpstreamTree, newRa
 		return err
 	}
 
-	var oldRaw []byte
-	var inOld bool
-	if oldTree != nil {
-		oldRaw, inOld = oldTree.Files[relSlash]
-		if inOld && bytes.Equal(oldRaw, newRaw) {
-			if info, statErr := os.Stat(targetPath); statErr == nil && !info.IsDir() {
-				m.manifest.UnchangedFiles++
-				return nil
-			}
-		}
-		if !inOld {
-			m.delta.added = append(m.delta.added, relSlash)
-		} else if !bytes.Equal(oldRaw, newRaw) {
-			m.delta.modified = append(m.delta.modified, relSlash)
-		}
+	oldRaw, inOld, skipped := m.checkUnchangedAndRecordDelta(oldTree, targetPath, relSlash, newRaw)
+	if skipped {
+		return nil
 	}
 
 	switch relSlash {
@@ -642,33 +667,52 @@ func (m *treeMerger) mergeFile(ctx context.Context, oldTree *UpstreamTree, newRa
 	}
 
 	if oldTree == nil {
-		if !m.opts.dryRun {
-			if err := writeTargetFile(targetPath, relSlash, rewriteIfGo(relSlash, newRaw)); err != nil {
-				return err
-			}
-		}
-		m.manifest.ExtractedFiles++
-		return nil
+		return m.writeFreshFile(targetPath, relSlash, rewriteIfGo(relSlash, newRaw))
 	}
+	return m.mergeIncrementalFile(ctx, targetPath, relSlash, oldRaw, inOld, newRaw)
+}
 
+func (m *treeMerger) checkUnchangedAndRecordDelta(oldTree *UpstreamTree, targetPath, relSlash string, newRaw []byte) (oldRaw []byte, inOld, skipped bool) {
+	if oldTree == nil {
+		return nil, false, false
+	}
+	oldRaw, inOld = oldTree.Files[relSlash]
+	if inOld && bytes.Equal(oldRaw, newRaw) {
+		if info, statErr := os.Stat(targetPath); statErr == nil && !info.IsDir() {
+			m.manifest.UnchangedFiles++
+			return oldRaw, true, true
+		}
+	}
+	if !inOld {
+		m.delta.added = append(m.delta.added, relSlash)
+	} else if !bytes.Equal(oldRaw, newRaw) {
+		m.delta.modified = append(m.delta.modified, relSlash)
+	}
+	return oldRaw, inOld, false
+}
+
+func (m *treeMerger) writeFreshFile(targetPath, relSlash string, data []byte) error {
+	if !m.opts.dryRun {
+		if err := writeTargetFile(targetPath, relSlash, data); err != nil {
+			return err
+		}
+	}
+	m.manifest.ExtractedFiles++
+	return nil
+}
+
+func (m *treeMerger) mergeIncrementalFile(ctx context.Context, targetPath, relSlash string, oldRaw []byte, inOld bool, newRaw []byte) error {
 	theirs, _, _, _, err := retagSourceBytes(relSlash, newRaw, m.patches)
 	if err != nil {
 		return err
 	}
 	ours, readErr := os.ReadFile(targetPath)
-	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+	if errors.Is(readErr, os.ErrNotExist) {
+		return m.writeFreshFile(targetPath, relSlash, theirs)
+	}
+	if readErr != nil {
 		return fmt.Errorf("read local %s: %w", relSlash, readErr)
 	}
-	if errors.Is(readErr, os.ErrNotExist) {
-		if !m.opts.dryRun {
-			if err := writeTargetFile(targetPath, relSlash, theirs); err != nil {
-				return err
-			}
-		}
-		m.manifest.ExtractedFiles++
-		return nil
-	}
-
 	if !inOld {
 		return m.mergeAddedFile(ctx, targetPath, relSlash, ours, theirs)
 	}

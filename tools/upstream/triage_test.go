@@ -76,6 +76,58 @@ func loadFixtureRules(t *testing.T, root string) (*FileMask, *PatchSet) {
 	return mask, patches
 }
 
+type triageRingCase struct {
+	name           string
+	newFiles       map[string]string
+	localOverrides map[string]string
+	allowlist      string
+	wantRing       string
+	wantLinked     []string
+	wantSeam       []string
+	wantWatchDom   []string
+	wantConflicts  []string
+	wantStale      []string
+}
+
+func assertTriageCaseResult(t *testing.T, report TriageReport, tc triageRingCase, newSHA string) {
+	t.Helper()
+	if report.Ring != tc.wantRing {
+		t.Errorf("Ring = %q, want %q (report=%+v)", report.Ring, tc.wantRing, report)
+	}
+	if !slices.Equal(report.LinkedFiles, nonNilSlice(tc.wantLinked)) {
+		t.Errorf("LinkedFiles = %v, want %v", report.LinkedFiles, tc.wantLinked)
+	}
+	if !slices.Equal(report.SeamFiles, nonNilSlice(tc.wantSeam)) {
+		t.Errorf("SeamFiles = %v, want %v", report.SeamFiles, tc.wantSeam)
+	}
+	var gotDoms []string
+	for _, h := range report.WatchlistHits {
+		gotDoms = append(gotDoms, h.Domain)
+	}
+	if !slices.Equal(gotDoms, tc.wantWatchDom) {
+		t.Errorf("Watchlist domains = %v, want %v", gotDoms, tc.wantWatchDom)
+	}
+	if !slices.Equal(report.Conflicts, nonNilSlice(tc.wantConflicts)) {
+		t.Errorf("Conflicts = %v, want %v", report.Conflicts, tc.wantConflicts)
+	}
+	if !slices.Equal(report.StaleRules, nonNilSlice(tc.wantStale)) {
+		t.Errorf("StaleRules = %v, want %v", report.StaleRules, tc.wantStale)
+	}
+	raw, err := json.Marshal(report)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	if !strings.Contains(string(raw), `"go_branch_sha":"`+newSHA+`"`) {
+		t.Errorf("JSON missing go_branch_sha: %s", raw)
+	}
+	if strings.Contains(string(raw), `:null`) {
+		t.Errorf("JSON contains null array field: %s", raw)
+	}
+	if strings.ContainsAny(report.MarkdownSummary, "\u2014\u2192") {
+		t.Errorf("MarkdownSummary contains banned punctuation:\n%s", report.MarkdownSummary)
+	}
+}
+
 func TestRunTriageClassifiesAllRingsAndStaysReadOnly(t *testing.T) {
 	t.Parallel()
 
@@ -91,18 +143,7 @@ func TestRunTriageClassifiesAllRingsAndStaysReadOnly(t *testing.T) {
 	}
 	allow := "linux-only runsc/**\nseam pkg/seam/s.go\n"
 
-	tests := []struct {
-		name           string
-		newFiles       map[string]string
-		localOverrides map[string]string
-		allowlist      string
-		wantRing       string
-		wantLinked     []string
-		wantSeam       []string
-		wantWatchDom   []string
-		wantConflicts  []string
-		wantStale      []string
-	}{
+	tests := []triageRingCase{
 		{
 			name:     "ring-0 unlinked runsc and excluded BUILD and test-only change",
 			newFiles: with(base, "runsc/cmd/tar.go", "package cmd\n\nfunc Tar() int { return 2 }\n", "pkg/sentry/vfs/BUILD", "load(2)\n", "pkg/linked/a_test.go", "package linked\n// updated\n"),
@@ -224,30 +265,8 @@ func TestRunTriageClassifiesAllRingsAndStaysReadOnly(t *testing.T) {
 				t.Fatalf("RunTriage: %v", err)
 			}
 
-			if report.Ring != tc.wantRing {
-				t.Errorf("Ring = %q, want %q (report=%+v)", report.Ring, tc.wantRing, report)
-			}
-			if !slices.Equal(report.LinkedFiles, nonNilSlice(tc.wantLinked)) {
-				t.Errorf("LinkedFiles = %v, want %v", report.LinkedFiles, tc.wantLinked)
-			}
-			if !slices.Equal(report.SeamFiles, nonNilSlice(tc.wantSeam)) {
-				t.Errorf("SeamFiles = %v, want %v", report.SeamFiles, tc.wantSeam)
-			}
-			var gotDoms []string
-			for _, h := range report.WatchlistHits {
-				gotDoms = append(gotDoms, h.Domain)
-			}
-			if !slices.Equal(gotDoms, tc.wantWatchDom) {
-				t.Errorf("Watchlist domains = %v, want %v", gotDoms, tc.wantWatchDom)
-			}
-			if !slices.Equal(report.Conflicts, nonNilSlice(tc.wantConflicts)) {
-				t.Errorf("Conflicts = %v, want %v", report.Conflicts, tc.wantConflicts)
-			}
-			if !slices.Equal(report.StaleRules, nonNilSlice(tc.wantStale)) {
-				t.Errorf("StaleRules = %v, want %v", report.StaleRules, tc.wantStale)
-			}
+			assertTriageCaseResult(t, report, tc, newSHA)
 
-			// Verify strictly read-only on root.
 			if got := readTestFile(t, root, "runsc/cmd/tar.go"); got != beforeTar {
 				t.Fatalf("triage mutated runsc/cmd/tar.go")
 			}
@@ -256,21 +275,6 @@ func TestRunTriageClassifiesAllRingsAndStaysReadOnly(t *testing.T) {
 			}
 			if got := readTestFile(t, root, "pkg/obsolete/gone.go"); got != beforeGone {
 				t.Fatalf("triage mutated or removed pkg/obsolete/gone.go")
-			}
-
-			// Verify JSON schema encodes non-null arrays and go_branch_sha.
-			raw, err := json.Marshal(report)
-			if err != nil {
-				t.Fatalf("json.Marshal: %v", err)
-			}
-			if !strings.Contains(string(raw), `"go_branch_sha":"`+newSHA+`"`) {
-				t.Errorf("JSON missing go_branch_sha: %s", raw)
-			}
-			if strings.Contains(string(raw), `:null`) {
-				t.Errorf("JSON contains null array field: %s", raw)
-			}
-			if strings.ContainsAny(report.MarkdownSummary, "\u2014\u2192") {
-				t.Errorf("MarkdownSummary contains banned punctuation:\n%s", report.MarkdownSummary)
 			}
 		})
 	}
