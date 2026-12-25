@@ -17,6 +17,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -275,13 +276,21 @@ func TestCompilerEndsWithItsWorker(t *testing.T) {
 	} else if _, err := fmt.Sscanf(rest, "%d started", &pid); err != nil {
 		t.Fatalf("no process ID in %q: %v", line, err)
 	}
-	proc, err := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_TERMINATE, false, pid)
+	for _, access := range []uint32{windows.WRITE_DAC, windows.PROCESS_TERMINATE | windows.PROCESS_VM_WRITE} {
+		h, openErr := windows.OpenProcess(access, false, pid)
+		if openErr == nil {
+			_ = windows.CloseHandle(h)
+			t.Fatalf("OpenProcess(%#x) succeeded on confined compiler %d, want ERROR_ACCESS_DENIED", access, pid)
+		}
+		if !errors.Is(openErr, windows.ERROR_ACCESS_DENIED) {
+			t.Errorf("OpenProcess(%#x) err = %v, want ERROR_ACCESS_DENIED", access, openErr)
+		}
+	}
+	proc, err := windows.OpenProcess(windows.SYNCHRONIZE, false, pid)
 	if err != nil {
 		t.Fatalf("open the compiler process: %v", err)
 	}
 	defer windows.CloseHandle(proc)
-	// A failed test still ends the compiler process.
-	defer windows.TerminateProcess(proc, 1)
 
 	if err := c.cmd.Process.Kill(); err != nil {
 		t.Fatalf("TerminateProcess of the worker: %v", err)

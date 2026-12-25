@@ -534,6 +534,7 @@ func TestHelperProcessKillEndsDescendantsAfterTheChildExited(t *testing.T) {
 	}
 	defer toChildW.Close()
 	spec := helperTestSpec(t, "grandchild-test", "grandchild")
+	spec.MaxProcesses = 2
 	spec.ExtraFiles = []*os.File{toChildR, fromChildW}
 	hp, err := spawnHelperProcess(context.Background(), spec)
 	_ = toChildR.Close()
@@ -569,6 +570,32 @@ func TestHelperProcessKillEndsDescendantsAfterTheChildExited(t *testing.T) {
 			t.Fatalf("descendant %d is still running after Kill", pid)
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestHelperProcessDeniesWriteDACAndTerminateOpenProcess(t *testing.T) {
+	spec := helperTestSpec(t, "dacl-test", "sleeper")
+	hp, err := spawnHelperProcess(context.Background(), spec)
+	if err != nil {
+		t.Fatalf("spawnHelperProcess: %v", err)
+	}
+	defer hp.Close()
+
+	for _, tc := range []struct {
+		name   string
+		access uint32
+	}{
+		{"WRITE_DAC", windows.WRITE_DAC},
+		{"PROCESS_TERMINATE|PROCESS_VM_WRITE", windows.PROCESS_TERMINATE | windows.PROCESS_VM_WRITE},
+	} {
+		h, err := windows.OpenProcess(tc.access, false, uint32(hp.PID()))
+		if err == nil {
+			_ = windows.CloseHandle(h)
+			t.Fatalf("OpenProcess(%s) succeeded on confined helper %d, want ERROR_ACCESS_DENIED", tc.name, hp.PID())
+		}
+		if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			t.Errorf("OpenProcess(%s) err = %v, want ERROR_ACCESS_DENIED", tc.name, err)
+		}
 	}
 }
 

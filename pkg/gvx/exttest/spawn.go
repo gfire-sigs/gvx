@@ -16,33 +16,60 @@ package exttest
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 
 	"z.gfire.dev/gvx/pkg/gvx"
-	"z.gfire.dev/gvx/pkg/gvx/internal/testspawn"
+	"z.gfire.dev/gvx/pkg/sentry/fsimpl/sys"
 )
 
-// SpawnHelper starts a helper process with the spawn that a sandbox gives to PreLockdownEnv.SpawnHelper.
-// On Windows the helper runs in its Job Object with a low-integrity restricted token. A test of an
-// extension worker uses it to run the worker under its real confinement. SpawnHelper fails t when the
-// spawn fails. It closes the helper when t ends, which ends the helper if it still runs. No sandbox
-// tracks the helper.
+// SpawnHelper starts a helper process through the public gvx.Extension
+// PreLockdownEnv.SpawnHelper hook so extension worker tests exercise the exact
+// sandbox confinement path (Job Object and low-integrity restricted token on
+// Windows) without production test-only hooks. It closes the sandbox and helper
+// when t ends.
 func SpawnHelper(t testing.TB, ctx context.Context, spec gvx.HelperSpec) *gvx.HelperProcess {
 	t.Helper()
-	if testspawn.Spawn == nil {
-		t.Fatal("exttest.SpawnHelper: package gvx did not set the test spawn")
-		return nil
-	}
-	v, err := testspawn.Spawn(ctx, spec)
+	ext := &helperSpawnExtension{spec: spec}
+	sb, err := gvx.New(ctx, gvx.Config{
+		Entrypoint:             []string{"/bin/true"},
+		NetworkMode:            gvx.NetworkNone,
+		DisableHostLockdown:    true,
+		AllowUnconfinedSystrap: true,
+		Extensions:             []gvx.Extension{ext},
+	})
 	if err != nil {
 		t.Fatalf("exttest.SpawnHelper %q: %v", spec.Name, err)
 		return nil
 	}
-	hp, ok := v.(*gvx.HelperProcess)
-	if !ok || hp == nil {
-		t.Fatalf("exttest.SpawnHelper %q: the spawn returned a %T, want a *gvx.HelperProcess", spec.Name, v)
-		return nil
-	}
-	t.Cleanup(func() { _ = hp.Close() })
-	return hp
+	t.Cleanup(func() { _ = sb.Close() })
+	return ext.hp
 }
+
+type helperSpawnExtension struct {
+	spec gvx.HelperSpec
+	hp   *gvx.HelperProcess
+}
+
+func (*helperSpawnExtension) Name() string               { return "exttest-spawn" }
+func (*helperSpawnExtension) Validate(gvx.ValidationEnv) error { return nil }
+func (e *helperSpawnExtension) OpenPreLockdown(ctx context.Context, env gvx.PreLockdownEnv) (gvx.BoundExtension, error) {
+	hp, err := env.SpawnHelper(ctx, e.spec)
+	if err != nil {
+		return nil, err
+	}
+	e.hp = hp
+	return helperSpawnBound{}, nil
+}
+
+type helperSpawnBound struct{}
+
+func (helperSpawnBound) NeedsHelperSpawn() bool                  { return true }
+func (helperSpawnBound) LockdownRequirements() gvx.ExtensionLockdown { return gvx.ExtensionLockdown{} }
+func (helperSpawnBound) CheckpointPolicy() gvx.CheckpointPolicy  { return gvx.CheckpointUnsupported }
+func (helperSpawnBound) SysfsTopologies() []sys.TopologyAddition { return nil }
+func (helperSpawnBound) AttachKernel(context.Context, *gvx.KernelEnv) error { return nil }
+func (helperSpawnBound) AbortPending()                           {}
+func (helperSpawnBound) Close(bool) error                        { return nil }
+func (helperSpawnBound) Inspect() (json.RawMessage, error)       { return nil, nil }
+func (helperSpawnBound) Stats() (json.RawMessage, error)         { return nil, nil }

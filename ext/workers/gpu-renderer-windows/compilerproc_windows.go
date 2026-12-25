@@ -48,11 +48,18 @@ const (
 	// label of each process at a higher level refuses the compiler process the rights to read or change
 	// that process.
 	compilerIntegritySID = "S-1-16-0"
+	// compilerRestrictedProcessSDDL and compilerRestrictedThreadSDDL revoke
+	// implicit OWNER RIGHTS (WRITE_DAC/READ_CONTROL) and restrict non-SYSTEM
+	// same-user OpenProcess/OpenThread access to SYNCHRONIZE (+ limited query
+	// for process). The parent worker still receives full-access handles from
+	// CreateProcessAsUser.
+	compilerRestrictedProcessSDDL = "D:P(A;;GA;;;SY)(A;;0x101000;;;OW)"
+	compilerRestrictedThreadSDDL  = "D:P(A;;GA;;;SY)(A;;0x100000;;;OW)"
 	// compilerKillExitCode is the exit code that the worker gives to a compiler process that it ends.
 	compilerKillExitCode = 0x4b494c4c
 	// compilerEndWait is the longest time that the worker waits for the end of a compiler process that
 	// it ended. It is also the longest wait for the read of the reply after that end.
-	compilerEndWait = 5 * time.Second
+	compilerEndWait = 2 * time.Second
 )
 
 // compilerConfig holds the settings of one compiler client.
@@ -82,11 +89,51 @@ type compilerConfig struct {
 type compiler struct {
 	cfg compilerConfig
 
-	mu       sync.Mutex
-	proc     *compilerProcess // the running process, or nil
-	closed   bool
-	starts   int // the processes that started
-	requests int // the requests that went out
+	mu             sync.Mutex
+	proc           *compilerProcess // the running process, or nil
+	closed         bool
+	starts         int       // the processes that started
+	requests       int       // the requests that went out
+	submitDeadline time.Time // zero when outside a SUBMIT budget
+}
+
+// beginSubmit sets a cumulative compile deadline for the active SUBMIT call.
+func (c *compiler) beginSubmit(budget time.Duration) {
+	c.mu.Lock()
+	if budget > 0 {
+		c.submitDeadline = time.Now().Add(budget)
+	} else {
+		c.submitDeadline = time.Time{}
+	}
+	c.mu.Unlock()
+}
+
+// endSubmit clears the active SUBMIT compile deadline.
+func (c *compiler) endSubmit() {
+	c.mu.Lock()
+	c.submitDeadline = time.Time{}
+	c.mu.Unlock()
+}
+
+// compileBudget returns the remaining time budget for one compile try,
+// whether that budget was clamped below c.cfg.timeLimit by the active SUBMIT
+// deadline, and whether the SUBMIT budget has already expired.
+func (c *compiler) compileBudget() (budget time.Duration, clamped, expired bool) {
+	budget = c.cfg.timeLimit
+	c.mu.Lock()
+	dl := c.submitDeadline
+	c.mu.Unlock()
+	if dl.IsZero() {
+		return budget, false, false
+	}
+	rem := time.Until(dl)
+	if rem <= 0 {
+		return 0, true, true
+	}
+	if rem < budget {
+		return rem, true, false
+	}
+	return budget, false, false
 }
 
 // newCompiler returns a compiler client with cfg. It starts no process.
@@ -100,18 +147,13 @@ func newCompiler(cfg compilerConfig) *compiler {
 // compile compiles the HLSL text src of one stage in the compiler process. It is the option Compile of
 // the device.
 //
-// A compile error of the compiler and a bad reply are failures of the text, and the device records
-// them. A timeout or an end of the process during the compile can come from the host, not from the
-// text. So the client then tries the text once more in a new process. Only the failure of the second
-// try returns, and the device records it.
+// A compile error, a timeout, and a bad reply are recorded as failures of the text without retrying so
+// a slow shader cannot stall past the client submit timeout. An unexpected process exit during compile
+// retries once in a new process while the active SUBMIT compile budget has time left.
 //
 // A failure to start the process, or a failure to send the whole request, wraps
 // virgl.ErrCompilerUnavailable. The device does not record it. After each failure except a compile
 // error, the client ends the job of the process, and the next compile starts a new process.
-//
-// One try holds the caller for at most the time limit and two waits of compilerEndWait, after the start
-// of its process. A text gets at most two tries. With the defaults, one text holds the caller for at most
-// 40 s and two starts.
 func (c *compiler) compile(src, entry, target string) ([]byte, error) {
 	req, err := appendCompileRequest(nil, compileRequest{src: src, entry: entry, target: target})
 	if err != nil {
@@ -124,10 +166,15 @@ func (c *compiler) compile(src, entry, target string) ([]byte, error) {
 	return code, err
 }
 
-// try sends the request req to the compiler process and waits at most the time limit for the reply. It
-// starts a process when none runs. again is true after a timeout or an end of the process during the
+// try sends the request req to the compiler process and waits at most the effective time limit for the
+// reply. It starts a process when none runs. again is true only after an unexpected process exit during
 // compile.
 func (c *compiler) try(req []byte, target string) (code []byte, again bool, err error) {
+	budget, clamped, expired := c.compileBudget()
+	if expired {
+		c.cfg.log("compiler timeout", "SUBMIT compile budget expired before compiling a %s text", target)
+		return nil, false, fmt.Errorf("compiler: %w: the SUBMIT compile budget expired before compiling %s", virgl.ErrCompilerUnavailable, target)
+	}
 	p, err := c.running()
 	if err != nil {
 		return nil, false, fmt.Errorf("compiler: start the compiler process: %w: %w", virgl.ErrCompilerUnavailable, err)
@@ -136,10 +183,10 @@ func (c *compiler) try(req []byte, target string) (code []byte, again bool, err 
 	c.requests++
 	c.mu.Unlock()
 
-	deadline := time.Now().Add(c.cfg.timeLimit)
+	deadline := time.Now().Add(budget)
 	done := make(chan exchange, 1)
 	go func() { done <- p.exchange(req) }()
-	timer := time.NewTimer(c.cfg.timeLimit)
+	timer := time.NewTimer(budget)
 	defer timer.Stop()
 	var x exchange
 	select {
@@ -147,8 +194,11 @@ func (c *compiler) try(req []byte, target string) (code []byte, again bool, err 
 	case <-timer.C:
 		c.end(p, 0)
 		waitExchange(done)
-		c.cfg.log("compiler timeout", "compiler process %d did not compile a %s text in %v, so the worker ended it", p.pid, target, c.cfg.timeLimit)
-		return nil, true, fmt.Errorf("compiler: the compile took more than %v, so the worker ended compiler process %d", c.cfg.timeLimit, p.pid)
+		c.cfg.log("compiler timeout", "compiler process %d did not compile a %s text in %v, so the worker ended it", p.pid, target, budget)
+		if clamped {
+			return nil, false, fmt.Errorf("compiler: %w: the SUBMIT compile budget expired after %v while compiling %s in compiler process %d", virgl.ErrCompilerUnavailable, budget, target, p.pid)
+		}
+		return nil, false, fmt.Errorf("compiler: the compile took more than %v, so the worker ended compiler process %d", budget, p.pid)
 	}
 	switch {
 	case x.writeErr != nil:
@@ -448,8 +498,24 @@ func createSuspended(cfg compilerConfig, stdin, stdout *os.File) (windows.Proces
 	si.Cb = uint32(unsafe.Sizeof(si))
 	si.Flags = windows.STARTF_USESTDHANDLES
 	si.StdInput, si.StdOutput = in, out
+	procSD, err := windows.SecurityDescriptorFromString(compilerRestrictedProcessSDDL)
+	if err != nil {
+		return pi, fmt.Errorf("build compiler process security descriptor: %w", err)
+	}
+	procSA := &windows.SecurityAttributes{
+		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
+		SecurityDescriptor: procSD,
+	}
+	threadSD, err := windows.SecurityDescriptorFromString(compilerRestrictedThreadSDDL)
+	if err != nil {
+		return pi, fmt.Errorf("build compiler thread security descriptor: %w", err)
+	}
+	threadSA := &windows.SecurityAttributes{
+		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
+		SecurityDescriptor: threadSD,
+	}
 	flags := uint32(windows.CREATE_SUSPENDED | windows.CREATE_NO_WINDOW | windows.CREATE_UNICODE_ENVIRONMENT | windows.EXTENDED_STARTUPINFO_PRESENT)
-	if err := windows.CreateProcessAsUser(token, app, cmdLine, nil, nil, true, flags, &block[0], dir, &si.StartupInfo, &pi); err != nil {
+	if err := windows.CreateProcessAsUser(token, app, cmdLine, procSA, threadSA, true, flags, &block[0], dir, &si.StartupInfo, &pi); err != nil {
 		return pi, err
 	}
 	return pi, nil

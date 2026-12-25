@@ -237,7 +237,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/gvx",
 		tier:      Tier1Additive,
-		allowed:   []string{"pkg/gvx/control", "pkg/gvx/shm", "pkg/gvx/helperhandles", "pkg/gvx/internal/testspawn", "pkg/oci", "pkg/netbackend", "pkg/hostlockdown", "internal/kvspec", pkgSentryAll, "pkg/fd", "pkg/state", "pkg/tcpip/*"},
+		allowed:   []string{"pkg/gvx/control", "pkg/gvx/shm", "pkg/gvx/helperhandles", "pkg/oci", "pkg/netbackend", "pkg/hostlockdown", "internal/kvspec", pkgSentryAll, "pkg/fd", "pkg/state", "pkg/tcpip/*"},
 		forbidden: []string{"cmd/*", "ext/*", "pkg/rungvx/*", "pkg/gvx/exttest", "internal/gvxshim/*", "e2e/*", "tools/*", "scripts/*", "shim/*"},
 	},
 	{
@@ -248,7 +248,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/gvx/exttest",
 		tier:      Tier1Additive,
-		allowed:   []string{"pkg/gvx", "pkg/gvx/internal/testspawn", "internal/hvtest", "internal/systraptest", "internal/testimage", "internal/acceptprog"},
+		allowed:   []string{"pkg/gvx", "pkg/sentry/fsimpl/sys", "internal/hvtest", "internal/systraptest", "internal/testimage", "internal/acceptprog"},
 		forbidden: []string{"cmd/*", "ext/*", "pkg/rungvx/*", "internal/gvxshim/*", "tools/*", "scripts/*", "runsc/*", "shim/*"},
 	},
 	{
@@ -290,13 +290,6 @@ var boundaryRules = []importRule{
 	},
 	{
 		pkg:       "pkg/gvx/helperhandles",
-		tier:      Tier1Additive,
-		forbidden: append([]string{"pkg/gvx", "pkg/gvx/control/*", "pkg/gvx/hostcerts/*", "pkg/gvx/shm/*", "pkg/gvx/tuning/*", pkgSentryAll, "pkg/oci/*", "pkg/netbackend/*", "pkg/hostlockdown/*", "pkg/tcpip/*", "internal/*"}, runtimeOuterBans...),
-	},
-	{
-		// The hook that connects pkg/gvx to pkg/gvx/exttest. The Go rule for internal packages keeps every
-		// other package out. The package imports only the standard library, because pkg/gvx imports it.
-		pkg:       "pkg/gvx/internal/testspawn",
 		tier:      Tier1Additive,
 		forbidden: append([]string{"pkg/gvx", "pkg/gvx/control/*", "pkg/gvx/hostcerts/*", "pkg/gvx/shm/*", "pkg/gvx/tuning/*", pkgSentryAll, "pkg/oci/*", "pkg/netbackend/*", "pkg/hostlockdown/*", "pkg/tcpip/*", "internal/*"}, runtimeOuterBans...),
 	},
