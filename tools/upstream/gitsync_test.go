@@ -325,3 +325,26 @@ func TestGitSyncPreservesReleaseTagWhenUpstreamHasNone(t *testing.T) {
 		t.Errorf("sync_manifest.json release = %q %q, want the previous tag release-20250101.3 %s", got.ReleaseTag, got.ReleaseTagSHA, sha1)
 	}
 }
+
+func TestGitSyncUsesResolvedReleaseTag(t *testing.T) {
+	isolateGit(t)
+	upstream, fork, _ := newFork(t)
+	writeTestFile(t, upstream, "pkg/log/log.go", "package log\n\nfunc Info() {}\n")
+	sha2 := gitCommitAll(t, upstream, "upstream 2")
+
+	var log []string
+	cfg := gitSyncConfig(t, upstream, fork, &log)
+	cfg.TargetRef = sha2
+	cfg.ResolvedReleaseTag = "release-20261225.0"
+	cfg.ResolvedReleaseTagSHA = sha2
+	manifest, err := GitSync(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("GitSync: %v (log: %v)", err, log)
+	}
+	if manifest.ReleaseTag != "release-20261225.0" || manifest.ReleaseTagSHA != sha2 {
+		t.Fatalf("manifest release = %q %q, want release-20261225.0 %s", manifest.ReleaseTag, manifest.ReleaseTagSHA, sha2)
+	}
+	if got := readManifestFile(t, fork); got.ReleaseTag != "release-20261225.0" || got.ReleaseTagSHA != sha2 {
+		t.Fatalf("sync_manifest.json = %+v", got)
+	}
+}
