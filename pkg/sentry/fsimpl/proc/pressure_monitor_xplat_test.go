@@ -473,3 +473,115 @@ func TestPressureTriggerLimitIsPerSandbox(t *testing.T) {
 	fdsB := pressureArmAll(t, ctxB, fb, rootB, pressureMaxTriggers)
 	defer pressureReleaseAll(ctxB, fdsB)
 }
+
+// TestPressureEpollDeliversEventFiredBeforeAddAndMod verifies that a trigger
+// event fired before EPOLL_CTL_ADD or EPOLL_CTL_MOD is not consumed and lost
+// during interest registration, and that epoll_wait delivers it exactly once.
+func TestPressureEpollDeliversEventFiredBeforeAddAndMod(t *testing.T) {
+	f, ctx, root := pressureAndroid(t)
+	pressureManualTicks(f)
+	used, _ := memoryFill(f.k)
+	if used < 2 {
+		t.Fatalf("fixture commits %d bytes; the test needs committed memory", used)
+	}
+	f.k.SetReportedMemory(used / 2)
+
+	fd := pressureOpenRaw(t, ctx, f, root, "/pressure/memory", linux.O_RDWR)
+	defer fd.DecRef(ctx)
+	if _, err := pressureWrite(ctx, fd, "some 500000 1000000"); err != nil {
+		t.Fatalf("trigger write: %v", err)
+	}
+
+	// Fire the trigger before adding fd to an epoll instance.
+	base := time.Now()
+	for i := 1; i <= 6; i++ {
+		pressureStateOf(f.k).sample(base.Add(time.Duration(i) * pressureSampleInterval))
+	}
+
+	epFD, err := f.k.VFS().NewEpollInstanceFD(ctx)
+	if err != nil {
+		t.Fatalf("NewEpollInstanceFD: %v", err)
+	}
+	defer epFD.DecRef(ctx)
+	ep := epFD.Impl().(*vfs.EpollInstance)
+
+	ev := linux.EpollEvent{Events: linux.EPOLLPRI, Data: [2]int32{42, 0}}
+	if err := ep.AddInterest(fd, 1, ev); err != nil {
+		t.Fatalf("AddInterest: %v", err)
+	}
+	events := ep.ReadEvents(nil, 4)
+	if len(events) != 1 || events[0].Events&linux.EPOLLPRI == 0 {
+		t.Fatalf("ReadEvents after fire-before-ADD = %+v, want 1 EPOLLPRI event", events)
+	}
+	if again := ep.ReadEvents(nil, 4); len(again) != 0 {
+		t.Fatalf("second ReadEvents after fire-before-ADD = %+v, want 0 events", again)
+	}
+
+	// Fire a second trigger before EPOLL_CTL_MOD and verify delivery.
+	for i := 7; i <= 16; i++ {
+		pressureStateOf(f.k).sample(base.Add(time.Duration(i) * pressureSampleInterval))
+	}
+	if err := ep.ModifyInterest(fd, 1, ev); err != nil {
+		t.Fatalf("ModifyInterest: %v", err)
+	}
+	events = ep.ReadEvents(nil, 4)
+	if len(events) != 1 || events[0].Events&linux.EPOLLPRI == 0 {
+		t.Fatalf("ReadEvents after fire-before-MOD = %+v, want 1 EPOLLPRI event", events)
+	}
+	if again := ep.ReadEvents(nil, 4); len(again) != 0 {
+		t.Fatalf("second ReadEvents after fire-before-MOD = %+v, want 0 events", again)
+	}
+
+	// Fire a third trigger with epoll interest already registered.
+	for i := 17; i <= 26; i++ {
+		pressureStateOf(f.k).sample(base.Add(time.Duration(i) * pressureSampleInterval))
+	}
+	events = ep.ReadEvents(nil, 4)
+	if len(events) != 1 || events[0].Events&linux.EPOLLPRI == 0 {
+		t.Fatalf("ReadEvents after normal fire = %+v, want 1 EPOLLPRI event", events)
+	}
+	if again := ep.ReadEvents(nil, 4); len(again) != 0 {
+		t.Fatalf("second ReadEvents after normal fire = %+v, want 0 events", again)
+	}
+}
+
+// TestPressurePollRegisterUnregisterConsumesOnce verifies the poll(2) sequence
+// (EventRegister, Readiness, EventUnregister) consumes the event once and does
+// not drop a concurrent event fired before EventUnregister.
+func TestPressurePollRegisterUnregisterConsumesOnce(t *testing.T) {
+	f, ctx, root := pressureAndroid(t)
+	pressureManualTicks(f)
+	fd := pressureOpenRaw(t, ctx, f, root, "/pressure/memory", linux.O_RDWR)
+	defer fd.DecRef(ctx)
+	if _, err := pressureWrite(ctx, fd, "some 500000 1000000"); err != nil {
+		t.Fatalf("trigger write: %v", err)
+	}
+	pfd := fd.Impl().(*pressureFD)
+
+	pfd.fire()
+	e, _ := waiter.NewChannelEntry(waiter.EventPri)
+	if err := fd.EventRegister(&e); err != nil {
+		t.Fatalf("EventRegister: %v", err)
+	}
+	if got := fd.Readiness(waiter.EventPri); got != waiter.EventPri {
+		t.Fatalf("poll Readiness = %#x, want EventPri", got)
+	}
+	fd.EventUnregister(&e)
+	if got := fd.Readiness(waiter.EventPri); got != 0 {
+		t.Fatalf("Readiness after poll unregister = %#x, want 0", got)
+	}
+
+	// A concurrent fire between Readiness and EventUnregister must survive.
+	pfd.fire()
+	if err := fd.EventRegister(&e); err != nil {
+		t.Fatalf("EventRegister 2: %v", err)
+	}
+	if got := fd.Readiness(waiter.EventPri); got != waiter.EventPri {
+		t.Fatalf("poll Readiness 2 = %#x, want EventPri", got)
+	}
+	pfd.fire()
+	fd.EventUnregister(&e)
+	if got := fd.Readiness(waiter.EventPri); got != waiter.EventPri {
+		t.Fatalf("Readiness after concurrent fire = %#x, want EventPri", got)
+	}
+}

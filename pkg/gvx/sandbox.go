@@ -1073,6 +1073,9 @@ func (s *Sandbox) Close() error {
 	errs := s.closeControlEndpoints()
 	s.closeRPCMounts()
 	s.closeUnixForwards()
+	if extErr := s.closeBoundExtensions(true); extErr != nil {
+		errs = append(errs, extErr)
+	}
 	s.mu.Lock()
 
 	if s.restoredKernel != nil {

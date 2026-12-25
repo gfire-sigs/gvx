@@ -40,7 +40,7 @@ func bindAndroidTestExtension(t *testing.T) *androidBound {
 }
 
 // attachAndroidTestExtension attaches the Android extension to vfsObj, as the
-// boot does after the mounts of /proc and /sys. It does nothing when
+// boot does before mounting /proc, /sys, and /dev. It does nothing when
 // androidDevices is false.
 func attachAndroidTestExtension(t *testing.T, vfsObj *vfs.VirtualFilesystem, androidDevices bool) {
 	t.Helper()
@@ -154,25 +154,23 @@ func TestAndroidExtensionDuplicateNameRejected(t *testing.T) {
 	}
 }
 
-// TestAndroidExtensionCoreRegistersPreMountDevices verifies that the core
-// registers the loop control, the loop devices, and the DMA heap before the
-// extension attaches. It also verifies that the core registers none of the
-// devices that the extension registers. The loop devices must exist at the mount
-// of /sys, and the DMA heap must exist before the mount of /proc.
-func TestAndroidExtensionCoreRegistersPreMountDevices(t *testing.T) {
+// TestAndroidExtensionCoreDefersAndroidDevicesToAttach verifies that core
+// registerKernelVFS leaves Android device and binderfs registration to the
+// built-in Android extension's AttachKernel hook (which runs before /proc,
+// /sys, and /dev are mounted).
+func TestAndroidExtensionCoreDefersAndroidDevicesToAttach(t *testing.T) {
 	vfsObj, _, _ := newAndroidTestVFS(t)
 	if err := registerKernelVFS(vfsObj, nil, true); err != nil {
 		t.Fatalf("registerKernelVFS: %v", err)
 	}
-	if loopdev.Of(vfsObj) == nil {
-		t.Error("loop control is not registered by the core")
+	if loopdev.Of(vfsObj) != nil {
+		t.Error("loop control is registered before the extension attaches")
 	}
-	// Register adds the minors 0 to 7, so the minor 7 shows the loop devices.
-	if !vfsObj.IsDeviceRegistered(vfs.BlockDevice, 7, 7) {
-		t.Error("/dev/loop7 is not registered by the core")
+	if vfsObj.IsDeviceRegistered(vfs.BlockDevice, 7, 7) {
+		t.Error("/dev/loop7 is registered before the extension attaches")
 	}
-	if !deviceRegisteredAt(t, vfsObj, dmaHeapPathname) {
-		t.Errorf("%s is not registered by the core", dmaHeapPathname)
+	if deviceRegisteredAt(t, vfsObj, dmaHeapPathname) {
+		t.Errorf("%s is registered before the extension attaches", dmaHeapPathname)
 	}
 	if vfsObj.IsDeviceRegistered(vfs.CharDevice, androidMiscMajor, androidAshmemMinor) {
 		t.Error("/dev/ashmem is registered before the extension attaches")
@@ -185,14 +183,23 @@ func TestAndroidExtensionCoreRegistersPreMountDevices(t *testing.T) {
 	}
 }
 
-// TestAndroidExtensionAttachRegistersThreeItems verifies that AttachKernel
-// registers the binder file system, /dev/ashmem, and /dev/hw_random.
-func TestAndroidExtensionAttachRegistersThreeItems(t *testing.T) {
+// TestAndroidExtensionAttachRegistersAllItems verifies that AttachKernel
+// registers loop devices, the DMA heap, binderfs, /dev/ashmem, and /dev/hw_random.
+func TestAndroidExtensionAttachRegistersAllItems(t *testing.T) {
 	vfsObj, _, _ := newAndroidTestVFS(t)
 	if err := registerKernelVFS(vfsObj, nil, true); err != nil {
 		t.Fatalf("registerKernelVFS: %v", err)
 	}
 	attachAndroidTestExtension(t, vfsObj, true)
+	if loopdev.Of(vfsObj) == nil {
+		t.Error("loop control is not registered by AttachKernel")
+	}
+	if !vfsObj.IsDeviceRegistered(vfs.BlockDevice, 7, 7) {
+		t.Error("/dev/loop7 is not registered by AttachKernel")
+	}
+	if !deviceRegisteredAt(t, vfsObj, dmaHeapPathname) {
+		t.Errorf("%s is not registered by AttachKernel", dmaHeapPathname)
+	}
 	if !procFilesystemsHasBinder(vfsObj) {
 		t.Error("binder is not registered by AttachKernel")
 	}
@@ -220,7 +227,7 @@ func TestAndroidExtensionInspectAndStats(t *testing.T) {
 	if err := bound.AttachKernel(context.Background(), &KernelEnv{VFS: vfsObj}); err != nil {
 		t.Fatalf("AttachKernel: %v", err)
 	}
-	const want = `{"file_systems":["binder"],"devices":["/dev/ashmem","/dev/hw_random"]}`
+	const want = `{"file_systems":["binder"],"devices":["/dev/loop-control","/dev/dma_heap/system","/dev/ashmem","/dev/hw_random"]}`
 	inspect, err := bound.Inspect()
 	if err != nil || string(inspect) != want {
 		t.Errorf("Inspect = %s, %v; want %s", inspect, err, want)
@@ -230,8 +237,8 @@ func TestAndroidExtensionInspectAndStats(t *testing.T) {
 		t.Errorf("Stats = %s, %v; want %s", stats, err, want)
 	}
 	var report androidReport
-	if err := json.Unmarshal(inspect, &report); err != nil || len(report.Devices) != 2 {
-		t.Errorf("Inspect does not decode to two devices: %+v, %v", report, err)
+	if err := json.Unmarshal(inspect, &report); err != nil || len(report.Devices) != 4 {
+		t.Errorf("Inspect does not decode to four devices: %+v, %v", report, err)
 	}
 }
 

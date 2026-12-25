@@ -181,6 +181,7 @@ func TestUeventAndroidRegistrationOfLoopDevices(t *testing.T) {
 			if err := registerKernelVFS(vfsObj, nil, tc.androidDevices); err != nil {
 				t.Fatalf("registerKernelVFS: %v", err)
 			}
+			attachAndroidTestExtension(t, vfsObj, tc.androidDevices)
 			if got := loopdev.Of(vfsObj) != nil; got != tc.androidDevices {
 				t.Errorf("loop control is registered: %v, want %v", got, tc.androidDevices)
 			}

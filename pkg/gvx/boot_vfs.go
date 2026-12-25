@@ -27,8 +27,6 @@ import (
 	"z.gfire.dev/gvx/pkg/fspath"
 	"z.gfire.dev/gvx/pkg/sentry/blockdev"
 	"z.gfire.dev/gvx/pkg/sentry/checkpoint"
-	"z.gfire.dev/gvx/pkg/sentry/devices/dmaheap"
-	"z.gfire.dev/gvx/pkg/sentry/devices/loopdev"
 	"z.gfire.dev/gvx/pkg/sentry/devices/memdev"
 	"z.gfire.dev/gvx/pkg/sentry/devices/ttydev"
 	"z.gfire.dev/gvx/pkg/sentry/devices/tundev"
@@ -61,9 +59,11 @@ import (
 // devtmpfs is also internal-only. Linux restricts devtmpfs mounts to the initial
 // user namespace, and gVisor's devtmpfs assigns device nodes to the caller.
 //
-// androidDevices adds the ext4 mount of a loop device, the loop devices, and the
-// DMA heap. The Android extension adds the other Android devices. See
-// Config.AndroidDevices.
+// androidDevices selects the ext4ro wrapper for the ext4 file system type so an
+// Android guest can mount loop-device images. The built-in Android extension
+// registers loop devices, the DMA heap, binderfs, ashmem, hw_random, and the
+// block-device uevent sender in AttachKernel before /proc, /sys, and /dev are
+// mounted. See Config.AndroidDevices.
 func registerKernelVFS(vfsObj *vfs.VirtualFilesystem, rootNetNS *inet.Namespace, androidDevices bool) error {
 	vfsObj.MustRegisterFilesystemType("erofs", erofs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{})
 	vfsObj.MustRegisterFilesystemType("overlay", overlay.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true})
@@ -78,20 +78,9 @@ func registerKernelVFS(vfsObj *vfs.VirtualFilesystem, rootNetNS *inet.Namespace,
 	vfsObj.MustRegisterFilesystemType(fuse.Name, &fuse.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true})
 	vfsObj.MustRegisterFilesystemType(hostfs.Name, hostfs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserList: true})
 	if androidDevices {
-		// The core registers the Android items that must exist before the mounts of
-		// /proc and /sys. These items are the loop devices and the DMA heap (below),
-		// and the guest flag that SetAndroidGuest sets in initFreshKernel.
-		// The mount of /sys builds /sys/devices/virtual/block only from the named
-		// disks that exist at that time. The function that does this is
-		// addNamedBlockDir, called from GetFilesystem in pkg/sentry/fsimpl/sys/sys.go.
-		// The mount of /proc takes the first dynamic character major for
-		// /proc/gvisor/checkpoint. A heap that registers later gets another major.
-		// The /proc mount also reads the guest flag, which adds the pressure files.
-		// The Android extension registers the other devices in AttachKernel.
-		// The VFS refuses a second registration of a file system name. The core
-		// therefore registers one ext4 type, and this option chooses it.
-		// An Android guest mounts the images of loop devices with ext4. The volume
-		// driver serves the mounts that carry InternalData.
+		// The VFS refuses a second registration of a file system name, so core
+		// selects the ext4 type here. An Android guest mounts loop-device
+		// images via ext4ro while mounts carrying InternalData go to ext4lite.
 		vfsObj.MustRegisterFilesystemType(ext4lite.Name, ext4ro.FilesystemType{Inner: ext4lite.FilesystemType{}}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true})
 	} else {
 		vfsObj.MustRegisterFilesystemType(ext4lite.Name, ext4lite.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true})
@@ -115,14 +104,6 @@ func registerKernelVFS(vfsObj *vfs.VirtualFilesystem, rootNetNS *inet.Namespace,
 	if rootNetNS == nil || tundev.IsNetTunSupported(rootNetNS.Stack()) {
 		if err := tundev.Register(vfsObj); err != nil {
 			return fmt.Errorf("gvx: register tun device: %w", err)
-		}
-	}
-	if androidDevices {
-		if _, err := loopdev.Register(vfsObj); err != nil {
-			return fmt.Errorf("gvx: register loop devices: %w", err)
-		}
-		if _, err := dmaheap.Register(vfsObj); err != nil {
-			return fmt.Errorf("gvx: register dma_heap: %w", err)
 		}
 	}
 	return nil
@@ -181,16 +162,15 @@ func memoryTmpfsOptions(sizeBytes uint64) vfs.GetFilesystemOptions {
 }
 
 // memoryTmpfsBytes returns the size of a tmpfs that keeps guest writes in
-// memory. The size is the RAM of the host, or the configured memory limit when
-// that limit is larger. The tmpfs pages that hold data count as guest memory, so
-// a guest that writes files meets the guard before the tmpfs is full. A guest that
-// maps a sparse file can fill the tmpfs first, because a fault in a hole takes
-// 64 KiB of the size, and the guard counts only the pages that the guest touches.
-// The size does not follow a live update of the limit, and the host RAM is the
-// lower bound for that reason. It returns zero when the host does not report its
-// RAM and no limit is set.
+// memory. When a memory limit is configured, that limit sets the size so
+// statfs(2) matches the sandbox's reported memory rather than exposing host
+// RAM. Without a configured limit, host RAM sets the size so statfs(2) stays
+// finite instead of reporting 8 EiB. It returns zero when neither is available.
 func memoryTmpfsBytes(configured int64, hostRAM uint64) uint64 {
-	return max(hostRAM, uint64(max(configured, 0)))
+	if configured > 0 {
+		return uint64(configured)
+	}
+	return hostRAM
 }
 
 // guestMemoryTmpfsOptions returns the options of a tmpfs that keeps the writes

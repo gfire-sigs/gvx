@@ -485,3 +485,41 @@ func TestPOSIXACLDamagedBlockRootOwnerTraverses(t *testing.T) {
 		t.Fatalf("read of d/f by root, the owner of d: %v", err)
 	}
 }
+
+// TestPOSIXACLRemoveOnReadOnlyMountReturnsEROFS verifies that removexattr on a
+// read-only mount returns EROFS before non-directory or ownership checks.
+func TestPOSIXACLRemoveOnReadOnlyMountReturnsEROFS(t *testing.T) {
+	e := newEnv(t)
+	e.writeFile("f", []byte("x"))
+	if err := e.vfsObj.SetMountReadOnly(e.root.Mount(), true); err != nil {
+		t.Fatalf("SetMountReadOnly: %v", err)
+	}
+	stranger := userCreds(1000, 1000)
+	wantErrno(t, "remove default ACL on read-only file by owner", e.vfsObj.RemoveXattrAt(e.ctx, e.creds, e.fpop("f"), testACLDefault), linuxerr.EROFS)
+	wantErrno(t, "remove default ACL on read-only file by stranger", e.vfsObj.RemoveXattrAt(e.ctx, stranger, e.fpop("f"), testACLDefault), linuxerr.EROFS)
+	wantErrno(t, "remove access ACL on read-only file by stranger", e.vfsObj.RemoveXattrAt(e.ctx, stranger, e.fpop("f"), testACLAccess), linuxerr.EROFS)
+}
+
+// TestPOSIXACLClearDefaultOnNonDirKeepsCtime verifies that clearing a default
+// ACL on a regular file via setxattr with an empty value does not touch ctime.
+func TestPOSIXACLClearDefaultOnNonDirKeepsCtime(t *testing.T) {
+	e := newEnv(t)
+	e.writeFile("f", []byte("x"))
+	vd, err := e.vfsObj.GetDentryAt(e.ctx, e.creds, e.fpop("f"), &vfs.GetDentryOptions{})
+	if err != nil {
+		t.Fatalf("GetDentryAt(f): %v", err)
+	}
+	in := vd.Dentry().Impl().(*dentry).inode
+	in.mutate(func(n *node) { n.ctime = tstamp{sec: 1_000_000} })
+	vd.DecRef(e.ctx)
+
+	before := e.mustStat("f").Ctime
+	emptyACL := aclUserBytes()
+	stranger := userCreds(1000, 1000)
+	if err := e.setACL(stranger, "f", testACLDefault, emptyACL); err != nil {
+		t.Fatalf("clear default ACL on regular file: %v", err)
+	}
+	if after := e.mustStat("f").Ctime; after != before {
+		t.Fatalf("ctime changed from %+v to %+v on no-op default ACL clear", before, after)
+	}
+}
