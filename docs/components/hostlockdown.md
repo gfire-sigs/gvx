@@ -58,7 +58,7 @@ Because `CreateProcessAsUser` cannot swap a running process primary token, Windo
 7. Assign the process to a Job Object with `JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 1` and `JOB_OBJECT_UILIMIT_ALL`.
 8. Call `SetProcessMitigationPolicy` (`DisallowWin32kSystemCalls = 1`) to block `win32kfull.sys`.
 9. Lower the primary token to Untrusted integrity after binding pre-warmed Go threads.
-10. Start the background sweeper so new Go OS threads inherit the restricted token.
+10. Start the background sweeper so new Go OS threads inherit the restricted token. It visits the threads after its last visited thread each 2 ms, and all threads each 20 ms. It cannot change the threads from before step 9, and the last of them is its first place in the list. A new thread before the last visited thread gets the token after up to about 20 ms, and so does a new thread that dropped its token. Each failed attach adds up to about 20 ms.
 
 ### 2.2 macOS (`lockdown_darwin.go`)
 

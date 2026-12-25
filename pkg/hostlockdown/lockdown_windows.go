@@ -34,7 +34,19 @@ const (
 	tlsOutOfIndexes      = 0xffffffff
 	minPrewarmedThreads  = 128
 	prewarmThreadsPerCPU = 16
-	threadSweepInterval  = 2 * time.Millisecond
+
+	// threadSweepInterval is the time between two visits of the threads after
+	// the last visited thread.
+	threadSweepInterval = 2 * time.Millisecond
+
+	// fullSweepInterval is the time between two visits of all threads. These
+	// threads wait for such a visit:
+	//   - a new thread before the last visited thread
+	//   - a thread that got no token at its last visit, because the attach failed
+	//   - a thread that dropped its token
+	// The sweeper cannot open a thread that started before Apply lowered the
+	// primary token. So it does not restore the token of such a thread.
+	fullSweepInterval = 20 * time.Millisecond
 )
 
 var (
@@ -377,9 +389,41 @@ func bindPeerThreadsOnce(pid, selfTID uint32, token windows.Token) error {
 	return nil
 }
 
+// threadList is the list of the threads of the host process.
+type threadList interface {
+	// next opens the thread after prev, or the first thread when prev is 0. When
+	// it opens no thread, it returns 0 and the status of the call.
+	next(prev windows.Handle) (windows.Handle, windows.NTStatus)
+
+	// last opens the last thread, or returns 0. The handle is a position for next
+	// and gives no right to change the thread. So last also opens a thread that
+	// next skips, such as a thread that started before Apply lowered the primary
+	// token.
+	last() windows.Handle
+
+	// id returns the thread ID, or 0 when the call fails.
+	id(thread windows.Handle) uint32
+
+	// attach gives token to a thread that has no token.
+	attach(thread windows.Handle, token windows.Token)
+
+	// attachFromSnapshot gives token to each thread without a token in a new
+	// tool help snapshot. It skips selfTID and the excluded threads.
+	attachFromSnapshot(selfTID uint32, token windows.Token)
+
+	// close closes a handle that next or last returned.
+	close(thread windows.Handle)
+}
+
 type winThreadSweeper struct {
 	activateCh chan windows.Token
 	stopCh     chan struct{}
+	list       threadList
+
+	// kept is the handle of the last visited thread, or 0. The sweeper owns it.
+	// It stays a valid position in the list after the end of the thread. Before
+	// the first visited thread, it is the thread that last returned.
+	kept windows.Handle
 }
 
 // prepareThreadSweeper locks one dedicated OS thread before Apply lowers
@@ -394,8 +438,8 @@ func prepareThreadSweeper(primary windows.Token, id *tokenIdentity) (*winThreadS
 	s := &winThreadSweeper{
 		activateCh: make(chan windows.Token, 1),
 		stopCh:     make(chan struct{}),
+		list:       hostThreadList{},
 	}
-	pid := windows.GetCurrentProcessId()
 	ready := make(chan error, 1)
 	go func(tok windows.Token) {
 		runtime.LockOSThread()
@@ -417,18 +461,8 @@ func prepareThreadSweeper(primary windows.Token, id *tokenIdentity) (*winThreadS
 		case restricted = <-s.activateCh:
 		}
 
-		ticker := time.NewTicker(threadSweepInterval)
-		defer ticker.Stop()
-		for {
-			sweepUnboundPeerThreads(pid, tid, restricted)
-			select {
-			case <-s.stopCh:
-				unexcludeThread(tid)
-				return
-			case <-wakeThreadSweep:
-			case <-ticker.C:
-			}
-		}
+		s.run(tid, restricted)
+		unexcludeThread(tid)
 	}(sweeperTok)
 
 	if err := <-ready; err != nil {
@@ -449,47 +483,143 @@ func (s *winThreadSweeper) stop() {
 	}
 }
 
-func sweepUnboundPeerThreads(pid, selfTID uint32, token windows.Token) {
+// run sweeps the peer threads until stop. The thread selfTID gets no token.
+func (s *winThreadSweeper) run(selfTID uint32, token windows.Token) {
+	tail := time.NewTicker(threadSweepInterval)
+	defer tail.Stop()
+	full := time.NewTicker(fullSweepInterval)
+	defer full.Stop()
+	defer s.dropKept()
+	for all := true; ; {
+		complete := s.sweep(selfTID, token, all)
+		all = true
+		select {
+		case <-s.stopCh:
+			return
+		case <-wakeThreadSweep:
+		case <-full.C:
+		case <-tail.C:
+			// After a slow step, a full visit can also wait. It goes first.
+			select {
+			case <-wakeThreadSweep:
+			case <-full.C:
+			default:
+				all = !complete
+			}
+		}
+	}
+}
+
+// sweep visits the threads after the kept thread, or all threads when all is
+// true. It also visits all threads when it keeps no thread, and when the list
+// fails before its end. A visit of all threads can open no thread. The kept
+// thread then stays the start of the next visit. sweep returns false when a visit
+// of all threads failed before the end of the list. The next step must then visit
+// all threads again.
+func (s *winThreadSweeper) sweep(selfTID uint32, token windows.Token, all bool) (complete bool) {
 	threadBindMu.Lock()
 	defer threadBindMu.Unlock()
 
-	if hasNtGetNextThread && sweepViaNtGetNextThread(selfTID, token) {
-		return
+	if !all && s.kept != 0 {
+		if s.visitThreads(s.kept, selfTID, token) == windows.STATUS_NO_MORE_ENTRIES {
+			return true
+		}
+		s.dropKept()
 	}
-	sweepViaToolhelp(pid, selfTID, token)
+	if s.kept == 0 {
+		// The visit of all threads comes after this call. So it finds each thread
+		// that starts before the call, and the next step finds each later thread.
+		s.kept = s.list.last()
+	}
+	if s.visitThreads(0, selfTID, token) == windows.STATUS_NO_MORE_ENTRIES {
+		return true
+	}
+	s.list.attachFromSnapshot(selfTID, token)
+	return false
 }
 
-func sweepViaNtGetNextThread(selfTID uint32, token windows.Token) bool {
-	const desiredAccess = windows.THREAD_SET_THREAD_TOKEN | windows.THREAD_QUERY_INFORMATION
-	proc := windows.CurrentProcess()
-	var prev windows.Handle
-	visited := 0
+// visitThreads visits each thread after prev, or all threads when prev is 0. It
+// attaches token to each thread without a token, and it keeps the last visited
+// thread. It returns the status that ended the visit.
+func (s *winThreadSweeper) visitThreads(prev windows.Handle, selfTID uint32, token windows.Token) windows.NTStatus {
 	for {
-		var next windows.Handle
-		r1, _, _ := syscall.SyscallN(
-			procNtGetNextThread.Addr(),
-			uintptr(proc),
-			uintptr(prev),
-			uintptr(desiredAccess),
-			0,
-			0,
-			uintptr(unsafe.Pointer(&next)),
-		)
-		if prev != 0 {
-			_ = windows.CloseHandle(prev)
-			prev = 0
+		next, status := s.list.next(prev)
+		if next == 0 {
+			return status
 		}
-		if r1 != 0 || next == 0 {
-			return visited > 0
+		s.dropKept()
+		s.kept, prev = next, next
+		if tid := s.list.id(next); tid != 0 && tid != selfTID && !isExcludedThread(tid) {
+			s.list.attach(next, token)
 		}
-		visited++
-		tidR1, _, _ := syscall.SyscallN(procGetThreadId.Addr(), uintptr(next))
-		tid := uint32(tidR1)
-		if tid != 0 && tid != selfTID && !isExcludedThread(tid) {
-			attachIfUnbound(next, token)
-		}
-		prev = next
 	}
+}
+
+func (s *winThreadSweeper) dropKept() {
+	if s.kept != 0 {
+		s.list.close(s.kept)
+		s.kept = 0
+	}
+}
+
+// hostThreadList is the thread list of the current process.
+type hostThreadList struct{}
+
+func (hostThreadList) next(prev windows.Handle) (windows.Handle, windows.NTStatus) {
+	return nextThread(prev, windows.THREAD_SET_THREAD_TOKEN|windows.THREAD_QUERY_INFORMATION)
+}
+
+func (l hostThreadList) last() windows.Handle {
+	var last windows.Handle
+	for {
+		next, _ := nextThread(last, windows.THREAD_QUERY_LIMITED_INFORMATION)
+		if next == 0 {
+			return last
+		}
+		if last != 0 {
+			l.close(last)
+		}
+		last = next
+	}
+}
+
+// nextThread opens the first thread after prev that gives the access rights, or
+// the first such thread of the process when prev is 0.
+func nextThread(prev windows.Handle, access uint32) (windows.Handle, windows.NTStatus) {
+	if !hasNtGetNextThread {
+		return 0, windows.STATUS_NOT_IMPLEMENTED
+	}
+	var next windows.Handle
+	r1, _, _ := syscall.SyscallN(
+		procNtGetNextThread.Addr(),
+		uintptr(windows.CurrentProcess()),
+		uintptr(prev),
+		uintptr(access),
+		0,
+		0,
+		uintptr(unsafe.Pointer(&next)),
+	)
+	if r1 != 0 {
+		return 0, windows.NTStatus(r1)
+	}
+	return next, windows.STATUS_SUCCESS
+}
+
+func (hostThreadList) id(thread windows.Handle) uint32 {
+	r1, _, _ := syscall.SyscallN(procGetThreadId.Addr(), uintptr(thread))
+	return uint32(r1)
+}
+
+func (hostThreadList) attach(thread windows.Handle, token windows.Token) {
+	attachIfUnbound(thread, token)
+}
+
+func (hostThreadList) attachFromSnapshot(selfTID uint32, token windows.Token) {
+	sweepViaToolhelp(windows.GetCurrentProcessId(), selfTID, token)
+}
+
+func (hostThreadList) close(thread windows.Handle) {
+	_ = windows.CloseHandle(thread)
 }
 
 func sweepViaToolhelp(pid, selfTID uint32, token windows.Token) {

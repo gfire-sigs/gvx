@@ -2,6 +2,10 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [Unreleased]
+
+- On Windows, an idle sandbox uses much less processor time: about 0.04 instead of 0.6 of one core for a guest that only sleeps. The thread sweeper of the host lockdown visits new threads each 2 ms and all threads each 20 ms. Before, it visited all threads each 2 ms, often with a snapshot of all threads of the host. A new thread before the last visited thread now gets its restricted token after up to about 20 ms, and so does a new thread that dropped its token. Each failed attach adds up to about 20 ms. Each of these times was 2 ms before.
+
 ## [v0.43.10042026122500] - 2026-12-25
 
 - Updated gVisor to `release-20261225.0` (`b1507870c4`). Only unlinked `runsc/cmd` files changed, so checkpoints from `v0.43.10032026122400` stay load-compatible.
