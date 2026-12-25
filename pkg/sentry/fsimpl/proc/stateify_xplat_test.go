@@ -191,6 +191,8 @@ func TestProcTier2NodesAndOpenFDsSaveLoadRoundTrip(t *testing.T) {
 	// Exercise Tier 2 sysctl and dynamic node families before checkpointing.
 	writeProcPath(t, ctx, vfsObj, creds, root, "/sys/vm/overcommit_memory", "1\n")
 	writeProcPath(t, ctx, vfsObj, creds, root, "/sys/kernel/keys/root_maxkeys", "65536\n")
+	writeProcPath(t, ctx, vfsObj, creds, root, "/sys/kernel/kptr_restrict", "2\n")
+	writeProcPath(t, ctx, vfsObj, creds, root, "/sys/vm/mmap_rnd_bits", "30\n")
 	writeProcPath(t, ctx, vfsObj, creds, root, "/sys/kernel/printk_devkmsg", "on\n")
 	writeProcPath(t, ctx, vfsObj, creds, root, "/sys/kernel/dmesg_restrict", "1\n")
 	writeProcPath(t, ctx, vfsObj, creds, root, "/sys/net/ipv4/tcp_keepalive_time", "120\n")
@@ -217,6 +219,8 @@ func TestProcTier2NodesAndOpenFDsSaveLoadRoundTrip(t *testing.T) {
 		"/sys/net/bridge/bridge-nf-call-iptables",
 		"/diskstats",
 		"/partitions",
+		"/sys/kernel/kptr_restrict",
+		"/sys/vm/mmap_rnd_bits",
 	}
 	openFDs := openProcCheckpointFiles(t, ctx, root, openPaths)
 
@@ -295,6 +299,20 @@ func TestProcTier2NodesAndOpenFDsSaveLoadRoundTrip(t *testing.T) {
 	}
 	if got := readProcPath(t, loadCtx, restoredVFS, restoredCreds, restoredRoot, "/sys/net/netfilter/nf_conntrack_buckets"); got == "" {
 		t.Error("/sys/net/netfilter/nf_conntrack_buckets returned empty output after restore")
+	}
+
+	// Verify kptr_restrict and mmap_rnd_bits through restored open FDs and fresh reads.
+	if got := readProcFD(t, loadCtx, restoredFDs[11]); got != "2\n" {
+		t.Errorf("restored open FD /sys/kernel/kptr_restrict = %q, want \"2\\n\"", got)
+	}
+	if got := readProcFD(t, loadCtx, restoredFDs[12]); got != "30\n" {
+		t.Errorf("restored open FD /sys/vm/mmap_rnd_bits = %q, want \"30\\n\"", got)
+	}
+	if got := readProcPath(t, loadCtx, restoredVFS, restoredCreds, restoredRoot, "/sys/kernel/kptr_restrict"); got != "2\n" {
+		t.Errorf("/sys/kernel/kptr_restrict after restore = %q, want \"2\\n\"", got)
+	}
+	if got := readProcPath(t, loadCtx, restoredVFS, restoredCreds, restoredRoot, "/sys/vm/mmap_rnd_bits"); got != "30\n" {
+		t.Errorf("/sys/vm/mmap_rnd_bits after restore = %q, want \"30\\n\"", got)
 	}
 
 	checkRestoredNetnsSysctl(t, restoredFDs[2], restoredRoot, loadCtx, ctx)

@@ -761,6 +761,12 @@ func Restore(ctx context.Context, cfg Config, opts RestoreOptions) (_ *Sandbox, 
 			}
 		}()
 	}
+	if err := traceOnce(); err != nil {
+		return nil, err
+	}
+	if cfg.AndroidDevices {
+		return nil, ErrCheckpointAndroidDevices
+	}
 	if opts.Dir == "" {
 		return nil, fmt.Errorf("%w: RestoreOptions.Dir is empty", ErrInvalidConfig)
 	}

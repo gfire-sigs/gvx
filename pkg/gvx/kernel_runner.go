@@ -128,10 +128,6 @@ func initRuntimeGlobals() {
 		if os.Getenv("GVX_DEBUG_LOG") == "2" {
 			log.SetLevel(log.Debug)
 		}
-		if os.Getenv("GVX_STRACE") != "" {
-			strace.Initialize()
-			strace.EnableAll(strace.SinkTypeLog)
-		}
 		cpuid.Initialize()
 		if runtime.GOOS == "linux" {
 			_ = usage.Init()
@@ -140,6 +136,31 @@ func initRuntimeGlobals() {
 			usage.MemoryAccounting = usage.NewMemoryLocked()
 		}
 	})
+}
+
+// traceOnce enables the strace log from GVX_STRACE once for the process. It
+// runs when a kernel starts, after the init functions of the syscall tables.
+// Those functions call table.Init, which resets the trace bits. The result
+// is always nil, so no sandbox fails and no error is cached.
+var traceOnce = sync.OnceValue(func() error {
+	enableTrace(os.Getenv("GVX_STRACE"))
+	return nil
+})
+
+// enableTrace enables the strace log for the calls in spec. An empty spec does
+// nothing. A spec that is a comma-separated list of known call names enables
+// those calls. Any other spec, such as "1" or "true", enables every call.
+// It returns no error, so a bad value does not fail a sandbox.
+func enableTrace(spec string) {
+	if spec == "" {
+		return
+	}
+	// Only Initialize sets the Stracer of each table. A traced call with a
+	// nil Stracer panics.
+	strace.Initialize()
+	if strace.Enable(strings.Split(spec, ","), strace.SinkTypeLog) != nil {
+		strace.EnableAll(strace.SinkTypeLog)
+	}
 }
 
 func attachDebugLogSink(w io.Writer) func() {
@@ -437,6 +458,9 @@ func (s *Sandbox) clocksForPlatform(clocks sentrytime.Clocks) sentrytime.Clocks 
 // initFreshKernel initializes a new Sentry kernel, timekeeper, VDSO, network
 // namespace, and VFS registry on top of mf.
 func (s *Sandbox) initFreshKernel(mf *pgalloc.MemoryFile, bootClocks sentrytime.Clocks, hostRAM uint64) (*kernel.Kernel, *kernel.Timekeeper, *auth.Credentials, func(), error) {
+	if err := traceOnce(); err != nil {
+		return nil, nil, nil, nil, err
+	}
 	k := &kernel.Kernel{
 		Platform:       s.plat,
 		AllowSUID:      s.cfg.AllowSUID,
@@ -478,7 +502,10 @@ func (s *Sandbox) initFreshKernel(mf *pgalloc.MemoryFile, bootClocks sentrytime.
 		tk.Destroy()
 		return nil, nil, nil, nil, err
 	}
-	if err := registerKernelVFS(k.VFS(), rootNetNS); err != nil {
+	if s.cfg.AndroidDevices {
+		k.SetAndroidGuest()
+	}
+	if err := registerKernelVFS(k.VFS(), rootNetNS, s.cfg.AndroidDevices); err != nil {
 		cleanupNetLog()
 		tk.Destroy()
 		return nil, nil, nil, nil, err

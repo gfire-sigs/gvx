@@ -94,6 +94,8 @@ const (
 	sysctlIPv6NeighGCThresh1
 	sysctlIPv6NeighGCThresh2
 	sysctlIPv6NeighGCThresh3
+	sysctlKernelKptrRestrict
+	sysctlVMMmapRndBits
 
 	sysctlConntrackTimeoutBase   sysctlID = 100
 	sysctlConntrackTCPMaxRetrans sysctlID = 150
@@ -590,11 +592,15 @@ var nodeSysctlSpecs = map[string][]*sysctlSpec{
 	"vm": {
 		registerSysctlSpec(&sysctlSpec{id: sysctlVMOvercommitMemory, scope: scopeNode, name: "overcommit_memory", key: "vm/overcommit_memory", def: "0", parse: intVecParser(1, 0, 2, nil)}),
 		registerSysctlSpec(&sysctlSpec{id: sysctlVMPanicOnOOM, scope: scopeNode, name: "panic_on_oom", key: "vm/panic_on_oom", def: "0", parse: intVecParser(1, 0, 2, nil)}),
+		// The value of mmap_rnd_bits is stored only.
+		registerSysctlSpec(&sysctlSpec{id: sysctlVMMmapRndBits, scope: scopeNode, name: "mmap_rnd_bits", key: "vm/mmap_rnd_bits", def: "28", parse: intVecParser(1, 28, 32, nil)}),
 	},
 	"kernel": {
 		registerSysctlSpec(&sysctlSpec{id: sysctlKernelPanic, scope: scopeNode, name: "panic", key: "kernel/panic", def: "0", parse: intVecParser(1, math.MinInt32, math.MaxInt32, nil)}),
 		registerSysctlSpec(&sysctlSpec{id: sysctlKernelPanicOnOops, scope: scopeNode, name: "panic_on_oops", key: "kernel/panic_on_oops", def: "0", parse: intVecParser(1, math.MinInt32, math.MaxInt32, nil)}),
 		registerSysctlSpec(&sysctlSpec{id: sysctlKernelShmRmidForced, scope: scopeIPC, name: "shm_rmid_forced", key: shmRmidForcedKey, def: "0", parse: intVecParser(1, 0, 1, nil)}),
+		// The Sentry prints no kernel pointer. The value is stored only.
+		registerSysctlSpec(&sysctlSpec{id: sysctlKernelKptrRestrict, scope: scopeNode, name: "kptr_restrict", key: "kernel/kptr_restrict", def: "0", parse: intVecParser(1, 0, 2, nil)}),
 	},
 	"kernel/keys": {
 		registerSysctlSpec(&sysctlSpec{id: sysctlKernelKeysRootMaxKeys, scope: scopeNode, name: "root_maxkeys", key: "kernel/keys/root_maxkeys", def: "1000000", parse: intVecParser(1, 1, math.MaxInt32, nil)}),

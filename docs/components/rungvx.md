@@ -166,6 +166,7 @@ This table maps every registered subcommand to its implementing function and fil
 | `-registry-url`, `--pull` | `RegistryBaseURL`, `PullPolicy` | `run_flags.go` |
 | `--host-ca-certs` | `HostCACerts` | `run_flags.go` |
 | `--read-only`, `-rootfs-volume` | `ReadOnlyRoot`, `RootVolume` | `run_flags.go` |
+| `-android-devices` | `AndroidDevices` | `run_flags.go` |
 | `-v`, `--volume`, `--mount`, `--tmpfs` | `Mounts` | `run_flags.go` |
 | `--lockdown` | `DisableHostLockdown` (inverted) | `run_flags.go` |
 | `-t`, `--it` | `TTY` | `run_flags.go` |

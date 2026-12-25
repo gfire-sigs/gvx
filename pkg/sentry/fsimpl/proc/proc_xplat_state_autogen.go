@@ -213,6 +213,31 @@ func (f *linkRPFilter) StateLoad(ctx context.Context, stateSourceObject state.So
 	stateSourceObject.LoadInt32(2, &f.id)
 }
 
+func (s *startStackStatData) StateTypeName() string {
+	return "pkg/sentry/fsimpl/proc.startStackStatData"
+}
+
+func (s *startStackStatData) StateFields() []string {
+	return []string{
+		"taskStatData",
+	}
+}
+
+func (s *startStackStatData) beforeSave() {}
+
+// +checklocksignore
+func (s *startStackStatData) StateSave(stateSinkObject state.Sink) {
+	s.beforeSave()
+	stateSinkObject.Save(0, &s.taskStatData)
+}
+
+func (s *startStackStatData) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (s *startStackStatData) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &s.taskStatData)
+}
+
 func (f *conntrackMaxFile) StateTypeName() string {
 	return "pkg/sentry/fsimpl/proc.conntrackMaxFile"
 }
@@ -617,6 +642,7 @@ func init() {
 	state.RegisterNoHooks((*linkForwarding)(nil))
 	state.RegisterNoHooks((*nsRPFilter)(nil))
 	state.RegisterNoHooks((*linkRPFilter)(nil))
+	state.RegisterNoHooks((*startStackStatData)(nil))
 	state.RegisterNoHooks((*conntrackMaxFile)(nil))
 	state.RegisterNoHooks((*conntrackCountFile)(nil))
 	state.Register((*kmsgSysctlKind)(nil))

@@ -1138,7 +1138,7 @@ func TestGuestConsoleEdgeCases(t *testing.T) {
 			t.Fatalf("vfsObj.Init: %v", err)
 		}
 		defer vfsObj.Release(ctx)
-		if err := registerKernelVFS(vfsObj, nil); err != nil {
+		if err := registerKernelVFS(vfsObj, nil, false); err != nil {
 			t.Fatalf("registerKernelVFS: %v", err)
 		}
 		fs, rootDentry, err := vfsObj.NewFilesystem(ctx, creds, "", "devtmpfs", &vfs.MountOptions{})

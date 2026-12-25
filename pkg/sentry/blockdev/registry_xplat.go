@@ -15,6 +15,7 @@
 package blockdev
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"runtime"
@@ -104,6 +105,16 @@ type Device struct {
 	index          int
 	sectors        uint64
 	sectorsHandler SectorsHandlerID
+	// named is true for a disk from AddNamed. The index of such a disk is
+	// unused. Named disks are not saved across restore, so keeping named and
+	// order nosave preserves default Linux checkpoint compatibility.
+	named bool `state:"nosave"`
+	// order is the position of a named disk after the virtio disks.
+	order int `state:"nosave"`
+	// sectorsFn and readOnlyFn are the functions of a named disk. They are not
+	// saved, because a restore drops the named disks.
+	sectorsFn  func() uint64 `state:"nosave"`
+	readOnlyFn func() bool   `state:"nosave"`
 }
 
 // IOAccountant receives per-task block I/O events for a VFS.
@@ -125,6 +136,9 @@ func (d *Device) AccountIO(ctx gvcontext.Context, op Op, bytes, ios uint64) {
 
 // Sectors returns the capacity of the disk in sectors of 512 bytes.
 func (d *Device) Sectors() uint64 {
+	if d.named && d.sectorsFn != nil {
+		return d.sectorsFn()
+	}
 	if d.sectorsHandler != SectorsStatic {
 		if fn := lookupSectorsHandler(d.sectorsHandler); fn != nil {
 			return fn(d)
@@ -163,10 +177,28 @@ type Options struct {
 type Registry struct {
 	mu  sync.Mutex                          `state:"nosave"`
 	vfs weak.Pointer[vfs.VirtualFilesystem] `state:".(*vfs.VirtualFilesystem)"`
-	// devices is sorted by index.
-	devices    []*Device
+	// devices holds the virtio disks sorted by index, then the named disks
+	// sorted by order. See compareDevices. Named disks are omitted on save
+	// so Device keeps its existing wire schema.
+	devices    []*Device                       `state:".([]*Device)"`
 	accountant atomic.Pointer[ioAccountantBox] `state:"nosave"`
 	attached   atomic.Bool                     `state:"nosave"`
+	sender     atomic.Pointer[eventSenderBox]  `state:"nosave"`
+}
+
+func (r *Registry) saveDevices() []*Device {
+	saved := make([]*Device, 0, len(r.devices))
+	for _, d := range r.devices {
+		if d == nil || d.named {
+			continue
+		}
+		saved = append(saved, d)
+	}
+	return saved
+}
+
+func (r *Registry) loadDevices(_ context.Context, devices []*Device) {
+	r.devices = devices
 }
 
 func (r *Registry) saveVfs() *vfs.VirtualFilesystem {
@@ -270,19 +302,23 @@ func diskName(index int) string {
 	return "vd" + string(letters)
 }
 
-// Add creates a disk with the lowest free index. The first disk is vda.
-func (r *Registry) Add(opts Options) (*Device, error) {
+// attach binds r to its VFS, so that Of returns r for that VFS. The caller
+// must not hold r.mu.
+func (r *Registry) attach() {
 	r.mu.Lock()
 	v := r.vfs.Value()
 	r.mu.Unlock()
 	attachToVFS(v, r)
+}
+
+// Add creates a disk with the lowest free virtio index. The first disk is vda.
+// Add skips an index when a named disk uses its name or its number.
+func (r *Registry) Add(opts Options) (*Device, error) {
+	r.attach()
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	index := 0
-	for _, d := range r.devices {
-		if d.index != index {
-			break
-		}
+	for r.indexTaken(index) {
 		index++
 	}
 	if index >= maxDisks {
@@ -307,8 +343,40 @@ func (r *Registry) Add(opts Options) (*Device, error) {
 		opts.Stats.dev.Store(d)
 	}
 	r.devices = append(r.devices, d)
-	slices.SortFunc(r.devices, func(a, b *Device) int { return a.index - b.index })
+	slices.SortStableFunc(r.devices, compareDevices)
 	return d, nil
+}
+
+// indexTaken reports whether a virtio disk has the index, or whether a named
+// disk uses the name or the number of the index. The caller holds r.mu.
+func (r *Registry) indexTaken(index int) bool {
+	name := diskName(index)
+	minor := uint32(index << partitionBits)
+	for _, d := range r.devices {
+		if d.named && (d.Name == name || (d.Major == Major && d.Minor == minor)) {
+			return true
+		}
+		if !d.named && d.index == index {
+			return true
+		}
+	}
+	return false
+}
+
+// compareDevices orders the disks of a Registry. A virtio disk comes before a
+// named disk. Virtio disks sort by index, and named disks sort by order.
+func compareDevices(a, b *Device) int {
+	switch {
+	case a.named != b.named:
+		if a.named {
+			return 1
+		}
+		return -1
+	case a.named:
+		return cmp.Compare(a.order, b.order)
+	default:
+		return cmp.Compare(a.index, b.index)
+	}
 }
 
 // Remove deletes the disk d. A second call has no effect.
