@@ -23,6 +23,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"slices"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -221,6 +222,17 @@ func testNOP() error {
 	return nil
 }
 
+// landedOps lists the engine opcodes and the opcode groups of
+// pkg/sentry/syscalls/linux that have landed. IORING_REGISTER_PROBE reports
+// exactly these opcodes as supported.
+var landedOps = []int{
+	ioRingOpNOP, ioRingOpPollAdd, ioRingOpPollRemove, ioRingOpTimeout,
+	ioRingOpTimeoutRemove, ioRingOpAsyncCancel, ioRingOpLinkTimeout,
+	ioRingOpReadv, ioRingOpWritev, ioRingOpFsync, ioRingOpRead, ioRingOpWrite,
+	ioRingOpEpollCtl, ioRingOpEpollWait, ioRingOpMsgRing, ioRingOpWaitid,
+	ioRingOpFutexWait, ioRingOpFutexWake, ioRingOpFutexWaitv,
+}
+
 func testProbeExact() error {
 	r, err := openRing(4, 0, 0)
 	if err != nil {
@@ -253,20 +265,7 @@ func testProbeExact() error {
 		if int(op.Op) != i {
 			return fmt.Errorf("ops[%d].Op = %d, want %d", i, op.Op, i)
 		}
-		// The engine opcodes and the opcode groups of
-		// pkg/sentry/syscalls/linux that have landed are supported.
-		wantSupported := i == ioRingOpNOP ||
-			i == ioRingOpReadv ||
-			i == ioRingOpWritev ||
-			i == ioRingOpFsync ||
-			i == ioRingOpPollAdd ||
-			i == ioRingOpPollRemove ||
-			i == ioRingOpTimeout ||
-			i == ioRingOpTimeoutRemove ||
-			i == ioRingOpAsyncCancel ||
-			i == ioRingOpLinkTimeout ||
-			i == ioRingOpRead ||
-			i == ioRingOpWrite
+		wantSupported := slices.Contains(landedOps, i)
 		gotSupported := op.Flags&ioUringOpSupported != 0
 		if gotSupported != wantSupported {
 			return fmt.Errorf("ops[%d].Flags = %#x, want supported=%v", i, op.Flags, wantSupported)

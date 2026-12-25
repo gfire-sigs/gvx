@@ -39,7 +39,9 @@ var subtestAreas = map[string][]subtest{
 	"core":     coreSubtests,
 	"identity": identitySubtests,
 	"io":       slices.Concat(ioExitSubtests, ioSubtests),
+	"msg":      slices.Concat(msgRingSubtests, futexSubtests, waitidSubtests),
 	"order":    orderSubtests,
+	"poll":     slices.Concat(pollSubtests, epollSubtests),
 }
 
 // errReported marks a probe mode failure that the mode already printed.
@@ -64,6 +66,7 @@ var probeModes = map[string]probeMode{
 	"checkpoint-dead-sqpoll-holder":  {run: plainMode(runCheckpointDeadSQPollHolder)},
 	"checkpoint-two-rings":           {run: plainMode(runCheckpointTwoRings)},
 	"checkpoint-sqpoll-fresh":        {run: plainMode(runCheckpointSQPollFresh)},
+	"checkpoint-wait-ops":            {run: plainMode(runCheckpointWaitOps)},
 	"pause-linked-write":             {run: plainMode(runPauseLinkedWrite)},
 	"worker-inflight":                {argUsage: "<capped|ok>", run: reportedArgMode(runWorkerInflight)},
 	"exit-child":                     {run: runExitChild, quiet: true},
@@ -74,6 +77,7 @@ var probeModes = map[string]probeMode{
 	"identity-exec-stage2":           {run: runIdentityExecStage2, quiet: true},
 	"max-sqpoll":                     {argUsage: "<eperm|ok>", run: reportedArgMode(runMaxSQPoll)},
 	"sqpoll-hold":                    {argUsage: "<idle|busy>", run: argMode(runSQPollHold), quiet: true},
+	"waitid-child":                   {argUsage: "<exit code>", run: argMode(runWaitidChild), quiet: true},
 	"max-buf-bytes":                  {argUsage: "<enomem|ok>", run: reportedArgMode(runMaxBufBytes)},
 }
 
