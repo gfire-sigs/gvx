@@ -147,6 +147,10 @@ type pressureFD struct {
 // write that finds the sandbox full fails with ENOMEM and arms nothing. A write
 // to an armed description fails with EBUSY before the text is read or parsed.
 func (fd *pressureFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs.WriteOptions) (int64, error) {
+	creds := auth.CredentialsFromContext(ctx)
+	if creds == nil || !creds.HasRootCapability(linux.CAP_SYS_RESOURCE) {
+		return 0, linuxerr.EPERM
+	}
 	n := src.NumBytes()
 	if n > pressureMaxWriteLen {
 		return 0, linuxerr.EINVAL

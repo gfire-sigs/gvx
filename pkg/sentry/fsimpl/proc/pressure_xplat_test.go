@@ -23,6 +23,7 @@ import (
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/fspath"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/usermem"
 	"z.gfire.dev/gvx/pkg/waiter"
@@ -282,5 +283,18 @@ func TestPressureArmedWriteIsBusyBeforeParse(t *testing.T) {
 		if _, err := pressureWrite(ctx, fd, text); !linuxerr.Equals(linuxerr.EBUSY, err) {
 			t.Errorf("second write %q err = %v, want EBUSY", text, err)
 		}
+	}
+}
+
+// TestPressureWriteRequiresCapSysResource verifies that arming a PSI trigger
+// requires CAP_SYS_RESOURCE in the root user namespace.
+func TestPressureWriteRequiresCapSysResource(t *testing.T) {
+	f, ctx, root := pressureAndroid(t)
+	fd := pressureOpen(t, ctx, f, root, "/pressure/memory", linux.O_RDWR)
+
+	unprivCreds := auth.NewUserCredentials(1000, 1000, nil, nil, f.creds.UserNamespace)
+	unprivCtx := context.WithValue(ctx, auth.CtxCredentials, unprivCreds)
+	if _, err := pressureWrite(unprivCtx, fd, "some 1000 500000"); !linuxerr.Equals(linuxerr.EPERM, err) {
+		t.Fatalf("unprivileged pressureWrite err = %v, want EPERM", err)
 	}
 }

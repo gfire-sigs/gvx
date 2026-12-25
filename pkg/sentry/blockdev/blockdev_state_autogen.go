@@ -31,8 +31,6 @@ func (d *Device) StateFields() []string {
 		"index",
 		"sectors",
 		"sectorsHandler",
-		"named",
-		"order",
 	}
 }
 
@@ -49,8 +47,6 @@ func (d *Device) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.SaveInt(5, &d.index)
 	stateSinkObject.SaveUint64(6, &d.sectors)
 	stateSinkObject.SaveUint32(7, (*uint32)(&d.sectorsHandler))
-	stateSinkObject.SaveBool(8, &d.named)
-	stateSinkObject.SaveInt(9, &d.order)
 }
 
 func (d *Device) afterLoad(context.Context) {}
@@ -65,8 +61,6 @@ func (d *Device) StateLoad(ctx context.Context, stateSourceObject state.Source) 
 	stateSourceObject.LoadInt(5, &d.index)
 	stateSourceObject.LoadUint64(6, &d.sectors)
 	stateSourceObject.LoadUint32(7, (*uint32)(&d.sectorsHandler))
-	stateSourceObject.LoadBool(8, &d.named)
-	stateSourceObject.LoadInt(9, &d.order)
 }
 
 func (r *Registry) StateTypeName() string {
@@ -87,14 +81,16 @@ func (r *Registry) StateSave(stateSinkObject state.Sink) {
 	r.beforeSave()
 	vfsValue := r.saveVfs()
 	_ = (*vfs.VirtualFilesystem)(vfsValue)
-	stateSinkObject.Save(1, &r.devices)
+	devicesValue := r.saveDevices()
+	_ = ([]*Device)(devicesValue)
 	stateSinkObject.SaveValue(0, vfsValue)
+	stateSinkObject.SaveValue(1, devicesValue)
 }
 
 // +checklocksignore
 func (r *Registry) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(1, &r.devices)
 	stateSourceObject.LoadValueTo(0, (**vfs.VirtualFilesystem)(nil), r)
+	stateSourceObject.LoadValueTo(1, (*[]*Device)(nil), r)
 	stateSourceObject.AfterLoadTo(r)
 }
 
@@ -103,6 +99,8 @@ func (r *Registry) StateLoadValue(ctx context.Context, stateSlot int, stateValue
 	switch stateSlot {
 	case 0:
 		r.loadVfs(ctx, stateValue.(*vfs.VirtualFilesystem))
+	case 1:
+		r.loadDevices(ctx, stateValue.([]*Device))
 	}
 }
 

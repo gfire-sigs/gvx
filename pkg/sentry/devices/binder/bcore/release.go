@@ -77,7 +77,6 @@ func (p *Proc) Close() {
 		n.sendDeathsLocked()
 	}
 	clear(p.nodes)
-	p.nodePtrs = nil
 
 	// Drop each reference in handle order.
 	p.delivered = nil
