@@ -197,6 +197,15 @@ func resolveCancelFile(r *Ring, t *kernel.Task, id *capturedIdentity, flags uint
 	if file == nil {
 		return nil, nil, linuxerr.EBADF
 	}
+	// Linux looks fd up with fget, which refuses an O_PATH file.
+	if file.StatusFlags()&linux.O_PATH != 0 {
+		if t != nil {
+			file.DecRef(t)
+		} else {
+			r.registry.submitDrop(supervisorContext(r.k), func(ctx context.Context) { file.DecRef(ctx) })
+		}
+		return nil, nil, linuxerr.EBADF
+	}
 	return file, nil, nil
 }
 

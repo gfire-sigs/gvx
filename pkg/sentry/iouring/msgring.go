@@ -79,6 +79,22 @@ func (req *Request) OwnerTask() *kernel.Task {
 
 // Cross-ring messaging (IORING_OP_MSG_RING and IORING_REGISTER_SEND_MSG_RING).
 
+// MsgDataCQEFlags checks the fields of an IORING_MSG_DATA request that has a
+// ring as its target, and returns the flags of the target CQE. These are the
+// first checks of Linux v6.18 io_uring/msg_ring.c:__io_msg_ring_data.
+func MsgDataCQEFlags(msgFlags, srcFD, fileIndex uint32) (uint32, error) {
+	if srcFD != 0 || msgFlags&^linux.IORING_MSG_RING_FLAGS_PASS != 0 {
+		return 0, linuxerr.EINVAL
+	}
+	if msgFlags&linux.IORING_MSG_RING_FLAGS_PASS != 0 {
+		return fileIndex, nil
+	}
+	if fileIndex != 0 {
+		return 0, linuxerr.EINVAL
+	}
+	return 0, nil
+}
+
 // DeliverMsgData posts a single MSG_DATA CQE onto target.
 //
 // Lock order (Invariant I8): the caller holds no locks on any ring. target's
@@ -158,6 +174,21 @@ func SendMsgFD(ctx context.Context, srcRing, target *Ring, req *Request, deferDr
 		return 0, postedTag, linuxerr.EBADF
 	}
 	defer dropFile(file)
+
+	// Linux io_msg_fd_remote installs the file from task work of the submitter
+	// of a DEFER_TASKRUN ring, which fails once that task exits.
+	if target.deferTaskrun && target.issuerExited() {
+		return 0, postedTag, linuxerr.EOWNERDEAD
+	}
+
+	// Linux __io_fixed_fd_install turns index 0 into slot 0xffffffff, which
+	// io_install_fixed_file refuses after it looks for a table.
+	if dstIndex == 0 {
+		if _, registered := target.fileTableLen(); !registered {
+			return 0, postedTag, linuxerr.ENXIO
+		}
+		return 0, postedTag, linuxerr.EINVAL
+	}
 
 	// InstallDirectFile rejects io_uring files with EBADF (preventing ring
 	// reference cycles) and supports both explicit slots and IORING_FILE_INDEX_ALLOC.
@@ -323,28 +354,15 @@ func RegisterSendMsgRing(t *kernel.Task, arg hostarch.Addr, nrArgs uint32) (int,
 	var sqe linux.IOUringSqe
 	sqe.UnmarshalBytes(buf[:])
 
-	// Linux io_uring/msg_ring.c:io_uring_sync_msg_ring rejects any SQE flags,
-	// ioprio, buf_index, personality, or non-MSG_DATA command.
-	if sqe.Flags != 0 || sqe.IoPrio != 0 || sqe.BufIndexOrGroup != 0 || sqe.Personality() != 0 {
+	// Linux v6.18 io_uring_register_send_msg_ring checks sqe.flags and the
+	// opcode. io_uring_sync_msg_ring ignores sqe.ioprio and the last 8 bytes.
+	if sqe.Flags != 0 || sqe.Opcode != linux.IORING_OP_MSG_RING {
 		return 0, linuxerr.EINVAL
 	}
-	if sqe.Opcode != 0 && sqe.Opcode != linux.IORING_OP_MSG_RING {
+	if sqe.BufIndexOrGroup != 0 || sqe.Personality() != 0 || sqe.OpFlags()&^msgRingAllowedFlags != 0 {
 		return 0, linuxerr.EINVAL
 	}
-	if sqe.AddrOrSpliceOff != linux.IORING_MSG_DATA {
-		return 0, linuxerr.EINVAL
-	}
-	msgFlags := sqe.OpFlags()
-	if msgFlags&^msgRingAllowedFlags != 0 {
-		return 0, linuxerr.EINVAL
-	}
-	if msgFlags&linux.IORING_MSG_RING_CQE_SKIP != 0 || sqe.Addr3() != 0 || hostarch.ByteOrder.Uint64(buf[56:64]) != 0 {
-		return 0, linuxerr.EINVAL
-	}
-	var cqeFlags uint32
-	if msgFlags&linux.IORING_MSG_RING_FLAGS_PASS != 0 {
-		cqeFlags = uint32(sqe.SpliceFDOrFileIndex())
-	} else if sqe.SpliceFDOrFileIndex() != 0 {
+	if uint32(sqe.AddrOrSpliceOff) != linux.IORING_MSG_DATA {
 		return 0, linuxerr.EINVAL
 	}
 
@@ -353,10 +371,17 @@ func RegisterSendMsgRing(t *kernel.Task, arg hostarch.Addr, nrArgs uint32) (int,
 		return 0, linuxerr.EBADF
 	}
 	defer file.DecRef(t)
+	if file.StatusFlags()&linux.O_PATH != 0 {
+		return 0, linuxerr.EBADF
+	}
 
 	target, ok := FromFile(file)
 	if !ok {
 		return 0, linuxerr.EBADFD
+	}
+	cqeFlags, err := MsgDataCQEFlags(sqe.OpFlags(), uint32(sqe.Addr3()), uint32(sqe.SpliceFDOrFileIndex()))
+	if err != nil {
+		return 0, err
 	}
 	if err := DeliverMsgData(t, target, sqe.OffOrAddrOrCmdOp, int32(sqe.Len), cqeFlags); err != nil {
 		return 0, err
