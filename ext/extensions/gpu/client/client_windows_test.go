@@ -1359,13 +1359,6 @@ func TestRendererCommandLineOnWindows(t *testing.T) {
 	if want := []string{exe, "--mode=virgl", "--memory-limit=1024"}; !slices.Equal(args, want) {
 		t.Fatalf("virgl args = %v, want %v", args, want)
 	}
-	args, env = rendererCommandLine(Options{Path: exe, StallFences: true, TestWatchdogBytes: 4096})
-	if want := []string{exe, "--mode=venus", gpuproto.ArgStallFences, gpuproto.ArgTestWatchdogBytes + "4096"}; !slices.Equal(args, want) {
-		t.Fatalf("test args = %v, want %v", args, want)
-	}
-	if want := append(slices.Clone(wantEnv), gpuproto.EnvTestMode+"=1"); !slices.Equal(env, want) {
-		t.Fatalf("test env = %v, want %v", env, want)
-	}
 }
 
 // memMappedType is MEM_MAPPED, the memory type of a view of a section.

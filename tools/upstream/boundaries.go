@@ -237,7 +237,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/gvx",
 		tier:      Tier1Additive,
-		allowed:   []string{"pkg/gvx/control", "pkg/gvx/shm", "pkg/gvx/helperhandles", "pkg/gvx/internal/testspawn", "pkg/oci", "pkg/netbackend", "pkg/hostlockdown", "internal/kvspec", pkgSentryAll, "pkg/fd", "pkg/state", "pkg/tcpip/*"},
+		allowed:   []string{"pkg/gvx/control", "pkg/gvx/shm", "pkg/gvx/helperhandles", "pkg/oci", "pkg/netbackend", "pkg/hostlockdown", "internal/kvspec", pkgSentryAll, "pkg/fd", "pkg/state", "pkg/tcpip/*"},
 		forbidden: []string{"cmd/*", "ext/*", "pkg/rungvx/*", "pkg/gvx/exttest", "internal/gvxshim/*", "e2e/*", "tools/*", "scripts/*", "shim/*"},
 	},
 	{
@@ -248,7 +248,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/gvx/exttest",
 		tier:      Tier1Additive,
-		allowed:   []string{"pkg/gvx", "pkg/gvx/internal/testspawn", "internal/hvtest", "internal/systraptest", "internal/testimage", "internal/acceptprog"},
+		allowed:   []string{"pkg/gvx", "pkg/sentry/fsimpl/sys", "internal/hvtest", "internal/systraptest", "internal/testimage", "internal/acceptprog"},
 		forbidden: []string{"cmd/*", "ext/*", "pkg/rungvx/*", "internal/gvxshim/*", "tools/*", "scripts/*", "runsc/*", "shim/*"},
 	},
 	{
@@ -290,13 +290,6 @@ var boundaryRules = []importRule{
 	},
 	{
 		pkg:       "pkg/gvx/helperhandles",
-		tier:      Tier1Additive,
-		forbidden: append([]string{"pkg/gvx", "pkg/gvx/control/*", "pkg/gvx/hostcerts/*", "pkg/gvx/shm/*", "pkg/gvx/tuning/*", pkgSentryAll, "pkg/oci/*", "pkg/netbackend/*", "pkg/hostlockdown/*", "pkg/tcpip/*", "internal/*"}, runtimeOuterBans...),
-	},
-	{
-		// The hook that connects pkg/gvx to pkg/gvx/exttest. The Go rule for internal packages keeps every
-		// other package out. The package imports only the standard library, because pkg/gvx imports it.
-		pkg:       "pkg/gvx/internal/testspawn",
 		tier:      Tier1Additive,
 		forbidden: append([]string{"pkg/gvx", "pkg/gvx/control/*", "pkg/gvx/hostcerts/*", "pkg/gvx/shm/*", "pkg/gvx/tuning/*", pkgSentryAll, "pkg/oci/*", "pkg/netbackend/*", "pkg/hostlockdown/*", "pkg/tcpip/*", "internal/*"}, runtimeOuterBans...),
 	},
@@ -483,7 +476,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:           "pkg/sentry/devices/input",
 		tier:          Tier1Additive,
-		allowed:       []string{"pkg/abi/linux", "pkg/sync", "pkg/waiter", "pkg/sentry/arch", "pkg/sentry/devices/input/evdev", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/ktime", "pkg/sentry/vfs"},
+		allowed:       []string{"internal/weakmap", "pkg/abi/linux", "pkg/sync", "pkg/waiter", "pkg/sentry/arch", "pkg/sentry/devices/input/evdev", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/ktime", "pkg/sentry/vfs"},
 		forbidden:     tier2UpperBans,
 		forbiddenProd: []string{"pkg/sentry/platform/*"},
 	},
@@ -1359,7 +1352,6 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/loader"}, "pkg/sentry/kernel/auth", "unit tests supply auth.NewRootCredentials to VFS"},
 	{[]string{"pkg/sentry/loader", "pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/syscalls/linux"}, "pkg/sentry/platform", "unit tests provide a minimal platform.Platform stub"},
 	{[]string{"pkg/sentry/fsimpl/devpts", "pkg/sentry/syscalls/linux"}, "pkg/sentry/fsimpl/cgroup2fs", "VFS and syscall unit tests pass cgroup2fs.NewFilesystem to Kernel.Init"},
-	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/context", "io_uring syscall tests pass Sentry contexts to VFS calls"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/fspath", "io_uring syscall tests open tmpfs files with fspath.Parse"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/fsimpl/eventfd", "io_uring syscall tests register eventfd files for completion notification"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/fsimpl/pipefs", "io_uring syscall tests poll pipes created by pipefs"},

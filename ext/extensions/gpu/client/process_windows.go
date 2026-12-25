@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 
@@ -77,18 +78,6 @@ func rendererCommandLine(opts Options) (args, env []string) {
 	env = append([]string{}, defaultDriverEnv...)
 	if root := os.Getenv("SystemRoot"); root != "" {
 		env = append(env, "SystemRoot="+root)
-	}
-	needTestMode := opts.TestOps
-	if opts.StallFences {
-		args = append(args, gpuproto.ArgStallFences)
-		needTestMode = true
-	}
-	if opts.TestWatchdogBytes > 0 {
-		args = append(args, fmt.Sprintf("%s%d", gpuproto.ArgTestWatchdogBytes, opts.TestWatchdogBytes))
-		needTestMode = true
-	}
-	if needTestMode {
-		env = append(env, gpuproto.EnvTestMode+"=1")
 	}
 	return args, env
 }
@@ -171,6 +160,15 @@ func startProcess(ctx context.Context, opts Options) (proc *process, req, rep, e
 	}()
 
 	args, env := rendererCommandLine(opts)
+	var jobMem uint64
+	if opts.MemoryLimit > 0 {
+		const maxJobMem = math.MaxInt64 &^ 0xfff
+		if opts.MemoryLimit > maxJobMem-gpuproto.WatchdogHeadroomBytes {
+			jobMem = maxJobMem
+		} else {
+			jobMem = opts.MemoryLimit + gpuproto.WatchdogHeadroomBytes
+		}
+	}
 	c, err := spawn(ctx, gvx.HelperSpec{
 		Name: "gpu-renderer",
 		Path: opts.Path,
@@ -180,6 +178,9 @@ func startProcess(ctx context.Context, opts Options) (proc *process, req, rep, e
 		// The index of a file in this list is its PipeRequests or PipeReplies number.
 		ExtraFiles: []*os.File{gpuproto.PipeRequests: childReq, gpuproto.PipeReplies: childRep},
 		Stderr:     childErr,
+		// Worker process plus at most one out-of-process shader compiler child.
+		MaxProcesses:     2,
+		MemoryLimitBytes: jobMem,
 	})
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("exec %s: %w", opts.Path, err)

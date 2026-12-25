@@ -58,11 +58,12 @@
 // verifies the limit before it allocates the frame. The process starts at the first compile.
 //
 // The worker creates the process suspended, with a copy of its own token at the untrusted integrity
-// level. So the process cannot open the worker or another process at a higher level to read or change
-// it. The compiler processes of other sandboxes of the same user run at the same level, so they can open
-// each other. The handle list of the start holds only the two pipes, so the process inherits no other
-// handle of the worker. The worker ends of the pipes are not inheritable. The worker assigns the process
-// to a new job and then resumes it.
+// level and protected process/thread DACLs with explicit OWNER RIGHTS (D:P(A;;GA;;;SY)(A;;0x101000;;;OW)
+// for the process, D:P(A;;GA;;;SY)(A;;0x100000;;;OW) for the thread). This revokes implicit WRITE_DAC
+// and prevents sibling sandboxes of the same user from opening the process with write, VM, or terminate
+// rights while still allowing SYNCHRONIZE and limited query. The handle list of the start holds only the
+// two pipes, so the process inherits no other handle of the worker. The worker ends of the pipes are not
+// inheritable. The worker assigns the process to a new job and then resumes it.
 //
 // The job ends the process at the close of its last handle and after an unhandled exception. The job
 // holds one process and limits its committed memory to 1 GiB. The job of the process nests under the
@@ -71,11 +72,14 @@
 // them on the new job. When an outer job then refuses the assign, the worker writes a log line and uses
 // a job without UI limits.
 //
-// One try of a compile has a time limit of 10 s. After it, the worker ends the job and writes a log
-// line. A process that ends during a compile gives a failure with its exit code. In both cases the worker
-// tries the text once more in a new process. The device records the failure of the second try and does
-// not compile that text of a pipeline again. Its record holds at most 256 texts and keeps the first
-// 4 KiB of each error text. The device records no failure of its built-in draws.
+// One compile has a time limit of 5 s, with a cumulative 15 s compile budget per SUBMIT so slow shader
+// batches stay below the client submit timeout (30 s). After a timeout, the worker ends the job, writes
+// a log line, and fails without retrying. An unexpected process exit during a compile retries once in a
+// new process while the SUBMIT budget remains. The device records compile errors, timeouts within full
+// per-compile budget, and repeated crashes, and does not compile that text of a pipeline again. Its
+// record holds at most 256 texts and keeps the first 4 KiB of each error text. Budget-clamped or
+// expired SUBMIT timeouts wrap virgl.ErrCompilerUnavailable so innocent shaders are not cached as bad.
+// The device records no failure of its built-in draws.
 //
 // A process that does not start, or a request that does not go out, is a failure of the compiler, not
 // of the text. Its error wraps virgl.ErrCompilerUnavailable, so the device does not record it. The log

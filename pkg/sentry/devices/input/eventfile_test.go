@@ -1158,3 +1158,28 @@ func TestRegisterUndoesItsMinorsOnFailure(t *testing.T) {
 		}
 	}
 }
+
+// TestEventFDIoctlSetClockTypeAndSizeCheckedBeforeCopyIn verifies that a write
+// ioctl sharing EVIOCSCLOCKID's nr (0xa0) with a non-'E' type or non-4-byte
+// size returns EINVAL before touching guest memory (even on an unmapped arg).
+func TestEventFDIoctlSetClockTypeAndSizeCheckedBeforeCopyIn(t *testing.T) {
+	f := newIpFixture(t)
+	if err := Register(f.vfsObj); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	_, fd := f.newEventFile(t, Of(f.vfsObj), flagsNonblock)
+
+	wrongType := uint32(ioctlDirWrite<<ioctlDirShift) | uint32(4<<ioctlSizeShift) | uint32('X'<<ioctlTypeShift) | ioctlNrSetClock
+	wrongSize := uint32(ioctlDirWrite<<ioctlDirShift) | uint32(8<<ioctlSizeShift) | uint32('E'<<ioctlTypeShift) | ioctlNrSetClock
+	for _, tc := range []struct {
+		name string
+		cmd  uint32
+	}{
+		{"wrong ioctl type", wrongType},
+		{"wrong ioctl size", wrongSize},
+	} {
+		if _, err := f.a.ioctl(fd, tc.cmd, unmapped); !linuxerr.Equals(linuxerr.EINVAL, err) {
+			t.Errorf("%s: ioctl(%#x, unmapped) = %v, want EINVAL", tc.name, tc.cmd, err)
+		}
+	}
+}

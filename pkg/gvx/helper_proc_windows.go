@@ -21,9 +21,11 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"unicode/utf16"
 	"unsafe"
 
@@ -36,8 +38,15 @@ import (
 const (
 	helperDisableMaxPrivilege = 0x1
 	helperLowIntegritySID     = "S-1-16-4096"
-	helperJobLimitFlags       = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | windows.JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION
-	helperJobUILimits         = windows.JOB_OBJECT_UILIMIT_HANDLES | windows.JOB_OBJECT_UILIMIT_READCLIPBOARD | windows.JOB_OBJECT_UILIMIT_WRITECLIPBOARD
+	// helperRestrictedProcessSDDL and helperRestrictedThreadSDDL revoke
+	// implicit OWNER RIGHTS (WRITE_DAC/READ_CONTROL) and restrict non-SYSTEM
+	// same-user OpenProcess/OpenThread access to SYNCHRONIZE (+ limited query
+	// for process). The creator still receives full-access handles from
+	// CreateProcessAsUser.
+	helperRestrictedProcessSDDL = "D:P(A;;GA;;;SY)(A;;0x101000;;;OW)"
+	helperRestrictedThreadSDDL  = "D:P(A;;GA;;;SY)(A;;0x100000;;;OW)"
+	helperJobLimitFlags         = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | windows.JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION | windows.JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+	helperJobUILimits           = windows.JOB_OBJECT_UILIMIT_HANDLES | windows.JOB_OBJECT_UILIMIT_READCLIPBOARD | windows.JOB_OBJECT_UILIMIT_WRITECLIPBOARD
 )
 
 // HelperKillExitCode is the exit code that Kill gives to a helper process. Wait
@@ -54,26 +63,6 @@ var (
 	// helper spawns in this process.
 	helperSpawnMu sync.Mutex
 )
-
-// HelperExitError reports that a helper process ended with a non-zero exit
-// code, or that the sandbox killed it. HelperProcess.Wait returns it.
-type HelperExitError struct {
-	// Name is the diagnostic name of the helper.
-	Name string
-	// Code is the exit code of the helper process.
-	Code uint32
-	// Killed is true when Kill or Close ended the process. Code is then the
-	// code of the kill, not a code that the helper chose.
-	Killed bool
-}
-
-// Error describes the exit.
-func (e *HelperExitError) Error() string {
-	if e.Killed {
-		return fmt.Sprintf("helper %q was killed", e.Name)
-	}
-	return fmt.Sprintf("helper %q exited with status %d", e.Name, e.Code)
-}
 
 // HelperProcess owns one Windows host worker process confined inside a
 // dedicated Job Object with UI restrictions and a Low-integrity restricted
@@ -162,7 +151,7 @@ func spawnHelperProcess(ctx context.Context, spec HelperSpec) (*HelperProcess, e
 		return nil, ErrLockdownActive
 	}
 
-	job, err := createHelperJob()
+	job, err := createHelperJob(spec)
 	if err != nil {
 		return nil, fmt.Errorf("gvx: create helper job for %q: %w", spec.Name, err)
 	}
@@ -243,6 +232,26 @@ func spawnHelperProcess(ctx context.Context, spec HelperSpec) (*HelperProcess, e
 	return hp, nil
 }
 
+func buildRestrictedSecurityAttrs(procSDDL, threadSDDL string) (procSD, threadSD *windows.SECURITY_DESCRIPTOR, procSA, threadSA *windows.SecurityAttributes, err error) {
+	procSD, err = windows.SecurityDescriptorFromString(procSDDL)
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("build helper process security descriptor: %w", err)
+	}
+	threadSD, err = windows.SecurityDescriptorFromString(threadSDDL)
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("build helper thread security descriptor: %w", err)
+	}
+	procSA = &windows.SecurityAttributes{
+		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
+		SecurityDescriptor: procSD,
+	}
+	threadSA = &windows.SecurityAttributes{
+		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
+		SecurityDescriptor: threadSD,
+	}
+	return procSD, threadSD, procSA, threadSA, nil
+}
+
 // createHelperProcess starts the suspended helper. The child inherits the
 // handles of files and no other handle. The handle list of the spawn is what
 // keeps every other handle of this process from the child. The original files
@@ -251,8 +260,15 @@ func spawnHelperProcess(ctx context.Context, spec HelperSpec) (*HelperProcess, e
 // steps for helper spawns in this process.
 func createHelperProcess(tok windows.Token, appName, cmdLine, dirPtr *uint16, base []string, files helperFiles) (windows.ProcessInformation, error) {
 	var pi windows.ProcessInformation
+	procSD, threadSD, procSA, threadSA, err := buildRestrictedSecurityAttrs(helperRestrictedProcessSDDL, helperRestrictedThreadSDDL)
+	if err != nil {
+		return pi, err
+	}
+
 	helperSpawnMu.Lock()
 	defer helperSpawnMu.Unlock()
+	syscall.ForkLock.Lock()
+	defer syscall.ForkLock.Unlock()
 
 	extra := make([]windows.Handle, 0, len(files.extra))
 	var std [3]windows.Handle
@@ -283,7 +299,10 @@ func createHelperProcess(tok windows.Token, appName, cmdLine, dirPtr *uint16, ba
 	if envSlice == nil {
 		envSlice = os.Environ()
 	}
-	envBlock := buildUTF16EnvBlock(helperEnv(envSlice, extra))
+	envBlock, err := buildUTF16EnvBlock(helperEnv(envSlice, extra))
+	if err != nil {
+		return pi, err
+	}
 	var envPtr *uint16
 	if len(envBlock) > 0 {
 		envPtr = &envBlock[0]
@@ -299,6 +318,10 @@ func createHelperProcess(tok windows.Token, appName, cmdLine, dirPtr *uint16, ba
 
 	var si windows.StartupInfoEx
 	si.Cb = uint32(unsafe.Sizeof(si.StartupInfo))
+	// Always set STARTF_USESTDHANDLES so nil standard streams pass zero handles
+	// instead of inheriting parent or hidden-console handles.
+	si.Flags = windows.STARTF_USESTDHANDLES
+	si.StdInput, si.StdOutput, si.StdErr = std[0], std[1], std[2]
 	flags := uint32(windows.CREATE_SUSPENDED | windows.CREATE_NO_WINDOW | windows.CREATE_UNICODE_ENVIRONMENT)
 	if len(inherit) > 0 {
 		list, err := windows.NewProcThreadAttributeList(1)
@@ -316,24 +339,23 @@ func createHelperProcess(tok windows.Token, appName, cmdLine, dirPtr *uint16, ba
 		si.ProcThreadAttributeList = list.List()
 		si.Cb = uint32(unsafe.Sizeof(si))
 		flags |= windows.EXTENDED_STARTUPINFO_PRESENT
-		if std != [3]windows.Handle{} {
-			si.Flags |= windows.STARTF_USESTDHANDLES
-			si.StdInput, si.StdOutput, si.StdErr = std[0], std[1], std[2]
-		}
 	}
-	if err := windows.CreateProcessAsUser(
+	err = windows.CreateProcessAsUser(
 		tok,
 		appName,
 		cmdLine,
-		nil,
-		nil,
+		procSA,
+		threadSA,
 		len(inherit) > 0,
 		flags,
 		envPtr,
 		dirPtr,
 		&si.StartupInfo,
 		&pi,
-	); err != nil {
+	)
+	runtime.KeepAlive(procSD)
+	runtime.KeepAlive(threadSD)
+	if err != nil {
 		return pi, fmt.Errorf("CreateProcessAsUser: %w", err)
 	}
 	return pi, nil
@@ -387,13 +409,22 @@ func helperEnv(base []string, handles []windows.Handle) []string {
 	return append(env, helperhandles.Env+"="+helperhandles.Format(values))
 }
 
-func createHelperJob() (windows.Handle, error) {
+func createHelperJob(spec HelperSpec) (windows.Handle, error) {
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
 		return 0, err
 	}
 	var limits windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
 	limits.BasicLimitInformation.LimitFlags = helperJobLimitFlags
+	maxProcs := spec.MaxProcesses
+	if maxProcs == 0 {
+		maxProcs = 1
+	}
+	limits.BasicLimitInformation.ActiveProcessLimit = maxProcs
+	if spec.MemoryLimitBytes > 0 {
+		limits.BasicLimitInformation.LimitFlags |= windows.JOB_OBJECT_LIMIT_JOB_MEMORY
+		limits.JobMemoryLimit = uintptr(spec.MemoryLimitBytes)
+	}
 	r1, _, callErr := helperProcSetInfoJobObject.Call(
 		uintptr(job),
 		uintptr(windows.JobObjectExtendedLimitInformation),
@@ -464,9 +495,12 @@ func createHelperRestrictedToken() (windows.Token, error) {
 	return restricted, nil
 }
 
-func buildUTF16EnvBlock(env []string) []uint16 {
+func buildUTF16EnvBlock(env []string) ([]uint16, error) {
 	var out []uint16
 	for _, kv := range env {
+		if strings.IndexByte(kv, 0) >= 0 {
+			return nil, fmt.Errorf("%w: helper env entry %q contains a NUL byte", ErrInvalidConfig, kv)
+		}
 		if kv == "" {
 			continue
 		}
@@ -477,7 +511,7 @@ func buildUTF16EnvBlock(env []string) []uint16 {
 		out = append(out, 0)
 	}
 	out = append(out, 0)
-	return out
+	return out, nil
 }
 
 // Name returns the diagnostic name of the helper process.

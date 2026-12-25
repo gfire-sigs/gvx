@@ -900,8 +900,23 @@ func (c *Client) lose(cause error, kill bool) {
 	if kill {
 		c.proc.kill()
 	}
+	cancelPipeIO(c.req)
+	cancelPipeIO(c.rep)
 	_ = c.req.Close()
 	_ = c.rep.Close()
+}
+
+// cancelPipeIO cancels any blocked synchronous Read/Write on a Windows
+// anonymous pipe handle so Close does not defer CloseHandle until I/O unwinds.
+func cancelPipeIO(f *os.File) {
+	if f == nil {
+		return
+	}
+	if raw, err := f.SyscallConn(); err == nil {
+		_ = raw.Control(func(fd uintptr) {
+			_ = windows.CancelIoEx(windows.Handle(fd), nil)
+		})
+	}
 }
 
 // deadlineLoop inspects the FIFO head every deadlineTick. It loses the

@@ -548,24 +548,25 @@ func TestCompilerGivesTheBytesOfCompileStage(t *testing.T) {
 	t.Logf("%d bytecodes of the compiler process equal the bytecodes of the test process", compared)
 }
 
-// TestCompilerTimeLimit gives a time limit of 2 s and a real text of 10000 statements. The client tries
-// the text in two processes, so the pipeline fails after about 4 s. A second pipeline with that text
-// fails at once without a compile, and a third text compiles in a new process.
+// TestCompilerTimeLimit gives a time limit of 2 s and a real text of 10000 statements. A timeout does
+// not retry (so a slow shader cannot exceed the client submit timeout), so the pipeline fails after
+// about 2 s. A second pipeline with that text fails at once without a compile, and a third text
+// compiles in a new process.
 func TestCompilerTimeLimit(t *testing.T) {
 	const limit = 2 * time.Second
 	cl, logs := newTestCompiler(t, "worker", func(cfg *compilerConfig) { cfg.timeLimit = limit })
 	spy := &compileSpy{compile: cl.compile, swap: swapFirst("ps_5_0", slowText)}
 	f := startFamily(t, spy.option)
 
-	err, took := f.draw(t, trianglePath, 2*(limit+waitSlack), cl.close)
+	err, took := f.draw(t, trianglePath, limit+waitSlack, cl.close)
 	if err == nil || !strings.Contains(err.Error(), "took more than 2s") {
 		t.Fatalf("the pipeline of the slow text: error %v, want the time limit", err)
 	}
-	if took < 2*limit || took > 2*(limit+waitSlack) {
-		t.Errorf("the pipeline of the slow text failed after %v, want about two time limits of %v", took, limit)
+	if took < limit || took > limit+waitSlack {
+		t.Errorf("the pipeline of the slow text failed after %v, want about one time limit of %v", took, limit)
 	}
-	if starts, requests := cl.compilerCounts(); starts != 2 || requests != 3 {
-		t.Errorf("%d requests in %d processes, want the vertex text and two tries of the slow text in 2 processes", requests, starts)
+	if starts, requests := cl.compilerCounts(); starts != 1 || requests != 2 {
+		t.Errorf("%d requests in %d processes, want the vertex text and one try of the slow text in 1 process", requests, starts)
 	}
 	victim := spy.first("ps_5_0")
 	err2, took2 := f.draw(t, trianglePath, waitLong, cl.close)
@@ -578,11 +579,11 @@ func TestCompilerTimeLimit(t *testing.T) {
 	if err, _ := f.draw(t, scenePath, waitLong, cl.close); err != nil {
 		t.Fatalf("the pipeline of a third text: %v", err)
 	}
-	if starts, _ := cl.compilerCounts(); starts != 3 {
-		t.Errorf("%d compiler processes started, want 3: the third text needs a new process", starts)
+	if starts, _ := cl.compilerCounts(); starts != 2 {
+		t.Errorf("%d compiler processes started, want 2: the third text needs a new process", starts)
 	}
-	if n := logs.count("compiler timeout"); n != 2 {
-		t.Errorf("%d timeout lines in the log %q, want 2", n, logs.all())
+	if n := logs.count("compiler timeout"); n != 1 {
+		t.Errorf("%d timeout lines in the log %q, want 1", n, logs.all())
 	}
 }
 

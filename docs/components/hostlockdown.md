@@ -57,8 +57,9 @@ Because `CreateProcessAsUser` cannot swap a running process primary token, Windo
 6. Verify containment using an Untrusted restricted token containing `NULL_SID`.
 7. Assign the process to a Job Object with `JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 1` and `JOB_OBJECT_UILIMIT_ALL`.
 8. Call `SetProcessMitigationPolicy` (`DisallowWin32kSystemCalls = 1`) to block `win32kfull.sys`.
-9. Lower the primary token to Untrusted integrity after binding pre-warmed Go threads.
-10. Start the background sweeper so new Go OS threads inherit the restricted token.
+9. Bind the pre-warmed Go threads.
+10. Lower the primary token to Untrusted integrity. Keep a copy of the old token on the calling thread until each older thread is bound.
+11. Start the background sweeper so new Go OS threads inherit the restricted token. It visits the threads after its last visited thread each 2 ms, and all threads each 20 ms. It cannot change the threads from before step 10, and the last of them is its first place in the list. A new thread before the last visited thread gets the token after up to about 20 ms, and so does a new thread that dropped its token. Each failed attach adds up to about 20 ms.
 
 ### 2.2 macOS (`lockdown_darwin.go`)
 
@@ -93,6 +94,7 @@ A `-race` build keeps the same containment. `pkg/gvx` sets `config.Options.OmitI
 Consult [`../compatibility.md`](../compatibility.md) for host-wide limits; the invariants below apply specifically to `pkg/hostlockdown`:
 
 - **Windows primary-token revert**: Compromised host code could call `SetThreadToken(nil, 0)` to drop thread restricted SIDs. The Untrusted primary token still blocks raw sockets, `NO_READ_UP` reads, and Low/Medium writes.
+- **Windows threads that `Apply` cannot open**: Other software in the process can give its thread an access list that denies each access. `Apply` skips such a thread. It keeps only the Untrusted primary token.
 - **Linux seccomp socket addresses**: `seccomp-bpf` cannot inspect `sockaddr` pointers, so Linux cannot pin a WireGuard peer UDP endpoint like macOS Seatbelt.
 - **One-way process-wide lockdown**: `hostlockdown.Apply()` is process-global; a subsequent sandbox needing helper spawns, ungranted `RecvMsgFDs`, or ungranted `HostDevices` or `DeviceFilters` fails with `ErrLockdownActive`.
 - **Extension device grants need Landlock ABI v5**: `ExtensionLockdown.HostDevices` adds `openat(2)` relative to one pinned `/dev` descriptor. Without Landlock `IOCTL_DEV`, that rule would reach every host device, so `pkg/gvx` refuses device grants under lockdown when the kernel lacks Landlock ABI v5 (ABI v4 is accepted with a warning when `Config.DeviceLandlockV4` is set: there, the allowed ioctls also reach device nodes already inside a mounted host directory), on Android, and with `--allow-bind-attach`. `ProbeLandlockABI()` probes the kernel before `Apply`, and `pkg/gvx` checks `Status.LandlockABI` again after it.

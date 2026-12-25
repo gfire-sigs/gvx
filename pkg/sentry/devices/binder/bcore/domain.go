@@ -135,6 +135,24 @@ func (p *Proc) EnterThread(tid int32) *Thread {
 	return p.thread(tid, true)
 }
 
+// EnterThreadChecked behaves like EnterThread but enforces maxProcThreads so a
+// process cannot grow p.threads without bound by spawning threads without
+// BINDER_THREAD_EXIT.
+func (p *Proc) EnterThreadChecked(tid int32) (*Thread, error) {
+	d := p.d
+	d.lock()
+	defer d.unlock()
+	if t, ok := p.threads[tid]; ok {
+		return t, nil
+	}
+	if len(p.threads) >= maxProcThreads {
+		return nil, linuxerr.ENOMEM
+	}
+	t := &Thread{p: p, tid: tid, wake: make(chan struct{}, 1), needReturn: true}
+	p.threads[tid] = t
+	return t, nil
+}
+
 // thread returns the thread with the given tid. It creates the thread when it
 // does not exist, and then needReturn is set to mark.
 func (p *Proc) thread(tid int32, mark bool) *Thread {
