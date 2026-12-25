@@ -1299,6 +1299,7 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/fsimpl/devpts", "pkg/sentry/syscalls/linux"}, "pkg/sentry/fsimpl/cgroup2fs", "VFS and syscall unit tests pass cgroup2fs.NewFilesystem to Kernel.Init"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/fspath", "io_uring syscall tests open tmpfs files with fspath.Parse"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/fsimpl/eventfd", "io_uring syscall tests register eventfd files for completion notification"},
+	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/fsimpl/proc", "io_uring syscall tests write namespace sysctls through procfs"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/kernel/auth", "io_uring syscall tests build task credentials for personalities"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/mm", "io_uring syscall tests remap ring regions in the task MemoryManager"},
 	{[]string{"pkg/sentry/loader"}, "pkg/sentry/vfs", "loader tests map synthetic ELF segments from an anonymous VFS file"},
