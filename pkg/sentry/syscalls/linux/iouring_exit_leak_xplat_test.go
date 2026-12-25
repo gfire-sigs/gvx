@@ -118,7 +118,7 @@ func TestIOUringUnreachableStandaloneTimeoutReleasesRingAndSlot(t *testing.T) {
 }
 
 // linkedReadExitReleaseTest maps a ring in an exiting process, submits
-// head -> IOSQE_IO_LINK -> READ(pipe), kills the process, and verifies both
+// head linked via IOSQE_IO_LINK to READ(pipe), kills the process, and verifies both
 // the ring and the process address space release promptly.
 func linkedReadExitReleaseTest(t *testing.T, name string, head func(task *kernel.Task, scratch hostarch.Addr, rfd int32) (linux.IOUringSqe, error)) {
 	h := bootIOUringTestTask(t, name)

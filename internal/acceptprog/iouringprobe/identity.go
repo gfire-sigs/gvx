@@ -23,7 +23,6 @@ import (
 	"runtime"
 	"strconv"
 	"syscall"
-	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -38,7 +37,6 @@ const (
 	ioRingEnterRegisteredRing = 1 << 4
 
 	ioRingRegisterPersonality        = 9
-	ioRingUnregisterPersonality      = 10
 	ioRingRegisterRestrictions       = 11
 	ioRingRegisterIOWQAff            = 17
 	ioRingUnregisterIOWQAff          = 18
@@ -715,8 +713,5 @@ func testIdentityIOWQAff() error {
 	if _, errno := r.register(ioRingUnregisterIOWQAff, nil, 0); errno != 0 {
 		return fmt.Errorf("UNREGISTER_IOWQ_AFF: %w", errno)
 	}
-
-	// Keep time import used by avoiding unused warning if refactored later.
-	_ = time.Second
 	return nil
 }

@@ -20,7 +20,6 @@ import (
 	"time"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
-	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
@@ -84,5 +83,4 @@ func TestIOUringTaskWorkDropLastRingRefWithPendingCountTimeout(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatalf("task work deadlocked after pipe wake with closed ringFD")
 	}
-	_ = linuxerr.ECANCELED
 }

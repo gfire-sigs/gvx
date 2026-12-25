@@ -168,6 +168,9 @@ func prepIOUringRW(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.R
 	if err := validateIOUringRWIOPrio(pc, sqe.IoPrio); err != nil {
 		return err
 	}
+	if sqe.OpFlags()&^(linux.RWF_VALID|rwfNowait) != 0 {
+		return linuxerr.EOPNOTSUPP
+	}
 	length := min(uint64(sqe.Len), maxIOUringRWCount)
 	if sqe.Flags&linux.IOSQE_BUFFER_SELECT != 0 {
 		req.SetArgs(&rwArgs{
@@ -181,7 +184,10 @@ func prepIOUringRW(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.R
 	var ranges []hostarch.AddrRange
 	if length > 0 {
 		addr := hostarch.Addr(sqe.AddrOrSpliceOff)
-		ar, ok := addr.ToRange(length)
+		if !pc.AccessOK(addr, length) {
+			return linuxerr.EFAULT
+		}
+		ar, ok := hostarch.UntaggedUserAddr(addr).ToRange(length)
 		if !ok {
 			return linuxerr.EFAULT
 		}
@@ -198,6 +204,9 @@ func prepIOUringRW(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.R
 func prepIOUringRWV(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
 	if err := validateIOUringRWIOPrio(pc, sqe.IoPrio); err != nil {
 		return err
+	}
+	if sqe.OpFlags()&^(linux.RWF_VALID|rwfNowait) != 0 {
+		return linuxerr.EOPNOTSUPP
 	}
 	if sqe.Flags&linux.IOSQE_BUFFER_SELECT != 0 {
 		// Linux v6.12 io_uring/rw.c:68-87 (io_iov_buffer_select_prep): require
@@ -343,6 +352,9 @@ func issueIOUringRead(ic *iouring.IssueContext, req *iouring.Request) iouring.Re
 	if err != nil {
 		return iouring.Result{Err: err}
 	}
+	if !file.IsReadable() {
+		return iouring.Result{Err: linuxerr.EBADF}
+	}
 	if args.BufferSelect {
 		return issueIOUringReadBufSelect(ic, req, file, args)
 	}
@@ -456,6 +468,9 @@ func issueIOUringWrite(ic *iouring.IssueContext, req *iouring.Request) iouring.R
 	file, args, err := rwRequestFileArgs(req)
 	if err != nil {
 		return iouring.Result{Err: err}
+	}
+	if !file.IsWritable() {
+		return iouring.Result{Err: linuxerr.EBADF}
 	}
 	src, err := rwDataSequence(req, args)
 	if err != nil {

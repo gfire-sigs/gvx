@@ -239,22 +239,18 @@ const (
 const (
 	ioRingFsyncDatasync = 1 << 0
 	rwfNowait           = 0x00000008
-	spliceFFdInFixed    = 1 << 31
 
 	ioRingTimeoutAbs          = 1 << 0
 	ioRingTimeoutUpdate       = 1 << 1
-	ioRingTimeoutBoottime     = 1 << 2
 	ioRingTimeoutRealtime     = 1 << 3
 	ioRingLinkTimeoutUpdate   = 1 << 4
 	ioRingTimeoutEtimeSuccess = 1 << 5
 	ioRingTimeoutMultishot    = 1 << 6
 
-	ioRingAsyncCancelAll      = 1 << 0
-	ioRingAsyncCancelFD       = 1 << 1
-	ioRingAsyncCancelAny      = 1 << 2
-	ioRingAsyncCancelFDFixed  = 1 << 3
-	ioRingAsyncCancelUserdata = 1 << 4
-	ioRingAsyncCancelOp       = 1 << 5
+	ioRingAsyncCancelAll = 1 << 0
+	ioRingAsyncCancelFD  = 1 << 1
+	ioRingAsyncCancelAny = 1 << 2
+	ioRingAsyncCancelOp  = 1 << 5
 )
 
 type ioUringSyncCancelReg struct {

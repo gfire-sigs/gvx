@@ -2406,24 +2406,7 @@ func TestIOUringWorkerReleaseOnOwnerExitNoDeadlock(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			// Unmap ring regions so FDTable holds the sole remaining reference to the ring.
 			page := uint64(hostarch.PageSize)
-			if err := task.MemoryManager().MUnmap(task, ringsAddr, page); err != nil {
-				return err
-			}
-			if err := task.MemoryManager().MUnmap(task, sqesAddr, page); err != nil {
-				return err
-			}
-
-			// Re-map rings only to push one SQE, or push before unmap: re-map is unnecessary
-			// if we push first; let's use a second ring cleanly below.
-			if file := task.FDTable().Remove(task, ringFD); file != nil {
-				file.DecRef(task)
-			}
-			ringFD, params, ringsAddr, sqesAddr, err = setupRingForTask(task, h.scratch, 4, linux.IORING_SETUP_NO_SQARRAY, 0)
-			if err != nil {
-				return err
-			}
 
 			blockFile, err := newBlockingSyncFD(task, h.k, entered, release)
 			if err != nil {
@@ -2541,7 +2524,7 @@ func TestIOUringWorkerReleaseOnOwnerExitNoDeadlock(t *testing.T) {
 		select {
 		case <-entered:
 		case <-time.After(2 * time.Second):
-			t.Fatal("worker never entered blocking FSYNC")
+			t.Fatal("worker never entered blocking WRITE")
 		}
 
 		h.k.Kill(linux.WaitStatusExit(0))
@@ -3066,7 +3049,7 @@ func TestIOUringDrainExceedingMaxPassSelfSignalsWait(t *testing.T) {
 			return err
 		}
 
-		// Arm 780 reads on Ring A, then 1 read on Ring B (last in tc.deferred).
+		// Arm ringACount reads on Ring A, then 1 read on Ring B (last in tc.deferred).
 		readBuf := h.scratch + 512
 		read := linux.IOUringSqe{
 			Opcode:          linux.IORING_OP_READ,
@@ -3092,8 +3075,8 @@ func TestIOUringDrainExceedingMaxPassSelfSignalsWait(t *testing.T) {
 			return fmt.Errorf("arm Ring B read = (%d, %w), want (1, nil)", n, err)
 		}
 
-		// Queue all 781 items into tc.deferred BEFORE calling Ring B.Wait so no
-		// concurrent enqueue can send on ch; draining past 3*maxDrainPass must
+		// Queue all ringACount+1 items into tc.deferred BEFORE calling Ring B.Wait so no
+		// concurrent enqueue can send on ch; draining past 4*maxDrainPass must
 		// rely on requeueRemainder self-signaling enterWakeCh.
 		if err := writeTaskFile(task, writeFD, bytes.Repeat([]byte("X"), ringACount+1)); err != nil {
 			return err
@@ -3606,8 +3589,8 @@ func checkSyncCancelArmedRead(task *kernel.Task, r *taskRingCursor, scratch host
 	if err != nil {
 		return fmt.Errorf("pipe2: %w", err)
 	}
-	defer task.FDTable().Remove(task, rFD)
-	defer task.FDTable().Remove(task, wFD)
+	defer closeTaskFD(task, rFD)
+	defer closeTaskFD(task, wFD)
 
 	sqTail, err := getUserU32(task, r.ringsAddr+hostarch.Addr(r.params.SqOff.Tail))
 	if err != nil {
@@ -3885,7 +3868,7 @@ func TestIOUringDeferTaskrunSingleIssuerEExistAfterIssuerExit(t *testing.T) {
 
 	// 2. Single-threaded child process creates its own DEFER_TASKRUN ring,
 	//    maps it, arms READ(efd), and exits without closing the ring. Group
-	//    exit must cancel the hasMM request so the Ring <-> MM VMA cycle
+	//    exit must cancel the hasMM request so the Ring and MM VMA cycle
 	//    breaks and Ring.Release runs (pollfree regression).
 	childTG, childTask := startForkedInitProcess(t, h)
 	childDone := make(chan error, 1)
@@ -3943,7 +3926,7 @@ func TestIOUringDeferTaskrunSingleIssuerEExistAfterIssuerExit(t *testing.T) {
 	_ = h.k.SendExternalSignalThreadGroup(childTG, &linux.SignalInfo{Signo: int32(linux.SIGKILL)})
 
 	// Close and unmap parent's ring so only the child's ring could block
-	// QuiesceForSave if group exit failed to break the Ring <-> MM cycle.
+	// QuiesceForSave if group exit failed to break the Ring and MM cycle.
 	h.run(t, func(task *kernel.Task) error {
 		if f := task.FDTable().Remove(task, ringFD); f != nil {
 			f.DecRef(task)

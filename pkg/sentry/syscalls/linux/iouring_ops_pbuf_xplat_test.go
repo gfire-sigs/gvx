@@ -19,8 +19,6 @@ import (
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/memmap"
-	"z.gfire.dev/gvx/pkg/sentry/vfs"
-	"z.gfire.dev/gvx/pkg/usermem"
 )
 
 func mmapTaskAnonPages(task *kernel.Task, pages uint64) (hostarch.Addr, error) {
@@ -41,12 +39,4 @@ func readTaskCQE(task *kernel.Task, ringsAddr hostarch.Addr, params linux.IOUrin
 		return cqe, err
 	}
 	return cqe, nil
-}
-
-func writeBytesIOSeq(s string) usermem.IOSequence {
-	return usermem.BytesIOSequence([]byte(s))
-}
-
-func vfsWriteOpts() vfs.WriteOptions {
-	return vfs.WriteOptions{}
 }

@@ -25,27 +25,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Independent Linux uapi constants and structs for fixed files and direct
-// descriptors (include/uapi/linux/io_uring.h).
+// Independent Linux uapi constant for fixed files
+// (include/uapi/linux/io_uring.h).
 const (
 	ioSQEFixedFile = 1 << 0
-
-	ioRingOpClose          = 19
-	ioRingOpFilesUpdate    = 20
-	ioRingOpFixedFDInstall = 54
-
-	ioRingFixedFDNoCloexec = 1 << 0
-
-	ioRingRegisterFiles          = 2
-	ioRingUnregisterFiles        = 3
-	ioRingRegisterFilesUpdate    = 6
-	ioRingRegisterFiles2         = 13
-	ioRingRegisterFilesUpdate2   = 14
-	ioRingRegisterFileAllocRange = 25
-
-	ioRingRsrcRegisterSparse = 1 << 0
-	ioRingRegisterFilesSkip  = -2
-	ioRingFileIndexAlloc     = 0xffffffff
 )
 
 func probeWaitCQE(r *probeRing, want uint32) ([]ioUringCQE, error) {

@@ -646,7 +646,7 @@ func ckptMakePipeFDs(task *kernel.Task, addr hostarch.Addr) (int32, int32, *vfs.
 // TestIOUringCheckpointRestoreReferenceAuditAndExitLeak covers Required Test 8:
 // audits ring count, in-flight count, MM users, FDTable refs, and pipe file
 // refs before save vs after restore on an L-1 survivor chain
-// (TIMEOUT -> IOSQE_IO_LINK -> READ), then kills the restored process and
+// (TIMEOUT linked to READ via IOSQE_IO_LINK), then kills the restored process and
 // verifies rings and MM users drop cleanly to zero.
 func TestIOUringCheckpointRestoreReferenceAuditAndExitLeak(t *testing.T) {
 	h := bootCkptIOUringKernel(t, "iouring-ref-audit")

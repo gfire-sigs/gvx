@@ -283,6 +283,151 @@ func testReadvBufferSelectTruncatesIovLen(task *kernel.Task, scratch hostarch.Ad
 	return requireBufferCQE("READV with iov_len 2^32+16", cqe, 16, 3)
 }
 
+func submitAndReapWithOpFlags(task *kernel.Task, r *taskRingCursor, sqe linux.IOUringSqe, opFlags uint32) (linux.IOUringCqe, error) {
+	if err := r.queue(task, sqe, opFlags); err != nil {
+		return linux.IOUringCqe{}, err
+	}
+	if err := r.publish(task); err != nil {
+		return linux.IOUringCqe{}, err
+	}
+	if n, err := ioUringEnterBounded(task, r.ringFD, 1, 1, 0); err != nil || n != 1 {
+		return linux.IOUringCqe{}, fmt.Errorf("enter = (%d, %w), want (1, nil)", n, err)
+	}
+	return r.popCQE(task)
+}
+
+// testUnreadableBufSelectAndModeFailEBADF checks that READ/WRITE check file
+// open mode before readiness, buffer selection, and offset validation so
+// unreadable/unwritable descriptors fail immediately with -EBADF instead of
+// arming poll, returning -ENOBUFS/-EAGAIN, or returning -EINVAL.
+func testUnreadableBufSelectAndModeFailEBADF(task *kernel.Task, scratch hostarch.Addr) error {
+	r, err := newRWFidelityRing(task, scratch)
+	if err != nil {
+		return err
+	}
+	if err := registerTaskPbufRing(task, r.ringFD, scratch+512, nil, 64); err != nil {
+		return fmt.Errorf("register empty buffer ring: %w", err)
+	}
+	pr, pw, err := makeTaskPipeFDs(task, scratch+1024, 0)
+	if err != nil {
+		return err
+	}
+	woPath := "/rw-fidelity-wronly"
+	woAddr := scratch + 1536
+	if _, err := task.CopyOutBytes(woAddr, append([]byte(woPath), 0)); err != nil {
+		return err
+	}
+	woVal, _, err := Openat(task, 0, arch.SyscallArguments{
+		{Value: uintptr(uint64(math.MaxUint64 - 99))}, // AT_FDCWD (-100)
+		{Value: uintptr(woAddr)},
+		{Value: uintptr(linux.O_WRONLY | linux.O_CREAT | linux.O_TRUNC)},
+		{Value: 0o600},
+	})
+	if err != nil {
+		return fmt.Errorf("openat O_WRONLY: %w", err)
+	}
+	woFD := int32(woVal)
+	buf := uint64(scratch + 2048)
+
+	cases := []struct {
+		name    string
+		sqe     linux.IOUringSqe
+		opFlags uint32
+	}{
+		{"buf-select READ on pipe write end", linux.IOUringSqe{
+			Opcode: linux.IORING_OP_READ, Flags: linux.IOSQE_BUFFER_SELECT,
+			Fd: pw, Len: 16, BufIndexOrGroup: rwFidelityBgid,
+		}, 0},
+		{"buf-select RWF_NOWAIT READ on pipe write end", linux.IOUringSqe{
+			Opcode: linux.IORING_OP_READ, Flags: linux.IOSQE_BUFFER_SELECT,
+			Fd: pw, Len: 16, BufIndexOrGroup: rwFidelityBgid,
+		}, rwfNowait},
+		{"buf-select READ on O_WRONLY file with empty buffer ring", linux.IOUringSqe{
+			Opcode: linux.IORING_OP_READ, Flags: linux.IOSQE_BUFFER_SELECT,
+			Fd: woFD, Len: 16, BufIndexOrGroup: rwFidelityBgid,
+		}, 0},
+		{"WRITE on pipe read end with bad offset", linux.IOUringSqe{
+			Opcode: linux.IORING_OP_WRITE, Fd: pr,
+			OffOrAddrOrCmdOp: ^uint64(1), AddrOrSpliceOff: buf, Len: 1,
+		}, 0},
+	}
+	for i, tc := range cases {
+		tc.sqe.UserData = uint64(i + 1)
+		cqe, err := submitAndReapWithOpFlags(task, r, tc.sqe, tc.opFlags)
+		if err != nil {
+			return fmt.Errorf("%s: %w", tc.name, err)
+		}
+		if cqe.Res != -int32(linuxerr.EBADF.Errno()) {
+			return fmt.Errorf("%s cqe = %+v, want Res=-EBADF", tc.name, cqe)
+		}
+	}
+	return nil
+}
+
+// testKernelAddressAndInvalidRWFlagsFail checks that prepIOUringRW enforces
+// user address space bounds (access_ok) and rejects unsupported RWF_* flags
+// such as RWF_APPEND on all filesystems.
+func testKernelAddressAndInvalidRWFlagsFail(task *kernel.Task, scratch hostarch.Addr) error {
+	r, err := newRWFidelityRing(task, scratch)
+	if err != nil {
+		return err
+	}
+	file, fileFD, err := openTaskRWFile(task, "/rw-fidelity-bounds")
+	if err != nil {
+		return err
+	}
+	defer file.DecRef(task)
+	_, pw, err := makeTaskPipeFDs(task, scratch+1024, 0)
+	if err != nil {
+		return err
+	}
+
+	const (
+		kernelAddr = uint64(0xffff800000000000)
+		rwfAppend  = uint32(0x00000010)
+		rwfUnknown = uint32(0x80000000)
+	)
+	buf := uint64(scratch + 2048)
+	cases := []struct {
+		name    string
+		sqe     linux.IOUringSqe
+		opFlags uint32
+		wantRes int32
+	}{
+		{"READ at EOF with kernel address", linux.IOUringSqe{
+			Opcode: linux.IORING_OP_READ, Fd: fileFD,
+			AddrOrSpliceOff: kernelAddr, Len: 16,
+		}, 0, -int32(linuxerr.EFAULT.Errno())},
+		{"WRITE with kernel address", linux.IOUringSqe{
+			Opcode: linux.IORING_OP_WRITE, Fd: fileFD,
+			AddrOrSpliceOff: kernelAddr, Len: 16,
+		}, 0, -int32(linuxerr.EFAULT.Errno())},
+		{"WRITE with unsupported RWF_APPEND", linux.IOUringSqe{
+			Opcode: linux.IORING_OP_WRITE, Fd: pw,
+			AddrOrSpliceOff: buf, Len: 1,
+		}, rwfAppend, -int32(linuxerr.EOPNOTSUPP.Errno())},
+		{"READ with unknown rw_flags", linux.IOUringSqe{
+			Opcode: linux.IORING_OP_READ, Fd: fileFD,
+			AddrOrSpliceOff: buf, Len: 1,
+		}, rwfUnknown, -int32(linuxerr.EOPNOTSUPP.Errno())},
+		{"WRITEV with unsupported RWF_APPEND", linux.IOUringSqe{
+			Opcode: linux.IORING_OP_WRITEV, Fd: pw,
+			AddrOrSpliceOff: buf, Len: 0,
+		}, rwfAppend, -int32(linuxerr.EOPNOTSUPP.Errno())},
+	}
+	for i, tc := range cases {
+		tc.sqe.UserData = uint64(i + 1)
+		cqe, err := submitAndReapWithOpFlags(task, r, tc.sqe, tc.opFlags)
+		if err != nil {
+			return fmt.Errorf("%s: %w", tc.name, err)
+		}
+		if cqe.Res != tc.wantRes {
+			return fmt.Errorf("%s cqe = %+v, want Res=%d", tc.name, cqe, tc.wantRes)
+		}
+	}
+	return nil
+}
+
 // TestIOUringRWLinuxFidelity checks rw opcode results against Linux v6.18
 // for EOF, link breaking, offset validation, and buffer selection.
 func TestIOUringRWLinuxFidelity(t *testing.T) {
@@ -294,6 +439,8 @@ func TestIOUringRWLinuxFidelity(t *testing.T) {
 		{"eof-read-breaks-link", testEOFReadBreaksLink},
 		{"invalid-offsets-fail-einval", testInvalidOffsetsFailEINVAL},
 		{"readv-buffer-select-truncates-iov-len", testReadvBufferSelectTruncatesIovLen},
+		{"unreadable-buf-select-and-mode-fail-ebadf", testUnreadableBufSelectAndModeFailEBADF},
+		{"kernel-address-and-invalid-rw-flags-fail", testKernelAddressAndInvalidRWFlagsFail},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

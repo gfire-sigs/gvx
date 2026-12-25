@@ -519,7 +519,7 @@ func setupLingeringChain(t *testing.T, owner *ckptTaskHarness, lc *lingerControl
 		if _, err := ckptInvokeSyscall(task, ckptSysClose, arch.SyscallArguments{{Value: uintptr(sockFD)}}); err != nil {
 			return fmt.Errorf("close(socket): %w", err)
 		}
-		// POLL_ADD (IOSQE_IO_HARDLINK) -> READ: the READ captures the
+		// Hard-linked POLL_ADD followed by READ: the READ captures the
 		// owner's memory manager and descriptor table.
 		if err := ckptPutSQE(task, ch.sqesAddr, sqTail&(params.SqEntries-1), linux.IOUringSqe{
 			Opcode:   linux.IORING_OP_POLL_ADD,
@@ -544,7 +544,7 @@ func setupLingeringChain(t *testing.T, owner *ckptTaskHarness, lc *lingerControl
 		}
 		n, err := ckptInvokeSyscall(task, 426, arch.SyscallArguments{{Value: uintptr(ch.ringFD)}, {Value: 2}})
 		if err != nil || n != 2 {
-			return fmt.Errorf("io_uring_enter(POLL_ADD -> READ) = (%d, %w), want 2", n, err)
+			return fmt.Errorf("io_uring_enter(POLL_ADD linked to READ) = (%d, %w), want 2", n, err)
 		}
 		return nil
 	})
