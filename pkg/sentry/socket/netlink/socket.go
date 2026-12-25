@@ -124,7 +124,9 @@ type Socket struct {
 
 	// soTimestamp is the SO_TIMESTAMP flag that an Android guest stores. Its
 	// getsockopt returns the flag. Other guests reject the option (android_xplat.go).
-	soTimestamp atomicbitops.Bool
+	// Android sandboxes refuse checkpoint/restore, so keeping it nosave avoids
+	// changing the saved state schema of default Linux checkpoints.
+	soTimestamp atomicbitops.Bool `state:"nosave"`
 
 	// mu protects the fields below. In lock order it follows the per-netns multicast
 	// table lock.

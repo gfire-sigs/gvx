@@ -108,6 +108,10 @@ type pressureFD struct {
 // Write implements vfs.FileDescriptionImpl.Write. The text of src is a
 // trigger. The first valid trigger sets the trigger of the description.
 func (fd *pressureFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs.WriteOptions) (int64, error) {
+	creds := auth.CredentialsFromContext(ctx)
+	if creds == nil || !creds.HasRootCapability(linux.CAP_SYS_RESOURCE) {
+		return 0, linuxerr.EPERM
+	}
 	n := src.NumBytes()
 	if n > pressureMaxWriteLen {
 		return 0, linuxerr.EINVAL

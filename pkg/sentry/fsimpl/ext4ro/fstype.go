@@ -68,6 +68,9 @@ func (f FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.VirtualFi
 	if t == nil {
 		return nil, nil, linuxerr.EINVAL
 	}
+	if creds == nil || !creds.HasRootCapability(linux.CAP_SYS_ADMIN) {
+		return nil, nil, linuxerr.EPERM
+	}
 	dev, err := loopDeviceAt(ctx, t, vfsObj, creds, source)
 	if err != nil {
 		return nil, nil, err
@@ -117,6 +120,9 @@ func loopDeviceAt(ctx context.Context, t *kernel.Task, vfsObj *vfs.VirtualFilesy
 	}
 	if st.Mode&linux.S_IFMT != linux.S_IFBLK || st.RdevMajor != loopMajor {
 		return nil, linuxerr.ENOTBLK
+	}
+	if err := vfs.GenericCheckPermissions(creds, vfs.MayRead, linux.FileMode(st.Mode), nil, auth.KUID(st.UID), auth.KGID(st.GID)); err != nil {
+		return nil, err
 	}
 	reg := loopdev.Of(vfsObj)
 	if reg == nil {

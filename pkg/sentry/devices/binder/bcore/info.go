@@ -15,8 +15,6 @@
 package bcore
 
 import (
-	"sort"
-
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 )
@@ -103,12 +101,15 @@ func (p *Proc) NodeDebugInfo(after uint64) NodeDebug {
 	d := p.d
 	d.lock()
 	defer d.unlock()
-	// nodePtrs is sorted, so the lowest pointer above after is a binary search away.
-	i := sort.Search(len(p.nodePtrs), func(i int) bool { return p.nodePtrs[i] > after })
-	if i == len(p.nodePtrs) {
+	var best *node
+	for ptr, n := range p.nodes {
+		if ptr > after && (best == nil || ptr < best.ptr) {
+			best = n
+		}
+	}
+	if best == nil {
 		return NodeDebug{}
 	}
-	best := p.nodes[p.nodePtrs[i]]
 	return NodeDebug{
 		Ptr:       best.ptr,
 		Cookie:    best.cookie,
