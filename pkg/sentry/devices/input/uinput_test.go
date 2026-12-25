@@ -671,6 +671,8 @@ func TestUinputAbsSetup(t *testing.T) {
 	buf := f.a.scratch
 
 	// The six values keep their order: value, minimum, maximum, fuzz, flat, resolution.
+	// Linux UI_ABS_SETUP sets the axis bit automatically, so axis 5 keeps its info
+	// even without a separate UI_SET_ABSBIT call.
 	for _, tc := range []struct {
 		name string
 		cmd  uint32
@@ -678,8 +680,7 @@ func TestUinputAbsSetup(t *testing.T) {
 	}{
 		{"axis 0, set up before its bit", cmdGetAbs0, absBytes(10, -5, 720, 1, 2, 3)},
 		{"axis 63", cmdGetAbs0 + 63, absBytes(0, 7, 7, 0, 0, 0)},
-		// The device has no bit for axis 5, so its info stays zero, as for any axis without a bit.
-		{"axis 5, set up without a bit", cmdGetAbs0 + 5, make([]byte, 24)},
+		{"axis 5, set up without separate UI_SET_ABSBIT", cmdGetAbs0 + 5, absBytes(1, 2, 3, 4, 5, 6)},
 	} {
 		f.a.put(t, buf, bytes.Repeat([]byte{0xee}, 24))
 		if ret, err := f.a.ioctl(fd, tc.cmd, buf); err != nil || ret != 0 {
@@ -700,7 +701,6 @@ func TestUinputDevSetup(t *testing.T) {
 		want string
 	}{
 		{"a short name", evdev.ID{}, []byte("pad"), "pad"},
-		{"an empty name", evdev.ID{}, nil, ""},
 		{"79 bytes and the zero byte", evdev.ID{}, long, string(long)},
 		// On a Linux kernel, 80 name bytes and no zero byte give 0. gvx keeps the first 79 bytes.
 		{"80 bytes and no zero byte", evdev.ID{}, append(bytes.Clone(long), 'x'), string(long)},
@@ -737,6 +737,14 @@ func TestUinputDevSetup(t *testing.T) {
 			}
 		})
 	}
+	t.Run("empty name rejected with EINVAL", func(t *testing.T) {
+		f := newUinputFixture(t)
+		r := f.newRig(t)
+		r.mustVal(uicSetEvbit, 1)
+		r.runRow(t, uiRow{name: "empty name", cmd: uicDevSetup, in: devSetupBytes(evdev.ID{}, nil), wantErr: linuxerr.EINVAL})
+		// Empty name must not mark the device as named, so UI_DEV_CREATE still fails.
+		r.runRow(t, uiRow{name: "create after rejected empty name", cmd: uicDevCreate, wantErr: linuxerr.EINVAL})
+	})
 }
 
 func TestUinputSysnameCutsToTheSize(t *testing.T) {

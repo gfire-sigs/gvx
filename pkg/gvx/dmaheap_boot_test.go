@@ -23,9 +23,9 @@ import (
 // dmaHeapPathname is the path of the DMA heap under /dev.
 const dmaHeapPathname = "dma_heap/system"
 
-// TestDMAHeapRegisteredOnlyWithAndroidDevices calls registerKernelVFS, which runs
-// before the mounts. It verifies that /dev/dma_heap/system is registered with the
-// option on and is absent with the option off.
+// TestDMAHeapRegisteredOnlyWithAndroidDevices verifies that /dev/dma_heap/system
+// is registered when the Android extension attaches and is absent when
+// Config.AndroidDevices is off.
 func TestDMAHeapRegisteredOnlyWithAndroidDevices(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
@@ -39,6 +39,7 @@ func TestDMAHeapRegisteredOnlyWithAndroidDevices(t *testing.T) {
 			if err := registerKernelVFS(vfsObj, nil, tc.androidDevices); err != nil {
 				t.Fatalf("registerKernelVFS: %v", err)
 			}
+			attachAndroidTestExtension(t, vfsObj, tc.androidDevices)
 			registered := false
 			if err := vfsObj.ForEachDevice(func(p string, kind vfs.DeviceKind, _, minor uint32, _ uint16) error {
 				if p == dmaHeapPathname && kind == vfs.CharDevice && minor == 0 {

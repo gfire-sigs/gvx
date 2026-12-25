@@ -304,42 +304,86 @@ func TestTouchReusedSlotKeepsPosition(t *testing.T) {
 }
 
 // TestTouchFrameOrder verifies the order of the events of one frame: the lifts,
-// then the kept contacts, then the new contacts. A new contact takes the lowest
-// free slot, also a slot that a lift of the same frame frees.
+// then the kept contacts, then the new contacts. Under MT Protocol B, a slot
+// lifted in the current frame is not reused until after a SYN_REPORT boundary.
 func TestTouchFrameOrder(t *testing.T) {
 	r := newTouchRig(t)
 	r.frame(pt(1, 100, 200), pt(2, 300, 400), pt(3, 500, 600))
 	r.read()
 
-	// The contact 1 leaves from slot 0, the contact 2 moves, and the contact 4
-	// comes. The last sent slot is 2 before the frame.
+	// Contact 1 leaves from slot 0, contact 2 moves in slot 1, and contact 4
+	// arrives. Slot 0 was lifted in this frame, so contact 4 takes slot 3.
 	r.frame(pt(2, 350, 400), pt(3, 500, 600), pt(4, 700, 800))
 	r.expect("lift, move, and new contact",
 		slotEv(0), idEv(-1),
 		slotEv(1), xEv(350),
-		slotEv(0), idEv(3), xEv(700), yEv(800),
+		slotEv(3), idEv(3), xEv(700), yEv(800),
 		synReport())
 
-	// The contact 2 leaves from slot 1. The contact 5 takes the lowest free slot,
-	// which is slot 1, and the contacts come in another order than their slots.
+	// Contact 2 leaves from slot 1. Slot 0 was freed in the previous frame, so
+	// contact 5 takes slot 0 without colliding with slot 1's lift in this frame.
 	r.frame(pt(4, 700, 800), pt(3, 500, 600), pt(5, 900, 1000))
-	r.expect("new contact in the slot of a lift",
+	r.expect("new contact avoids same-frame lifted slot",
 		slotEv(1), idEv(-1),
-		idEv(4), xEv(900), yEv(1000),
+		slotEv(0), idEv(4), xEv(900), yEv(1000),
 		synReport())
-	if got, want := r.ids(), []int32{3, 4, 2, -1, -1, -1, -1, -1, -1, -1}; !slices.Equal(got, want) {
+	if got, want := r.ids(), []int32{4, -1, 2, 3, -1, -1, -1, -1, -1, -1}; !slices.Equal(got, want) {
 		t.Errorf("tracking IDs = %v, want %v", got, want)
 	}
 }
 
 // TestTouchReplaceKeepsKey verifies that a frame that replaces the only contact
-// does not release the key. The count goes from 1 to 1.
+// allocates a distinct slot (MT Protocol B) and does not release BTN_TOUCH.
 func TestTouchReplaceKeepsKey(t *testing.T) {
 	r := newTouchRig(t)
 	r.frame(pt(1, 100, 200))
 	r.expect("first contact", idEv(0), xEv(100), yEv(200), touchKey(1), synReport())
 	r.frame(pt(2, 300, 400))
-	r.expect("replacement", idEv(-1), idEv(1), xEv(300), yEv(400), synReport())
+	r.expect("replacement", idEv(-1), slotEv(1), idEv(1), xEv(300), yEv(400), synReport())
+}
+
+// TestTouchFullReplacementFlushesIntermediateSynReport verifies that replacing
+// contacts when all TouchSlots are occupied emits a SYN_REPORT before reusing
+// any lifted slot.
+func TestTouchFullReplacementFlushesIntermediateSynReport(t *testing.T) {
+	r := newTouchRig(t)
+	initial := make([]Contact, TouchSlots)
+	for i := range TouchSlots {
+		initial[i] = pt(uint32(100+i), int32(10*i+1), int32(20*i+2))
+	}
+	r.frame(initial...)
+	r.read()
+
+	// Replace contact in slot 0 with a new contact while slots 1..9 remain held.
+	next := slices.Clone(initial)
+	next[0] = pt(200, 900, 950)
+	r.frame(next...)
+	r.expect("10-slot replacement splits lift and reuse across SYN_REPORT",
+		slotEv(0), idEv(-1),
+		synReport(),
+		idEv(10), xEv(900), yEv(950),
+		synReport())
+
+	// Replace 8 contacts (slots 0..7) with 5 new contacts in one frame: slots 8
+	// and 9 are populated before the intermediate SYN_REPORT, so BTN_TOUCH must
+	// never be released.
+	r2 := newTouchRig(t)
+	eight := make([]Contact, 8)
+	for i := range eight {
+		eight[i] = pt(uint32(10+i), int32(10*i+1), int32(20*i+2))
+	}
+	r2.frame(eight...)
+	r2.read()
+	five := make([]Contact, 5)
+	for i := range five {
+		five[i] = pt(uint32(50+i), int32(100+10*i), int32(200+10*i))
+	}
+	r2.frame(five...)
+	for _, ev := range r2.read() {
+		if ev.Type == evdev.EvKey && ev.Code == btnTouch {
+			t.Errorf("unexpected BTN_TOUCH event %+v while new contacts remain active", ev)
+		}
+	}
 }
 
 func TestTouchRefusal(t *testing.T) {

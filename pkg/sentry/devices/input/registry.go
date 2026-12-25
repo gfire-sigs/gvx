@@ -25,11 +25,10 @@ package input
 import (
 	"fmt"
 	"maps"
-	"runtime"
 	"slices"
 	"sync/atomic"
-	"weak"
 
+	"z.gfire.dev/gvx/internal/weakmap"
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/sentry/devices/input/evdev"
@@ -74,30 +73,15 @@ type Registry struct {
 // so a VFS that a test drops frees its entry. A table holds no VFS. An open
 // client does: the notify function of the client holds its file description, and
 // that file description holds its mount. The VFS stays alive until Release closes the client.
-var registries struct {
-	mu sync.Mutex
-	m  map[weak.Pointer[vfs.VirtualFilesystem]]*Registry
-}
+var registries weakmap.Map[vfs.VirtualFilesystem, *Registry]
 
 // Of returns the table of the sandbox of v. Each VFS has its own table, and the
 // first call for a VFS creates it.
 func Of(v *vfs.VirtualFilesystem) *Registry {
-	key := weak.Make(v)
-	registries.mu.Lock()
-	defer registries.mu.Unlock()
-	if r, ok := registries.m[key]; ok {
-		return r
+	if v == nil {
+		return nil
 	}
-	if registries.m == nil {
-		registries.m = make(map[weak.Pointer[vfs.VirtualFilesystem]]*Registry)
-	}
-	r := &Registry{}
-	registries.m[key] = r
-	runtime.AddCleanup(v, func(key weak.Pointer[vfs.VirtualFilesystem]) {
-		registries.mu.Lock()
-		defer registries.mu.Unlock()
-		delete(registries.m, key)
-	}, key)
+	r, _ := registries.LoadOrStore(v, func() *Registry { return &Registry{} })
 	return r
 }
 

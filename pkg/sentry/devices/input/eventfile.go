@@ -42,12 +42,19 @@ const (
 	ioctlDirWrite = 1
 	// ioctlDirRead is the direction of a call that writes its result to guest memory.
 	ioctlDirRead = 2
+	// ioctlTypeShift and ioctlTypeMask select the magic type byte (bits 8 to 15).
+	ioctlTypeShift = 8
+	ioctlTypeMask  = 0xff
+	// ioctlTypeEvdev is the evdev ioctl magic byte ('E').
+	ioctlTypeEvdev = 'E'
 	// ioctlNrMask selects the call number (bits 0 to 7).
 	ioctlNrMask = 0xff
 	// ioctlNrSetClock is the call number of the set clock call. It is the only write
 	// call that has bytes in guest memory for the core. The other write calls have
 	// no bytes: key repeat gives ENOSYS, and the grab call has a value as argument.
 	ioctlNrSetClock = 0xa0
+	// ioctlSetClockBytes is the argument size of EVIOCSCLOCKID (int32).
+	ioctlSetClockBytes = 4
 )
 
 // eventDevice implements vfs.Device for the event file of one minor. The table
@@ -226,7 +233,7 @@ func (fd *eventFD) Ioctl(ctx context.Context, uio usermem.IO, sysno uintptr, arg
 	}
 	var in []byte
 	switch {
-	case dir == ioctlDirWrite && cmd&ioctlNrMask == ioctlNrSetClock && size > 0:
+	case dir == ioctlDirWrite && (cmd>>ioctlTypeShift)&ioctlTypeMask == ioctlTypeEvdev && cmd&ioctlNrMask == ioctlNrSetClock && size == ioctlSetClockBytes:
 		in = make([]byte, size)
 	case mtSlots:
 		in = make([]byte, evdev.MTCodeBytes)

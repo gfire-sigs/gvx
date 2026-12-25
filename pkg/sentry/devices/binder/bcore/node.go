@@ -41,9 +41,6 @@ func newNodeLocked(p *Proc, ptr, cookie uint64, flags uint32) *node {
 		txnSecCtx: flags&linux.FLAT_BINDER_FLAG_TXN_SECURITY_CTX != 0,
 	}
 	p.nodes[ptr] = n
-	if i, found := slices.BinarySearch(p.nodePtrs, ptr); !found {
-		p.nodePtrs = slices.Insert(p.nodePtrs, i, ptr)
-	}
 	return n
 }
 
@@ -120,9 +117,6 @@ func (n *node) settle() {
 func (n *node) forget() {
 	if n.p != nil && n.p.nodes[n.ptr] == n {
 		delete(n.p.nodes, n.ptr)
-		if i, found := slices.BinarySearch(n.p.nodePtrs, n.ptr); found {
-			n.p.nodePtrs = slices.Delete(n.p.nodePtrs, i, i+1)
-		}
 	}
 }
 
@@ -158,6 +152,9 @@ func (p *Proc) refForLocked(n *node) *ref {
 // expects the lock.
 func (p *Proc) incRefForNodeLocked(n *node, strong bool, target func(work)) (*ref, error) {
 	_, existed := p.refByNode[n]
+	if !existed && len(p.refs) >= maxProcRefs {
+		return nil, linuxerr.ENOMEM
+	}
 	r := p.refForLocked(n)
 	count := &r.weak
 	if strong {
