@@ -324,6 +324,13 @@ func prewarmOSThreads(n int, onParked func() error) error {
 	return err
 }
 
+// bindProcessThreads lowers primary to Untrusted integrity and attaches token to each
+// thread that it can open, except the broker and sweeper threads.
+//
+// The thread snapshot of an Untrusted thread does not show the threads of its process,
+// and OpenThread refuses the threads that started before the lowering. So the calling
+// thread uses a copy of the old primary token until it has bound these threads. A thread
+// that starts later has the Untrusted level, and the sweeper binds it.
 func bindProcessThreads(primary, token windows.Token) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -336,13 +343,12 @@ func bindProcessThreads(primary, token windows.Token) error {
 	}); err != nil {
 		return err
 	}
-	if err := bindPeerThreadsOnce(pid, selfTID, token); err != nil {
-		return err
-	}
-	if err := lowerTokenIntegrityToUntrusted(primary); err != nil {
-		return err
-	}
-	if err := bindPeerThreadsOnce(pid, selfTID, token); err != nil {
+	if err := withPrimaryTokenCopy(primary, func() error {
+		if err := lowerTokenIntegrityToUntrusted(primary); err != nil {
+			return err
+		}
+		return bindPeerThreadsOnce(pid, selfTID, token)
+	}); err != nil {
 		return err
 	}
 	if err := windows.SetThreadToken(nil, token); err != nil {
@@ -350,6 +356,29 @@ func bindProcessThreads(primary, token windows.Token) error {
 	}
 	markCurrentThreadBound(token)
 	return nil
+}
+
+// withPrimaryTokenCopy calls f while the calling thread has a copy of primary as its
+// token. The thread has no token when f ended, also after a panic. When the system does not
+// drop the token, the thread ends with its goroutine. The caller locks the goroutine to its
+// thread.
+func withPrimaryTokenCopy(primary windows.Token, f func() error) (err error) {
+	old, err := createPrimaryImpersonationToken(primary)
+	if err != nil {
+		return err
+	}
+	err = windows.SetThreadToken(nil, old)
+	_ = old.Close()
+	if err != nil {
+		return fmt.Errorf("hostlockdown: SetThreadToken(copy of the primary token): %w", err)
+	}
+	defer func() {
+		if revertErr := windows.RevertToSelf(); revertErr != nil {
+			runtime.LockOSThread() // the thread keeps the copy, so it must end with this goroutine
+			err = errors.Join(err, fmt.Errorf("hostlockdown: RevertToSelf: %w", revertErr))
+		}
+	}()
+	return f()
 }
 
 func bindPeerThreadsOnce(pid, selfTID uint32, token windows.Token) error {
@@ -370,7 +399,11 @@ func bindPeerThreadsOnce(pid, selfTID uint32, token windows.Token) error {
 			_ = windows.CloseHandle(h)
 		}
 	}()
-	for err := windows.Thread32First(snap, &te); err == nil; err = windows.Thread32Next(snap, &te) {
+	selfFound := false
+	for err = windows.Thread32First(snap, &te); err == nil; err = windows.Thread32Next(snap, &te) {
+		if te.ThreadID == selfTID {
+			selfFound = true
+		}
 		if te.OwnerProcessID != pid || te.ThreadID == selfTID || isExcludedThread(te.ThreadID) {
 			continue
 		}
@@ -379,6 +412,12 @@ func bindPeerThreadsOnce(pid, selfTID uint32, token windows.Token) error {
 			continue
 		}
 		peers = append(peers, h)
+	}
+	if !errors.Is(err, windows.ERROR_NO_MORE_FILES) {
+		return fmt.Errorf("hostlockdown: Thread32Next: %w", err)
+	}
+	if !selfFound {
+		return errors.New("hostlockdown: the thread snapshot does not show the threads of this process")
 	}
 	for _, h := range peers {
 		peer := h

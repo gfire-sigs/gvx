@@ -578,6 +578,10 @@ func runLockedChild(mode string) error {
 		return runEndOfLastThreadChild()
 	case "idle":
 		return runIdleChild()
+	case "late-threads":
+		return runLateThreadsChild()
+	case "lowering-fails":
+		return runLoweringFailsChild()
 	default:
 		return fmt.Errorf("unknown mode %q", mode)
 	}
