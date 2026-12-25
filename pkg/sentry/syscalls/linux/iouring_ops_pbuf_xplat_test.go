@@ -165,10 +165,10 @@ func TestIOUringProvideRemoveAndReadSelect(t *testing.T) {
 			}
 		}
 
-		// Provide 3 legacy buffers of 32 bytes each in group 5 starting at bid 100.
+		// Provide 4 legacy buffers of 32 bytes each in group 5 starting at bid 100.
 		cqe, err := submitAndWaitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, &cqHead, linux.IOUringSqe{
 			Opcode:           linux.IORING_OP_PROVIDE_BUFFERS,
-			Fd:               3,
+			Fd:               4,
 			AddrOrSpliceOff:  uint64(dataBase),
 			Len:              32,
 			BufIndexOrGroup:  5,
@@ -252,7 +252,7 @@ func TestIOUringProvideRemoveAndReadSelect(t *testing.T) {
 			return fmt.Errorf("READ(rest) data = %q, want ABCDEF", got2)
 		}
 
-		// Read at EOF recycles bid 102 and omits IORING_CQE_F_BUFFER.
+		// Read at EOF consumes bid 102 and sets IORING_CQE_F_BUFFER.
 		cqe, err = submitAndWaitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, &cqHead, linux.IOUringSqe{
 			Opcode:           linux.IORING_OP_READ,
 			Flags:            linux.IOSQE_BUFFER_SELECT,
@@ -265,11 +265,11 @@ func TestIOUringProvideRemoveAndReadSelect(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if cqe.Res != 0 || cqe.Flags&linux.IORING_CQE_F_BUFFER != 0 {
-			return fmt.Errorf("READ(eof) cqe = %+v, want Res=0 no F_BUFFER", cqe)
+		if cqe.Res != 0 || cqe.Flags&linux.IORING_CQE_F_BUFFER == 0 || cqe.Flags>>linux.IORING_CQE_BUFFER_SHIFT != 102 {
+			return fmt.Errorf("READ(eof) cqe = %+v, want Res=0 bid=102", cqe)
 		}
 
-		// Remove the recycled 1 remaining buffer; then next read gets -ENOBUFS.
+		// Remove the 1 remaining buffer; then next read gets -ENOBUFS.
 		cqe, err = submitAndWaitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, &cqHead, linux.IOUringSqe{
 			Opcode:          linux.IORING_OP_REMOVE_BUFFERS,
 			Fd:              10,

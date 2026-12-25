@@ -41,8 +41,9 @@ const pollFirstSignalBase = 40
 //   - An unmounted /dev/fuse registers no waiter. Arming then reports the
 //     file ready or aborted (poll.c:625-636), and the issue runs again with
 //     REQ_F_POLLED set, so it reaches the socket test and fails with
-//     ENOTSOCK. A multishot request that arms first fails with ECANCELED
-//     instead (io_uring.c:1829-1831).
+//     ENOTSOCK. On Linux, a multishot request that arms first fails with
+//     ECANCELED instead (io_uring.c:1829-1831). Here the FUSE device
+//     accepts the registration, so this request also gets ENOTSOCK.
 //
 // Each dispatch path runs the cases: io_uring_enter, the SQPOLL thread, and a
 // linked successor of an asynchronous head.
@@ -218,7 +219,7 @@ func runPollFirstFileCases(task *kernel.Task, h *ioUringTaskHarness, dispatch st
 		},
 		// An unmounted /dev/fuse registers no waiter.
 		{name: "multishot RECV async on blocking unmounted /dev/fuse", sqe: withAsync(multishotRecv(fuse)), want: enotsock},
-		{name: "multishot RECV async on nonblocking unmounted /dev/fuse", sqe: withAsync(multishotRecv(fuseNonblock)), want: wantRes(-int32(linuxerr.ECANCELED.Errno()))},
+		{name: "multishot RECV async on nonblocking unmounted /dev/fuse", sqe: withAsync(multishotRecv(fuseNonblock)), want: enotsock},
 	}
 	for _, mode := range pollFirstModes {
 		cases = append(cases,

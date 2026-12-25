@@ -496,10 +496,10 @@ func testPbufSelectRead() error {
 		return err
 	}
 
-	pool := make([]byte, 3*32)
+	pool := make([]byte, 4*32)
 	if cqe, err := submitOnePbufSQE(r, &cqSeq, ioUringSQE{
 		Opcode:   ioRingOpProvideBuffers,
-		FD:       3,
+		FD:       4,
 		Addr:     uint64(uintptr(unsafe.Pointer(&pool[0]))),
 		Len:      32,
 		BufIndex: 8,
@@ -555,7 +555,7 @@ func testPbufSelectRead() error {
 		return fmt.Errorf("full-buf data = %q, want GHIJKLMNOP", string(pool[32:42]))
 	}
 
-	// EOF recycles bid=22 and sets no F_BUFFER flag.
+	// EOF consumes bid=22 and sets F_BUFFER.
 	cqe, err = submitOnePbufSQE(r, &cqSeq, ioUringSQE{
 		Opcode:   ioRingOpRead,
 		Flags:    ioSQEBufferSelect,
@@ -565,11 +565,11 @@ func testPbufSelectRead() error {
 		BufIndex: 8,
 		UserData: 54,
 	})
-	if err != nil || cqe.Res != 0 || cqe.Flags&ioRingCQEFBuffer != 0 {
-		return fmt.Errorf("eof read = (%+v, %v), want Res=0 no F_BUFFER", cqe, err)
+	if err != nil || cqe.Res != 0 || cqe.Flags&ioRingCQEFBuffer == 0 || (cqe.Flags>>ioRingCQEBufferShift) != 22 {
+		return fmt.Errorf("eof read = (%+v, %v), want Res=0 bid=22", cqe, err)
 	}
 
-	// Recycled bid=22 is still available for the next read.
+	// The next read takes bid=23.
 	cqe, err = submitOnePbufSQE(r, &cqSeq, ioUringSQE{
 		Opcode:   ioRingOpRead,
 		Flags:    ioSQEBufferSelect,
@@ -579,8 +579,8 @@ func testPbufSelectRead() error {
 		BufIndex: 8,
 		UserData: 55,
 	})
-	if err != nil || cqe.Res != 4 || (cqe.Flags>>ioRingCQEBufferShift) != 22 {
-		return fmt.Errorf("recycled read = (%+v, %v), want Res=4 bid=22", cqe, err)
+	if err != nil || cqe.Res != 4 || (cqe.Flags>>ioRingCQEBufferShift) != 23 {
+		return fmt.Errorf("read after eof = (%+v, %v), want Res=4 bid=23", cqe, err)
 	}
 	return nil
 }
