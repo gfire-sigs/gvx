@@ -23,8 +23,11 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
+
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
@@ -311,4 +314,228 @@ func runCheckpointTwoRings() error {
 	r3.Close()
 	_, err = fmt.Println("VERIFIED:two-rings")
 	return err
+}
+
+// runCheckpointSQPollFresh covers Required Test 4: armed requests + live SQPOLL
+// ring restored into a fresh host process with immediate guest activity and a
+// task-bound SQPOLL operation.
+func runCheckpointSQPollFresh() error {
+	st, err := setupSQPollFresh()
+	defer st.close()
+	if err != nil {
+		return err
+	}
+
+	fmt.Println("READY:sqpoll-fresh")
+	if err := waitContinueLine(); err != nil {
+		return err
+	}
+
+	if err := st.verifySQPollAfterRestore(); err != nil {
+		return err
+	}
+	if err := st.verifyArmedAfterRestore(); err != nil {
+		return err
+	}
+	_, err = fmt.Println("VERIFIED:sqpoll-fresh")
+	return err
+}
+
+// sqPollFreshState holds the rings, pipes, and buffers that
+// runCheckpointSQPollFresh keeps across the checkpoint.
+type sqPollFreshState struct {
+	rSQ    *probeRing
+	rArm   *probeRing
+	pArm   [2]int
+	pSQ    [2]int
+	armBuf []byte
+	ts     kernelTimespec
+	closer []func()
+}
+
+// close releases everything that setupSQPollFresh opened, in reverse order.
+func (st *sqPollFreshState) close() {
+	for _, closeFn := range slices.Backward(st.closer) {
+		closeFn()
+	}
+}
+
+// closePipe registers both ends of p for release by close.
+func (st *sqPollFreshState) closePipe(p [2]int) {
+	st.closer = append(st.closer, func() { _ = unix.Close(p[0]) }, func() { _ = unix.Close(p[1]) })
+}
+
+// setupSQPollFresh exercises an SQPOLL ring once, then arms a pipe READ and a
+// TIMEOUT on a second ring. The caller must call close on the result.
+func setupSQPollFresh() (*sqPollFreshState, error) {
+	st := &sqPollFreshState{armBuf: make([]byte, 16)}
+	rSQ, err := openRingWithParams(8, ioUringParams{
+		Flags:        ioRingSetupSQPoll | ioRingSetupNoSQArray,
+		SQThreadIdle: 50,
+	})
+	if err != nil {
+		return st, fmt.Errorf("open SQPOLL ring: %w", err)
+	}
+	st.rSQ = rSQ
+	st.closer = append(st.closer, rSQ.Close)
+
+	// Exercise SQPOLL once before checkpoint.
+	rSQ.pushSQE(ioUringSQE{Opcode: ioRingOpNOP, UserData: 401})
+	if err := waitSQPollCQTail(rSQ, 1, 3*time.Second); err != nil {
+		return st, fmt.Errorf("pre-checkpoint SQPOLL NOP: %w", err)
+	}
+	if cqe := rSQ.readCQE(0); cqe.UserData != 401 || cqe.Res != 0 {
+		return st, fmt.Errorf("pre-checkpoint SQPOLL cqe = %+v", cqe)
+	}
+	rSQ.setCQHead(1)
+
+	// Arm a pipe READ and a TIMEOUT on a second ring.
+	rArm, err := openRing(8, ioRingSetupNoSQArray, 16)
+	if err != nil {
+		return st, fmt.Errorf("open armed ring: %w", err)
+	}
+	st.rArm = rArm
+	st.closer = append(st.closer, rArm.Close)
+	if err := unix.Pipe2(st.pArm[:], unix.O_CLOEXEC); err != nil {
+		return st, fmt.Errorf("pipe2 pArm: %w", err)
+	}
+	st.closePipe(st.pArm)
+	if err := unix.Pipe2(st.pSQ[:], unix.O_CLOEXEC); err != nil {
+		return st, fmt.Errorf("pipe2 pSQ: %w", err)
+	}
+	st.closePipe(st.pSQ)
+
+	st.ts = kernelTimespec{Sec: 0, Nsec: 250_000_000}
+	rArm.pushSQE(ioUringSQE{
+		Opcode:   ioRingOpRead,
+		FD:       int32(st.pArm[0]),
+		Addr:     uint64(uintptr(unsafe.Pointer(&st.armBuf[0]))),
+		Len:      uint32(len(st.armBuf)),
+		UserData: 410,
+	})
+	rArm.pushSQE(ioUringSQE{
+		Opcode:   ioRingOpTimeout,
+		Addr:     uint64(uintptr(unsafe.Pointer(&st.ts))),
+		Len:      1,
+		UserData: 411,
+	})
+	if n, errno := rArm.enter(2, 0, 0, nil, 0); errno != 0 || n != 2 {
+		return st, fmt.Errorf("arm pipe+timeout = (%d, %w)", n, errno)
+	}
+	return st, nil
+}
+
+// verifySQPollAfterRestore submits an SQPOLL NOP and a task-bound SQPOLL
+// POLL_ADD on a ready pipe, then checks both completions.
+func (st *sqPollFreshState) verifySQPollAfterRestore() error {
+	rSQ := st.rSQ
+	if _, err := unix.Write(st.pSQ[1], []byte("SQ")); err != nil {
+		return fmt.Errorf("write pSQ: %w", err)
+	}
+	rSQ.pushSQE(ioUringSQE{Opcode: ioRingOpNOP, UserData: 402})
+	rSQ.pushSQE(ioUringSQE{
+		Opcode:   ioRingOpPollAdd,
+		FD:       int32(st.pSQ[0]),
+		OpFlags:  pollIn,
+		UserData: 403,
+	})
+	if rSQ.sqFlags()&ioRingSQNeedWakeup != 0 {
+		_, _ = rSQ.enter(0, 0, ioRingEnterSQWakeup, nil, 0)
+	}
+	if err := waitSQPollCQTail(rSQ, 3, 5*time.Second); err != nil {
+		return fmt.Errorf("post-restore SQPOLL completions: %w", err)
+	}
+	gotSQ := make(map[uint64]ioUringCQE)
+	for seq := uint32(1); seq < 3; seq++ {
+		c := rSQ.readCQE(seq)
+		gotSQ[c.UserData] = c
+	}
+	rSQ.setCQHead(3)
+	if c := gotSQ[402]; c.Res != 0 {
+		return fmt.Errorf("post-restore SQPOLL NOP cqe = %+v", c)
+	}
+	if c := gotSQ[403]; c.Res < 0 || uint32(c.Res)&pollIn == 0 {
+		return fmt.Errorf("post-restore SQPOLL task-bound POLL_ADD cqe = %+v", c)
+	}
+	return nil
+}
+
+// verifyArmedAfterRestore triggers the armed pipe READ and waits for both the
+// READ and the TIMEOUT completions.
+func (st *sqPollFreshState) verifyArmedAfterRestore() error {
+	rArm := st.rArm
+	if _, err := unix.Write(st.pArm[1], []byte("OK")); err != nil {
+		return fmt.Errorf("write pArm: %w", err)
+	}
+	if errno := waitCQETimeout(rArm, 2, 5*time.Second); errno != 0 {
+		return fmt.Errorf("rArm wait for 2 CQEs: %w", errno)
+	}
+	gotArm := make(map[uint64]ioUringCQE)
+	for seq := range uint32(2) {
+		c := rArm.readCQE(seq)
+		gotArm[c.UserData] = c
+	}
+	rArm.setCQHead(2)
+	if c := gotArm[410]; c.Res != 2 || string(st.armBuf[:2]) != "OK" {
+		return fmt.Errorf("armed pipe READ cqe=%+v buf=%q", c, string(st.armBuf[:2]))
+	}
+	if c := gotArm[411]; c.Res != -int32(unix.ETIME) {
+		return fmt.Errorf("armed TIMEOUT cqe = %+v, want -ETIME", c)
+	}
+	return nil
+}
+
+// runPauseLinkedWrite submits a 1 s TIMEOUT hard-linked to a WRITE of
+// "FIRED\n" to stdout and prints READY:pause-write. The host pauses the
+// sandbox before the timeout expires. While the sandbox stays paused,
+// io_uring must not run the timer or the write.
+func runPauseLinkedWrite() error {
+	r, err := openRing(8, ioRingSetupNoSQArray, 0)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+
+	ts := kernelTimespec{Sec: 1}
+	msg := []byte("FIRED\n")
+	r.pushSQE(ioUringSQE{
+		Opcode:   ioRingOpTimeout,
+		Flags:    ioSQEIOHardlink,
+		Addr:     uint64(uintptr(unsafe.Pointer(&ts))),
+		Len:      1,
+		UserData: 1,
+	})
+	r.pushSQE(ioUringSQE{
+		Opcode:   ioRingOpWrite,
+		FD:       1,
+		Addr:     uint64(uintptr(unsafe.Pointer(&msg[0]))),
+		Len:      uint32(len(msg)),
+		Off:      ^uint64(0),
+		UserData: 2,
+	})
+	if n, errno := r.enter(2, 0, 0, nil, 0); errno != 0 || n != 2 {
+		return fmt.Errorf("submit timeout+write = (%d, %w)", n, errno)
+	}
+	fmt.Println("READY:pause-write")
+	for {
+		_, errno := r.enter(0, 2, ioRingEnterGetEvents, nil, 0)
+		if errno == unix.EINTR {
+			continue
+		}
+		if errno != 0 {
+			return fmt.Errorf("wait for timeout+write: %w", errno)
+		}
+		break
+	}
+	cqes, err := readCQEsWithTimeout(r, 2, 10*time.Second)
+	if err != nil {
+		return err
+	}
+	if cqes[0].UserData != 1 || cqes[0].Res != -int32(unix.ETIME) {
+		return fmt.Errorf("timeout cqe = %+v, want -ETIME", cqes[0])
+	}
+	if cqes[1].UserData != 2 || cqes[1].Res != int32(len(msg)) {
+		return fmt.Errorf("write cqe = %+v, want %d", cqes[1], len(msg))
+	}
+	return nil
 }
