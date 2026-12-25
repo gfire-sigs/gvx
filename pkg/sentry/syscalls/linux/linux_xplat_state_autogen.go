@@ -8,6 +8,229 @@ import (
 	"z.gfire.dev/gvx/pkg/state"
 )
 
+func (e *epollCtlArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.epollCtlArgs"
+}
+
+func (e *epollCtlArgs) StateFields() []string {
+	return []string{
+		"EpFD",
+		"Op",
+		"FD",
+		"Events",
+		"Data",
+	}
+}
+
+func (e *epollCtlArgs) beforeSave() {}
+
+// +checklocksignore
+func (e *epollCtlArgs) StateSave(stateSinkObject state.Sink) {
+	e.beforeSave()
+	stateSinkObject.SaveInt32(0, &e.EpFD)
+	stateSinkObject.SaveInt32(1, &e.Op)
+	stateSinkObject.SaveInt32(2, &e.FD)
+	stateSinkObject.SaveUint32(3, &e.Events)
+	stateSinkObject.Save(4, &e.Data)
+}
+
+func (e *epollCtlArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (e *epollCtlArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadInt32(0, &e.EpFD)
+	stateSourceObject.LoadInt32(1, &e.Op)
+	stateSourceObject.LoadInt32(2, &e.FD)
+	stateSourceObject.LoadUint32(3, &e.Events)
+	stateSourceObject.Load(4, &e.Data)
+}
+
+func (e *epollWaitArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.epollWaitArgs"
+}
+
+func (e *epollWaitArgs) StateFields() []string {
+	return []string{
+		"EventsAddr",
+		"MaxEvents",
+		"AccessOK",
+	}
+}
+
+func (e *epollWaitArgs) beforeSave() {}
+
+// +checklocksignore
+func (e *epollWaitArgs) StateSave(stateSinkObject state.Sink) {
+	e.beforeSave()
+	stateSinkObject.Save(0, &e.EventsAddr)
+	stateSinkObject.SaveUint32(1, &e.MaxEvents)
+	stateSinkObject.SaveBool(2, &e.AccessOK)
+}
+
+func (e *epollWaitArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (e *epollWaitArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &e.EventsAddr)
+	stateSourceObject.LoadUint32(1, &e.MaxEvents)
+	stateSourceObject.LoadBool(2, &e.AccessOK)
+}
+
+func (w *futexWord) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.futexWord"
+}
+
+func (w *futexWord) StateFields() []string {
+	return []string{
+		"Addr",
+		"Private",
+		"AccessOK",
+	}
+}
+
+func (w *futexWord) beforeSave() {}
+
+// +checklocksignore
+func (w *futexWord) StateSave(stateSinkObject state.Sink) {
+	w.beforeSave()
+	stateSinkObject.Save(0, &w.Addr)
+	stateSinkObject.SaveBool(1, &w.Private)
+	stateSinkObject.SaveBool(2, &w.AccessOK)
+}
+
+func (w *futexWord) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (w *futexWord) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &w.Addr)
+	stateSourceObject.LoadBool(1, &w.Private)
+	stateSourceObject.LoadBool(2, &w.AccessOK)
+}
+
+func (f *futexSingleArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.futexSingleArgs"
+}
+
+func (f *futexSingleArgs) StateFields() []string {
+	return []string{
+		"Word",
+		"Val",
+		"Mask",
+	}
+}
+
+func (f *futexSingleArgs) beforeSave() {}
+
+// +checklocksignore
+func (f *futexSingleArgs) StateSave(stateSinkObject state.Sink) {
+	f.beforeSave()
+	stateSinkObject.Save(0, &f.Word)
+	stateSinkObject.SaveUint32(1, &f.Val)
+	stateSinkObject.SaveUint32(2, &f.Mask)
+}
+
+func (f *futexSingleArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (f *futexSingleArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &f.Word)
+	stateSourceObject.LoadUint32(1, &f.Val)
+	stateSourceObject.LoadUint32(2, &f.Mask)
+}
+
+func (f *futexWaitvEntry) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.futexWaitvEntry"
+}
+
+func (f *futexWaitvEntry) StateFields() []string {
+	return []string{
+		"Word",
+		"Val",
+	}
+}
+
+func (f *futexWaitvEntry) beforeSave() {}
+
+// +checklocksignore
+func (f *futexWaitvEntry) StateSave(stateSinkObject state.Sink) {
+	f.beforeSave()
+	stateSinkObject.Save(0, &f.Word)
+	stateSinkObject.SaveUint32(1, &f.Val)
+}
+
+func (f *futexWaitvEntry) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (f *futexWaitvEntry) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &f.Word)
+	stateSourceObject.LoadUint32(1, &f.Val)
+}
+
+func (f *futexWaitvArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.futexWaitvArgs"
+}
+
+func (f *futexWaitvArgs) StateFields() []string {
+	return []string{
+		"Entries",
+	}
+}
+
+func (f *futexWaitvArgs) beforeSave() {}
+
+// +checklocksignore
+func (f *futexWaitvArgs) StateSave(stateSinkObject state.Sink) {
+	f.beforeSave()
+	stateSinkObject.Save(0, &f.Entries)
+}
+
+func (f *futexWaitvArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (f *futexWaitvArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &f.Entries)
+}
+
+func (m *msgRingArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.msgRingArgs"
+}
+
+func (m *msgRingArgs) StateFields() []string {
+	return []string{
+		"UserData",
+		"Cmd",
+		"Len",
+		"Flags",
+		"SrcFD",
+		"FileIndex",
+	}
+}
+
+func (m *msgRingArgs) beforeSave() {}
+
+// +checklocksignore
+func (m *msgRingArgs) StateSave(stateSinkObject state.Sink) {
+	m.beforeSave()
+	stateSinkObject.SaveUint64(0, &m.UserData)
+	stateSinkObject.SaveUint32(1, &m.Cmd)
+	stateSinkObject.SaveUint32(2, &m.Len)
+	stateSinkObject.SaveUint32(3, &m.Flags)
+	stateSinkObject.SaveUint32(4, &m.SrcFD)
+	stateSinkObject.SaveUint32(5, &m.FileIndex)
+}
+
+func (m *msgRingArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (m *msgRingArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadUint64(0, &m.UserData)
+	stateSourceObject.LoadUint32(1, &m.Cmd)
+	stateSourceObject.LoadUint32(2, &m.Len)
+	stateSourceObject.LoadUint32(3, &m.Flags)
+	stateSourceObject.LoadUint32(4, &m.SrcFD)
+	stateSourceObject.LoadUint32(5, &m.FileIndex)
+}
+
 func (r *rwArgs) StateTypeName() string {
 	return "pkg/sentry/syscalls/linux.rwArgs"
 }
@@ -70,6 +293,55 @@ func (f *fsyncArgs) StateLoad(ctx context.Context, stateSourceObject state.Sourc
 	stateSourceObject.LoadBool(0, &f.DataOnly)
 }
 
+func (a *waitidArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.waitidArgs"
+}
+
+func (a *waitidArgs) StateFields() []string {
+	return []string{
+		"IDType",
+		"ID",
+		"Options",
+		"InfoP",
+		"InfoAccessOK",
+		"TargetTG",
+		"PIDFDNonBlock",
+		"ResolvedPGID",
+		"Initialized",
+	}
+}
+
+func (a *waitidArgs) beforeSave() {}
+
+// +checklocksignore
+func (a *waitidArgs) StateSave(stateSinkObject state.Sink) {
+	a.beforeSave()
+	stateSinkObject.SaveInt32(0, &a.IDType)
+	stateSinkObject.SaveInt32(1, &a.ID)
+	stateSinkObject.SaveUint32(2, &a.Options)
+	stateSinkObject.Save(3, &a.InfoP)
+	stateSinkObject.SaveBool(4, &a.InfoAccessOK)
+	stateSinkObject.Save(5, &a.TargetTG)
+	stateSinkObject.SaveBool(6, &a.PIDFDNonBlock)
+	stateSinkObject.Save(7, &a.ResolvedPGID)
+	stateSinkObject.SaveBool(8, &a.Initialized)
+}
+
+func (a *waitidArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (a *waitidArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadInt32(0, &a.IDType)
+	stateSourceObject.LoadInt32(1, &a.ID)
+	stateSourceObject.LoadUint32(2, &a.Options)
+	stateSourceObject.Load(3, &a.InfoP)
+	stateSourceObject.LoadBool(4, &a.InfoAccessOK)
+	stateSourceObject.Load(5, &a.TargetTG)
+	stateSourceObject.LoadBool(6, &a.PIDFDNonBlock)
+	stateSourceObject.Load(7, &a.ResolvedPGID)
+	stateSourceObject.LoadBool(8, &a.Initialized)
+}
+
 func (f *futexWaitRestartBlockXplat) StateTypeName() string {
 	return "pkg/sentry/syscalls/linux.futexWaitRestartBlockXplat"
 }
@@ -108,7 +380,15 @@ func (f *futexWaitRestartBlockXplat) StateLoad(ctx context.Context, stateSourceO
 }
 
 func init() {
+	state.RegisterNoHooks((*epollCtlArgs)(nil))
+	state.RegisterNoHooks((*epollWaitArgs)(nil))
+	state.RegisterNoHooks((*futexWord)(nil))
+	state.RegisterNoHooks((*futexSingleArgs)(nil))
+	state.RegisterNoHooks((*futexWaitvEntry)(nil))
+	state.RegisterNoHooks((*futexWaitvArgs)(nil))
+	state.RegisterNoHooks((*msgRingArgs)(nil))
 	state.RegisterNoHooks((*rwArgs)(nil))
 	state.RegisterNoHooks((*fsyncArgs)(nil))
+	state.RegisterNoHooks((*waitidArgs)(nil))
 	state.RegisterNoHooks((*futexWaitRestartBlockXplat)(nil))
 }

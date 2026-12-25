@@ -430,6 +430,13 @@ func (req *Request) MarkRetryPending() {
 	req.retryPending.Store(1)
 }
 
+// TrackInflight makes the exit of the submitter cancel req on every kind of
+// ring, as Linux v6.18 io_uring/io_uring.c:io_req_track_inflight does. Prep
+// calls it, before req is published.
+func (req *Request) TrackInflight() {
+	req.trackInflight = true
+}
+
 // --- Atomic state transition helpers (all callers governed by Invariant I5) ---
 
 func (req *Request) tryEnterIssuingFromPrepared() bool {
