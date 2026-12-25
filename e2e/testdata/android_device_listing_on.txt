@@ -1,0 +1,339 @@
+== DIR /sys
+  block
+  bus
+  class
+  dev
+  devices
+  firmware
+  fs
+  kernel
+  module
+  power
+== DIR /sys/block
+  loop0
+  loop1
+  loop2
+  loop3
+  loop4
+  loop5
+  loop6
+  loop7
+  vda
+== DIR /sys/class
+  block
+  net
+  power_supply
+== DIR /sys/class/block
+  loop0
+  loop1
+  loop2
+  loop3
+  loop4
+  loop5
+  loop6
+  loop7
+  vda
+== DIR /sys/class/misc
+  error: open /sys/class/misc: no such file or directory
+== DIR /sys/dev/block
+  254:0
+  7:0
+  7:1
+  7:2
+  7:3
+  7:4
+  7:5
+  7:6
+  7:7
+== DIR /sys/dev/char
+== DIR /sys/devices
+  system
+  virtual
+== DIR /sys/devices/virtual
+  block
+== DIR /sys/devices/virtual/block
+  loop0
+  loop1
+  loop2
+  loop3
+  loop4
+  loop5
+  loop6
+  loop7
+== DIR /sys/devices/virtual/block/loop0
+  alignment_offset
+  dev
+  hidden
+  queue
+  removable
+  ro
+  size
+  stat
+  uevent
+== DIR /sys/devices/virtual/block/loop0/loop
+  error: open /sys/devices/virtual/block/loop0/loop: no such file or directory
+== DIR /sys/devices/virtual/misc
+  error: open /sys/devices/virtual/misc: no such file or directory
+== DIR /sys/block/loop0
+  alignment_offset
+  dev
+  hidden
+  queue
+  removable
+  ro
+  size
+  stat
+  uevent
+== DIR /sys/block/loop0/loop
+  error: open /sys/block/loop0/loop: no such file or directory
+== DIR /dev
+  ashmem dev=10:58
+  block
+  char
+  dma_heap
+  fd -> /proc/self/fd
+  full dev=1:7
+  fuse dev=10:229
+  hw_random dev=10:183
+  kmsg dev=1:11
+  loop-control dev=10:237
+  loop0 dev=7:0
+  loop1 dev=7:1
+  loop2 dev=7:2
+  loop3 dev=7:3
+  loop4 dev=7:4
+  loop5 dev=7:5
+  loop6 dev=7:6
+  loop7 dev=7:7
+  mqueue
+  net
+  null dev=1:3
+  ptmx -> pts/ptmx
+  pts
+  random dev=1:8
+  shm
+  stderr -> /proc/self/fd/2
+  stdin -> /proc/self/fd/0
+  stdout -> /proc/self/fd/1
+  tty dev=5:0
+  urandom dev=1:9
+  zero dev=1:5
+== DIR /dev/dma_heap
+  system dev=254:0
+== FILE /proc/devices
+Character devices:
+  1 mem
+  5 tty
+ 10 misc
+254 dma_heap
+
+Block devices:
+  7 loop
+== FILE /proc/misc
+  error: open /proc/misc: no such file or directory
+== DIR /proc/pressure
+  cpu
+  io
+  memory
+== PRESENCE /proc/vmstat
+  present
+== PRESENCE /proc/zoneinfo
+  present
+== FILE /proc/filesystems
+nodev	binder
+nodev	bpf
+nodev	cgroup2
+nodev	devpts
+nodev	devtmpfs
+nodev	ext4
+nodev	fuse
+nodev	hostfs
+nodev	mqueue
+nodev	overlay
+nodev	proc
+nodev	sysfs
+nodev	tmpfs
+== FILE /sys/block/loop0/dev
+7:0
+== FILE /sys/block/loop0/size
+0
+== FILE /sys/block/loop0/loop/backing_file
+  error: open /sys/block/loop0/loop/backing_file: no such file or directory
+== FILE /sys/block/loop0/loop/offset
+  error: open /sys/block/loop0/loop/offset: no such file or directory
+ATTACH loop0 bound: ok
+== DIR /sys
+  block
+  bus
+  class
+  dev
+  devices
+  firmware
+  fs
+  kernel
+  module
+  power
+== DIR /sys/block
+  loop0
+  loop1
+  loop2
+  loop3
+  loop4
+  loop5
+  loop6
+  loop7
+  vda
+== DIR /sys/class
+  block
+  net
+  power_supply
+== DIR /sys/class/block
+  loop0
+  loop1
+  loop2
+  loop3
+  loop4
+  loop5
+  loop6
+  loop7
+  vda
+== DIR /sys/class/misc
+  error: open /sys/class/misc: no such file or directory
+== DIR /sys/dev/block
+  254:0
+  7:0
+  7:1
+  7:2
+  7:3
+  7:4
+  7:5
+  7:6
+  7:7
+== DIR /sys/dev/char
+== DIR /sys/devices
+  system
+  virtual
+== DIR /sys/devices/virtual
+  block
+== DIR /sys/devices/virtual/block
+  loop0
+  loop1
+  loop2
+  loop3
+  loop4
+  loop5
+  loop6
+  loop7
+== DIR /sys/devices/virtual/block/loop0
+  alignment_offset
+  dev
+  hidden
+  loop
+  queue
+  removable
+  ro
+  size
+  stat
+  uevent
+== DIR /sys/devices/virtual/block/loop0/loop
+  autoclear
+  backing_file
+  dio
+  offset
+  partscan
+  sizelimit
+== DIR /sys/devices/virtual/misc
+  error: open /sys/devices/virtual/misc: no such file or directory
+== DIR /sys/block/loop0
+  alignment_offset
+  dev
+  hidden
+  loop
+  queue
+  removable
+  ro
+  size
+  stat
+  uevent
+== DIR /sys/block/loop0/loop
+  autoclear
+  backing_file
+  dio
+  offset
+  partscan
+  sizelimit
+== DIR /dev
+  ashmem dev=10:58
+  block
+  char
+  dma_heap
+  fd -> /proc/self/fd
+  full dev=1:7
+  fuse dev=10:229
+  hw_random dev=10:183
+  kmsg dev=1:11
+  loop-control dev=10:237
+  loop0 dev=7:0
+  loop1 dev=7:1
+  loop2 dev=7:2
+  loop3 dev=7:3
+  loop4 dev=7:4
+  loop5 dev=7:5
+  loop6 dev=7:6
+  loop7 dev=7:7
+  mqueue
+  net
+  null dev=1:3
+  ptmx -> pts/ptmx
+  pts
+  random dev=1:8
+  shm
+  stderr -> /proc/self/fd/2
+  stdin -> /proc/self/fd/0
+  stdout -> /proc/self/fd/1
+  tty dev=5:0
+  urandom dev=1:9
+  zero dev=1:5
+== DIR /dev/dma_heap
+  system dev=254:0
+== FILE /proc/devices
+Character devices:
+  1 mem
+  5 tty
+ 10 misc
+254 dma_heap
+
+Block devices:
+  7 loop
+== FILE /proc/misc
+  error: open /proc/misc: no such file or directory
+== DIR /proc/pressure
+  cpu
+  io
+  memory
+== PRESENCE /proc/vmstat
+  present
+== PRESENCE /proc/zoneinfo
+  present
+== FILE /proc/filesystems
+nodev	binder
+nodev	bpf
+nodev	cgroup2
+nodev	devpts
+nodev	devtmpfs
+nodev	ext4
+nodev	fuse
+nodev	hostfs
+nodev	mqueue
+nodev	overlay
+nodev	proc
+nodev	sysfs
+nodev	tmpfs
+== FILE /sys/block/loop0/dev
+7:0
+== FILE /sys/block/loop0/size
+2048
+== FILE /sys/block/loop0/loop/backing_file
+/tmp/devlistprobe-backing.img
+== FILE /sys/block/loop0/loop/offset
+0

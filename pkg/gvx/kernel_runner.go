@@ -35,6 +35,7 @@ import (
 	"z.gfire.dev/gvx/pkg/log"
 	"z.gfire.dev/gvx/pkg/memutil"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/cgroup2fs"
+	"z.gfire.dev/gvx/pkg/sentry/fsimpl/proc"
 	"z.gfire.dev/gvx/pkg/sentry/inet"
 	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
@@ -496,12 +497,17 @@ func (s *Sandbox) initFreshKernel(mf *pgalloc.MemoryFile, bootClocks sentrytime.
 
 	creds := auth.NewRootCredentials(auth.NewRootUserNamespace())
 	rootNetNS, cleanupNetLog := s.initKernelRootNetworkNamespace(k, creds)
+	s.mu.Lock()
+	s.rootNetNS = rootNetNS
+	s.mu.Unlock()
 
 	if err := s.initKernelInstance(k, tk, creds, rootNetNS, vdso, vdsoParams); err != nil {
 		cleanupNetLog()
 		tk.Destroy()
 		return nil, nil, nil, nil, err
 	}
+	// The /proc mount reads this flag and adds the pressure files, so the flag must
+	// exist before the mounts of /proc and /sys.
 	if s.cfg.AndroidDevices {
 		k.SetAndroidGuest()
 	}
@@ -842,6 +848,11 @@ func (s *Sandbox) executeActiveKernel(ctx context.Context, k *kernel.Kernel, tg 
 	defer s.clearRunningKernel()
 	defer s.clearActiveKernel()
 	defer stopGuard()
+	// The memory log logs only at debug level. It ends before the memory file is destroyed.
+	stopMemoryLog := startMemoryLog(ctx, log.IsLogging(log.Debug), memoryLogInterval, memoryLogSampler(mf))
+	defer stopMemoryLog()
+	// The pressure monitor ends before the memory file is destroyed.
+	defer proc.StopPressureMonitor(k)
 	s.emitEvent("sandbox", "started", nil)
 
 	doneCh := make(chan struct{})

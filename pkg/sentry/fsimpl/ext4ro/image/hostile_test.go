@@ -36,10 +36,16 @@ func mustWalk(t *testing.T, src *countingSource) walkResult {
 	return res
 }
 
+// hostileWalkBlocks is the number of blocks of the images of the walks that stop at the
+// limit of inodes. The directories of an image hold at most its size, so the image holds
+// one block for each read of a walk up to walkMaxInodes. The limit of inodes then stops
+// the walk before the directory budget does.
+const hostileWalkBlocks = 2100
+
 // TestHostileDirectoryNamesItself walks a root directory whose entries name the root
 // directory three times. The walk stops at the limit of inodes.
 func TestHostileDirectoryNamesItself(t *testing.T) {
-	b := newBldImage(8)
+	b := newBldImage(hostileWalkBlocks)
 	b.setBlock(bldRootBlock, dirBlock(
 		bldRec{RootInode, ".", bldFtypeDir},
 		bldRec{RootInode, "..", bldFtypeDir},
@@ -59,7 +65,7 @@ func TestHostileDirectoryNamesItself(t *testing.T) {
 // TestHostileDirectoriesNameEachOther walks two directories that name each other, and each
 // of them names the other twice. The walk stops at the limit of inodes.
 func TestHostileDirectoriesNameEachOther(t *testing.T) {
-	b := newBldImage(16)
+	b := newBldImage(hostileWalkBlocks)
 	b.setBlock(bldRootBlock, dirBlock(
 		bldRec{RootInode, ".", bldFtypeDir},
 		bldRec{RootInode, "..", bldFtypeDir},
@@ -356,7 +362,8 @@ const bldDeepDirBlocks = 16384
 
 // bldDeepDir returns an image whose root directory holds "big". The directory "big" is 16 MiB
 // long. Its extent tree has depth 5 and 1025 leaf entries. Its blocks map to 16 physical blocks
-// that hold empty records, so that the directory reads without error.
+// that hold empty records, so that the directory reads without error. The image is larger than
+// "big", so that the directory budget of the image admits one read of "big" and the root.
 func bldDeepDir() *bldImage {
 	const (
 		firstLeaf = 24
@@ -365,7 +372,7 @@ func bldDeepDir() *bldImage {
 		indexB    = 39
 		indexA    = 40
 	)
-	b := newBldImage(bldDeepRoot + 1)
+	b := newBldImage(bldDeepDirBlocks + bldDeepRoot + 1)
 	// Logical block 0 of "big" holds ".", "..", and "x".
 	b.setBlock(bldRootBlock, dirBlock(
 		bldRec{12, ".", bldFtypeDir},
@@ -437,8 +444,8 @@ func TestHostileDeepTreeDirectory(t *testing.T) {
 }
 
 // TestHostileSharedLargeDirectory names the 16 MiB directory "big" in five entries of the
-// root. The walk reads "big" five times. Each call stays inside its own limits, so the walk
-// passes, and it visits the root, the five names, and the five files of "big".
+// root. The directory budget of the image admits one read of "big". The walk visits the root,
+// the name a, and the file x of "big". Each of the four other names ends at its refused read.
 func TestHostileSharedLargeDirectory(t *testing.T) {
 	b := bldDeepDir()
 	b.setBlock(bldDeepRoot, dirBlock(
@@ -452,15 +459,15 @@ func TestHostileSharedLargeDirectory(t *testing.T) {
 	))
 	res := mustWalk(t, newCountingSource(b.img))
 	res.assert(t)
-	if want := 11; res.visited != want {
+	if want := 7; res.visited != want {
 		t.Errorf("walk visited %d inodes, want %d", res.visited, want)
 	}
 }
 
-// TestHostileWalkStopsAfterReadLimit names the 16 MiB directory 20 times in the root. Each name
-// costs one read of the directory. The walk stops once the source has served walkMaxRead
-// bytes, and it reports no violation.
-func TestHostileWalkStopsAfterReadLimit(t *testing.T) {
+// TestHostileWalkStopsAtDirectoryBudget names the 16 MiB directory 20 times in the root. Each
+// name asks for one read of the directory. The directory budget of the image admits the first
+// read only, so the walk reads the directory once, and it reports no violation.
+func TestHostileWalkStopsAtDirectoryBudget(t *testing.T) {
 	b := bldDeepDir()
 	recs := []bldRec{
 		{RootInode, ".", bldFtypeDir},
@@ -473,17 +480,16 @@ func TestHostileWalkStopsAfterReadLimit(t *testing.T) {
 	src := newCountingSource(b.img)
 	res := mustWalk(t, src)
 	res.assert(t)
-	const full = 1 + 2*20 // the root, then the directory and its file for each name
-	if res.visited >= full {
-		t.Errorf("walk visited %d inodes, want fewer than %d: the walk must stop", res.visited, full)
+	const want = 1 + 20 + 1 // the root, the 20 names, and the file x of the first read
+	if res.visited != want {
+		t.Errorf("walk visited %d inodes, want %d", res.visited, want)
 	}
 	read := src.readBytes.Load()
-	if read < walkMaxRead {
-		t.Errorf("walk read %d bytes, want at least the stop point %d", read, walkMaxRead)
+	if read < bldDeepDirBlocks*bldBlockSize {
+		t.Errorf("walk read %d bytes, want the one read of the 16 MiB directory", read)
 	}
-	// The walk checks the limit before each visit, so it can end after one more directory read.
-	if read > walkMaxRead+17<<20 {
-		t.Errorf("walk read %d bytes, want at most the stop point %d plus one directory read", read, walkMaxRead)
+	if read >= 2*bldDeepDirBlocks*bldBlockSize {
+		t.Errorf("walk read %d bytes, want fewer than two reads of the directory", read)
 	}
 }
 
@@ -735,4 +741,63 @@ func TestHostileChainTreeLargeRead(t *testing.T) {
 	last := mon.last
 	t.Logf("whole-file ReadAt: %d bytes read, %d source calls, %d bytes allocated, limit %d bytes read; Open and Inode: %s",
 		last.bytes, last.reads, last.alloc, last.budget, mon.summary())
+}
+
+// TestHostileDirectoryBudgetRefusesBeforeRead names 40 directories of 16 MiB in the root of a
+// 64 KiB image. The directories of the image may hold 64 KiB in all, so each read of a 16 MiB
+// directory gives ErrCorrupt before the source serves its blocks. The aliased blocks hold empty
+// records, so each read would succeed without the budget.
+func TestHostileDirectoryBudgetRefusesBeforeRead(t *testing.T) {
+	const n = 40
+	b := newBldImage(64)
+	putU32(b.img, testSuperOff+0, 64)  // inodes_count
+	putU32(b.img, testSuperOff+40, 64) // inodes per group
+	for blk := 14; blk < 30; blk++ {
+		b.setBlock(blk, dirBlock(bldRec{0, "", 0}))
+	}
+	aliasTree(b, 30, 43, 14, 1024)
+
+	recs := []bldRec{
+		{RootInode, ".", bldFtypeDir},
+		{RootInode, "..", bldFtypeDir},
+	}
+	for k := range n {
+		ino := uint32(12 + k)
+		recs = append(recs, bldRec{ino, fmt.Sprintf("d%02d", k), bldFtypeDir})
+		b.setInode(ino, bldModeDir, 16384*bldBlockSize, bldFlagExts, 2,
+			inodeRoot(extentNode(2, 4, extentIndex(0, 43))))
+	}
+	b.setBlock(13, dirBlock(recs...))
+	b.setInode(RootInode, bldModeDir, bldBlockSize, bldFlagExts, 2+n,
+		inodeRoot(extentNode(0, 4, extentLeaf(0, 1, 13))))
+
+	src := newCountingSource(b.img)
+	m, err := Open(src, int64(len(b.img)))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	root, err := m.Inode(RootInode)
+	if err != nil {
+		t.Fatalf("Inode(2): %v", err)
+	}
+	if _, err := m.ReadDir(root); err != nil {
+		t.Fatalf("ReadDir(root): %v", err)
+	}
+	refused := 0
+	for k := range n {
+		in, err := m.Inode(uint32(12 + k))
+		if err != nil {
+			t.Fatalf("Inode(%d): %v", 12+k, err)
+		}
+		if _, err := m.ReadDir(in); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("ReadDir(%d): %v, want ErrCorrupt", 12+k, err)
+		}
+		refused++
+	}
+	if refused != n {
+		t.Fatalf("refused %d reads, want %d", refused, n)
+	}
+	if read := src.readBytes.Load(); read >= int64(len(b.img)) {
+		t.Fatalf("the source served %d bytes, want fewer than the image size %d", read, len(b.img))
+	}
 }

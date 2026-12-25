@@ -81,20 +81,6 @@ var ErrCheckpointIOUringBusy = errors.New("gvx: in-flight io_uring work prevents
 // stopping io_uring work.
 var ErrPauseIOUringBusy = errors.New("gvx: in-flight io_uring work prevents pause")
 
-// ErrCheckpointAndroidDevices reports that a sandbox with Config.AndroidDevices
-// cannot be checkpointed or restored. The binder and ashmem devices have no
-// save or restore code.
-var ErrCheckpointAndroidDevices = errors.New("gvx: a sandbox with Android devices does not support checkpoint")
-
-// checkAndroidCheckpointGuard refuses a checkpoint or a restore of a sandbox
-// with Android devices.
-func (s *Sandbox) checkAndroidCheckpointGuard() error {
-	if s.cfg.AndroidDevices {
-		return ErrCheckpointAndroidDevices
-	}
-	return nil
-}
-
 const (
 	// CheckpointManifestVersion is the version for bundles without a NAT policy
 	// or capped ext4lite volume mounts.
@@ -879,9 +865,6 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	if err := s.checkExtensionCheckpointGuard(); err != nil {
 		return err
 	}
-	if err := s.checkAndroidCheckpointGuard(); err != nil {
-		return err
-	}
 	// Wait for kernel startup before acquiring s.opMu/s.ckptMu to avoid AB-BA
 	// deadlocks with executeActiveKernel.
 	s.mu.Lock()
@@ -931,9 +914,6 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 		return err
 	}
 	if err := s.checkExtensionCheckpointGuard(); err != nil {
-		return err
-	}
-	if err := s.checkAndroidCheckpointGuard(); err != nil {
 		return err
 	}
 
@@ -1274,9 +1254,6 @@ func (s *Sandbox) checkpointStreamRun(
 	if err := s.checkExtensionCheckpointGuard(); err != nil {
 		return err
 	}
-	if err := s.checkAndroidCheckpointGuard(); err != nil {
-		return err
-	}
 	// Wait for kernel startup before acquiring s.opMu/s.ckptMu to avoid AB-BA
 	// deadlocks with executeActiveKernel.
 	s.mu.Lock()
@@ -1321,9 +1298,6 @@ func (s *Sandbox) checkpointStreamRun(
 		return err
 	}
 	if err := s.checkExtensionCheckpointGuard(); err != nil {
-		return err
-	}
-	if err := s.checkAndroidCheckpointGuard(); err != nil {
 		return err
 	}
 

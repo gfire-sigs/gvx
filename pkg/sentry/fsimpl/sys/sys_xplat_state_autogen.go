@@ -335,6 +335,73 @@ func (f *namedDiskFile) StateLoad(ctx context.Context, stateSourceObject state.S
 	stateSourceObject.LoadString(2, &f.diskName)
 }
 
+func (l *loopFileKind) StateTypeName() string {
+	return "pkg/sentry/fsimpl/sys.loopFileKind"
+}
+
+func (l *loopFileKind) StateFields() []string {
+	return nil
+}
+
+func (f *loopFile) StateTypeName() string {
+	return "pkg/sentry/fsimpl/sys.loopFile"
+}
+
+func (f *loopFile) StateFields() []string {
+	return []string{
+		"DynamicBytesFile",
+		"kind",
+		"diskName",
+	}
+}
+
+func (f *loopFile) beforeSave() {}
+
+// +checklocksignore
+func (f *loopFile) StateSave(stateSinkObject state.Sink) {
+	f.beforeSave()
+	stateSinkObject.Save(0, &f.DynamicBytesFile)
+	stateSinkObject.SaveInt(1, (*int)(&f.kind))
+	stateSinkObject.SaveString(2, &f.diskName)
+}
+
+func (f *loopFile) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (f *loopFile) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &f.DynamicBytesFile)
+	stateSourceObject.LoadInt(1, (*int)(&f.kind))
+	stateSourceObject.LoadString(2, &f.diskName)
+}
+
+func (d *loopDir) StateTypeName() string {
+	return "pkg/sentry/fsimpl/sys.loopDir"
+}
+
+func (d *loopDir) StateFields() []string {
+	return []string{
+		"dir",
+		"diskName",
+	}
+}
+
+func (d *loopDir) beforeSave() {}
+
+// +checklocksignore
+func (d *loopDir) StateSave(stateSinkObject state.Sink) {
+	d.beforeSave()
+	stateSinkObject.Save(0, &d.dir)
+	stateSinkObject.SaveString(1, &d.diskName)
+}
+
+func (d *loopDir) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (d *loopDir) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &d.dir)
+	stateSourceObject.LoadString(1, &d.diskName)
+}
+
 func (d *netClassDir) StateTypeName() string {
 	return "pkg/sentry/fsimpl/sys.netClassDir"
 }
@@ -514,6 +581,9 @@ func init() {
 	state.RegisterNoHooks((*maxSetsFile)(nil))
 	state.Register((*namedDiskFileKind)(nil))
 	state.RegisterNoHooks((*namedDiskFile)(nil))
+	state.Register((*loopFileKind)(nil))
+	state.RegisterNoHooks((*loopFile)(nil))
+	state.RegisterNoHooks((*loopDir)(nil))
 	state.RegisterNoHooks((*netClassDir)(nil))
 	state.RegisterNoHooks((*netLinkDir)(nil))
 	state.Register((*netLinkFileKind)(nil))

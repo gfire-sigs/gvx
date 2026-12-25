@@ -220,3 +220,142 @@ func (fs *filesystem) newNamedDiskFile(ctx context.Context, creds *auth.Credenti
 	f.Init(ctx, creds, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), f, 0o644)
 	return f
 }
+
+// The loop folder of a named disk with a backing file holds the path of the file
+// that the loop device is bound to, and the state of the binding. It exists only
+// while the binding exists. All six files of the folder are read-only.
+
+// loopDirName is the name of the loop folder of a named disk.
+const loopDirName = "loop"
+
+// diskHasBacking reports whether the disk named diskName has a backing file, which
+// gives the disk its loop folder. It reports false for a disk that does not exist.
+// It takes no lock of the VFS, so a lookup may call it under a lock of sysfs.
+func diskHasBacking(ctx context.Context, diskName string) bool {
+	disk := blockDisks(ctx).Find(diskName)
+	if disk == nil {
+		return false
+	}
+	_, ok := disk.Backing()
+	return ok
+}
+
+// loopFileKind selects the file of a loop folder.
+//
+// +stateify savable
+type loopFileKind int
+
+const (
+	loopFileBackingFile loopFileKind = iota
+	loopFileOffset
+	loopFileSizeLimit
+	loopFileAutoClear
+	loopFilePartScan
+	loopFileDirectIO
+)
+
+// loopFile is a read-only file of the loop folder of a named disk. Like
+// namedDiskFile, it finds its disk by name on each read.
+//
+// +stateify savable
+type loopFile struct {
+	kernfs.DynamicBytesFile
+
+	kind     loopFileKind
+	diskName string
+}
+
+var _ vfs.DynamicBytesSource = (*loopFile)(nil)
+
+// Generate implements vfs.DynamicBytesSource.Generate. backing_file names the file
+// as seen from the root of the reader. The other files show the binding.
+func (f *loopFile) Generate(ctx context.Context, buf *bytes.Buffer) error {
+	disk := blockDisks(ctx).Find(f.diskName)
+	if disk == nil {
+		return linuxerr.ENOENT
+	}
+	if f.kind == loopFileBackingFile {
+		path, err := disk.BackingPath(ctx)
+		if err != nil {
+			return err
+		}
+		if path == "" {
+			return linuxerr.ENOENT
+		}
+		buf.WriteString(path)
+		buf.WriteByte('\n')
+		return nil
+	}
+	info, ok := disk.Backing()
+	if !ok {
+		return linuxerr.ENOENT
+	}
+	switch f.kind {
+	case loopFileOffset:
+		fmt.Fprintf(buf, "%d\n", info.Offset)
+	case loopFileSizeLimit:
+		fmt.Fprintf(buf, "%d\n", info.SizeLimit)
+	case loopFileAutoClear:
+		writeFlag(buf, info.AutoClear)
+	case loopFilePartScan:
+		writeFlag(buf, info.PartScan)
+	case loopFileDirectIO:
+		writeFlag(buf, info.DirectIO)
+	default:
+		return linuxerr.EINVAL
+	}
+	return nil
+}
+
+// writeFlag writes 1 for a set flag and 0 for a clear flag, each with a newline.
+func writeFlag(buf *bytes.Buffer, set bool) {
+	if set {
+		buf.WriteString("1\n")
+		return
+	}
+	buf.WriteString("0\n")
+}
+
+// newLoopFile returns a read-only file of the loop folder of the disk diskName.
+func (fs *filesystem) newLoopFile(ctx context.Context, creds *auth.Credentials, kind loopFileKind, diskName string) kernfs.Inode {
+	f := &loopFile{kind: kind, diskName: diskName}
+	f.Init(ctx, creds, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), f, 0o444)
+	return f
+}
+
+// loopDir is the loop folder of a named disk with a backing file. The folder is
+// valid while the disk keeps the file.
+//
+// +stateify savable
+type loopDir struct {
+	dir
+
+	diskName string
+}
+
+var _ kernfs.Inode = (*loopDir)(nil)
+
+// Valid implements kernfs.Inode.Valid. The folder is valid while the disk has a
+// backing file.
+func (d *loopDir) Valid(ctx context.Context, _ *kernfs.Dentry, _ string) bool {
+	return diskHasBacking(ctx, d.diskName)
+}
+
+// newLoopDir returns the loop folder of the disk diskName. It holds the six files
+// of a loop device.
+func (fs *filesystem) newLoopDir(ctx context.Context, creds *auth.Credentials, diskName string) kernfs.Inode {
+	contents := map[string]kernfs.Inode{
+		"backing_file": fs.newLoopFile(ctx, creds, loopFileBackingFile, diskName),
+		"offset":       fs.newLoopFile(ctx, creds, loopFileOffset, diskName),
+		"sizelimit":    fs.newLoopFile(ctx, creds, loopFileSizeLimit, diskName),
+		"autoclear":    fs.newLoopFile(ctx, creds, loopFileAutoClear, diskName),
+		"partscan":     fs.newLoopFile(ctx, creds, loopFilePartScan, diskName),
+		"dio":          fs.newLoopFile(ctx, creds, loopFileDirectIO, diskName),
+	}
+	d := &loopDir{diskName: diskName}
+	d.InodeAttrs.Init(ctx, creds, linux.UNNAMED_MAJOR, fs.devMinor, fs.NextIno(), linux.ModeDirectory|0o755)
+	d.OrderedChildren.Init(kernfs.OrderedChildrenOptions{})
+	d.InitRefs()
+	d.IncLinks(d.OrderedChildren.Populate(contents))
+	return d
+}

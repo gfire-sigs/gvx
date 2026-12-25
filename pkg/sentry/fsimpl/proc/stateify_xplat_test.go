@@ -132,7 +132,7 @@ func buildPopulatedTier2SysDir(ctx context.Context, procfs *filesystem, creds *a
 	}
 	dir.OrderedChildren.Populate(children)
 	dir.populated.Store(true)
-	if st != nil && (path == netIPv4ConfPath || path == netIPv6ConfPath || path == netIPv4NeighPath) {
+	if st != nil && (path == netIPv4ConfPath || path == netIPv6ConfPath || path == netIPv4NeighPath || path == netIPv6NeighPath) {
 		return &netConfDir{lazySysDir: dir, stack: st}
 	}
 	return dir
@@ -162,6 +162,7 @@ func openProcCheckpointFiles(t *testing.T, ctx context.Context, root vfs.Virtual
 func TestProcTier2NodesAndOpenFDsSaveLoadRoundTrip(t *testing.T) {
 	creds := auth.NewRootCredentials(auth.NewRootUserNamespace())
 	kOrig := &kernel.Kernel{}
+	kOrig.SetAndroidGuest() // The round trip writes files that only an Android guest keeps.
 	stOrig := newProcTestStack(t)
 	baseCtx := newProcStateCtx(kOrig, creds, stOrig)
 
@@ -235,6 +236,7 @@ func TestProcTier2NodesAndOpenFDsSaveLoadRoundTrip(t *testing.T) {
 	}
 
 	kRestored := &kernel.Kernel{}
+	kRestored.SetAndroidGuest()
 	stRestoredNet := newProcTestStack(t)
 	loadCtx := newProcStateCtx(kRestored, creds, stRestoredNet)
 	var loaded []any

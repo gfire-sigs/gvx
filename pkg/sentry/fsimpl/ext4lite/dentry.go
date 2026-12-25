@@ -109,9 +109,25 @@ func (i *inode) owner() (linux.FileMode, auth.KUID, auth.KGID) {
 	return linux.FileMode(n.mode), auth.KUID(n.uid), auth.KGID(n.gid)
 }
 
+// checkPermissions returns the access of creds to the node. It applies the
+// access ACL of the node, as acl(5) defines the access algorithm. The owner is
+// the exception. The owner class of acl(5) tests only the ACL_USER_OBJ entry,
+// which holds the owner bits of the mode, so the owner reads no ACL. A damaged
+// xattr block therefore does not fail the lookups below the node for the owner.
+//
+// Every other caller reads the ACL and fails closed on a damaged block. A caller
+// that is not the owner cannot skip the ACL, even when the mode has no group bits.
+// A named user entry with a zero mask denies, and the other bits could grant the
+// same request.
 func (i *inode) checkPermissions(creds *auth.Credentials, ats vfs.AccessTypes) error {
-	mode, uid, gid := i.owner()
-	return vfs.GenericCheckPermissions(creds, ats, mode, nil, uid, gid)
+	if mode, uid, gid := i.owner(); creds.FilesystemKUID == uid {
+		return vfs.GenericCheckPermissions(creds, ats, mode, nil, uid, gid)
+	}
+	mode, uid, gid, acl, err := i.ownerACL()
+	if err != nil {
+		return err
+	}
+	return vfs.GenericCheckPermissions(creds, ats, mode, acl, uid, gid)
 }
 
 // mutate changes the node under its lock and registers it for the next flush.

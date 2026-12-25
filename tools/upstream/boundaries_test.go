@@ -168,6 +168,16 @@ func TestBoundaryAllowListsFollowSpecTable(t *testing.T) {
 			imports: []string{"encoding/binary", m + "pkg/errors/linuxerr"},
 			bad:     []string{m + "pkg/sentry/kernel", m + "pkg/sentry/vfs"},
 		},
+		{
+			name: "dma heap device uses the VFS and tmpfs", file: "pkg/sentry/devices/dmaheap/dmaheap.go",
+			imports: []string{m + "pkg/sentry/fsimpl/tmpfs", m + "pkg/sentry/vfs", m + "pkg/sentry/kernel", m + "pkg/sentry/kernel/auth", m + "pkg/sentry/usage", m + "pkg/sentry/arch", m + "pkg/abi/linux", m + "pkg/errors/linuxerr", m + "pkg/hostarch", m + "pkg/context", m + "pkg/usermem"},
+			bad:     []string{m + "pkg/sentry/platform/systrap", m + "pkg/gvx", m + "pkg/sentry/pgalloc"},
+		},
+		{
+			name: "dma heap buffer maps guest pages through tmpfs", file: "pkg/sentry/devices/dmaheap/buffer.go",
+			imports: []string{"encoding/binary", m + "pkg/sentry/memmap", m + "pkg/sync", m + "pkg/sentry/vfs", m + "pkg/sentry/kernel", m + "pkg/errors/linuxerr", m + "pkg/hostarch", m + "pkg/sentry/arch", m + "pkg/usermem", m + "pkg/context", m + "pkg/abi/linux"},
+			bad:     []string{m + "pkg/sentry/platform/hvf", m + "pkg/hostlockdown"},
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

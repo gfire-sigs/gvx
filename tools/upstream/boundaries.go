@@ -434,6 +434,16 @@ var boundaryRules = []importRule{
 		forbidden:     tier2UpperBans,
 		forbiddenProd: []string{"pkg/sentry/platform/*"},
 	},
+	// The DMA heap allocates buffers from tmpfs files of the sandbox. The
+	// pages of a buffer are guest memory, so the heap uses no Sentry memory
+	// file directly.
+	{
+		pkg:           "pkg/sentry/devices/dmaheap",
+		tier:          Tier1Additive,
+		allowed:       []string{"pkg/abi/linux", "pkg/sync", "pkg/sentry/arch", "pkg/sentry/fsimpl/tmpfs", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/usage", "pkg/sentry/vfs"},
+		forbidden:     tier2UpperBans,
+		forbiddenProd: []string{"pkg/sentry/platform/*"},
+	},
 	{
 		pkg:           "pkg/sentry/devices/loopdev",
 		tier:          Tier1Additive,
@@ -893,7 +903,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:           "pkg/sentry/fsimpl/proc",
 		tier:          Tier2Sibling,
-		allowed:       []string{"pkg/abi/linux", "pkg/atomicbitops", "pkg/context", "pkg/errors/linuxerr", "pkg/hostarch", "pkg/sentry/blockdev", "pkg/sentry/fsimpl/kernfs", "pkg/sentry/inet", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/socket/netstack", "pkg/sentry/vfs", "pkg/state", "pkg/sync", "pkg/tcpip/*", "pkg/usermem", "pkg/waiter"},
+		allowed:       []string{"internal/weakmap", "pkg/abi/linux", "pkg/atomicbitops", "pkg/context", "pkg/errors/linuxerr", "pkg/hostarch", "pkg/sentry/blockdev", "pkg/sentry/fsimpl/kernfs", "pkg/sentry/inet", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/socket/netstack", "pkg/sentry/usage", "pkg/sentry/vfs", "pkg/state", "pkg/sync", "pkg/tcpip/*", "pkg/usermem", "pkg/waiter"},
 		forbidden:     append([]string{xSysWindows}, append(slices.Clone(platformSiblings), tier2UpperBans...)...),
 		forbiddenProd: []string{"pkg/sentry/platform/*"},
 	},
@@ -1039,7 +1049,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/sentry/socket/netlink/route",
 		tier:      Tier2Sibling,
-		allowed:   []string{"pkg/abi/linux", "pkg/context", "pkg/marshal/primitive", "pkg/sentry/inet", "pkg/sentry/socket/netlink", "pkg/sentry/socket/netlink/nlmsg", "pkg/sentry/socket/netstack", "pkg/syserr", "pkg/tcpip/*"},
+		allowed:   []string{"pkg/abi/linux", "pkg/context", "pkg/marshal/primitive", "pkg/sentry/inet", "pkg/sentry/kernel", "pkg/sentry/socket/netlink", "pkg/sentry/socket/netlink/nlmsg", "pkg/sentry/socket/netstack", "pkg/syserr", "pkg/tcpip/*"},
 		forbidden: append([]string{xSysWindows, "pkg/sentry/platform/*"}, tier2UpperBans...),
 	},
 	{
@@ -1130,6 +1140,7 @@ var sentryAPIUsers = []string{
 	"pkg/sentry/fsimpl/fsutilx",
 	"pkg/sentry/devices/binder",
 	"pkg/sentry/devices/ashmem",
+	"pkg/sentry/devices/dmaheap",
 	"pkg/sentry/devices/loopdev",
 	"pkg/sentry/fsimpl/binderfs",
 	"pkg/sentry/platform/whpx",
@@ -1228,6 +1239,7 @@ var boundaryExceptions = []importException{
 
 // boundaryTestExceptions apply to _test.go files only.
 var boundaryTestExceptions = []importException{
+	{[]string{"pkg/sentry/devices/loopdev"}, "pkg/sentry/fsimpl/sys", "loop tests read the loop folder through the sysfs mount"},
 	{[]string{"pkg/sentry/fsimpl/proc", "pkg/sentry/vfs", "pkg/sentry/iouring"}, "pkg/sentry/fsimpl/nsfs", "sysctl, mount and worker identity tests use reference-counted namespace inodes"},
 	{[]string{"pkg/sentry/vfs"}, "pkg/refs", "the mount namespace clone fixture implements NamespaceInodeGetter"},
 	{[]string{"internal/gvxshim"}, "github.com/containerd/containerd/v2/*", "interop tests exercise the pinned containerd lifecycle"},
@@ -1390,7 +1402,7 @@ var boundaryTestExceptions = []importException{
 }
 
 // androidDevicePkgs lists the Android guest device packages that have unit tests.
-var androidDevicePkgs = []string{"pkg/sentry/devices/binder", "pkg/sentry/devices/ashmem", "pkg/sentry/devices/loopdev", "pkg/sentry/fsimpl/binderfs", "pkg/sentry/fsimpl/ext4ro"}
+var androidDevicePkgs = []string{"pkg/sentry/devices/binder", "pkg/sentry/devices/ashmem", "pkg/sentry/devices/dmaheap", "pkg/sentry/devices/loopdev", "pkg/sentry/fsimpl/binderfs", "pkg/sentry/fsimpl/ext4ro"}
 
 // kernelFixturePkgs lists the packages that have a copy of the kernel task fixture of ashmem.
 var kernelFixturePkgs = []string{"pkg/sentry/syscalls/linux", "pkg/sentry/fsimpl/proc", "pkg/sentry/socket/netlink", "pkg/sentry/socket/netlink/uevent"}

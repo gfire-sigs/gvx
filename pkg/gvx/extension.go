@@ -35,7 +35,9 @@ var (
 	ErrLockdownActive = errors.New("gvx: host lockdown already active in this process")
 
 	// ErrCheckpointExtensionUnsupported reports that an active extension or
-	// imported shared-memory region does not support checkpoint or restore.
+	// imported shared-memory region does not support checkpoint or restore. A
+	// sandbox with Config.AndroidDevices is refused with this error too, because
+	// the Android devices have no save or restore code.
 	ErrCheckpointExtensionUnsupported = errors.New("gvx: active extension or imported shared memory does not support checkpointing")
 
 	// ErrSandboxClosing reports that a Sandbox method ran after Close started.
