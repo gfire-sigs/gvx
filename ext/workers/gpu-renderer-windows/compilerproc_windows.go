@@ -457,37 +457,6 @@ func buildCompilerSecurityAttrs() (procSD, threadSD *windows.SECURITY_DESCRIPTOR
 	return procSD, threadSD, procSA, threadSA, nil
 }
 
-func applyCompilerObjectDACL(handle windows.Handle, sd *windows.SECURITY_DESCRIPTOR) error {
-	dacl, defaulted, err := sd.DACL()
-	if err != nil {
-		return err
-	}
-	if defaulted || dacl == nil {
-		return errors.New("restricted security descriptor has no explicit DACL")
-	}
-	err = windows.SetSecurityInfo(
-		handle,
-		windows.SE_KERNEL_OBJECT,
-		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
-		nil,
-		nil,
-		dacl,
-		nil,
-	)
-	runtime.KeepAlive(sd)
-	return err
-}
-
-func applyCompilerProcessAndThreadDACL(pi windows.ProcessInformation, procSD, threadSD *windows.SECURITY_DESCRIPTOR) error {
-	if err := applyCompilerObjectDACL(pi.Process, procSD); err != nil {
-		return fmt.Errorf("set compiler process DACL: %w", err)
-	}
-	if err := applyCompilerObjectDACL(pi.Thread, threadSD); err != nil {
-		return fmt.Errorf("set compiler thread DACL: %w", err)
-	}
-	return nil
-}
-
 // createSuspended creates the suspended compiler process with an untrusted token. Its standard input is
 // stdin, its standard output is stdout, and it has no standard error. The handle list of the start holds
 // only inheritable copies of stdin and stdout. So the process inherits no other handle of the worker.
@@ -560,12 +529,6 @@ func createSuspended(cfg compilerConfig, stdin, stdout *os.File) (windows.Proces
 	runtime.KeepAlive(threadSD)
 	if err != nil {
 		return pi, err
-	}
-	if err := applyCompilerProcessAndThreadDACL(pi, procSD, threadSD); err != nil {
-		_ = windows.TerminateProcess(pi.Process, compilerKillExitCode)
-		_ = windows.CloseHandle(pi.Thread)
-		_ = windows.CloseHandle(pi.Process)
-		return windows.ProcessInformation{}, err
 	}
 	return pi, nil
 }

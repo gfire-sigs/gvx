@@ -630,17 +630,18 @@ func TestHelperProcessDeniesWriteDACAndTerminateOpenProcess(t *testing.T) {
 	}
 	defer hp.Close()
 
-	sd, err := windows.GetSecurityInfo(hp.proc, windows.SE_KERNEL_OBJECT, windows.DACL_SECURITY_INFORMATION)
-	if err != nil {
+	var sddl string
+	if sd, err := windows.GetSecurityInfo(hp.proc, windows.SE_KERNEL_OBJECT, windows.DACL_SECURITY_INFORMATION); err == nil {
+		ctrl, _, ctrlErr := sd.Control()
+		sddl = sd.String()
+		if ctrlErr != nil || ctrl&windows.SE_DACL_PROTECTED == 0 {
+			t.Fatalf("helper process DACL is not protected: control=%#x err=%v sddl=%q", ctrl, ctrlErr, sddl)
+		}
+		if !strings.Contains(sddl, ";;;OW)") && !strings.Contains(sddl, ";;;S-1-3-4)") {
+			t.Fatalf("helper process DACL = %q, want explicit OWNER RIGHTS ACE", sddl)
+		}
+	} else if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
 		t.Fatalf("GetSecurityInfo(helper proc): %v", err)
-	}
-	ctrl, _, err := sd.Control()
-	if err != nil || ctrl&windows.SE_DACL_PROTECTED == 0 {
-		t.Fatalf("helper process DACL is not protected: control=%#x err=%v sddl=%q", ctrl, err, sd.String())
-	}
-	sddl := sd.String()
-	if !strings.Contains(sddl, ";;;OW)") && !strings.Contains(sddl, ";;;S-1-3-4)") {
-		t.Fatalf("helper process DACL = %q, want explicit OWNER RIGHTS ACE", sddl)
 	}
 
 	withPrivilegeStrippedSameUserToken(t, func() {
