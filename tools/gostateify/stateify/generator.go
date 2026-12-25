@@ -284,6 +284,25 @@ func readPackagesFile(filePath string) ([]pkgFileEntry, error) {
 	return entries, nil
 }
 
+// ReadPackageDirs parses a gostateify packages file and returns sorted,
+// deduplicated slash-normalized repository-relative package directories.
+func ReadPackageDirs(filePath string) ([]string, error) {
+	entries, err := readPackagesFile(filePath)
+	if err != nil {
+		return nil, err
+	}
+	dirs := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		clean := path.Clean(filepath.ToSlash(entry.pkg))
+		if clean == "." {
+			continue
+		}
+		dirs = append(dirs, clean)
+	}
+	slices.Sort(dirs)
+	return slices.Compact(dirs), nil
+}
+
 func expandPattern(rootDir, modPath, pattern string, tier2Only, skipMissing bool) ([]packageTarget, error) {
 	if filepath.IsAbs(pattern) && !strings.HasSuffix(pattern, "...") {
 		if skipMissing {

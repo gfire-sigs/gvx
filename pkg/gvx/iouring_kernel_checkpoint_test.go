@@ -45,6 +45,7 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/limits"
 	"z.gfire.dev/gvx/pkg/sentry/loader"
 	"z.gfire.dev/gvx/pkg/sentry/memmap"
+	"z.gfire.dev/gvx/pkg/sentry/mm"
 	"z.gfire.dev/gvx/pkg/sentry/pgalloc"
 	"z.gfire.dev/gvx/pkg/sentry/platform"
 	"z.gfire.dev/gvx/pkg/sentry/state/stateio"
@@ -627,4 +628,207 @@ func ckptReapCQEs(task *kernel.Task, ringFD int32, params linux.IOUringParams, r
 		runtime.Gosched()
 	}
 	return out, nil
+}
+
+func ckptMakePipeFDs(task *kernel.Task, addr hostarch.Addr) (int32, int32, *vfs.FileDescription, *vfs.FileDescription, error) {
+	if _, _, err := slinux.Pipe2(task, 293, arch.SyscallArguments{{Value: uintptr(addr)}, {Value: 0}}); err != nil {
+		return 0, 0, nil, nil, err
+	}
+	raw := make([]byte, 8)
+	if _, err := task.CopyInBytes(addr, raw); err != nil {
+		return 0, 0, nil, nil, err
+	}
+	rfd := int32(hostarch.ByteOrder.Uint32(raw[0:4]))
+	wfd := int32(hostarch.ByteOrder.Uint32(raw[4:8]))
+	return rfd, wfd, task.GetFile(rfd), task.GetFile(wfd), nil
+}
+
+// TestIOUringCheckpointRestoreReferenceAuditAndExitLeak covers Required Test 8:
+// audits ring count, in-flight count, MM users, FDTable refs, and pipe file
+// refs before save vs after restore on an L-1 survivor chain
+// (TIMEOUT linked to READ via IOSQE_IO_LINK), then kills the restored process and
+// verifies rings and MM users drop cleanly to zero.
+func TestIOUringCheckpointRestoreReferenceAuditAndExitLeak(t *testing.T) {
+	h := bootCkptIOUringKernel(t, "iouring-ref-audit")
+	exiter := spawnCkptPeerTask(t, h)
+
+	var (
+		exiterTID kernel.ThreadID
+		pipeFD    int32
+	)
+
+	exiter.run(t, func(task *kernel.Task) error {
+		exiterTID = task.ThreadGroup().ID()
+		ringFD, params, ringsAddr, sqesAddr, err := ckptSetupRing(task, exiter.scratch, 4, linux.IORING_SETUP_NO_SQARRAY)
+		if err != nil {
+			return err
+		}
+		bufPage, err := task.MemoryManager().MMap(task, memmap.MMapOpts{
+			Length:   uint64(hostarch.PageSize),
+			Private:  true,
+			Perms:    hostarch.ReadWrite,
+			MaxPerms: hostarch.ReadWrite,
+		})
+		if err != nil {
+			return err
+		}
+		rfd, _, rFile, wFile, err := ckptMakePipeFDs(task, exiter.scratch+640)
+		if err != nil {
+			return err
+		}
+		pipeFD = rfd
+		defer rFile.DecRef(task)
+		defer wFile.DecRef(task)
+
+		ts := linux.Timespec{Sec: 3600}
+		if _, err := ts.CopyOut(task, bufPage); err != nil {
+			return err
+		}
+		if err := ckptPutSQE(task, sqesAddr, 0, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_TIMEOUT,
+			Flags:           linux.IOSQE_IO_LINK,
+			AddrOrSpliceOff: uint64(bufPage),
+			Len:             1,
+			UserData:        1,
+		}, 0); err != nil {
+			return err
+		}
+		if err := ckptPutSQE(task, sqesAddr, 1, linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_READ,
+			Fd:              rfd,
+			AddrOrSpliceOff: uint64(bufPage + 256),
+			Len:             16,
+			UserData:        2,
+		}, 0); err != nil {
+			return err
+		}
+		if err := ckptPutU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 2); err != nil {
+			return err
+		}
+		if n, err := ckptInvokeSyscall(task, 426, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: 2}, {Value: 0}, {Value: 0},
+		}); err != nil || n != 2 {
+			return fmt.Errorf("submit linked survivor chain = (%d, %w)", n, err)
+		}
+		return nil
+	})
+
+	sctx := h.k.SupervisorContext()
+	h.k.Pause()
+	if err := h.k.ReceiveTaskStatesChecked(); err != nil {
+		h.k.Unpause()
+		t.Fatalf("ReceiveTaskStatesChecked: %v", err)
+	}
+	if err := iouring.QuiesceForSave(sctx, h.k, time.Second); err != nil {
+		h.k.Unpause()
+		t.Fatalf("QuiesceForSave: %v", err)
+	}
+
+	before, err := takeCkptRefSnapshot(h.k, exiter.task, pipeFD)
+	if err == nil && (before.stats.Rings != 1 || before.stats.Inflight != 2) {
+		err = fmt.Errorf("beforeStats = %+v, want Rings=1 Inflight=2", before.stats)
+	}
+	if err != nil {
+		h.k.Unpause()
+		t.Fatalf("pre-save: %v", err)
+	}
+
+	var stateBuf, pagesMetaBuf, pagesBuf bufWriteCloser
+	if err := h.k.SaveTo(
+		sctx,
+		&stateBuf,
+		&pagesMetaBuf,
+		stateio.NewIOWriter(&pagesBuf, 256<<10, 64, 4),
+		true,
+		true,
+		nil,
+		vfs.PrepareSaveOptions{},
+		nil,
+	); err != nil {
+		h.k.Unpause()
+		t.Fatalf("SaveTo: %v", err)
+	}
+	h.k.BeforeResume(sctx)
+	iouring.ResumeAfterSave(h.k)
+	h.k.Unpause()
+	h.k.OnCheckpointAttempt(nil)
+
+	restored := restoreCkptTestKernel(t, "iouring-ref-audit", stateBuf.Bytes(), pagesMetaBuf.Bytes(), pagesBuf.Bytes())
+
+	restoredExiter := restored.k.TaskSet().Root.TaskWithID(exiterTID)
+	if restoredExiter == nil {
+		t.Fatalf("restored exiter task tid=%d not found", exiterTID)
+	}
+	restoredMM := restoredExiter.MemoryManager()
+
+	after, err := takeCkptRefSnapshot(restored.k, restoredExiter, pipeFD)
+	if err != nil {
+		t.Fatalf("restored: %v", err)
+	}
+	if after != before {
+		t.Fatalf("references after restore = %+v, want %+v", after, before)
+	}
+
+	// Kill the restored exiter process (L-1 survivor chain test after restore).
+	if err := restored.k.SendExternalSignalThreadGroup(restoredExiter.ThreadGroup(), &linux.SignalInfo{Signo: int32(linux.SIGKILL)}); err != nil {
+		t.Fatalf("SIGKILL restored exiter: %v", err)
+	}
+	restoredPlat := restored.k.Platform.(*ckptTestPlatform)
+	restoredPlat.mu.Lock()
+	for _, p := range restoredPlat.contexts {
+		p.Interrupt()
+	}
+	restoredPlat.mu.Unlock()
+
+	waitRingsAndMMReleased(t, restored.k, restoredMM)
+}
+
+// ckptRefSnapshot holds the reference counts that a save and restore must
+// keep unchanged.
+type ckptRefSnapshot struct {
+	stats   iouring.Stats
+	mmUsers int32
+	fdtRefs int64
+	// pipeRef excludes the reference that the snapshot itself takes.
+	pipeRef int64
+}
+
+// takeCkptRefSnapshot reads the io_uring stats of k and the references of
+// the memory manager, the FD table, and the file at pipeFD of task.
+func takeCkptRefSnapshot(k *kernel.Kernel, task *kernel.Task, pipeFD int32) (ckptRefSnapshot, error) {
+	snap := ckptRefSnapshot{
+		stats:   iouring.SandboxStats(k),
+		mmUsers: task.MemoryManager().UsersCount(),
+		fdtRefs: task.FDTable().ReadRefs(),
+	}
+	pipeFile, _ := task.FDTable().Get(pipeFD)
+	if pipeFile == nil {
+		return snap, fmt.Errorf("pipe fd %d missing", pipeFD)
+	}
+	snap.pipeRef = pipeFile.ReadRefs() - 1
+	pipeFile.DecRef(k.SupervisorContext())
+	return snap, nil
+}
+
+// waitRingsAndMMReleased waits up to 5 s until k holds no ring, request, or
+// worker and m has no users left.
+func waitRingsAndMMReleased(t *testing.T, k *kernel.Kernel, m *mm.MemoryManager) {
+	t.Helper()
+	ctx := k.SupervisorContext()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		st := iouring.SandboxStats(k)
+		mmDead := true
+		if m.IncUsers() {
+			m.DecUsers(ctx)
+			mmDead = false
+		}
+		if st.Rings == 0 && st.Inflight == 0 && st.Workers == 0 && mmDead {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("restored L-1 survivor leaked after exit: stats=%+v mmDead=%v", st, mmDead)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }

@@ -42,7 +42,7 @@ func TestGuestCannotMountHostResources(t *testing.T) {
 		t.Fatalf("vfs.Init: %v", err)
 	}
 	defer vfsObj.Release(sctx)
-	if err := registerKernelVFS(vfsObj, nil); err != nil {
+	if err := registerKernelVFS(vfsObj, nil, false); err != nil {
 		t.Fatalf("registerKernelVFS: %v", err)
 	}
 

@@ -66,11 +66,11 @@ func newTestImageVolumeVFS(t *testing.T) (gvcontext.Context, *vfs.VirtualFilesys
 	if err := vfsObj.Init(sctx); err != nil {
 		t.Fatalf("vfs.Init: %v", err)
 	}
-	if err := registerKernelVFS(vfsObj, nil); err != nil {
+	if err := registerKernelVFS(vfsObj, nil, false); err != nil {
 		t.Fatalf("registerKernelVFS: %v", err)
 	}
 
-	lowerFS, lowerRoot, err := tmpfs.FilesystemType{}.GetFilesystem(sctx, vfsObj, creds, "", rootUpperOptions)
+	lowerFS, lowerRoot, err := tmpfs.FilesystemType{}.GetFilesystem(sctx, vfsObj, creds, "", memoryTmpfsOptions(0))
 	if err != nil {
 		t.Fatalf("create lower tmpfs: %v", err)
 	}
@@ -79,7 +79,7 @@ func newTestImageVolumeVFS(t *testing.T) (gvcontext.Context, *vfs.VirtualFilesys
 	lowerVD := vfs.MakeVirtualDentry(lowerMnt, lowerRoot)
 	t.Cleanup(func() { lowerVD.DecRef(sctx) })
 
-	upperFS, upperRoot, err := tmpfs.FilesystemType{}.GetFilesystem(sctx, vfsObj, creds, "", rootUpperOptions)
+	upperFS, upperRoot, err := tmpfs.FilesystemType{}.GetFilesystem(sctx, vfsObj, creds, "", memoryTmpfsOptions(0))
 	if err != nil {
 		t.Fatalf("create upper tmpfs: %v", err)
 	}
@@ -466,12 +466,13 @@ func TestMountImageVolumesNestedVolumesAvoidDuplicationAndEnforceBudget(t *testi
 		t.Fatalf("resolve /nest/child: ok=%v err=%v", ok, err)
 	}
 
-	nestVD, err := prepareImageVolumeTmpfs(sctx, vfsObj, creds, root, tNest, childMounts, &budget, buf)
+	shared := imageVolumeCopy{tmpfsOpts: memoryTmpfsOptions(0), childMounts: childMounts, budget: &budget, buf: buf}
+	nestVD, err := prepareImageVolumeTmpfs(sctx, vfsObj, creds, root, tNest, shared)
 	if err != nil {
 		t.Fatalf("prepare /nest: %v", err)
 	}
 	defer nestVD.DecRef(sctx)
-	childVD, err := prepareImageVolumeTmpfs(sctx, vfsObj, creds, root, tChild, childMounts, &budget, buf)
+	childVD, err := prepareImageVolumeTmpfs(sctx, vfsObj, creds, root, tChild, shared)
 	if err != nil {
 		t.Fatalf("prepare /nest/child: %v", err)
 	}
@@ -491,7 +492,8 @@ func TestMountImageVolumesNestedVolumesAvoidDuplicationAndEnforceBudget(t *testi
 
 	// Verify budget exhaustion fails closed with ENOSPC.
 	tinyBudget := imageVolumeCopyBudget{maxEntries: 100, maxBytes: 50}
-	if vd, err := prepareImageVolumeTmpfs(sctx, vfsObj, creds, root, tNest, childMounts, &tinyBudget, buf); err == nil {
+	shared.budget = &tinyBudget
+	if vd, err := prepareImageVolumeTmpfs(sctx, vfsObj, creds, root, tNest, shared); err == nil {
 		vd.DecRef(sctx)
 		t.Fatal("prepareImageVolumeTmpfs exceeded tiny byte budget without error")
 	} else if !errors.Is(err, linuxerr.ENOSPC) {

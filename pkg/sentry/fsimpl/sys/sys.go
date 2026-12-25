@@ -240,6 +240,7 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	devicesSub["system"] = fs.newDir(ctx, creds, defaultSysDirMode, systemSub)
 
 	fs.addDMIDirs(ctx, creds, classSub, devicesSub)
+	fs.addNamedBlockDir(ctx, creds, devicesSub)
 	root := fs.newDir(ctx, creds, defaultSysDirMode, map[string]kernfs.Inode{
 		"block": fs.newBlockListDir(ctx, creds, byDiskName),
 		"bus":   fs.newDir(ctx, creds, defaultSysDirMode, busSub),
