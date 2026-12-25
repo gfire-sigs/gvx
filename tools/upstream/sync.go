@@ -170,22 +170,13 @@ func matchMaskPattern(pattern, relPath string) bool {
 	return err == nil && matched
 }
 
-// UpstreamRefInfo holds the resolved commit SHAs for the upstream go branch and latest release tag.
+// UpstreamRefInfo holds the resolved commit SHAs for the upstream go branch and release tag.
 type UpstreamRefInfo struct {
-	GoBranchSHA   string `json:"go_branch_sha"`
-	ReleaseTag    string `json:"release_tag"`
-	ReleaseTagSHA string `json:"release_tag_sha"`
-}
-
-// ResolveUpstreamRefs queries repoURL via git ls-remote to resolve refs/heads/go and the latest release-* tag.
-func ResolveUpstreamRefs(ctx context.Context, repoURL string) (UpstreamRefInfo, error) {
-	repoURL = cmp.Or(repoURL, DefaultUpstreamRepoURL)
-	cmd := exec.CommandContext(ctx, "git", "ls-remote", repoURL, "refs/heads/go", "refs/tags/release-*")
-	out, err := cmd.Output()
-	if err != nil {
-		return UpstreamRefInfo{}, fmt.Errorf("git ls-remote %s: %w", repoURL, err)
-	}
-	return parseLsRemoteOutput(string(out))
+	GoBranchSHA    string   `json:"go_branch_sha"`
+	ReleaseTag     string   `json:"release_tag"`
+	ReleaseTagSHA  string   `json:"release_tag_sha"`
+	ResolutionMode string   `json:"resolution_mode,omitempty"`
+	PendingTags    []string `json:"pending_tags,omitempty"`
 }
 
 func parseLsRemoteOutput(raw string) (UpstreamRefInfo, error) {
@@ -285,6 +276,8 @@ type SyncConfig struct {
 	DestSubdir  string
 	RepoURL     string
 	TargetRef   string
+	Release     string
+	PreResolved *UpstreamRefInfo
 	MaxRatio    float64
 	CountFences bool
 	Audit       bool
@@ -305,6 +298,7 @@ type SyncManifest struct {
 	ReleaseTag     string   `json:"release_tag"`
 	ReleaseTagSHA  string   `json:"release_tag_sha"`
 	ExtractedFiles int      `json:"extracted_files"`
+	UnchangedFiles int      `json:"unchanged_files,omitempty"`
 	MergedFiles    int      `json:"merged_files,omitempty"`
 	DeletedFiles   int      `json:"deleted_files,omitempty"`
 	ProtectedSkips int      `json:"protected_skips"`
@@ -313,6 +307,16 @@ type SyncManifest struct {
 	DestDir        string   `json:"dest_dir"`
 	Strategy       string   `json:"strategy,omitempty"`
 	WatchlistHits  []string `json:"-"`
+}
+
+type mergeOptions struct {
+	dryRun bool
+}
+
+type mergeDelta struct {
+	added    []string
+	modified []string
+	deleted  []string
 }
 
 // Sync strategy names recorded in the manifest.
@@ -329,15 +333,11 @@ func SyncUpstream(ctx context.Context, cfg SyncConfig) (SyncManifest, error) {
 	inPlace := filepath.Clean(cfg.DestSubdir) == "."
 
 	var refs UpstreamRefInfo
-	if cfg.TargetRef != "" {
-		sha, err := ValidateCommitSHA(cfg.TargetRef)
-		if err != nil {
-			return SyncManifest{}, err
-		}
-		refs = UpstreamRefInfo{GoBranchSHA: sha, ReleaseTag: "pinned", ReleaseTagSHA: sha}
+	if cfg.PreResolved != nil {
+		refs = *cfg.PreResolved
 	} else {
 		var err error
-		refs, err = ResolveUpstreamRefs(ctx, cfg.RepoURL)
+		refs, err = ResolveTarget(ctx, cfg.RepoURL, cfg.TargetRef, cfg.Release)
 		if err != nil {
 			return SyncManifest{}, err
 		}
@@ -372,7 +372,7 @@ func SyncUpstream(ctx context.Context, cfg SyncConfig) (SyncManifest, error) {
 	if err := os.MkdirAll(destRoot, 0o755); err != nil {
 		return SyncManifest{}, fmt.Errorf("mkdir %s: %w", destRoot, err)
 	}
-	manifest, err := mergeMaskedTree(ctx, oldTree, tree, destRoot, cfg.Mask, cfg.Patches)
+	manifest, delta, err := mergeMaskedTreeWithOptions(ctx, oldTree, tree, destRoot, cfg.Mask, cfg.Patches, mergeOptions{})
 	if err != nil {
 		return SyncManifest{}, err
 	}
@@ -381,7 +381,7 @@ func SyncUpstream(ctx context.Context, cfg SyncConfig) (SyncManifest, error) {
 	manifest.ReleaseTagSHA = refs.ReleaseTagSHA
 	manifest.DestDir = destRoot
 	manifest.Strategy = StrategyArchive
-	manifest.WatchlistHits = CollectWatchlistChanges(oldTree, tree)
+	manifest.WatchlistHits = FilterWatchlistPaths(collectNonTestChanged(delta))
 
 	if len(manifest.Conflicts) > 0 {
 		return manifest, fmt.Errorf(
@@ -457,25 +457,52 @@ func ExtractMasked(tree *UpstreamTree, destRoot string, mask *FileMask) (SyncMan
 	return mergeMaskedTree(context.Background(), nil, tree, destRoot, mask, nil)
 }
 
-func mergeMaskedTree(ctx context.Context, oldTree, newTree *UpstreamTree, destRoot string, mask *FileMask, patches *PatchSet) (_ SyncManifest, err error) {
-	var manifest SyncManifest
-	var tmpDir string
-	defer func() {
-		if tmpDir != "" {
-			err = errors.Join(err, os.RemoveAll(tmpDir))
-		}
-	}()
-	getTmpDir := func() (string, error) {
-		if tmpDir != "" {
-			return tmpDir, nil
-		}
-		d, mkErr := os.MkdirTemp("", "gvx-upstream-merge-*")
-		if mkErr != nil {
-			return "", fmt.Errorf("create merge temp directory: %w", mkErr)
-		}
-		tmpDir = d
-		return tmpDir, nil
+type treeMerger struct {
+	destRoot string
+	patches  *PatchSet
+	opts     mergeOptions
+	manifest *SyncManifest
+	delta    *mergeDelta
+	tmpDir   string
+}
+
+func (m *treeMerger) getTmpDir() (string, error) {
+	if m.tmpDir != "" {
+		return m.tmpDir, nil
 	}
+	d, err := os.MkdirTemp("", "gvx-upstream-merge-*")
+	if err != nil {
+		return "", fmt.Errorf("create merge temp directory: %w", err)
+	}
+	m.tmpDir = d
+	return m.tmpDir, nil
+}
+
+func (m *treeMerger) close() error {
+	if m.tmpDir == "" {
+		return nil
+	}
+	return os.RemoveAll(m.tmpDir)
+}
+
+func mergeMaskedTree(ctx context.Context, oldTree, newTree *UpstreamTree, destRoot string, mask *FileMask, patches *PatchSet) (SyncManifest, error) {
+	manifest, _, err := mergeMaskedTreeWithOptions(ctx, oldTree, newTree, destRoot, mask, patches, mergeOptions{})
+	return manifest, err
+}
+
+func mergeMaskedTreeWithOptions(ctx context.Context, oldTree, newTree *UpstreamTree, destRoot string, mask *FileMask, patches *PatchSet, opts mergeOptions) (_ SyncManifest, _ mergeDelta, err error) {
+	var manifest SyncManifest
+	var delta mergeDelta
+	merger := &treeMerger{
+		destRoot: destRoot,
+		patches:  patches,
+		opts:     opts,
+		manifest: &manifest,
+		delta:    &delta,
+	}
+	defer func() {
+		err = errors.Join(err, merger.close())
+	}()
 
 	paths := make([]string, 0, len(newTree.Files))
 	for rel := range newTree.Files {
@@ -497,8 +524,8 @@ func mergeMaskedTree(ctx context.Context, oldTree, newTree *UpstreamTree, destRo
 			continue
 		case MaskInclude:
 		}
-		if err := mergeSingleFile(ctx, getTmpDir, oldTree, newTree.Files[rel], destRoot, rel, patches, &manifest); err != nil {
-			return SyncManifest{}, err
+		if err := merger.mergeFile(ctx, oldTree, newTree.Files[rel], rel); err != nil {
+			return SyncManifest{}, mergeDelta{}, err
 		}
 	}
 
@@ -519,13 +546,30 @@ func mergeMaskedTree(ctx context.Context, oldTree, newTree *UpstreamTree, destRo
 			if decision != MaskInclude || ClassifyFile(rel) != Tier3Upstream {
 				continue
 			}
-			if err := removeDeletedUpstreamFile(oldTree.Files[rel], destRoot, rel, patches, &manifest); err != nil {
-				return SyncManifest{}, err
+			delta.deleted = append(delta.deleted, rel)
+			if err := merger.removeDeleted(oldTree.Files[rel], rel); err != nil {
+				return SyncManifest{}, mergeDelta{}, err
 			}
 		}
 	}
 	slices.Sort(manifest.Conflicts)
-	return manifest, nil
+	slices.Sort(delta.added)
+	slices.Sort(delta.modified)
+	slices.Sort(delta.deleted)
+	return manifest, delta, nil
+}
+
+func collectNonTestChanged(delta mergeDelta) []string {
+	out := make([]string, 0, len(delta.added)+len(delta.modified)+len(delta.deleted))
+	for _, list := range [][]string{delta.added, delta.modified, delta.deleted} {
+		for _, rel := range list {
+			if !isTestFile(rel) {
+				out = append(out, rel)
+			}
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 func stripArchiveRootPrefix(entryName string) (string, error) {
@@ -567,49 +611,47 @@ func rewriteIfGo(relSlash string, raw []byte) []byte {
 	return raw
 }
 
-func mergeSingleFile(ctx context.Context, getTmpDir func() (string, error), oldTree *UpstreamTree, newRaw []byte, destRoot, relSlash string, patches *PatchSet, manifest *SyncManifest) error {
-	targetPath, err := resolveDestTarget(destRoot, relSlash)
+func (m *treeMerger) mergeFile(ctx context.Context, oldTree *UpstreamTree, newRaw []byte, relSlash string) error {
+	targetPath, err := resolveDestTarget(m.destRoot, relSlash)
 	if err != nil {
 		return err
 	}
 
+	var oldRaw []byte
+	var inOld bool
+	if oldTree != nil {
+		oldRaw, inOld = oldTree.Files[relSlash]
+		if inOld && bytes.Equal(oldRaw, newRaw) {
+			if info, statErr := os.Stat(targetPath); statErr == nil && !info.IsDir() {
+				m.manifest.UnchangedFiles++
+				return nil
+			}
+		}
+		if !inOld {
+			m.delta.added = append(m.delta.added, relSlash)
+		} else if !bytes.Equal(oldRaw, newRaw) {
+			m.delta.modified = append(m.delta.modified, relSlash)
+		}
+	}
+
 	switch relSlash {
 	case "go.mod":
-		existing, readErr := os.ReadFile(targetPath)
-		if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
-			return fmt.Errorf("read existing go.mod: %w", readErr)
-		}
-		merged, mergeErr := MergeGoMod(newRaw, existing)
-		if mergeErr != nil {
-			return mergeErr
-		}
-		if err := writeTargetFile(targetPath, relSlash, merged); err != nil {
-			return err
-		}
-		manifest.ExtractedFiles++
-		return nil
+		return m.mergeGoModFile(targetPath, relSlash, newRaw)
 	case "go.sum":
-		existing, readErr := os.ReadFile(targetPath)
-		if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
-			return fmt.Errorf("read existing go.sum: %w", readErr)
-		}
-		merged := MergeGoSum(newRaw, existing)
-		if err := writeTargetFile(targetPath, relSlash, merged); err != nil {
-			return err
-		}
-		manifest.ExtractedFiles++
-		return nil
+		return m.mergeGoSumFile(targetPath, relSlash, newRaw)
 	}
 
 	if oldTree == nil {
-		if err := writeTargetFile(targetPath, relSlash, rewriteIfGo(relSlash, newRaw)); err != nil {
-			return err
+		if !m.opts.dryRun {
+			if err := writeTargetFile(targetPath, relSlash, rewriteIfGo(relSlash, newRaw)); err != nil {
+				return err
+			}
 		}
-		manifest.ExtractedFiles++
+		m.manifest.ExtractedFiles++
 		return nil
 	}
 
-	theirs, _, _, _, err := retagSourceBytes(relSlash, newRaw, patches)
+	theirs, _, _, _, err := retagSourceBytes(relSlash, newRaw, m.patches)
 	if err != nil {
 		return err
 	}
@@ -618,69 +660,120 @@ func mergeSingleFile(ctx context.Context, getTmpDir func() (string, error), oldT
 		return fmt.Errorf("read local %s: %w", relSlash, readErr)
 	}
 	if errors.Is(readErr, os.ErrNotExist) {
-		if err := writeTargetFile(targetPath, relSlash, theirs); err != nil {
-			return err
+		if !m.opts.dryRun {
+			if err := writeTargetFile(targetPath, relSlash, theirs); err != nil {
+				return err
+			}
 		}
-		manifest.ExtractedFiles++
+		m.manifest.ExtractedFiles++
 		return nil
 	}
 
-	oldRaw, inOld := oldTree.Files[relSlash]
 	if !inOld {
-		if bytes.Equal(ours, theirs) {
-			manifest.ExtractedFiles++
-			return nil
-		}
-		merged, conflicted, mergeErr := mergeThreeWay(ctx, getTmpDir, ours, nil, theirs)
-		if mergeErr != nil {
-			return fmt.Errorf("merge %s: %w", relSlash, mergeErr)
-		}
+		return m.mergeAddedFile(ctx, targetPath, relSlash, ours, theirs)
+	}
+	return m.mergeModifiedFile(ctx, targetPath, relSlash, oldRaw, ours, theirs)
+}
+
+func (m *treeMerger) mergeAddedFile(ctx context.Context, targetPath, relSlash string, ours, theirs []byte) error {
+	if bytes.Equal(ours, theirs) {
+		m.manifest.ExtractedFiles++
+		return nil
+	}
+	merged, conflicted, err := mergeThreeWay(ctx, m.getTmpDir, ours, nil, theirs)
+	if err != nil {
+		return fmt.Errorf("merge %s: %w", relSlash, err)
+	}
+	if !m.opts.dryRun {
 		if err := writeTargetFile(targetPath, relSlash, merged); err != nil {
 			return err
 		}
-		if conflicted {
-			manifest.Conflicts = append(manifest.Conflicts, relSlash)
-			return nil
-		}
-		manifest.MergedFiles++
-		manifest.ExtractedFiles++
+	}
+	if conflicted {
+		m.manifest.Conflicts = append(m.manifest.Conflicts, relSlash)
 		return nil
 	}
+	m.manifest.MergedFiles++
+	m.manifest.ExtractedFiles++
+	return nil
+}
 
-	base, _, _, _, err := retagSourceBytes(relSlash, oldRaw, patches)
+func (m *treeMerger) mergeModifiedFile(ctx context.Context, targetPath, relSlash string, oldRaw, ours, theirs []byte) error {
+	base, _, _, _, err := retagSourceBytes(relSlash, oldRaw, m.patches)
 	if err != nil {
 		return err
 	}
 	rawBase := rewriteIfGo(relSlash, oldRaw)
 	if bytes.Equal(ours, base) || bytes.Equal(ours, rawBase) {
-		if err := writeTargetFile(targetPath, relSlash, theirs); err != nil {
-			return err
+		if !m.opts.dryRun {
+			if err := writeTargetFile(targetPath, relSlash, theirs); err != nil {
+				return err
+			}
 		}
-		manifest.ExtractedFiles++
+		m.manifest.ExtractedFiles++
 		return nil
 	}
 	if bytes.Equal(base, theirs) {
 		return nil
 	}
 
-	merged, conflicted, err := mergeThreeWay(ctx, getTmpDir, ours, base, theirs)
+	merged, conflicted, err := mergeThreeWay(ctx, m.getTmpDir, ours, base, theirs)
 	if err != nil {
 		return fmt.Errorf("merge %s: %w", relSlash, err)
 	}
-	if err := writeTargetFile(targetPath, relSlash, merged); err != nil {
-		return err
+	if !m.opts.dryRun {
+		if err := writeTargetFile(targetPath, relSlash, merged); err != nil {
+			return err
+		}
 	}
 	if conflicted {
-		manifest.Conflicts = append(manifest.Conflicts, relSlash)
+		m.manifest.Conflicts = append(m.manifest.Conflicts, relSlash)
 		return nil
 	}
-	manifest.MergedFiles++
-	manifest.ExtractedFiles++
+	m.manifest.MergedFiles++
+	m.manifest.ExtractedFiles++
 	return nil
 }
 
-func removeDeletedUpstreamFile(oldRaw []byte, destRoot, relSlash string, patches *PatchSet, manifest *SyncManifest) error {
-	targetPath, err := resolveDestTarget(destRoot, relSlash)
+func (m *treeMerger) mergeGoModFile(targetPath, relSlash string, newRaw []byte) error {
+	existing, readErr := os.ReadFile(targetPath)
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		return fmt.Errorf("read existing go.mod: %w", readErr)
+	}
+	merged, mergeErr := MergeGoMod(newRaw, existing)
+	if mergeErr != nil {
+		if m.opts.dryRun {
+			m.manifest.Conflicts = append(m.manifest.Conflicts, relSlash)
+			return nil
+		}
+		return mergeErr
+	}
+	if !m.opts.dryRun {
+		if err := writeTargetFile(targetPath, relSlash, merged); err != nil {
+			return err
+		}
+	}
+	m.manifest.ExtractedFiles++
+	return nil
+}
+
+func (m *treeMerger) mergeGoSumFile(targetPath, relSlash string, newRaw []byte) error {
+	existing, readErr := os.ReadFile(targetPath)
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		return fmt.Errorf("read existing go.sum: %w", readErr)
+	}
+	merged := MergeGoSum(newRaw, existing)
+	if !m.opts.dryRun {
+		if err := writeTargetFile(targetPath, relSlash, merged); err != nil {
+			return err
+		}
+	}
+	m.manifest.ExtractedFiles++
+	return nil
+}
+
+func (m *treeMerger) removeDeleted(oldRaw []byte, relSlash string) error {
+	targetPath, err := resolveDestTarget(m.destRoot, relSlash)
 	if err != nil {
 		return err
 	}
@@ -691,20 +784,22 @@ func removeDeletedUpstreamFile(oldRaw []byte, destRoot, relSlash string, patches
 	if readErr != nil {
 		return fmt.Errorf("read local %s: %w", relSlash, readErr)
 	}
-	base, _, _, _, err := retagSourceBytes(relSlash, oldRaw, patches)
+	base, _, _, _, err := retagSourceBytes(relSlash, oldRaw, m.patches)
 	if err != nil {
 		return err
 	}
 	rawBase := rewriteIfGo(relSlash, oldRaw)
 	if !bytes.Equal(ours, base) && !bytes.Equal(ours, rawBase) {
-		manifest.Conflicts = append(manifest.Conflicts, relSlash)
+		m.manifest.Conflicts = append(m.manifest.Conflicts, relSlash)
 		return nil
 	}
-	if err := os.Remove(targetPath); err != nil {
-		return fmt.Errorf("remove deleted upstream file %s: %w", relSlash, err)
+	if !m.opts.dryRun {
+		if err := os.Remove(targetPath); err != nil {
+			return fmt.Errorf("remove deleted upstream file %s: %w", relSlash, err)
+		}
+		pruneEmptyParents(m.destRoot, filepath.Dir(targetPath))
 	}
-	pruneEmptyParents(destRoot, filepath.Dir(targetPath))
-	manifest.DeletedFiles++
+	m.manifest.DeletedFiles++
 	return nil
 }
 
