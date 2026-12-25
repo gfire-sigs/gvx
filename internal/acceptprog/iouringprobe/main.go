@@ -39,6 +39,7 @@ var subtestAreas = map[string][]subtest{
 	"core":     coreSubtests,
 	"identity": identitySubtests,
 	"io":       slices.Concat(ioExitSubtests, ioSubtests),
+	"net":      netSubtests,
 	"order":    orderSubtests,
 }
 
@@ -64,6 +65,7 @@ var probeModes = map[string]probeMode{
 	"checkpoint-dead-sqpoll-holder":  {run: plainMode(runCheckpointDeadSQPollHolder)},
 	"checkpoint-two-rings":           {run: plainMode(runCheckpointTwoRings)},
 	"checkpoint-sqpoll-fresh":        {run: plainMode(runCheckpointSQPollFresh)},
+	"checkpoint-net-armed":           {run: plainMode(runCheckpointNetArmed)},
 	"pause-linked-write":             {run: plainMode(runPauseLinkedWrite)},
 	"worker-inflight":                {argUsage: "<capped|ok>", run: reportedArgMode(runWorkerInflight)},
 	"exit-child":                     {run: runExitChild, quiet: true},
