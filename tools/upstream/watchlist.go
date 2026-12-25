@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"fmt"
 	"io"
 	"path/filepath"
@@ -9,30 +8,104 @@ import (
 	"strings"
 )
 
-// semanticWatchlistPrefixes lists upstream subtrees whose semantic or security
-// contract changes can silently affect custom gvx VFS drivers (hostfs,
-// ext4lite, rpcfs, and erofs xattr hooks) without causing compile errors.
-var semanticWatchlistPrefixes = []string{
-	"pkg/sentry/vfs/",
-	"pkg/sentry/kernel/auth/",
-	"pkg/sentry/fsimpl/tmpfs/",
-	"pkg/sentry/fsimpl/memxattr/",
+// WatchlistDomain groups upstream subtrees whose semantic or security contract
+// changes can affect gvx extensions without causing compile errors.
+type WatchlistDomain struct {
+	Name         string   `json:"name"`
+	Prefixes     []string `json:"-"`
+	AuditTargets string   `json:"audit_targets"`
+}
+
+// WatchlistDomainHit holds sorted watchlist paths matched under one domain.
+type WatchlistDomainHit struct {
+	Domain       string   `json:"domain"`
+	AuditTargets string   `json:"audit_targets"`
+	Files        []string `json:"files"`
+}
+
+// semanticWatchlistDomains lists upstream domains in canonical reporting order.
+// Directory prefixes end with "/"; file prefixes match the exact path.
+var semanticWatchlistDomains = []WatchlistDomain{
+	{
+		Name: "vfs-security",
+		Prefixes: []string{
+			"pkg/sentry/vfs/",
+			"pkg/sentry/kernel/auth/",
+			"pkg/sentry/fsimpl/tmpfs/",
+			"pkg/sentry/fsimpl/memxattr/",
+			"pkg/sentry/fsimpl/overlay/",
+			"pkg/sentry/fsimpl/erofs/",
+		},
+		AuditTargets: "hostfs, ext4lite, rpcfs, overlay, erofs, pkg/sentry/fsimpl/fsutilx/vfs_parity_test.go",
+	},
+	{
+		Name: "netstack-core",
+		Prefixes: []string{
+			"pkg/tcpip/stack/",
+			"pkg/tcpip/transport/tcp/",
+			"pkg/tcpip/link/tun/",
+			"pkg/sentry/socket/netstack/",
+			"pkg/sentry/inet/",
+		},
+		AuditTargets: "netbackend, vxlan, wgtun, netfilter, child-netns C/R",
+	},
+	{
+		Name: "time-clock",
+		Prefixes: []string{
+			"pkg/sentry/time/",
+			"pkg/sentry/kernel/timekeeper.go",
+		},
+		AuditTargets: "prime_xplat.go, timekeeper_s2idle_xplat.go, host clocks",
+	},
+	{
+		Name: "mm-pgalloc",
+		Prefixes: []string{
+			"pkg/sentry/pgalloc/",
+			"pkg/sentry/mm/",
+		},
+		AuditTargets: "whpx, hvf, winsystrap, 16 KiB sub-block accounting",
+	},
+	{
+		Name: "systrap-seccomp",
+		Prefixes: []string{
+			"pkg/sentry/platform/systrap/",
+			"runsc/boot/filter/",
+		},
+		AuditTargets: "winsystrap, 16 KiB sub-blocks, nested sentry, pkg/gvx/syscallfilter_linux.go",
+	},
+}
+
+func matchWatchlistPrefix(cleanPath, prefix string) bool {
+	if strings.HasSuffix(prefix, "/") {
+		return strings.HasPrefix(cleanPath, prefix)
+	}
+	return cleanPath == prefix
+}
+
+func matchWatchlistDomain(relPath string) (int, bool) {
+	clean := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(relPath)), "./")
+	if clean == "" {
+		return -1, false
+	}
+	for i, domain := range semanticWatchlistDomains {
+		for _, prefix := range domain.Prefixes {
+			if matchWatchlistPrefix(clean, prefix) {
+				return i, true
+			}
+		}
+	}
+	return -1, false
 }
 
 // isWatchlistPath reports whether slash-normalized relPath falls under any
-// semantic parity watchlist prefix.
+// semantic parity watchlist domain.
 func isWatchlistPath(relPath string) bool {
-	clean := strings.TrimPrefix(filepath.ToSlash(relPath), "./")
-	for _, prefix := range semanticWatchlistPrefixes {
-		if strings.HasPrefix(clean, prefix) {
-			return true
-		}
-	}
-	return false
+	_, ok := matchWatchlistDomain(relPath)
+	return ok
 }
 
 // FilterWatchlistPaths returns the sorted, deduplicated subset of paths that
-// belong to the semantic parity watchlist.
+// belong to any semantic parity watchlist domain.
 func FilterWatchlistPaths(paths []string) []string {
 	var hits []string
 	for _, p := range paths {
@@ -45,38 +118,50 @@ func FilterWatchlistPaths(paths []string) []string {
 	return slices.Compact(hits)
 }
 
-// CollectWatchlistChanges returns the sorted list of watchlist files added,
-// deleted, or modified between oldTree and newTree.
-func CollectWatchlistChanges(oldTree, newTree *UpstreamTree) []string {
-	if oldTree == nil || newTree == nil {
-		return nil
-	}
-	var changed []string
-	for rel, newBytes := range newTree.Files {
-		if !isWatchlistPath(rel) {
+// GroupWatchlistHits classifies paths by domain in canonical declaration order,
+// omitting domains with zero hits and sorting/deduplicating files per domain.
+func GroupWatchlistHits(paths []string) []WatchlistDomainHit {
+	perDomain := make([][]string, len(semanticWatchlistDomains))
+	for _, p := range paths {
+		clean := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(p)), "./")
+		if clean == "" {
 			continue
 		}
-		if oldBytes, ok := oldTree.Files[rel]; !ok || !bytes.Equal(oldBytes, newBytes) {
-			changed = append(changed, rel)
+		if idx, ok := matchWatchlistDomain(clean); ok {
+			perDomain[idx] = append(perDomain[idx], clean)
 		}
 	}
-	for rel := range oldTree.Files {
-		if !isWatchlistPath(rel) {
+	hits := make([]WatchlistDomainHit, 0)
+	for i, files := range perDomain {
+		if len(files) == 0 {
 			continue
 		}
-		if _, ok := newTree.Files[rel]; !ok {
-			changed = append(changed, rel)
-		}
+		slices.Sort(files)
+		files = slices.Compact(files)
+		d := semanticWatchlistDomains[i]
+		hits = append(hits, WatchlistDomainHit{
+			Domain:       d.Name,
+			AuditTargets: d.AuditTargets,
+			Files:        files,
+		})
 	}
-	return FilterWatchlistPaths(changed)
+	return hits
 }
 
 func printWatchlistNotice(w io.Writer, hits []string) {
-	if len(hits) == 0 {
+	grouped := GroupWatchlistHits(hits)
+	if len(grouped) == 0 {
 		return
 	}
-	fmt.Fprintf(w, "semantic parity watchlist: %d upstream file(s) changed in VFS/auth/tmpfs/memxattr (audit hostfs, ext4lite, rpcfs, erofs):\n", len(hits))
-	for _, p := range hits {
-		fmt.Fprintf(w, "  watchlist: %s\n", p)
+	total := 0
+	for _, g := range grouped {
+		total += len(g.Files)
+	}
+	fmt.Fprintf(w, "semantic parity watchlist: %d upstream file(s) changed across %d domain(s):\n", total, len(grouped))
+	for _, g := range grouped {
+		fmt.Fprintf(w, "  domain %s (audit: %s):\n", g.Domain, g.AuditTargets)
+		for _, p := range g.Files {
+			fmt.Fprintf(w, "    watchlist: %s\n", p)
+		}
 	}
 }
