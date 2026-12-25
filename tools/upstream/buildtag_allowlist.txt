@@ -118,6 +118,7 @@ seam pkg/sentry/pgalloc/pgalloc.go
 # /proc/sys/net/ipv4/conf and ipv6/conf list the links, and /proc/sys/net/bridge exists
 # (pkg/sentry/fsimpl/proc/tasks_sys_xplat.go). /proc/net lists the iptables tables
 # (pkg/sentry/fsimpl/proc/task_net_xplat.go).
+# /proc/sys/kernel/osrelease reads k.LinuxRelease() for Android guests.
 # Network sysctls hold a reference to the opener's namespace through FD release.
 seam pkg/sentry/fsimpl/proc/tasks_sys.go
 seam pkg/sentry/fsimpl/proc/task_net.go
@@ -254,6 +255,7 @@ seam pkg/sentry/vfs/mount.go
 seam pkg/sentry/vfs/propagation.go
 # /proc/meminfo asks the kernel for the total memory, which a sandbox with a memory
 # limit sets for its own kernel (pkg/sentry/kernel/total_memory_xplat.go).
+# /proc/version and /proc/cmdline read k.LinuxRelease() for Android guests.
 seam pkg/sentry/fsimpl/proc/tasks_files.go
 
 # Content seam: the owner may set security.selinux, as on Linux with SELinux and without a policy; all guests (pkg/sentry/vfs/xattr_xplat.go).

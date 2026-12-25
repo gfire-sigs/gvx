@@ -9,6 +9,7 @@
 #
 # Leading script options:
 #   --skip-lint                  Skip scripts/gvisorlint.sh (CI runs it in parallel).
+#   --skip-tests                 Skip fast domain contract tests.
 #   --upstream-bin=<path>        Reuse a pre-built tools/upstream binary.
 #   --upstream-bin <path>        Space-separated form of --upstream-bin.
 #
@@ -38,6 +39,7 @@ resolve_path_abs() {
 }
 
 skip_lint=false
+skip_tests=false
 upstream_bin=""
 sync_args=()
 has_strategy=false
@@ -47,6 +49,10 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --skip-lint)
       skip_lint=true
+      shift
+      ;;
+    --skip-tests)
+      skip_tests=true
       shift
       ;;
     --upstream-bin=*)
@@ -130,6 +136,58 @@ done
 
 printf 'building android/arm64\n'
 GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build "${go_privacy_flags[@]}" ./...
+
+if [[ -f "$repo_root/ext/go.mod" ]]; then
+  ext_gowork="off"
+  if [[ -f "$repo_root/ext/go.work" ]]; then
+    ext_gowork="$repo_root/ext/go.work"
+  fi
+  for target in "${targets[@]}" android/arm64; do
+    printf 'building ext %s (ext_all)\n' "$target"
+    GOWORK="$ext_gowork" GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 go -C ext build "${go_privacy_flags[@]}" -tags ext_all ./...
+  done
+  for target in linux/amd64 linux/arm64; do
+    printf 'building ext %s (ext_all,nvproxy)\n' "$target"
+    GOWORK="$ext_gowork" GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 go -C ext build "${go_privacy_flags[@]}" -tags ext_all,nvproxy ./...
+  done
+fi
+
+run_contract_test() {
+  local pkg="$1"
+  local pattern="$2"
+  local out=""
+  local status=0
+  set +e
+  out=$(go test -count=1 "$pkg" -run "$pattern" 2>&1)
+  status=$?
+  set -e
+  printf '%s\n' "$out"
+  if [[ "$status" -ne 0 ]]; then
+    return "$status"
+  fi
+  if grep -Eq '(testing: warning: no tests to run|\[(no test files|no tests to run)\])' <<< "$out"; then
+    printf 'error: contract test %s (%s) matched no tests\n' "$pkg" "$pattern" >&2
+    return 1
+  fi
+}
+
+if [[ "$skip_tests" != true ]]; then
+  run_contract_test ./pkg/sentry/fsimpl/fsutilx '^TestVFSOptionStructParity$'
+  run_contract_test ./pkg/sentry/fsimpl/sys '^TestNodeCPUsAreTheCPUsOfTheMachine$'
+  run_contract_test ./pkg/sentry/socket/netfilter '^TestRawDefaultTablesMarshalMatchesDefaultLinuxTables$'
+  run_contract_test ./pkg/sentry/socket/netfilter '^TestRestoredRawStackConvertNetstackToBinary$'
+  run_contract_test ./pkg/sentry/socket/netfilter '^TestMarshalTargetForWireNegativeCases$'
+  run_contract_test ./pkg/sentry/socket/netfilter '^TestIPTablesWithStandardMatchersAndTargetsSurvivesSaveLoad$'
+  run_contract_test ./pkg/sentry/socket/netstack '^TestRestoredRootAndChildStacksHaveWrappedLinuxIPTables$'
+  run_contract_test ./pkg/sentry/socket/netstack '^TestRestoredStackCreatorUsesWrappedLinuxIPTables$'
+  if [[ "$(uname -s)" == "Linux" ]]; then
+    run_contract_test ./pkg/gvx '^TestSeccompFilterConfigOptionsParity$'
+    run_contract_test ./pkg/gvx '^TestHostFilesystemRulesAllow'
+    run_contract_test ./pkg/gvx '^TestEmbedderRulesAllow'
+    run_contract_test ./pkg/gvx '^TestExtensionSeccompRulesPinRecvMsgAndForbidSendMsg$'
+    run_contract_test ./pkg/gvx '^TestKVMDeferredMmapSeccompRuleOrder$'
+  fi
+fi
 
 if [[ "$skip_lint" != true ]]; then
   "$script_dir/gvisorlint.sh"

@@ -137,8 +137,8 @@ func (fd *fileDescription) ConfigureMMap(ctx context.Context, opts *memmap.MMapO
 // thread returns the core thread of the task for an ioctl. It creates the
 // thread when it does not exist. A new thread has a return request. The ioctl
 // clears it with EndIoctl.
-func (fd *fileDescription) thread(task *kernel.Task) *bcore.Thread {
-	return fd.proc.EnterThread(threadID(task))
+func (fd *fileDescription) thread(task *kernel.Task) (*bcore.Thread, error) {
+	return fd.proc.EnterThreadChecked(threadID(task))
 }
 
 // threadID returns the thread ID of the task in the root PID namespace.
