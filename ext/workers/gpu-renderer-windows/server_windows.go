@@ -225,6 +225,10 @@ type config struct {
 	// limit is the limiter of the lines that a guest can cause. The worker shares it with its compiler
 	// client. Nil selects a new limiter over logf and now.
 	limit *logLimiter
+	// beginSubmit and endSubmit bound the cumulative shader compile budget of
+	// one SUBMIT call when non-nil.
+	beginSubmit func(time.Duration)
+	endSubmit   func()
 }
 
 // capset is one capability set that the worker serves.
@@ -268,6 +272,8 @@ type server struct {
 	in          *bufio.Reader
 	out         io.Writer
 	logf        func(format string, args ...any)
+	beginSubmit func(time.Duration)
+	endSubmit   func()
 	limit       *logLimiter // for the lines that a guest can cause
 	root        decoder
 	broken      bool // a decoder panicked, so the server makes no more calls into the decoders
@@ -319,6 +325,8 @@ func serve(in io.Reader, out io.Writer, cfg config) (err error) {
 		in:          bufio.NewReaderSize(in, readBufferBytes),
 		out:         out,
 		logf:        logf,
+		beginSubmit: cfg.beginSubmit,
+		endSubmit:   cfg.endSubmit,
 		limit:       limit,
 		root:        root,
 		maxContexts: maxContexts,
@@ -943,6 +951,10 @@ func (s *server) serveSubmit(hdr gpuproto.Header, payload []byte) error {
 	if len(cmd) > 0 {
 		words, err := proto.Words(cmd)
 		if err == nil {
+			if s.beginSubmit != nil {
+				s.beginSubmit(submitCompileBudget)
+				defer s.endSubmit()
+			}
 			err = call("Submit", func() error { return c.dec.Submit(words) })
 		}
 		if p := asPanic(err); p != nil {

@@ -36,7 +36,10 @@ const compilerArg = "--compiler"
 const (
 	// compilerTimeLimit is the longest time that the worker waits for one compile. After it, the worker
 	// ends the compiler process, and the device records the failure of the text.
-	compilerTimeLimit = 10 * time.Second
+	compilerTimeLimit = 5 * time.Second
+	// submitCompileBudget bounds the cumulative shader compile time of a single
+	// SUBMIT so slow multi-shader batches stay strictly below DefaultSubmitTimeout (30 s).
+	submitCompileBudget = 15 * time.Second
 	// compilerMemoryLimit is the largest committed memory of the compiler process, in bytes. The job of
 	// the process refuses a commit above it.
 	compilerMemoryLimit = 1 << 30

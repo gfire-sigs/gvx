@@ -110,7 +110,7 @@ The worker serves the protocol `GPU1` with the `virgl` decoder of `ggfx` on one 
 
 With this worker, the render node serves PRIME export and import. An export makes a DMA buffer file, and an import in another DRM file attaches the resource to the context of that file. The sync files of the render node answer `SYNC_IOC_FILE_INFO` and `SYNC_IOC_MERGE`, and `EXECBUFFER` accepts an input fence. The GPU client of the sandbox bounds the bytes of the copies in flight to 128 MiB.
 
-The device compiles each HLSL stage in the compiler process, not in the worker. The worker starts the process at the first compile, and again at the next compile after each end of it. One try of a compile has a time limit of 10 s. After a timeout or an end of the process, the worker compiles the text once more in a new process. The device records each compile error and each second failure, and it does not compile that text again. The record holds at most 256 texts and the first 4 KiB of each error text.
+The device compiles each HLSL stage in the compiler process, not in the worker. The worker starts the process at the first compile, and again at the next compile after each end of it. One compile has a time limit of 5 s, with a cumulative 15 s compile budget per `SUBMIT`. Timed-out compiles are not retried; an unexpected compiler process exit retries once in a new process while budget remains. The device records compile errors, full-budget timeouts, and repeated crashes, and does not compile that text again. The record holds at most 256 texts and the first 4 KiB of each error text.
 
 The decoder draws points, lines, and triangles. The optimizer of the HLSL compiler can make output that the validator of the compiler refuses. The compile then ends with an internal compiler error, and the compiler process compiles the text once more without optimization. Both compiles belong to one try.
 
@@ -140,9 +140,9 @@ This procedure builds `rungvx` with the GPU extension and the worker, and it boo
 # First terminal, at the root of the gvx tree
 export MSYS_NO_PATHCONV=1
 cd ext
-go build -tags ext_all ./cmd/rungvx
+go build -trimpath -buildvcs=false -ldflags="-buildid=" -tags ext_all ./cmd/rungvx
 cd workers/gpu-renderer-windows
-GOWORK=off go build -o ../../gvx-gpu-renderer/bin/gvx-gpu-renderer.exe .
+GOWORK=off go build -trimpath -buildvcs=false -ldflags="-buildid=" -o ../../gvx-gpu-renderer/bin/gvx-gpu-renderer.exe .
 cd ../..
 ./rungvx run --name android --control -android-devices -gpu virgl redroid/redroid:16.0.0_64only-latest androidboot.use_memfd=true androidboot.redroid_gpu_mode=host androidboot.redroid_gpu_node=/dev/dri/renderD128
 ```
@@ -162,13 +162,12 @@ The first table lists the limits of the GPU path on Windows. The second table li
 | Limit | Reason or effect |
 | :--- | :--- |
 | Only `-gpu virgl` on the `whpx` backend runs on Windows. | `-gpu venus` and the `systrap` backend fail with a platform error. Blob memory stays open on Windows. |
-| One shader text can hold the worker for at most 40 s, plus two starts of the compiler process. | The worker gives a text at most two tries. Each try waits at most 10 s for the compile (`compilerTimeLimit`). After a timeout, the try waits at most twice 5 s (`compilerEndWait`) for the end of the process and its reply. |
-| The 40 s of one shader text pass the request timeout (10 s) and the submit timeout (30 s) of the client. | Slow texts can end the renderer of their own sandbox. |
+| One shader compile times out after 5 s (`compilerTimeLimit`), with a cumulative 15 s compile budget per `SUBMIT`. | Timed-out compiles are not retried (only unexpected compiler process crashes retry once). This keeps worst-case compile time below the client submit timeout (30 s) so a slow shader fails only its own context rather than killing the worker. |
 | The renderer does not restart after a loss. The worker does not fall back to WARP after a device loss. | Each GPU call of the guest fails with `EIO` until the sandbox ends. The sandbox and its other services stay up. |
-| The compiler processes of all sandboxes of one user run at the untrusted integrity level. | They can open each other. |
-| The worker accepts the memory limit of the client and does not use it. | The worker has no memory watchdog. The render node still charges each resource against `-gpu-memory-limit`. |
+| Worker and compiler processes use protected restrictive DACLs with explicit `OWNER RIGHTS` (`D:P(A;;GA;;;SY)(A;;0x101000;;;OW)` for processes, `D:P(A;;GA;;;SY)(A;;0x100000;;;OW)` for threads) in addition to Low/Untrusted integrity levels and Job Objects. | Explicit `OWNER RIGHTS` revokes implicit `WRITE_DAC`/`READ_CONTROL` and restricts same-user access to wait/limited-query, preventing sibling sandboxes from hijacking each other's worker or compiler processes. |
+| The worker enforces `-gpu-memory-limit` through its Windows Job Object (`JOB_OBJECT_LIMIT_JOB_MEMORY`), Go's soft memory limit (`debug.SetMemoryLimit`), and render-node resource accounting. | The Job Object also caps active processes (`ActiveProcessLimit=2`: worker plus one compiler child). |
 | The decoder draws lines and points of 1 pixel only, and it does not smooth them. | It refuses a larger line width, a larger point size, a line stipple, the last pixel of a line, and a point sprite coordinate. A refused draw call ends its guest context. |
-| CI vets the worker module and does not run its tests. | The tests need Direct3D 11, and no job of `ext.yml` runs on Windows. The module is outside `ext/go.work`, and its `replace` line names a fork of `ggfx`. The worker calls `virgl.CompileStage` and `virgl.DeviceOptions.Compile`, which that fork adds. |
+| CI cross-builds and vets the worker module for `windows/amd64` and `windows/arm64`, and runs its Direct3D 11 WARP test suite on `windows-latest` in `ext.yml`. | The module stays outside `ext/go.work`, and its `replace` line names a fork of `ggfx` carrying the `virgl` decoder (`virgl.CompileStage`, `virgl.DeviceOptions.Compile`, `virgl.NewDeviceDecoder`) until upstreamed. |
 | No test removes a hardware device. | Direct3D 11 has no call that removes a device, and a forced timeout detection and recovery resets the GPU of the whole host. A test removes a WARP device with an out-of-range copy. |
 | The allocator service of the image (`allocator@2.0-service`) stops with `SIGFPE` (`FPE_INTDIV`) in `gralloc.gbm.so`, about 13 s after it starts. | Each of the three GPU path runs of 2026-12-21 had one such signal. A run of an earlier build with a request log showed it after the export of a 4 x 4 resource with a 16-byte stride. The replies to that `RESOURCE_CREATE` and `PRIME_HANDLE_TO_FD` had no field of 0, and two earlier exports of the same thread succeeded. The service starts again and serves later requests. The software path uses the gralloc module `redroid` and has no such signal. |
 

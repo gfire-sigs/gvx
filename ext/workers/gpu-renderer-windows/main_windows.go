@@ -18,7 +18,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -45,9 +47,17 @@ func runWorker(args []string, handleList string, stderr io.Writer) int {
 	logf := func(format string, a ...any) {
 		fmt.Fprintf(stderr, buildName+": "+format+"\n", a...)
 	}
-	if err := parseArgs(args); err != nil {
+	memLimit, err := parseArgs(args)
+	if err != nil {
 		logf("usage: %v", err)
 		return gpuproto.ExitUsage
+	}
+	if memLimit > 0 {
+		budget := memLimit + gpuproto.WatchdogHeadroomBytes
+		if budget < memLimit || budget > math.MaxInt64 {
+			budget = math.MaxInt64
+		}
+		debug.SetMemoryLimit(int64(budget))
 	}
 	in, out, err := openPipes(handleList)
 	if err != nil {
@@ -65,7 +75,13 @@ func runWorker(args []string, handleList string, stderr io.Writer) int {
 		return openDevice(warp, maxDecoders, comp.compile)
 	}
 	open := openAdapter(openWith, warpSelected(os.Getenv(directXVariable)), logf)
-	err = serve(in, out, config{open: open, logf: logf, limit: limit})
+	err = serve(in, out, config{
+		open:        open,
+		logf:        logf,
+		limit:       limit,
+		beginSubmit: comp.beginSubmit,
+		endSubmit:   comp.endSubmit,
+	})
 	// serve writes the reason of a lost device in one line of its own, so the worker does not repeat it.
 	if err != nil && !errors.Is(err, errDeviceLost) {
 		logf("%v", err)
@@ -73,24 +89,27 @@ func runWorker(args []string, handleList string, stderr io.Writer) int {
 	return exitCode(err)
 }
 
-// parseArgs verifies the command line of the client. The worker serves the virgl mode only. It accepts
-// the memory limit of the client, but the decoder has its own limits, so it does not use the value.
-func parseArgs(args []string) error {
+// parseArgs verifies the command line of the client and returns the configured
+// memory limit in bytes (0 when omitted). The worker serves virgl mode only.
+func parseArgs(args []string) (uint64, error) {
+	var memLimit uint64
 	for _, a := range args {
 		switch {
 		case strings.HasPrefix(a, gpuproto.ArgMode):
 			if mode := strings.TrimPrefix(a, gpuproto.ArgMode); mode != gpuproto.ModeNameVirgl {
-				return fmt.Errorf("mode %q, this worker serves %q only", mode, gpuproto.ModeNameVirgl)
+				return 0, fmt.Errorf("mode %q, this worker serves %q only", mode, gpuproto.ModeNameVirgl)
 			}
 		case strings.HasPrefix(a, gpuproto.ArgMemoryLimit):
-			if _, err := strconv.ParseUint(strings.TrimPrefix(a, gpuproto.ArgMemoryLimit), 10, 64); err != nil {
-				return fmt.Errorf("bad argument %q: %w", a, err)
+			v, err := strconv.ParseUint(strings.TrimPrefix(a, gpuproto.ArgMemoryLimit), 10, 64)
+			if err != nil {
+				return 0, fmt.Errorf("bad argument %q: %w", a, err)
 			}
+			memLimit = v
 		default:
-			return fmt.Errorf("unknown argument %q", a)
+			return 0, fmt.Errorf("unknown argument %q", a)
 		}
 	}
-	return nil
+	return memLimit, nil
 }
 
 // openPipes finds the request and reply pipes in the handle list. It refuses a list of another length

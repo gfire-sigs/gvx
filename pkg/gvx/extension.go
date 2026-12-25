@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 
@@ -113,6 +114,32 @@ type HelperSpec struct {
 	Stdin  io.Reader
 	Stdout io.Writer
 	Stderr io.Writer
+	// MaxProcesses bounds the active process count inside the helper's Windows
+	// Job Object. Zero defaults to 1 (only the helper process itself).
+	MaxProcesses uint32
+	// MemoryLimitBytes bounds committed memory inside the helper's Windows Job
+	// Object when non-zero.
+	MemoryLimitBytes uint64
+}
+
+// HelperExitError reports that a helper process ended with a non-zero exit
+// code, or that the sandbox killed it. HelperProcess.Wait returns it.
+type HelperExitError struct {
+	// Name is the diagnostic name of the helper.
+	Name string
+	// Code is the exit code of the helper process.
+	Code uint32
+	// Killed is true when Kill or Close ended the process. Code is then the
+	// code of the kill, not a code that the helper chose.
+	Killed bool
+}
+
+// Error describes the exit.
+func (e *HelperExitError) Error() string {
+	if e.Killed {
+		return fmt.Sprintf("helper %q was killed", e.Name)
+	}
+	return fmt.Sprintf("helper %q exited with status %d", e.Name, e.Code)
 }
 
 // Extension configures an optional host-backed capability for one Sandbox.

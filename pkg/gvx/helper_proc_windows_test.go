@@ -25,6 +25,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -534,6 +535,7 @@ func TestHelperProcessKillEndsDescendantsAfterTheChildExited(t *testing.T) {
 	}
 	defer toChildW.Close()
 	spec := helperTestSpec(t, "grandchild-test", "grandchild")
+	spec.MaxProcesses = 2
 	spec.ExtraFiles = []*os.File{toChildR, fromChildW}
 	hp, err := spawnHelperProcess(context.Background(), spec)
 	_ = toChildR.Close()
@@ -570,6 +572,101 @@ func TestHelperProcessKillEndsDescendantsAfterTheChildExited(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+}
+
+func withPrivilegeStrippedSameUserToken(t *testing.T, fn func()) {
+	t.Helper()
+	var primary windows.Token
+	if err := windows.OpenProcessToken(windows.CurrentProcess(), windows.TOKEN_DUPLICATE|windows.TOKEN_QUERY, &primary); err != nil {
+		t.Fatalf("OpenProcessToken: %v", err)
+	}
+	defer primary.Close()
+
+	var restricted windows.Token
+	r1, _, callErr := helperProcCreateRestrictedTok.Call(
+		uintptr(primary),
+		uintptr(helperDisableMaxPrivilege),
+		0, 0,
+		0, 0,
+		0, 0,
+		uintptr(unsafe.Pointer(&restricted)),
+	)
+	if r1 == 0 {
+		t.Fatalf("CreateRestrictedToken(DISABLE_MAX_PRIVILEGE): %v", callErr)
+	}
+	defer restricted.Close()
+
+	var imp windows.Token
+	if err := windows.DuplicateTokenEx(
+		restricted,
+		windows.TOKEN_IMPERSONATE|windows.TOKEN_QUERY,
+		nil,
+		windows.SecurityImpersonation,
+		windows.TokenImpersonation,
+		&imp,
+	); err != nil {
+		t.Fatalf("DuplicateTokenEx(TokenImpersonation): %v", err)
+	}
+	defer imp.Close()
+
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := windows.SetThreadToken(nil, imp); err != nil {
+		t.Fatalf("SetThreadToken: %v", err)
+	}
+	defer func() {
+		if err := windows.RevertToSelf(); err != nil {
+			t.Fatalf("RevertToSelf: %v", err)
+		}
+	}()
+	fn()
+}
+
+func TestHelperProcessDeniesWriteDACAndTerminateOpenProcess(t *testing.T) {
+	spec := helperTestSpec(t, "dacl-test", "sleeper")
+	hp, err := spawnHelperProcess(context.Background(), spec)
+	if err != nil {
+		t.Fatalf("spawnHelperProcess: %v", err)
+	}
+	defer hp.Close()
+
+	var sddl string
+	if sd, err := windows.GetSecurityInfo(hp.proc, windows.SE_KERNEL_OBJECT, windows.DACL_SECURITY_INFORMATION); err == nil {
+		ctrl, _, ctrlErr := sd.Control()
+		sddl = sd.String()
+		if ctrlErr != nil || ctrl&windows.SE_DACL_PROTECTED == 0 {
+			t.Fatalf("helper process DACL is not protected: control=%#x err=%v sddl=%q", ctrl, ctrlErr, sddl)
+		}
+		if !strings.Contains(sddl, ";;;OW)") && !strings.Contains(sddl, ";;;S-1-3-4)") {
+			t.Fatalf("helper process DACL = %q, want explicit OWNER RIGHTS ACE", sddl)
+		}
+	} else if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		t.Fatalf("GetSecurityInfo(helper proc): %v", err)
+	}
+
+	withPrivilegeStrippedSameUserToken(t, func() {
+		for _, tc := range []struct {
+			name   string
+			access uint32
+		}{
+			{"WRITE_DAC", windows.WRITE_DAC},
+			{"PROCESS_TERMINATE|PROCESS_VM_WRITE", windows.PROCESS_TERMINATE | windows.PROCESS_VM_WRITE},
+		} {
+			h, err := windows.OpenProcess(tc.access, false, uint32(hp.PID()))
+			if err == nil {
+				_ = windows.CloseHandle(h)
+				t.Fatalf("OpenProcess(%s) succeeded on confined helper %d (sddl=%q), want ERROR_ACCESS_DENIED", tc.name, hp.PID(), sddl)
+			}
+			if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+				t.Errorf("OpenProcess(%s) err = %v, want ERROR_ACCESS_DENIED", tc.name, err)
+			}
+		}
+		h, err := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(hp.PID()))
+		if err != nil {
+			t.Fatalf("OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION) = %v, want nil (sddl=%q)", err, sddl)
+		}
+		_ = windows.CloseHandle(h)
+	})
 }
 
 func TestHelperProcessNoSpawnAfterLockdown(t *testing.T) {

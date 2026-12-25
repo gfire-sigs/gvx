@@ -16,6 +16,7 @@ package exttest
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -92,20 +93,42 @@ func TestSpawnHelperReportsTheExitOfTheHelper(t *testing.T) {
 // fakeTB records the calls that SpawnHelper makes on a test. Fatalf ends the goroutine, as testing does.
 type fakeTB struct {
 	testing.TB
-	mu       sync.Mutex
-	failed   bool
-	cleanups []func()
+	mu         sync.Mutex
+	failed     bool
+	skipped    bool
+	skipReason string
+	cleanups   []func()
 }
 
 func (f *fakeTB) Helper() {}
 
-func (f *fakeTB) Fatal(...any) { f.fail() }
+func (f *fakeTB) Fatal(...any) {
+	f.fail()
+}
 
-func (f *fakeTB) Fatalf(string, ...any) { f.fail() }
+func (f *fakeTB) Fatalf(string, ...any) {
+	f.fail()
+}
+
+func (f *fakeTB) Skip(args ...any) {
+	f.skip(fmt.Sprint(args...))
+}
+
+func (f *fakeTB) Skipf(format string, args ...any) {
+	f.skip(fmt.Sprintf(format, args...))
+}
 
 func (f *fakeTB) fail() {
 	f.mu.Lock()
 	f.failed = true
+	f.mu.Unlock()
+	runtime.Goexit()
+}
+
+func (f *fakeTB) skip(reason string) {
+	f.mu.Lock()
+	f.skipped = true
+	f.skipReason = reason
 	f.mu.Unlock()
 	runtime.Goexit()
 }
@@ -131,6 +154,9 @@ func TestSpawnHelperFailsTheTestWhenTheSpawnFails(t *testing.T) {
 	<-done
 	fake.mu.Lock()
 	defer fake.mu.Unlock()
+	if fake.skipped {
+		t.Skipf("SpawnHelper skipped: %s", fake.skipReason)
+	}
 	if !fake.failed || hp != nil || len(fake.cleanups) != 0 {
 		t.Fatalf("failed = %t, helper = %v, cleanups = %d, want a failed test with no helper and no cleanup", fake.failed, hp, len(fake.cleanups))
 	}
