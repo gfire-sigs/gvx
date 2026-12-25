@@ -117,6 +117,9 @@ func validateNodeHeader(node []byte, wantDepth int) (entries, depth int, err err
 	if wantDepth >= 0 && depth != wantDepth {
 		return 0, 0, fmt.Errorf("child extent node depth %d, want %d: %w", depth, wantDepth, ErrCorrupt)
 	}
+	if wantDepth >= 0 && entries == 0 {
+		return 0, 0, fmt.Errorf("child extent node has zero entries: %w", ErrCorrupt)
+	}
 	return entries, depth, nil
 }
 

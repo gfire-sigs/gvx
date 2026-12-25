@@ -16,6 +16,7 @@ package binder
 
 import (
 	"encoding/binary"
+	"math"
 	"time"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
@@ -37,12 +38,17 @@ func (fd *fileDescription) Ioctl(ctx context.Context, uio usermem.IO, sysno uint
 	}
 	cmd := args[1].Uint()
 	arg := args[2].Pointer()
-	// Every ioctl starts on its thread. A new thread has a return request, which
-	// the ioctl clears at its end. BINDER_THREAD_EXIT removes the thread instead.
-	th := fd.thread(t)
-	if cmd != linux.BINDER_THREAD_EXIT {
-		defer th.EndIoctl()
+	if cmd == linux.BINDER_THREAD_EXIT {
+		fd.proc.ExitThread(threadID(t))
+		return 0, nil
 	}
+	// Every other ioctl starts on its thread. A new thread has a return request,
+	// which the ioctl clears at its end.
+	th, err := fd.thread(t)
+	if err != nil {
+		return 0, err
+	}
+	defer th.EndIoctl()
 	switch cmd {
 	case linux.BINDER_VERSION:
 		return 0, protocolVersion(t, arg)
@@ -56,10 +62,6 @@ func (fd *fileDescription) Ioctl(ctx context.Context, uio usermem.IO, sysno uint
 
 	case linux.BINDER_SET_CONTEXT_MGR_EXT:
 		return 0, fd.setContextManagerExt(t, arg)
-
-	case linux.BINDER_THREAD_EXIT:
-		fd.proc.ExitThread(threadID(t))
-		return 0, nil
 
 	case linux.BINDER_FREEZE:
 		return 0, fd.freeze(t, arg)
@@ -122,6 +124,24 @@ func (fd *fileDescription) setContextManagerExt(t *kernel.Task, arg hostarch.Add
 	return fd.proc.SetContextManager(uint32(t.Credentials().EffectiveKUID), obj.Binder, obj.Cookie, obj.Flags)
 }
 
+// resolveRootPID translates a caller-namespace PID into the root PID
+// namespace used by binder domains. It returns EINVAL if no live thread group
+// in the caller's PID namespace matches pid.
+func resolveRootPID(t *kernel.Task, pid uint32) (int32, error) {
+	if pid == 0 || pid > math.MaxInt32 {
+		return 0, linuxerr.EINVAL
+	}
+	tg := t.PIDNamespace().ThreadGroupWithID(kernel.ThreadID(pid))
+	if tg == nil {
+		return 0, linuxerr.EINVAL
+	}
+	rootPID := t.Kernel().RootPIDNamespace().IDOfThreadGroup(tg)
+	if rootPID == 0 {
+		return 0, linuxerr.EINVAL
+	}
+	return int32(rootPID), nil
+}
+
 // frozenInfo runs BINDER_GET_FROZEN_INFO for the process of the PID in the
 // argument.
 func (fd *fileDescription) frozenInfo(t *kernel.Task, arg hostarch.Addr) error {
@@ -130,7 +150,11 @@ func (fd *fileDescription) frozenInfo(t *kernel.Task, arg hostarch.Addr) error {
 		return err
 	}
 	in := decodeFrozenInfo(b)
-	syncRecv, asyncRecv, err := fd.dev.domain.FrozenInfo(int32(in.PID))
+	pid, err := resolveRootPID(t, in.PID)
+	if err != nil {
+		return err
+	}
+	syncRecv, asyncRecv, err := fd.dev.domain.FrozenInfo(pid)
 	if err != nil {
 		return err
 	}
@@ -261,7 +285,10 @@ func (fd *fileDescription) freeze(t *kernel.Task, arg hostarch.Addr) error {
 		return err
 	}
 	in := decodeFreezeInfo(b)
-	pid := int32(in.PID)
+	pid, err := resolveRootPID(t, in.PID)
+	if err != nil {
+		return err
+	}
 	if in.Enable == 0 {
 		_, err := fd.dev.domain.Freeze(pid, false)
 		return err

@@ -262,3 +262,21 @@ func TestImageReadAtEndOfFile(t *testing.T) {
 		}
 	}
 }
+
+// TestValidateNodeHeaderRejectsEmptyChildNode verifies that non-root child
+// extent blocks with zero entries are rejected as corrupt, preventing
+// many-to-one index amplification against an empty leaf block.
+func TestValidateNodeHeaderRejectsEmptyChildNode(t *testing.T) {
+	node := make([]byte, 60)
+	node[0] = byte(extentMagic & 0xff)
+	node[1] = byte(extentMagic >> 8)
+	// entries = 0, maxEntries = 4, depth = 0
+	node[4] = 4
+
+	if _, _, err := validateNodeHeader(node, -1); err != nil {
+		t.Fatalf("root node with 0 entries failed: %v", err)
+	}
+	if _, _, err := validateNodeHeader(node, 0); !errors.Is(err, ErrCorrupt) {
+		t.Fatalf("child node with 0 entries err = %v, want ErrCorrupt", err)
+	}
+}

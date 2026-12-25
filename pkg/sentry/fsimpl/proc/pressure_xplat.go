@@ -135,9 +135,23 @@ type pressureFD struct {
 	// trigger is set when a valid write arms a trigger. Later writes fail with
 	// EBUSY.
 	trigger atomicbitops.Bool
-	// event is set when the trigger fires. Readiness reports EventPri once for
-	// each event.
-	event atomicbitops.Bool
+	// eventMu guards the trigger event sequence and registration probe count.
+	eventMu sync.Mutex
+	// eventSeq counts trigger firings.
+	// +checklocks:eventMu
+	eventSeq uint64
+	// consumedSeq is the highest eventSeq already delivered to a waiter.
+	// +checklocks:eventMu
+	consumedSeq uint64
+	// probeSeq records an eventSeq peeked during an EventRegister+Readiness
+	// probe (as in epoll_ctl or poll) so EventUnregister can consume it for
+	// poll(2) without dropping it before epoll_wait's ReadEvents.
+	// +checklocks:eventMu
+	probeSeq uint64
+	// registerProbes counts EventRegister calls waiting for their immediate
+	// Readiness probe.
+	// +checklocks:eventMu
+	registerProbes int
 	// queue holds the waiters of the description.
 	queue waiter.Queue
 }
@@ -147,6 +161,10 @@ type pressureFD struct {
 // write that finds the sandbox full fails with ENOMEM and arms nothing. A write
 // to an armed description fails with EBUSY before the text is read or parsed.
 func (fd *pressureFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs.WriteOptions) (int64, error) {
+	creds := auth.CredentialsFromContext(ctx)
+	if creds == nil || !creds.HasRootCapability(linux.CAP_SYS_RESOURCE) {
+		return 0, linuxerr.EPERM
+	}
 	n := src.NumBytes()
 	if n > pressureMaxWriteLen {
 		return 0, linuxerr.EINVAL
@@ -188,13 +206,29 @@ func (fd *pressureFD) armed() bool {
 // Readiness implements waiter.Waitable.Readiness. Reads and writes are always
 // ready. Without a trigger, the priority and error events are ready. With a
 // trigger, the priority event is ready once for each event of the monitor.
+// A Readiness call paired immediately with EventRegister (as in epoll_ctl
+// AddInterest/ModifyInterest and poll) peeks the pending event without
+// consuming it so epoll_wait's ReadEvents still delivers the event; poll
+// consumes the peeked event on EventUnregister before returning.
 func (fd *pressureFD) Readiness(mask waiter.EventMask) waiter.EventMask {
 	ready := waiter.ReadableEvents | waiter.WritableEvents
 	if !fd.trigger.Load() {
 		return (ready | waiter.EventPri | waiter.EventErr) & mask
 	}
-	if mask&waiter.EventPri != 0 && fd.event.CompareAndSwap(true, false) {
-		ready |= waiter.EventPri
+	if mask&waiter.EventPri != 0 {
+		fd.eventMu.Lock()
+		if fd.registerProbes > 0 {
+			fd.registerProbes--
+			if fd.eventSeq != fd.consumedSeq {
+				fd.probeSeq = fd.eventSeq
+				ready |= waiter.EventPri
+			}
+		} else if fd.eventSeq != fd.consumedSeq {
+			fd.consumedSeq = fd.eventSeq
+			fd.probeSeq = 0
+			ready |= waiter.EventPri
+		}
+		fd.eventMu.Unlock()
 	}
 	return ready & mask
 }
@@ -219,12 +253,29 @@ func (fd *pressureFD) Epollable() bool {
 // EventRegister implements waiter.Waitable.EventRegister.
 func (fd *pressureFD) EventRegister(e *waiter.Entry) error {
 	fd.queue.EventRegister(e)
+	if fd.trigger.Load() && e.Mask()&waiter.EventPri != 0 {
+		fd.eventMu.Lock()
+		fd.registerProbes++
+		fd.eventMu.Unlock()
+	}
 	return nil
 }
 
 // EventUnregister implements waiter.Waitable.EventUnregister.
 func (fd *pressureFD) EventUnregister(e *waiter.Entry) {
 	fd.queue.EventUnregister(e)
+	if e.Mask()&waiter.EventPri != 0 {
+		fd.eventMu.Lock()
+		if fd.registerProbes > 0 {
+			fd.registerProbes--
+		} else if fd.probeSeq != 0 {
+			if fd.probeSeq > fd.consumedSeq {
+				fd.consumedSeq = fd.probeSeq
+			}
+			fd.probeSeq = 0
+		}
+		fd.eventMu.Unlock()
+	}
 }
 
 // parsePressureTrigger parses the text of a write to a pressure file. The form

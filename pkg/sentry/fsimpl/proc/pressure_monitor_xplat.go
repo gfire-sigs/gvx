@@ -253,8 +253,10 @@ func (s *pressureState) sourceTotalLocked(w *pressureWatch) uint64 {
 	}
 }
 
-// fire sets the event of fd and notifies its waiters with EventPri.
+// fire records a new trigger event on fd and notifies its waiters with EventPri.
 func (fd *pressureFD) fire() {
-	fd.event.Store(true)
+	fd.eventMu.Lock()
+	fd.eventSeq++
+	fd.eventMu.Unlock()
 	fd.queue.Notify(waiter.EventPri)
 }

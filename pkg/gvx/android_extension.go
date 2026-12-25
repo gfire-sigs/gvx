@@ -24,7 +24,9 @@ import (
 	gvcontext "z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/sentry/blockdev"
 	"z.gfire.dev/gvx/pkg/sentry/devices/ashmem"
+	"z.gfire.dev/gvx/pkg/sentry/devices/dmaheap"
 	"z.gfire.dev/gvx/pkg/sentry/devices/input"
+	"z.gfire.dev/gvx/pkg/sentry/devices/loopdev"
 	"z.gfire.dev/gvx/pkg/sentry/devices/memdev"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/binderfs"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/sys"
@@ -33,10 +35,9 @@ import (
 )
 
 // androidExtension is the built-in extension of Config.AndroidDevices. It
-// registers the file system type and the devices that need no mount of /proc
-// or /sys. The core registers the other Android items before those mounts.
-// See registerKernelVFS. The sandbox creates one value for itself, so that
-// AttachKernel reaches the root network namespace of the sandbox.
+// registers the Android devices, binderfs, and block-device uevent sender in
+// AttachKernel before /proc, /sys, and /dev are mounted. The sandbox creates
+// one value for itself so AttachKernel reaches the root network namespace.
 type androidExtension struct {
 	sb *Sandbox
 }
@@ -90,25 +91,30 @@ func (*androidBound) NeedsHelperSpawn() bool { return false }
 func (*androidBound) LockdownRequirements() ExtensionLockdown { return ExtensionLockdown{} }
 
 // CheckpointPolicy implements BoundExtension.CheckpointPolicy. The binder,
-// ashmem, and hw_random devices have no save or restore code. The loop devices
-// and the DMA heap, which the core registers, have none either. The policy
-// refuses checkpoints for the whole option.
+// ashmem, hw_random, loop, and DMA heap devices have no save or restore code,
+// so checkpoints are refused whenever Config.AndroidDevices is enabled.
 func (*androidBound) CheckpointPolicy() CheckpointPolicy { return CheckpointUnsupported }
 
 // SysfsTopologies implements BoundExtension.SysfsTopologies. The extension adds
 // no sysfs topology.
 func (*androidBound) SysfsTopologies() []sys.TopologyAddition { return nil }
 
-// AttachKernel implements BoundExtension.AttachKernel. It runs after the mounts
-// of /proc and /sys and before the mount of /dev, so the devices appear in /dev.
-// It registers the event files of the input devices and /dev/uinput. The event
-// files have no path name, because the init process of the guest makes their
-// nodes from the uevents. It sets one uevent sender for the disks and for the
-// input devices of the kernel, so both share one sequence of numbers. The loop
-// devices are registered by the core, before the mounts, so their events reach
-// the sender once AttachKernel sets it.
+// AttachKernel implements BoundExtension.AttachKernel. mountStandardSubfilesystems
+// runs AttachKernel before mounting /proc, /sys, and /dev, so loop disks appear
+// under /sys/devices/virtual/block, the DMA heap claims its dynamic character
+// major before /proc/gvisor/checkpoint, and every device appears in /dev. It
+// also registers the input event minors and /dev/uinput and shares one uevent
+// sender between block disks and input devices.
 func (b *androidBound) AttachKernel(_ context.Context, kenv *KernelEnv) error {
 	vfsObj := kenv.VFS
+	if _, err := loopdev.Register(vfsObj); err != nil {
+		return fmt.Errorf("gvx: register loop devices: %w", err)
+	}
+	b.addDevice("/dev/loop-control")
+	if _, err := dmaheap.Register(vfsObj); err != nil {
+		return fmt.Errorf("gvx: register dma_heap: %w", err)
+	}
+	b.addDevice("/dev/dma_heap/system")
 	if err := vfsObj.RegisterFilesystemType(binderfs.Name, binderfs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true}); err != nil {
 		return fmt.Errorf("gvx: register binderfs: %w", err)
 	}

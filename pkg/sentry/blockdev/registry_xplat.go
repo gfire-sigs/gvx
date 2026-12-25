@@ -106,10 +106,11 @@ type Device struct {
 	sectors        uint64
 	sectorsHandler SectorsHandlerID
 	// named is true for a disk from AddNamed. The index of such a disk is
-	// unused.
-	named bool
+	// unused. Named disks are not saved across restore, so keeping named and
+	// order nosave preserves default Linux checkpoint compatibility.
+	named bool `state:"nosave"`
 	// order is the position of a named disk after the virtio disks.
-	order int
+	order int `state:"nosave"`
 	// sectorsFn and readOnlyFn are the functions of a named disk. They are not
 	// saved, because a restore drops the named disks.
 	sectorsFn  func() uint64 `state:"nosave"`
@@ -181,11 +182,27 @@ type Registry struct {
 	mu  sync.Mutex                          `state:"nosave"`
 	vfs weak.Pointer[vfs.VirtualFilesystem] `state:".(*vfs.VirtualFilesystem)"`
 	// devices holds the virtio disks sorted by index, then the named disks
-	// sorted by order. See compareDevices.
-	devices    []*Device
+	// sorted by order. See compareDevices. Named disks are omitted on save
+	// so Device keeps its existing wire schema.
+	devices    []*Device                       `state:".([]*Device)"`
 	accountant atomic.Pointer[ioAccountantBox] `state:"nosave"`
 	attached   atomic.Bool                     `state:"nosave"`
 	sender     atomic.Pointer[eventSenderBox]  `state:"nosave"`
+}
+
+func (r *Registry) saveDevices() []*Device {
+	saved := make([]*Device, 0, len(r.devices))
+	for _, d := range r.devices {
+		if d == nil || d.named {
+			continue
+		}
+		saved = append(saved, d)
+	}
+	return saved
+}
+
+func (r *Registry) loadDevices(_ context.Context, devices []*Device) {
+	r.devices = devices
 }
 
 func (r *Registry) saveVfs() *vfs.VirtualFilesystem {
@@ -236,10 +253,6 @@ func (*Registry) Open(gvcontext.Context, *vfs.Mount, *vfs.Dentry, vfs.OpenOption
 }
 
 func (r *Registry) afterLoad(context.Context) {
-	// A checkpoint is refused for a sandbox with Android devices, so this
-	// removal is a guard. A named disk has no capacity or read-only function
-	// after a restore, so it must not stay in the list.
-	r.devices = slices.DeleteFunc(r.devices, func(d *Device) bool { return d != nil && d.named })
 	for _, d := range r.devices {
 		if d == nil {
 			continue

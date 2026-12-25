@@ -168,12 +168,16 @@ func (b *bufferMap) ReadAt(off uint64, p []byte) error {
 }
 
 // AddMapping implements memmap.Mappable.AddMapping. The first call allocates
-// the memory, sets the buffer of proc, and sets the base. A later call does
-// nothing.
+// the memory, sets the buffer of proc, and sets the base. A concurrent second
+// mapping in the same address space fails with EBUSY; a forked child mapping
+// in another address space does nothing.
 func (b *bufferMap) AddMapping(ctx context.Context, ms memmap.MappingSpace, ar hostarch.AddrRange, offset uint64, writable bool) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.ms != nil {
+		if ms == b.ms {
+			return linuxerr.EBUSY
+		}
 		return nil
 	}
 	size := min(uint64(ar.Length()), maxBufferSize)
