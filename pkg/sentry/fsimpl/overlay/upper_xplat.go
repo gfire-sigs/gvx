@@ -16,6 +16,20 @@ package overlay
 
 import "z.gfire.dev/gvx/pkg/sentry/vfs"
 
+// readOnlyImage is implemented by a file system that mounts a read-only image,
+// such as the ext4 image of an Android guest.
+type readOnlyImage interface {
+	ReadOnlyImage() bool
+}
+
+// isReadOnlyImage reports whether impl, the implementation of a file system,
+// mounts a read-only image. An upper layer takes writes, so the overlay refuses
+// such an upper layer. The rule applies to every mount, also an internal one.
+func isReadOnlyImage(impl any) bool {
+	ro, ok := impl.(readOnlyImage)
+	return ok && ro.ReadOnlyImage()
+}
+
 // UpperRoot returns the writable upper root VirtualDentry of an overlay
 // filesystem with an extra reference owned by the caller. It returns false when
 // fs is not an overlay filesystem or has no upper layer.

@@ -17,6 +17,7 @@ package proc
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 
@@ -43,6 +44,7 @@ const (
 	netIPv4ConfPath  = "net/ipv4/conf"
 	netIPv6ConfPath  = "net/ipv6/conf"
 	netIPv4NeighPath = "net/ipv4/neigh"
+	netIPv6NeighPath = "net/ipv6/neigh"
 )
 
 // netConfDir is a conf directory whose link subdirectories follow the links of
@@ -62,11 +64,11 @@ type netConfDir struct {
 var _ kernfs.Inode = (*netConfDir)(nil)
 
 // newSysSubdir returns the directory inode for the subdirectory at path of a
-// /proc/sys directory. Every subdirectory is a lazySysDir, except the conf
-// directories of a network stack.
+// /proc/sys directory. Every subdirectory is a lazySysDir, except the conf and
+// neigh directories of a network stack.
 func (fs *filesystem) newSysSubdir(ctx context.Context, root *auth.Credentials, k *kernel.Kernel, stack inet.Stack, path string) kernfs.Inode {
 	dir := fs.newLazySysDir(ctx, root, k, path).(*lazySysDir)
-	if stack == nil || (path != netIPv4ConfPath && path != netIPv6ConfPath && path != netIPv4NeighPath) {
+	if stack == nil || (path != netIPv4ConfPath && path != netIPv6ConfPath && path != netIPv4NeighPath && path != netIPv6NeighPath) {
 		return dir
 	}
 	return &netConfDir{lazySysDir: dir, stack: stack}
@@ -187,6 +189,9 @@ func (fs *filesystem) linkConfFiles(ctx context.Context, root *auth.Credentials,
 	if confPath == netIPv4NeighPath {
 		return fs.linkNeighFiles(ctx, root, stack, id)
 	}
+	if confPath == netIPv6NeighPath {
+		return fs.linkIPv6NeighFiles(ctx, root, stack, id)
+	}
 	if confPath == netIPv4ConfPath {
 		files := map[string]kernfs.Inode{
 			"route_localnet": fs.newInode(ctx, root, 0644, &routeLocalnetLinkData{stack: stack, id: id}),
@@ -195,11 +200,27 @@ func (fs *filesystem) linkConfFiles(ctx context.Context, root *auth.Credentials,
 		fs.addLinkConfValueFiles(ctx, root, stack, id, files)
 		return files
 	}
-	acceptRA := new(atomicbitops.Int32)
-	acceptRA.Store(1)
-	return map[string]kernfs.Inode{
-		"accept_ra": fs.newInode(ctx, root, 0644, &atomicInt32File{val: acceptRA, min: 0, max: 2}),
+	// accept_ra takes only 0, 1, and 2. The other files take any int32, as
+	// Linux does. The values of the other files do not change the network stack.
+	files := map[string]kernfs.Inode{
+		"accept_ra": fs.newInode(ctx, root, 0644, &atomicInt32File{val: linkInt32(1), min: 0, max: 2}),
 	}
+	// Only an Android guest keeps accept_ra_defrtr, use_tempaddr, and
+	// disable_ipv6. Other guests do not have these files.
+	if kernel.KernelFromContext(ctx).AndroidGuest() {
+		files["accept_ra_defrtr"] = fs.newInode(ctx, root, 0644, &atomicInt32File{val: linkInt32(1), min: math.MinInt32, max: math.MaxInt32})
+		files["use_tempaddr"] = fs.newInode(ctx, root, 0644, &atomicInt32File{val: linkInt32(0), min: math.MinInt32, max: math.MaxInt32})
+		files["disable_ipv6"] = fs.newInode(ctx, root, 0644, &atomicInt32File{val: linkInt32(0), min: math.MinInt32, max: math.MaxInt32})
+	}
+	return files
+}
+
+// linkInt32 returns a new atomic int32 that holds v. Each link has its own
+// values, so each call returns a new value.
+func linkInt32(v int32) *atomicbitops.Int32 {
+	val := new(atomicbitops.Int32)
+	val.Store(v)
+	return val
 }
 
 // linkRouteLocalnet is the per-link route_localnet of a network stack. Linux

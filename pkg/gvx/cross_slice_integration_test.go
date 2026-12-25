@@ -167,7 +167,7 @@ func TestCrossSliceMultiSandboxOverlayLockSHAndCompactVolume(t *testing.T) {
 	if err := vfsObj.Init(sctx); err != nil {
 		t.Fatal(err)
 	}
-	if err := registerKernelVFS(vfsObj, nil); err != nil {
+	if err := registerKernelVFS(vfsObj, nil, false); err != nil {
 		t.Fatal(err)
 	}
 	creds := auth.NewRootCredentials(auth.NewRootUserNamespace())

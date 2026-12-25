@@ -35,8 +35,11 @@ var semanticWatchlistDomains = []WatchlistDomain{
 			"pkg/sentry/fsimpl/memxattr/",
 			"pkg/sentry/fsimpl/overlay/",
 			"pkg/sentry/fsimpl/erofs/",
+			"pkg/sentry/fsimpl/proc/",
+			"pkg/sentry/fsimpl/sys/",
+			"pkg/sentry/fsimpl/cgroup2fs/",
 		},
-		AuditTargets: "hostfs, ext4lite, rpcfs, overlay, erofs, pkg/sentry/fsimpl/fsutilx/vfs_parity_test.go",
+		AuditTargets: "hostfs, ext4lite, rpcfs, overlay, erofs, proc, sys, cgroup2fs, pkg/sentry/fsimpl/fsutilx/vfs_parity_test.go",
 	},
 	{
 		Name: "netstack-core",
@@ -44,10 +47,14 @@ var semanticWatchlistDomains = []WatchlistDomain{
 			"pkg/tcpip/stack/",
 			"pkg/tcpip/transport/tcp/",
 			"pkg/tcpip/link/tun/",
+			"pkg/tcpip/link/veth/",
 			"pkg/sentry/socket/netstack/",
 			"pkg/sentry/inet/",
+			"pkg/sentry/socket/netfilter/",
+			"pkg/sentry/socket/netlink/",
+			"pkg/sentry/devices/tundev/",
 		},
-		AuditTargets: "netbackend, vxlan, wgtun, netfilter, child-netns C/R",
+		AuditTargets: "netbackend, vxlan, wgtun, netfilter, netlink, bridge, tundev, child-netns C/R",
 	},
 	{
 		Name: "time-clock",
@@ -62,8 +69,9 @@ var semanticWatchlistDomains = []WatchlistDomain{
 		Prefixes: []string{
 			"pkg/sentry/pgalloc/",
 			"pkg/sentry/mm/",
+			"pkg/sentry/state/stateio/",
 		},
-		AuditTargets: "whpx, hvf, winsystrap, 16 KiB sub-block accounting",
+		AuditTargets: "whpx, hvf, winsystrap, 16 KiB sub-block accounting, stateio writers",
 	},
 	{
 		Name: "systrap-seccomp",
@@ -71,8 +79,24 @@ var semanticWatchlistDomains = []WatchlistDomain{
 			"pkg/sentry/platform/systrap/",
 			"runsc/boot/filter/",
 		},
-		AuditTargets: "winsystrap, 16 KiB sub-blocks, nested sentry, pkg/gvx/syscallfilter_linux.go",
+		AuditTargets: "winsystrap, 16 KiB sub-blocks, nested sentry, pkg/gvx/syscallfilter_linux.go, lockdownprobe",
 	},
+}
+
+// runscPolicyFiles lists unlinked upstream sandbox policy files whose changes
+// are surfaced as advisory backport notices without promoting triage rings.
+var runscPolicyFiles = []string{
+	"runsc/boot/limits.go",
+	"runsc/boot/network.go",
+}
+
+// e2eImagesTriggerPrefixes lists subtrees whose upstream changes have caused
+// K3s/cAdvisor/CNI regressions that only surface in e2e-images.yml.
+var e2eImagesTriggerPrefixes = []string{
+	"pkg/sentry/fsimpl/sys/",
+	"pkg/sentry/fsimpl/cgroup2fs/",
+	"pkg/sentry/socket/netfilter/",
+	"pkg/sentry/socket/netlink/",
 }
 
 func matchWatchlistPrefix(cleanPath, prefix string) bool {
@@ -116,6 +140,37 @@ func FilterWatchlistPaths(paths []string) []string {
 	}
 	slices.Sort(hits)
 	return slices.Compact(hits)
+}
+
+// FilterRunscPolicyPaths returns sorted, deduplicated advisory paths matching
+// upstream runsc sandbox default policy files.
+func FilterRunscPolicyPaths(paths []string) []string {
+	hits := make([]string, 0)
+	for _, p := range paths {
+		clean := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(p)), "./")
+		if clean != "" && slices.Contains(runscPolicyFiles, clean) {
+			hits = append(hits, clean)
+		}
+	}
+	slices.Sort(hits)
+	return slices.Compact(hits)
+}
+
+// HasE2EImagesTrigger reports whether any path falls under a subtree that
+// warrants dispatching e2e-images.yml before merge.
+func HasE2EImagesTrigger(paths []string) bool {
+	for _, p := range paths {
+		clean := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(p)), "./")
+		if clean == "" {
+			continue
+		}
+		for _, prefix := range e2eImagesTriggerPrefixes {
+			if matchWatchlistPrefix(clean, prefix) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // GroupWatchlistHits classifies paths by domain in canonical declaration order,

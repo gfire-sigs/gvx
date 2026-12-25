@@ -326,12 +326,12 @@ func isIntegritySID(sid *windows.SID, rid uint32) bool {
 	return ok && len(subs) > 0 && auth == windows.SECURITY_MANDATORY_LABEL_AUTHORITY && subs[len(subs)-1] == rid
 }
 
-// createBrokerImpersonationToken duplicates a privilege-stripped primary token
+// createPrimaryImpersonationToken duplicates a privilege-stripped primary token
 // into an impersonation token before Apply lowers primary to Untrusted
-// integrity. The dedicated pinned-root file broker thread attaches this token
-// and closes the handle immediately so no handle remains in the process handle
-// table.
-func createBrokerImpersonationToken(primary windows.Token) (windows.Token, error) {
+// integrity. The dedicated pinned-root file broker thread and
+// withPrimaryTokenCopy attach this token and close the handle immediately, so no
+// handle remains in the process handle table.
+func createPrimaryImpersonationToken(primary windows.Token) (windows.Token, error) {
 	var imp windows.Token
 	if err := windows.DuplicateTokenEx(
 		primary,
@@ -341,7 +341,7 @@ func createBrokerImpersonationToken(primary windows.Token) (windows.Token, error
 		windows.TokenImpersonation,
 		&imp,
 	); err != nil {
-		return 0, fmt.Errorf("hostlockdown: DuplicateTokenEx(broker): %w", err)
+		return 0, fmt.Errorf("hostlockdown: DuplicateTokenEx(primary): %w", err)
 	}
 	if err := verifyNoPrivileges(imp); err != nil {
 		_ = imp.Close()

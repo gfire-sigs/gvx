@@ -221,14 +221,15 @@ func triageMode(ctx context.Context, o options, patches *PatchSet, mask *FileMas
 		gitDir = o.rootDir
 	}
 	report, err := RunTriage(ctx, TriageConfig{
-		RootDir:     o.rootDir,
-		RepoURL:     o.repoURL,
-		TargetRef:   o.targetRef,
-		Release:     o.release,
-		PreResolved: preResolved,
-		Mask:        mask,
-		Patches:     patches,
-		Source:      o.archiveSource(gitDir),
+		RootDir:              o.rootDir,
+		RepoURL:              o.repoURL,
+		TargetRef:            o.targetRef,
+		Release:              o.release,
+		PreResolved:          preResolved,
+		StateifyPackagesFile: resolvePath(o.rootDir, o.stateifyPackagesFile),
+		Mask:                 mask,
+		Patches:              patches,
+		Source:               o.archiveSource(gitDir),
 	})
 	if err != nil {
 		return err
@@ -326,6 +327,11 @@ func restoreMode(ctx context.Context, o options, patches *PatchSet, mask *FileMa
 	return nil
 }
 
+const (
+	diffBudgetWarnNum = 4
+	diffBudgetWarnDen = 5
+)
+
 func printReport(w io.Writer, r AuditReport, maxRatio float64) {
 	commit := r.UpstreamCommit
 	if len(commit) > 12 {
@@ -344,6 +350,9 @@ func printReport(w io.Writer, r AuditReport, maxRatio float64) {
 		r.BudgetedLines, r.UpstreamBaselineLines, r.BudgetedRatio*100, maxRatio*100,
 		r.BudgetedAddedLines, r.BudgetedDeletedLines,
 		r.StrictLines, r.UpstreamBaselineLines, r.StrictRatio*100)
+	if maxRatio > 0 && r.BudgetedRatio*diffBudgetWarnDen >= maxRatio*diffBudgetWarnNum && r.BudgetedRatio < maxRatio {
+		fmt.Fprintf(w, "budget warning: %.2f%% reached >=80%% of limit %.2f%%\n", r.BudgetedRatio*100, maxRatio*100)
+	}
 	fmt.Fprintf(w, "touched files: %d/%d (%.2f%%); strict with fences=%.2f%%\n",
 		r.Budgeted, r.UpstreamBaseline, r.FileBudgetedRatio*100, r.FileStrictRatio*100)
 	for i, f := range r.AddedFiles {

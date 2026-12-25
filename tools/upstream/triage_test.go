@@ -457,3 +457,136 @@ func TestSyncIncrementalFastPathSkipsUnchangedFiles(t *testing.T) {
 		t.Fatalf("changed file was not updated: %q", got)
 	}
 }
+
+func TestRunTriageAdvisorySignalsPreserveRingClassification(t *testing.T) {
+	t.Parallel()
+
+	base := map[string]string{
+		"go.mod":                        "module gvisor.dev/gvisor\n\ngo 1.27.4\n\nrequire golang.org/x/arch v0.32.0\n",
+		"runsc/boot/network.go":         "package boot\n\nfunc Net() int { return 1 }\n",
+		"pkg/linked/a.go":               "package linked\n\nfunc A() int { return 1 }\n",
+		"pkg/linked/a_state_autogen.go": "package linked\n\n// autogen v1\n",
+		"pkg/sentry/fsimpl/sys/sys.go":  "package sys\n\nfunc S() int { return 1 }\n",
+	}
+	allow := "linux-only runsc/**\n"
+
+	cases := []struct {
+		name           string
+		changedFile    string
+		changedBody    string
+		wantRing       string
+		wantRunsc      []string
+		wantStateFiles []string
+		wantE2EImages  bool
+		wantMarkdown   []string
+	}{
+		{
+			name:         "unlinked runsc policy stays ring-0",
+			changedFile:  "runsc/boot/network.go",
+			changedBody:  "package boot\n\nfunc Net() int { return 2 }\n",
+			wantRing:     Ring0Unlinked,
+			wantRunsc:    []string{"runsc/boot/network.go"},
+			wantMarkdown: []string{"Upstream Sandbox Default Changes (Advisory)"},
+		},
+		{
+			name:           "clean linked stateify autogen stays ring-1",
+			changedFile:    "pkg/linked/a_state_autogen.go",
+			changedBody:    "package linked\n\n// autogen v2\n",
+			wantRing:       Ring1Clean,
+			wantStateFiles: []string{"pkg/linked/a_state_autogen.go"},
+			wantMarkdown:   []string{"Checkpoint Compatibility Notice", "`pkg/linked`"},
+		},
+		{
+			name:          "sysfs change triggers e2e-images hint",
+			changedFile:   "pkg/sentry/fsimpl/sys/sys.go",
+			changedBody:   "package sys\n\nfunc S() int { return 2 }\n",
+			wantRing:      Ring2Audit,
+			wantE2EImages: true,
+			wantMarkdown:  []string{"Dispatch `e2e-images.yml`"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			root, cacheDir, _, newSHA := setupTriageFixture(t, base, with(base, tc.changedFile, tc.changedBody), nil, allow)
+			mask, patches := loadFixtureRules(t, root)
+			rep, err := RunTriage(t.Context(), TriageConfig{
+				RootDir:           root,
+				TargetRef:         newSHA,
+				Mask:              mask,
+				Patches:           patches,
+				Source:            ArchiveSource{CacheDir: cacheDir, Offline: true},
+				ReachablePackages: staticReachable("pkg/linked", "pkg/sentry/fsimpl/sys"),
+			})
+			if err != nil {
+				t.Fatalf("RunTriage: %v", err)
+			}
+			if rep.Ring != tc.wantRing {
+				t.Fatalf("Ring = %q, want %q", rep.Ring, tc.wantRing)
+			}
+			if !slices.Equal(rep.RunscPolicyFiles, nonNilSlice(tc.wantRunsc)) {
+				t.Errorf("RunscPolicyFiles = %v, want %v", rep.RunscPolicyFiles, tc.wantRunsc)
+			}
+			if !slices.Equal(rep.StateSchemaFiles, nonNilSlice(tc.wantStateFiles)) {
+				t.Errorf("StateSchemaFiles = %v, want %v", rep.StateSchemaFiles, tc.wantStateFiles)
+			}
+			if rep.SuggestE2EImages != tc.wantE2EImages {
+				t.Errorf("SuggestE2EImages = %v, want %v", rep.SuggestE2EImages, tc.wantE2EImages)
+			}
+			for _, needle := range tc.wantMarkdown {
+				if !strings.Contains(rep.MarkdownSummary, needle) {
+					t.Errorf("MarkdownSummary missing %q:\n%s", needle, rep.MarkdownSummary)
+				}
+			}
+		})
+	}
+}
+
+func TestRunTriageDetectsStaleGostateifyPackagesInDryRun(t *testing.T) {
+	t.Parallel()
+
+	base := map[string]string{
+		"go.mod":                      "module gvisor.dev/gvisor\n\ngo 1.27.4\n\nrequire golang.org/x/arch v0.32.0\n",
+		"pkg/gone/a.go":               "package gone\n",
+		"pkg/gone/a_state_autogen.go": "package gone\n",
+		"pkg/testonly/b.go":           "package testonly\n",
+		"pkg/testonly/b_test.go":      "package testonly\n",
+		"pkg/kept/c.go":               "package kept\n",
+	}
+	newFiles := map[string]string{
+		"go.mod":                 base["go.mod"],
+		"pkg/testonly/b_test.go": base["pkg/testonly/b_test.go"],
+	}
+	localOverrides := map[string]string{
+		"pkg/kept/c_xplat.go": "package kept\n",
+	}
+	root, cacheDir, _, newSHA := setupTriageFixture(t, base, newFiles, localOverrides, "")
+	pkgFile := filepath.Join(root, "tools/gostateify/packages.txt")
+	writeTestFile(t, root, "tools/gostateify/packages.txt", "pkg/gone\npkg/testonly\npkg/kept tier2\npkg/tier1only tier1\n")
+
+	mask, patches := loadFixtureRules(t, root)
+	report, err := RunTriage(t.Context(), TriageConfig{
+		RootDir:              root,
+		TargetRef:            newSHA,
+		StateifyPackagesFile: pkgFile,
+		Mask:                 mask,
+		Patches:              patches,
+		Source:               ArchiveSource{CacheDir: cacheDir, Offline: true},
+		ReachablePackages:    staticReachable("pkg/gone", "pkg/testonly", "pkg/kept"),
+	})
+	if err != nil {
+		t.Fatalf("RunTriage stale stateify: %v", err)
+	}
+	if report.Ring != Ring3Conflict {
+		t.Fatalf("Ring = %q, want %q", report.Ring, Ring3Conflict)
+	}
+	wantStale := []string{"gostateify:pkg/gone", "gostateify:pkg/testonly"}
+	if !slices.Equal(report.StaleRules, wantStale) {
+		t.Fatalf("StaleRules = %v, want %v", report.StaleRules, wantStale)
+	}
+	// Dry-run invariant: deleted upstream files must still exist on disk.
+	if _, err := os.Stat(filepath.Join(root, "pkg/gone/a.go")); err != nil {
+		t.Fatalf("dry-run triage removed pkg/gone/a.go: %v", err)
+	}
+}

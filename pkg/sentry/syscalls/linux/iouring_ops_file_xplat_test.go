@@ -148,3 +148,7 @@ func openTmpfsFileFD(task *kernel.Task, name string, openFlags uint32) (int32, e
 	defer file.DecRef(task)
 	return task.NewFDFrom(0, file, kernel.FDFlags{})
 }
+
+func makeFileOpsPipeFDs(task *kernel.Task, scratch hostarch.Addr) (int32, int32, error) {
+	return makeTaskPipeFDs(task, scratch, 0)
+}

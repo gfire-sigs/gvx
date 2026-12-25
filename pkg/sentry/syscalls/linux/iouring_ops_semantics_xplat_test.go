@@ -18,7 +18,10 @@ import (
 	"fmt"
 	"testing"
 
+	"time"
+
 	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
@@ -93,6 +96,48 @@ func TestIOUringSubmitFullBatchWithPendingNonFatalSignal(t *testing.T) {
 		}
 		if len(cqes) != batchSize {
 			return fmt.Errorf("got %d CQEs, want %d", len(cqes), batchSize)
+		}
+		return nil
+	})
+}
+
+// TestIOUringHardlinkPreservedAcrossLinkTimeout verifies Linux 6.12
+// io_uring/io_uring.c: A(HARDLINK) linked to LINK_TIMEOUT(IO_LINK) linked to B
+// keeps B alive when LINK_TIMEOUT expires A.
+func TestIOUringHardlinkPreservedAcrossLinkTimeout(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-hardlink-lt")
+	h.run(t, func(task *kernel.Task) error {
+		ring, err := newTaskRingHelper(task, h.scratch, 16, 0)
+		if err != nil {
+			return err
+		}
+		rPipe, _, err := makeFileOpsPipeFDs(task, h.scratch+2048)
+		if err != nil {
+			return err
+		}
+		ts := linux.DurationToTimespec(15 * time.Millisecond)
+		tsAddr := h.scratch + 2100
+		if _, err := ts.CopyOut(task, tsAddr); err != nil {
+			return err
+		}
+		bufAddr := h.scratch + 2160
+		if err := ring.submitBatch([]rawIOUringSQE{
+			{opcode: linux.IORING_OP_READ, flags: linux.IOSQE_IO_HARDLINK, fd: rPipe, addr: uint64(bufAddr), length: 8, userData: 1},
+			{opcode: linux.IORING_OP_LINK_TIMEOUT, flags: linux.IOSQE_IO_LINK, addr: uint64(tsAddr), length: 1, userData: 2},
+			{opcode: linux.IORING_OP_NOP, userData: 3},
+		}); err != nil {
+			return err
+		}
+		cqes, err := ring.waitN(3)
+		if err != nil {
+			return err
+		}
+		seen := map[uint64]int32{}
+		for _, c := range cqes {
+			seen[c.UserData] = c.Res
+		}
+		if seen[1] != -int32(linuxerr.ECANCELED.Errno()) || seen[2] != -int32(linuxerr.ETIME.Errno()) || seen[3] != 0 {
+			return fmt.Errorf("hardlink across LINK_TIMEOUT: got %+v, want 1:-ECANCELED 2:-ETIME 3:0", seen)
 		}
 		return nil
 	})

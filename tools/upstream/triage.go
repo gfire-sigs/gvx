@@ -15,6 +15,8 @@ import (
 	"slices"
 	"strings"
 	"sync"
+
+	"z.gfire.dev/gvx/tools/gostateify/stateify"
 )
 
 // Triage ring names returned in TriageReport.Ring.
@@ -34,36 +36,40 @@ type ReachablePackagesFunc func(ctx context.Context, rootDir string) (map[string
 
 // TriageConfig configures a read-only upstream release triage run.
 type TriageConfig struct {
-	RootDir           string
-	RepoURL           string
-	TargetRef         string
-	Release           string
-	PreResolved       *UpstreamRefInfo
-	Mask              *FileMask
-	Patches           *PatchSet
-	Source            ArchiveSource
-	ReachablePackages ReachablePackagesFunc
+	RootDir              string
+	RepoURL              string
+	TargetRef            string
+	Release              string
+	PreResolved          *UpstreamRefInfo
+	StateifyPackagesFile string
+	Mask                 *FileMask
+	Patches              *PatchSet
+	Source               ArchiveSource
+	ReachablePackages    ReachablePackagesFunc
 }
 
 // TriageReport classifies the delta between UPSTREAM_COMMIT and a target upstream release.
 type TriageReport struct {
-	Ring            string               `json:"ring"`
-	OldSHA          string               `json:"old_sha"`
-	GoBranchSHA     string               `json:"go_branch_sha"`
-	ReleaseTag      string               `json:"release_tag"`
-	ReleaseTagSHA   string               `json:"release_tag_sha"`
-	ResolutionMode  string               `json:"resolution_mode,omitempty"`
-	PendingTags     []string             `json:"pending_tags,omitempty"`
-	AddedFiles      []string             `json:"added_files"`
-	ModifiedFiles   []string             `json:"modified_files"`
-	DeletedFiles    []string             `json:"deleted_files"`
-	LinkedFiles     []string             `json:"linked_files"`
-	UnlinkedFiles   []string             `json:"unlinked_files"`
-	SeamFiles       []string             `json:"seam_files"`
-	WatchlistHits   []WatchlistDomainHit `json:"watchlist_hits"`
-	Conflicts       []string             `json:"conflicts"`
-	StaleRules      []string             `json:"stale_rules"`
-	MarkdownSummary string               `json:"markdown_summary"`
+	Ring             string               `json:"ring"`
+	OldSHA           string               `json:"old_sha"`
+	GoBranchSHA      string               `json:"go_branch_sha"`
+	ReleaseTag       string               `json:"release_tag"`
+	ReleaseTagSHA    string               `json:"release_tag_sha"`
+	ResolutionMode   string               `json:"resolution_mode,omitempty"`
+	PendingTags      []string             `json:"pending_tags,omitempty"`
+	AddedFiles       []string             `json:"added_files"`
+	ModifiedFiles    []string             `json:"modified_files"`
+	DeletedFiles     []string             `json:"deleted_files"`
+	LinkedFiles      []string             `json:"linked_files"`
+	UnlinkedFiles    []string             `json:"unlinked_files"`
+	SeamFiles        []string             `json:"seam_files"`
+	WatchlistHits    []WatchlistDomainHit `json:"watchlist_hits"`
+	StateSchemaFiles []string             `json:"state_schema_files"`
+	RunscPolicyFiles []string             `json:"runsc_policy_files"`
+	SuggestE2EImages bool                 `json:"suggest_e2e_images,omitempty"`
+	Conflicts        []string             `json:"conflicts"`
+	StaleRules       []string             `json:"stale_rules"`
+	MarkdownSummary  string               `json:"markdown_summary"`
 }
 
 // RunTriage performs a strictly read-only analysis of the upstream delta and classifies it into Ring 0..3.
@@ -124,28 +130,41 @@ func RunTriage(ctx context.Context, cfg TriageConfig) (TriageReport, error) {
 		return TriageReport{}, fmt.Errorf("compute reachable packages: %w", err)
 	}
 
+	var stateifyPkgs []string
+	if cfg.StateifyPackagesFile != "" {
+		pkgFile := resolvePath(cfg.RootDir, cfg.StateifyPackagesFile)
+		stateifyPkgs, err = stateify.ReadPackageDirs(pkgFile)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return TriageReport{}, fmt.Errorf("read stateify packages: %w", err)
+		}
+	}
+
 	report := buildTriageReport(triageBuildInput{
-		oldSHA:    oldSHA,
-		refs:      refs,
-		delta:     delta,
-		conflicts: manifest.Conflicts,
-		newTree:   newTree,
-		mask:      cfg.Mask,
-		patches:   cfg.Patches,
-		reachable: reachable,
+		rootDir:      cfg.RootDir,
+		oldSHA:       oldSHA,
+		refs:         refs,
+		delta:        delta,
+		conflicts:    manifest.Conflicts,
+		newTree:      newTree,
+		mask:         cfg.Mask,
+		patches:      cfg.Patches,
+		stateifyPkgs: stateifyPkgs,
+		reachable:    reachable,
 	})
 	return report, nil
 }
 
 type triageBuildInput struct {
-	oldSHA    string
-	refs      UpstreamRefInfo
-	delta     mergeDelta
-	conflicts []string
-	newTree   *UpstreamTree
-	mask      *FileMask
-	patches   *PatchSet
-	reachable map[string]bool
+	rootDir      string
+	oldSHA       string
+	refs         UpstreamRefInfo
+	delta        mergeDelta
+	conflicts    []string
+	newTree      *UpstreamTree
+	mask         *FileMask
+	patches      *PatchSet
+	stateifyPkgs []string
+	reachable    map[string]bool
 }
 
 func buildTriageReport(in triageBuildInput) TriageReport {
@@ -173,31 +192,143 @@ func buildTriageReport(in triageBuildInput) TriageReport {
 		}
 	}
 
-	staleRules := findStaleRulesForDeleted(in.delta.deleted, in.newTree, in.mask, in.patches)
-	watchlistHits := GroupWatchlistHits(collectNonTestChanged(in.delta))
 	conflicts := nonNilSlice(in.conflicts)
+	staleRules := findStaleRulesForDeleted(in.delta.deleted, in.newTree, in.mask, in.patches)
+	staleStateify := findStaleStateifyPackages(in, conflicts)
+	if len(staleStateify) > 0 {
+		staleRules = append(staleRules, staleStateify...)
+		slices.Sort(staleRules)
+		staleRules = slices.Compact(staleRules)
+	}
+
+	nonTestChanged := collectNonTestChanged(in.delta)
+	watchlistHits := GroupWatchlistHits(nonTestChanged)
+	stateSchemaFiles := collectStateSchemaFiles(linked)
+	runscPolicyFiles := FilterRunscPolicyPaths(nonTestChanged)
+	suggestE2EImages := HasE2EImagesTrigger(nonTestChanged)
 
 	ring := classifyTriageRing(linked, seams, watchlistHits, conflicts, staleRules)
 	report := TriageReport{
-		Ring:           ring,
-		OldSHA:         in.oldSHA,
-		GoBranchSHA:    in.refs.GoBranchSHA,
-		ReleaseTag:     in.refs.ReleaseTag,
-		ReleaseTagSHA:  in.refs.ReleaseTagSHA,
-		ResolutionMode: in.refs.ResolutionMode,
-		PendingTags:    in.refs.PendingTags,
-		AddedFiles:     nonNilSlice(in.delta.added),
-		ModifiedFiles:  nonNilSlice(in.delta.modified),
-		DeletedFiles:   nonNilSlice(in.delta.deleted),
-		LinkedFiles:    linked,
-		UnlinkedFiles:  unlinked,
-		SeamFiles:      seams,
-		WatchlistHits:  watchlistHits,
-		Conflicts:      conflicts,
-		StaleRules:     staleRules,
+		Ring:             ring,
+		OldSHA:           in.oldSHA,
+		GoBranchSHA:      in.refs.GoBranchSHA,
+		ReleaseTag:       in.refs.ReleaseTag,
+		ReleaseTagSHA:    in.refs.ReleaseTagSHA,
+		ResolutionMode:   in.refs.ResolutionMode,
+		PendingTags:      in.refs.PendingTags,
+		AddedFiles:       nonNilSlice(in.delta.added),
+		ModifiedFiles:    nonNilSlice(in.delta.modified),
+		DeletedFiles:     nonNilSlice(in.delta.deleted),
+		LinkedFiles:      linked,
+		UnlinkedFiles:    unlinked,
+		SeamFiles:        seams,
+		WatchlistHits:    watchlistHits,
+		StateSchemaFiles: stateSchemaFiles,
+		RunscPolicyFiles: runscPolicyFiles,
+		SuggestE2EImages: suggestE2EImages,
+		Conflicts:        conflicts,
+		StaleRules:       staleRules,
 	}
 	report.MarkdownSummary = renderTriageMarkdown(report)
 	return report
+}
+
+func collectStateSchemaFiles(linked []string) []string {
+	out := make([]string, 0)
+	for _, rel := range linked {
+		if strings.HasSuffix(path.Base(rel), "_state_autogen.go") {
+			out = append(out, rel)
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
+func isStateifySourceFile(name string) bool {
+	return strings.HasSuffix(name, ".go") &&
+		!strings.HasSuffix(name, "_test.go") &&
+		!strings.HasSuffix(name, "_state_autogen.go")
+}
+
+func findStaleStateifyPackages(in triageBuildInput, conflicts []string) []string {
+	if len(in.stateifyPkgs) == 0 || len(in.delta.deleted) == 0 {
+		return nil
+	}
+	deletedNonConflict, candidates := collectDeletedStateifyCandidates(in.delta.deleted, conflicts, in.stateifyPkgs)
+	if len(candidates) == 0 {
+		return nil
+	}
+	pruneLiveStateifyCandidates(in.newTree, in.mask, candidates)
+
+	var stale []string
+	for pkgDir := range candidates {
+		if hasSurvivingLocalStateifySource(in.rootDir, pkgDir, deletedNonConflict) {
+			continue
+		}
+		stale = append(stale, "gostateify:"+pkgDir)
+	}
+	slices.Sort(stale)
+	return stale
+}
+
+func collectDeletedStateifyCandidates(deleted, conflicts, stateifyPkgs []string) (deletedNonConflict, candidates map[string]bool) {
+	conflictSet := make(map[string]bool, len(conflicts))
+	for _, c := range conflicts {
+		conflictSet[c] = true
+	}
+	deletedNonConflict = make(map[string]bool, len(deleted))
+	deletedDirs := make(map[string]bool)
+	for _, rel := range deleted {
+		if conflictSet[rel] {
+			continue
+		}
+		deletedNonConflict[rel] = true
+		if isStateifySourceFile(path.Base(rel)) {
+			deletedDirs[path.Dir(rel)] = true
+		}
+	}
+	candidates = make(map[string]bool)
+	for _, pkgDir := range stateifyPkgs {
+		if deletedDirs[pkgDir] {
+			candidates[pkgDir] = true
+		}
+	}
+	return deletedNonConflict, candidates
+}
+
+func pruneLiveStateifyCandidates(newTree *UpstreamTree, mask *FileMask, candidates map[string]bool) {
+	if newTree == nil {
+		return
+	}
+	for rel := range newTree.Files {
+		pkgDir := path.Dir(rel)
+		if !candidates[pkgDir] || !isStateifySourceFile(path.Base(rel)) {
+			continue
+		}
+		if mask != nil && mask.Decide(rel) != MaskInclude {
+			continue
+		}
+		delete(candidates, pkgDir)
+	}
+}
+
+func hasSurvivingLocalStateifySource(rootDir, pkgDir string, deletedNonConflict map[string]bool) bool {
+	if rootDir == "" {
+		return false
+	}
+	entries, err := os.ReadDir(filepath.Join(rootDir, filepath.FromSlash(pkgDir)))
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !isStateifySourceFile(entry.Name()) {
+			continue
+		}
+		if !deletedNonConflict[path.Join(pkgDir, entry.Name())] {
+			return true
+		}
+	}
+	return false
 }
 
 func nonNilSlice(s []string) []string {
@@ -554,24 +685,42 @@ func renderTriageMarkdown(r TriageReport) string {
 		fmt.Fprintf(&buf, "\nPending upstream tags not present on `refs/heads/go`: %s\n", formatCodeList(r.PendingTags))
 	}
 	writeMarkdownSection(&buf, "Predicted Conflicts", r.Conflicts)
-	writeMarkdownSection(&buf, "Stale Allowlist Rules", r.StaleRules)
+	writeMarkdownSection(&buf, "Stale Allowlist and Stateify Rules", r.StaleRules)
 	writeMarkdownSection(&buf, "Touched Tier 3 Seams", r.SeamFiles)
 	if len(r.WatchlistHits) > 0 {
 		buf.WriteString("\n### Semantic Watchlist Hits\n\n")
 		for _, hit := range r.WatchlistHits {
 			fmt.Fprintf(&buf, "- `%s` (audit: %s)\n", hit.Domain, hit.AuditTargets)
-			for i, f := range hit.Files {
-				if i == maxMarkdownListItems {
-					fmt.Fprintf(&buf, "  - ... %d more\n", len(hit.Files)-i)
-					break
-				}
-				fmt.Fprintf(&buf, "  - `%s`\n", f)
-			}
+			writeMarkdownList(&buf, "  ", hit.Files)
 		}
 	}
+	writeTriageAdvisoryMarkdown(&buf, r)
 	writeMarkdownSection(&buf, "Linked Changed Files", r.LinkedFiles)
 	writeMarkdownSection(&buf, "Unlinked Changed Files", r.UnlinkedFiles)
 	return buf.String()
+}
+
+func writeTriageAdvisoryMarkdown(buf *bytes.Buffer, r TriageReport) {
+	if len(r.StateSchemaFiles) > 0 {
+		pkgs := make([]string, 0, len(r.StateSchemaFiles))
+		for _, f := range r.StateSchemaFiles {
+			pkgs = append(pkgs, path.Dir(f))
+		}
+		slices.Sort(pkgs)
+		pkgs = slices.Compact(pkgs)
+		buf.WriteString("\n### Checkpoint Compatibility Notice\n\n")
+		fmt.Fprintf(buf, "Linked upstream stateify files changed in %d package(s). Verify checkpoint load compatibility and note any schema break in `CHANGELOG.md`:\n\n", len(pkgs))
+		writeMarkdownList(buf, "", pkgs)
+	}
+	if len(r.RunscPolicyFiles) > 0 {
+		buf.WriteString("\n### Upstream Sandbox Default Changes (Advisory)\n\n")
+		buf.WriteString("Unlinked `runsc/boot` policy files changed. Evaluate whether sandbox defaults should be ported to `pkg/netbackend` or `pkg/gvx`:\n\n")
+		writeMarkdownList(buf, "", r.RunscPolicyFiles)
+	}
+	if r.SuggestE2EImages {
+		buf.WriteString("\n### Recommended Extended Verification\n\n")
+		buf.WriteString("- Dispatch `e2e-images.yml` before merge because `sys`, `cgroup2fs`, `netfilter`, or `netlink` files changed.\n")
+	}
 }
 
 func writeMarkdownSection(buf *bytes.Buffer, title string, items []string) {
@@ -579,12 +728,16 @@ func writeMarkdownSection(buf *bytes.Buffer, title string, items []string) {
 		return
 	}
 	fmt.Fprintf(buf, "\n### %s (%d)\n\n", title, len(items))
+	writeMarkdownList(buf, "", items)
+}
+
+func writeMarkdownList(buf *bytes.Buffer, indent string, items []string) {
 	for i, item := range items {
 		if i == maxMarkdownListItems {
-			fmt.Fprintf(buf, "- ... %d more\n", len(items)-i)
+			fmt.Fprintf(buf, "%s- ... %d more\n", indent, len(items)-i)
 			break
 		}
-		fmt.Fprintf(buf, "- `%s`\n", item)
+		fmt.Fprintf(buf, "%s- `%s`\n", indent, item)
 	}
 }
 
@@ -597,12 +750,12 @@ func formatCodeList(items []string) string {
 }
 
 func printTriageSummary(w io.Writer, r TriageReport) {
-	fmt.Fprintf(w, "triage: ring=%s release=%s commit=%s->%s mode=%s delta=+%d/~%d/-%d linked=%d unlinked=%d seams=%d watchlist_domains=%d conflicts=%d stale_rules=%d\n",
+	fmt.Fprintf(w, "triage: ring=%s release=%s commit=%s->%s mode=%s delta=+%d/~%d/-%d linked=%d unlinked=%d seams=%d watchlist_domains=%d state_schema=%d conflicts=%d stale_rules=%d\n",
 		r.Ring, cmp.Or(r.ReleaseTag, "none"), shortSHA(r.OldSHA), shortSHA(r.GoBranchSHA),
 		cmp.Or(r.ResolutionMode, "unknown"),
 		len(r.AddedFiles), len(r.ModifiedFiles), len(r.DeletedFiles),
 		len(r.LinkedFiles), len(r.UnlinkedFiles),
-		len(r.SeamFiles), len(r.WatchlistHits), len(r.Conflicts), len(r.StaleRules))
+		len(r.SeamFiles), len(r.WatchlistHits), len(r.StateSchemaFiles), len(r.Conflicts), len(r.StaleRules))
 	if len(r.PendingTags) > 0 {
 		fmt.Fprintf(w, "  pending tags: %s\n", strings.Join(r.PendingTags, ", "))
 	}
@@ -617,5 +770,11 @@ func printTriageSummary(w io.Writer, r TriageReport) {
 	}
 	for _, h := range r.WatchlistHits {
 		fmt.Fprintf(w, "  watchlist[%s] (%d): audit %s\n", h.Domain, len(h.Files), h.AuditTargets)
+	}
+	for _, f := range r.RunscPolicyFiles {
+		fmt.Fprintf(w, "  advisory runsc-policy: %s\n", f)
+	}
+	if r.SuggestE2EImages {
+		fmt.Fprintln(w, "  advisory: suggest_e2e_images=true (dispatch e2e-images.yml)")
 	}
 }

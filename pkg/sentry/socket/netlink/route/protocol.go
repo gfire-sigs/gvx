@@ -17,6 +17,7 @@ package route
 
 import (
 	"bytes"
+	"encoding/binary"
 	"maps"
 	"net/netip"
 	"slices"
@@ -357,6 +358,23 @@ func (p *Protocol) dumpAddrs(ctx context.Context, s *netlink.Socket, msg *nlmsg.
 	return nil
 }
 
+// ifaFlagPermanent is IFA_F_PERMANENT. gvx has no address lifetimes, so every
+// address is permanent.
+const ifaFlagPermanent = 0x80
+
+// ifaCacheInfoSize is the size of struct ifa_cacheinfo.
+const ifaCacheInfoSize = 16
+
+// ifaCacheInfo returns struct ifa_cacheinfo of an address without lifetimes.
+// The preferred and the valid lifetime are infinite, and both time stamps are
+// zero.
+func ifaCacheInfo() []byte {
+	b := make([]byte, ifaCacheInfoSize)
+	binary.NativeEndian.PutUint32(b[0:], ^uint32(0)) // The preferred lifetime.
+	binary.NativeEndian.PutUint32(b[4:], ^uint32(0)) // The valid lifetime.
+	return b
+}
+
 // AddAddrMessage appends an RTM_NEWADDR or RTM_DELADDR (typ) message for the
 // address a of interface i into the message set. It produces the same layout
 // as the RTM_GETADDR dump.
@@ -370,9 +388,11 @@ func (p *Protocol) AddAddrMessage(ms *nlmsg.MessageSet, typ uint16, idx int32, i
 		Type: typ,
 	})
 
+	flags := uint8(ifaFlagPermanent) | a.Flags
 	m.Put(&linux.InterfaceAddrMessage{
 		Family:    a.Family,
 		PrefixLen: a.PrefixLen,
+		Flags:     flags,
 		Scope:     uint8(scope),
 		Index:     uint32(idx),
 	})
@@ -383,6 +403,10 @@ func (p *Protocol) AddAddrMessage(ms *nlmsg.MessageSet, typ uint16, idx int32, i
 	if i.Name != "" {
 		m.PutAttrString(linux.IFA_LABEL, i.Name)
 	}
+	ifaFlags := primitive.Uint32(flags)
+	m.PutAttr(linux.IFA_FLAGS, &ifaFlags)
+	cacheInfo := primitive.ByteSlice(ifaCacheInfo())
+	m.PutAttr(linux.IFA_CACHEINFO, &cacheInfo)
 
 	// TODO(gvisor.dev/issue/578): There are many more attributes.
 }
