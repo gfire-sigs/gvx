@@ -17,6 +17,7 @@ package exttest
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"z.gfire.dev/gvx/pkg/gvx"
@@ -39,6 +40,9 @@ func SpawnHelper(t testing.TB, ctx context.Context, spec gvx.HelperSpec) *gvx.He
 		Extensions:             []gvx.Extension{ext},
 	})
 	if err != nil {
+		if errors.Is(err, gvx.ErrPlatformUnavailable) {
+			t.Skipf("exttest.SpawnHelper %q: %v", spec.Name, err)
+		}
 		t.Fatalf("exttest.SpawnHelper %q: %v", spec.Name, err)
 		return nil
 	}
