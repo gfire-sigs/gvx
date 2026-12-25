@@ -745,6 +745,8 @@ func testPathSymlinkat() error {
 	return nil
 }
 
+// testPathLinkat verifies LINKAT against linkat(2). Android SELinux refuses hard
+// links to app data with EACCES, and LINKAT must then report the same error.
 func testPathLinkat() error {
 	dir, cleanup, err := pathBaseDir("iouring-link-")
 	if err != nil {
@@ -769,6 +771,14 @@ func testPathLinkat() error {
 	}
 	defer unix.Close(dirFD)
 
+	var want int32
+	switch err := unix.Linkat(dirFD, "orig.txt", dirFD, "reference.txt", 0); {
+	case errors.Is(err, unix.EACCES):
+		want = -int32(unix.EACCES)
+	case err != nil:
+		return fmt.Errorf("linkat(2): %w", err)
+	}
+
 	oldName := cstrBytes("orig.txt")
 	newName := cstrBytes("hard.txt")
 	if err := expectRes(r, "LINKAT", ioUringSQE{
@@ -778,7 +788,7 @@ func testPathLinkat() error {
 		Len:      uint32(dirFD),
 		Off:      uint64(uintptr(unsafe.Pointer(&newName[0]))),
 		UserData: 1,
-	}, 0); err != nil {
+	}, want); err != nil || want != 0 {
 		return err
 	}
 
