@@ -723,6 +723,13 @@ func runQueuedTaskWork(t *kernel.Task, req *Request) {
 	if res.Parked {
 		return
 	}
+	if res.Offload {
+		// Keep req.waitEntry registered, so that returnToPoll can park req
+		// without a readiness test (invariant N1).
+		req.setDispatchedSite(siteWorker)
+		req.dispatchWorker(t)
+		return
+	}
 	if linuxerr.Equals(linuxerr.ErrWouldBlock, res.Err) && (res.PollMask != 0 || req.desc.PollMask != 0) {
 		req.rearmPollTarget(t, res.PollFile, res.PollMask)
 		return

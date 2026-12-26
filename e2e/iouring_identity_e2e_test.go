@@ -28,6 +28,7 @@ import (
 func TestE2EIOUringIdentity(t *testing.T) {
 	bin := acceptprog.BuildIOUringProbe(t, runtime.GOARCH)
 	want := []string{
+		"personality",
 		"cur-personality-after-setuid",
 		"restrictions",
 		"restrictions-once",

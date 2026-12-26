@@ -233,6 +233,10 @@ var landedOps = []int{
 	ioRingOpUnlinkat, ioRingOpMkdirat, ioRingOpSymlinkat, ioRingOpLinkat,
 	ioRingOpFsetxattr, ioRingOpSetxattr, ioRingOpFgetxattr, ioRingOpGetxattr,
 	ioRingOpClose, ioRingOpFilesUpdate, ioRingOpFixedFDInstall,
+	ioRingOpSyncFileRange, ioRingOpFallocate, ioRingOpFadvise, ioRingOpMadvise,
+	ioRingOpSplice, ioRingOpTee, ioRingOpFtruncate, ioRingOpPipe,
+	ioRingOpReadFixed, ioRingOpWriteFixed, ioRingOpReadvFixed, ioRingOpWritevFixed,
+	ioRingOpProvideBuffers, ioRingOpRemoveBuffers, ioRingOpReadMultishot,
 }
 
 func testProbeExact() error {

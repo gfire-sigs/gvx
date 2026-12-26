@@ -32,6 +32,9 @@ The opcode groups of `pkg/sentry/syscalls/linux` land in later changes. A change
 | `path` | `OPENAT`, `OPENAT2`, `STATX`, `RENAMEAT`, `UNLINKAT`, `MKDIRAT`, `SYMLINKAT`, `LINKAT` |
 | `xattr` | `FSETXATTR`, `SETXATTR`, `FGETXATTR`, `GETXATTR` |
 | `fd` | `CLOSE`, `FILES_UPDATE`, `FIXED_FD_INSTALL` |
+| `file` | `SYNC_FILE_RANGE`, `FALLOCATE`, `FTRUNCATE`, `FADVISE`, `MADVISE`, `SPLICE`, `TEE`, `PIPE` |
+| `fixed` | `READ_FIXED`, `WRITE_FIXED`, `READV_FIXED`, `WRITEV_FIXED` |
+| `pbuf` | `PROVIDE_BUFFERS`, `REMOVE_BUFFERS`, `READ_MULTISHOT` |
 
 ---
 
@@ -76,6 +79,9 @@ The table lists every file the plan creates or edits. "Cost" counts audit budget
 | `pkg/sentry/syscalls/linux/iouring_ops_path_xplat.go` | 2 | Open, `STATX`, and directory entry opcodes. | M10a | 0 |
 | `pkg/sentry/syscalls/linux/iouring_ops_xattr_xplat.go` | 2 | Extended attribute opcodes. | M10a | 0 |
 | `pkg/sentry/syscalls/linux/iouring_ops_fd_xplat.go` | 2 | `CLOSE`, `FILES_UPDATE`, `FIXED_FD_INSTALL`. | M7a | 0 |
+| `pkg/sentry/syscalls/linux/iouring_ops_file_xplat.go` | 2 | File space, advice, `SPLICE`, `TEE`, and `PIPE` opcodes. | M10b | 0 |
+| `pkg/sentry/syscalls/linux/iouring_ops_fixed_xplat.go` | 2 | Reads and writes with registered buffers. | M7b | 0 |
+| `pkg/sentry/syscalls/linux/iouring_ops_pbuf_xplat.go` | 2 | Legacy provided buffers and `READ_MULTISHOT`. | M8 | 0 |
 | `pkg/sentry/kernel/pipe/fifo_open_wait_xplat.go` | 2 | Recognize the peer wait of a blocking FIFO open. | M13 | 0 |
 | Other opcode group files in `pkg/sentry/syscalls/linux` (not yet merged; Section 1.1) | 2 | The opcodes that Section 11.4 marks as not yet registered. | M6 to M11 | 0 |
 | `pkg/sentry/kernel/task_exit_hook_xplat.go` | 2 | `RegisterTaskExitHook` and `runTaskExitHooks`. | M4 | 0 |
@@ -224,7 +230,24 @@ Opcode bodies that call `socket.Socket` methods or install descriptors through s
 | SQPOLL | One engine goroutine per SQPOLL ring | `Prep` and task-free `Issue`. | Ring creator's captured identity. |
 | Wake callback | `waiter.Queue.Notify`, timer, or futex goroutine | State transition and queue append only. | None. |
 
-`classify` selects the worker site for a `ClassWorker` opcode on an `S_IFREG`, `S_IFBLK`, or `S_IFDIR` file. Files on the memory-backed filesystems `{tmpfs, proc, sysfs, cgroup2, devtmpfs}` complete inline instead. Pipes, sockets, character devices, `eventfd`, `timerfd`, `signalfd`, terminals, and `epoll` files use the pollable path: a non-blocking attempt, then readiness arming. A worker-class request goes straight to a worker. Pollable requests never move to the worker pool and therefore never pin worker slots.
+`classify` selects the worker site for a `ClassWorker` opcode on an `S_IFREG`, `S_IFBLK`, or `S_IFDIR` file. Files on the memory-backed filesystems `{tmpfs, proc, sysfs, cgroup2, devtmpfs}` complete inline instead. Pipes, sockets, character devices, `eventfd`, `timerfd`, `signalfd`, terminals, and `epoll` files use the pollable path: a non-blocking attempt, then readiness arming. A worker-class request goes straight to a worker. Pollable requests never wait for readiness on a worker. Only `Result.Offload` runs a pollable request on a worker. It holds the slot while the transfer waits for storage, for a daemon, or for the lock of a pipe that another transfer holds.
+
+A `SPLICE` between a pipe and a file on storage has two ends. The pipe end waits for readiness, but the file end can wait for the host or for a `fuse` daemon. The transfer holds the lock of the pipe during that wait. The body therefore returns `Result.Offload` before it touches the pipe, and the engine runs the request on a worker. A `SPLICE` or a `TEE` between two pipes does the same. Linux punts every `SPLICE` and `TEE` to `io-wq`.
+
+A worker body never waits for a file that can poll. When a pipe is empty or refuses the write, the body returns `ErrWouldBlock` with `PollFile`. `Request.returnToPoll` then arms readiness and frees the worker, as Linux `io_wq_submit_work` does through `io_arm_poll_handler`. The next event of the pipe sends the request to a worker again.
+
+The request stays registered with the wait queue of the pipe while the body runs. The worker clears `Request.woken` before `Issue`, and `returnToPoll` reads it after the request is armed. An event that the pipe sends during the body therefore causes one more attempt. The engine does not test readiness again after a refusal. A pipe with less than `PIPE_BUF` free bytes reports writable but refuses an atomic write, so such a test would spin. Quiesce counts the worker as running until the request is armed.
+
+A request parks only on a file that sends readiness events. A pipe always does. Another file does if it is `Epollable`. A `SPLICE` between a pipe and any other file therefore always waits for the pipe. If that file itself refuses the transfer, the request fails with `EAGAIN`, because no event could wake it.
+
+| End That Refuses in `spliceOp.run` | Wait Target |
+| :--- | :--- |
+| Output pipe without room for `PIPE_BUF` bytes, or for a shorter count | The output pipe. |
+| Pipe, when the other end is not `Epollable` | The pipe. |
+| File that is not `Epollable` | None; the request fails with `EAGAIN`. |
+| Either end, when both send events | The end that is not ready. If both became ready again, two pipes cause a retry from task work. Otherwise the end that is not the pipe is the target. |
+
+A `SPLICE` from a file waits until the pipe has room for `PIPE_BUF` bytes, or for a shorter count. If the file is not `Epollable`, the pipe then calls it with its lock held and passes only its free bytes (`spliceFileEnd`). The pipe thus never refuses bytes that the file already delivered. A read that drops the count of a partial copy, as `fuse` does, cannot put the same bytes into the pipe twice.
 
 An inline opcode can name a target whose operation waits for a guest daemon. `OpDesc.InlineMayBlock` reports such a request, and the engine sends it to a worker. `CLOSE` sets it for a file on `fuse` or `overlay`, because Linux `io_close` sends a file with a flush operation to `io-wq`. The submitter or the poller therefore never waits for a `FUSE_FLUSH` reply. The target can change between this test and the issue, as in Linux.
 
@@ -428,13 +451,15 @@ With tags (`IORING_FEAT_RSRC_TAGS`), replacing or removing a slot posts a CQE wi
 
 ### 5.2 Fixed Buffers
 
-Linux pins registered buffer pages. The engine instead records `(memory manager, address range)` per buffer without holding a long-lived user reference on the registering memory manager. Omitting that reference avoids a `Ring` to `MemoryManager` VMA cycle on exit. Each fixed-buffer request borrows `IncUsers` on that memory manager until completion. This keeps registration savable without pinned host pages and keeps per-sandbox `MemoryFile` accounting exact. Registration charges `RLIMIT_MEMLOCK` without `CAP_IPC_LOCK` and charges `Limits.MaxRegisteredBufferBytes` and `Limits.MaxFixedBuffers` per sandbox; any excess returns `ENOMEM`.
+Linux pins registered buffer pages. The engine instead records `(memory manager, address range)` per buffer without holding a long-lived user reference on the registering memory manager. Omitting that reference avoids a `Ring` to `MemoryManager` VMA cycle on exit. The engine looks up the buffer when the request issues, after the file (`OpCapFixedBuffer`), as Linux v6.18 does. An earlier linked request can therefore register the buffer, and an empty slot fails with `EFAULT`. The request then borrows `IncUsers` on that memory manager until completion. This keeps registration savable without pinned host pages and keeps per-sandbox `MemoryFile` accounting exact. Registration charges `RLIMIT_MEMLOCK` without `CAP_IPC_LOCK` and charges `Limits.MaxRegisteredBufferBytes` and `Limits.MaxFixedBuffers` per sandbox; any excess returns `ENOMEM`.
 
 While the registering memory manager stays live, `fork` sharers resolve fixed buffers through it, matching Linux pinned pages. After `munmap`, or after exit or `execve` drops that memory manager to zero users, later fixed I/O returns `EFAULT`. `REGISTER_CLONE_BUFFERS` shares buffer entries across rings without duplicating byte accounting.
 
 ### 5.3 Provided Buffers
 
 Legacy groups (`PROVIDE_BUFFERS`, `REMOVE_BUFFERS`) store `(addr, len, bid)` lists. Buffer rings (`REGISTER_PBUF_RING`) use guest memory at `ring_addr`, or engine-allocated memory mapped at the `IORING_OFF_PBUF_RING` offset when `IOU_PBUF_RING_MMAP` is set. The head index is private; the guest owns the tail. Selection happens when data is ready, not at arming, so a waiting request never holds a buffer. A selected buffer that the body does not consume returns to its group. A read that ends with 0 bytes at EOF still consumes its buffer and reports its ID, as Linux does.
+
+A legacy group holds at most 65,535 buffers. `PROVIDE_BUFFERS` adds the buffers that fit and fails with `EOVERFLOW` when none fits, as Linux v6.18 does.
 
 `REGISTER_PBUF_STATUS` reports the private head. `IOU_PBUF_RING_INC` returns `EINVAL`.
 
@@ -634,7 +659,7 @@ The pool reads only atomic fields of the worker context, never the request. A co
 
 #### 9.2.1 Allowlist of Non-Idempotent Worker Opcodes
 
-The table records the audit of each non-idempotent `ClassWorker` opcode against each filesystem. `TestIOUringQuiesceAllowlistAudit` fails when a new opcode declares `QuiesceTracked` or `OpCapCheckpointRestartable` without an entry here.
+The table records the audit of each non-idempotent opcode that can run on a worker, against each filesystem. `TestIOUringQuiesceAllowlistAudit` fails when a new opcode declares `QuiesceTracked` or `OpCapCheckpointRestartable` without an entry here.
 
 | Opcode | Soft-Interrupted When | Excluded Elsewhere Because |
 | :--- | :--- | :--- |
@@ -644,6 +669,8 @@ The table records the audit of each non-idempotent `ClassWorker` opcode against 
 | `FALLOCATE`, `FTRUNCATE` | Never. | `tmpfs` commits an allocated range, including end-of-file growth, before it checks for an interruption. A requeue after a guest truncate grows the file again. |
 | `MKDIRAT`, `RENAMEAT`, `UNLINKAT`, `SYMLINKAT`, `LINKAT` | Never. | The filesystem is unknown until the body resolves the path. A `fuse` daemon can apply the change before an interruption error, and the replay reports `EEXIST` or `ENOENT` for the request's own change. |
 | `FSETXATTR`, `SETXATTR` | Never. | `fuse` forwards the change to the daemon. |
+| `SPLICE` | The transfer reads a file at a fixed offset into a pipe (`spliceCheckpointRestartable`). The request is requeued. | A transfer from a pipe consumes its data, and a transfer at the file position can advance it. A `SPLICE` never waits on a worker for data or room in a pipe, so quiesce finds it armed and does not end it. |
+| `TEE` | Never. | It waits on a worker only for the lock of a pipe that a slow `SPLICE` holds. The wait ends with that transfer, and it cannot be interrupted. |
 | Inline opcodes on a worker through `IOSQE_ASYNC` or `InlineMayBlock`, for example `CLOSE` | Never. | `CLOSE` removes the descriptor before it reports `EINTR`. |
 
 A requeue of a path-based opcode resolves the path again, and by then the path can name another inode. The requeue is therefore sound in two cases only. Either the body has not resolved the path, or it changes no state on any inode that the path can name. The table records this audit for each path-based opcode. `TestIOUringQuiescePathRequeueAudit` fails when the registered table disagrees.
@@ -883,11 +910,11 @@ A feature bit is advertised only from the milestone that satisfies its obligatio
 | 1 | `READV` | Implement | Worker or poll | No | M3 | Yes |
 | 2 | `WRITEV` | Implement | Worker or poll | No | M3 | Yes |
 | 3 | `FSYNC` | Implement | Worker | No | M3 | Yes |
-| 4 | `READ_FIXED` | Implement | Worker or poll | No | M7b | Not yet (`EINVAL`) |
-| 5 | `WRITE_FIXED` | Implement | Worker or poll | No | M7b | Not yet (`EINVAL`) |
+| 4 | `READ_FIXED` | Implement | Worker or poll | No | M7b | Yes |
+| 5 | `WRITE_FIXED` | Implement | Worker or poll | No | M7b | Yes |
 | 6 | `POLL_ADD` | Implement | Wait | No | M6 | Yes |
 | 7 | `POLL_REMOVE` | Implement | Inline | No | M6 | Yes |
-| 8 | `SYNC_FILE_RANGE` | Implement | Worker | No | M10b | Not yet (`EINVAL`) |
+| 8 | `SYNC_FILE_RANGE` | Implement | Worker | No | M10b | Yes |
 | 9 | `SENDMSG` | Implement | Poll | Yes | M9 | Not yet (`EINVAL`) |
 | 10 | `RECVMSG` | Implement (multishot) | Poll | Yes | M9 | Not yet (`EINVAL`) |
 | 11 | `TIMEOUT` | Implement | Wait | No | M5 | Yes |
@@ -896,23 +923,23 @@ A feature bit is advertised only from the milestone that satisfies its obligatio
 | 14 | `ASYNC_CANCEL` | Implement | Inline | No | M5 | Yes |
 | 15 | `LINK_TIMEOUT` | Implement | Wait | No | M5 | Yes |
 | 16 | `CONNECT` | Implement | Poll | Yes | M9 | Not yet (`EINVAL`) |
-| 17 | `FALLOCATE` | Implement | Worker | No | M10b | Not yet (`EINVAL`) |
+| 17 | `FALLOCATE` | Implement | Worker | No | M10b | Yes |
 | 18 | `OPENAT` | Implement (direct) | Worker | No | M10a | Yes |
 | 19 | `CLOSE` | Implement (direct) | Inline or worker | No | M7a | Yes |
 | 20 | `FILES_UPDATE` | Implement | Inline | No | M7a | Yes |
 | 21 | `STATX` | Implement | Worker | No | M10a | Yes |
 | 22 | `READ` | Implement (buffer select) | Worker or poll | No | M3 | Yes |
 | 23 | `WRITE` | Implement | Worker or poll | No | M3 | Yes |
-| 24 | `FADVISE` | Implement | Inline | No | M10b | Not yet (`EINVAL`) |
-| 25 | `MADVISE` | Implement | Inline | No | M10b | Not yet (`EINVAL`) |
+| 24 | `FADVISE` | Implement | Inline | No | M10b | Yes |
+| 25 | `MADVISE` | Implement | Inline | No | M10b | Yes |
 | 26 | `SEND` | Implement | Poll | Yes | M9 | Not yet (`EINVAL`) |
 | 27 | `RECV` | Implement (multishot) | Poll | Yes | M9 | Not yet (`EINVAL`) |
 | 28 | `OPENAT2` | Implement (direct) | Worker | No | M10a | Yes |
 | 29 | `EPOLL_CTL` | Implement | Inline | No | M6 | Not yet (`EINVAL`) |
-| 30 | `SPLICE` | Implement | Poll | Yes | M10b | Not yet (`EINVAL`) |
-| 31 | `PROVIDE_BUFFERS` | Implement | Inline | No | M8 | Not yet (`EINVAL`) |
-| 32 | `REMOVE_BUFFERS` | Implement | Inline | No | M8 | Not yet (`EINVAL`) |
-| 33 | `TEE` | Implement | Poll | Yes | M10b | Not yet (`EINVAL`) |
+| 30 | `SPLICE` | Implement | Poll | Yes | M10b | Yes |
+| 31 | `PROVIDE_BUFFERS` | Implement | Inline | No | M8 | Yes |
+| 32 | `REMOVE_BUFFERS` | Implement | Inline | No | M8 | Yes |
+| 33 | `TEE` | Implement | Poll | Yes | M10b | Yes |
 | 34 | `SHUTDOWN` | Implement | Inline | Yes | M9 | Not yet (`EINVAL`) |
 | 35 | `RENAMEAT` | Implement | Worker | No | M10a | Yes |
 | 36 | `UNLINKAT` | Implement | Worker | No | M10a | Yes |
@@ -928,20 +955,20 @@ A feature bit is advertised only from the milestone that satisfies its obligatio
 | 46 | `URING_CMD` | Refuse (`EINVAL`) | None | None | None | No (refused) |
 | 47 | `SEND_ZC` | Implement as copy | Poll | Yes | M9 | Not yet (`EINVAL`) |
 | 48 | `SENDMSG_ZC` | Implement as copy | Poll | Yes | M9 | Not yet (`EINVAL`) |
-| 49 | `READ_MULTISHOT` | Implement | Poll | No | M8 | Not yet (`EINVAL`) |
+| 49 | `READ_MULTISHOT` | Implement | Poll | No | M8 | Yes |
 | 50 | `WAITID` | Implement | Wait | Yes | M11 | Not yet (`EINVAL`) |
 | 51 | `FUTEX_WAIT` | Implement | Wait | No | M11 | Not yet (`EINVAL`) |
 | 52 | `FUTEX_WAKE` | Implement | Inline | No | M11 | Not yet (`EINVAL`) |
 | 53 | `FUTEX_WAITV` | Implement | Wait | No | M11 | Not yet (`EINVAL`) |
 | 54 | `FIXED_FD_INSTALL` | Implement | Inline | No | M7a | Yes |
-| 55 | `FTRUNCATE` | Implement | Worker | No | M10b | Not yet (`EINVAL`) |
+| 55 | `FTRUNCATE` | Implement | Worker | No | M10b | Yes |
 | 56 | `BIND` | Implement | Inline | Yes | M9 | Not yet (`EINVAL`) |
 | 57 | `LISTEN` | Implement | Inline | Yes | M9 | Not yet (`EINVAL`) |
 | 58 | `RECV_ZC` | Refuse (`EINVAL`) | None | None | None | No (refused) |
 | 59 | `EPOLL_WAIT` | Implement | Poll | No | M6 | Not yet (`EINVAL`) |
-| 60 | `READV_FIXED` | Implement | Worker or poll | No | M7b | Not yet (`EINVAL`) |
-| 61 | `WRITEV_FIXED` | Implement | Worker or poll | No | M7b | Not yet (`EINVAL`) |
-| 62 | `PIPE` | Implement (direct) | Inline | Yes | M10b | Not yet (`EINVAL`) |
+| 60 | `READV_FIXED` | Implement | Worker or poll | No | M7b | Yes |
+| 61 | `WRITEV_FIXED` | Implement | Worker or poll | No | M7b | Yes |
+| 62 | `PIPE` | Implement (direct) | Inline | Yes | M10b | Yes |
 | 63 and above | `NOP128`, `URING_CMD128`, later opcodes | Refuse (`EINVAL`) | None | None | None | No (refused) |
 
 `IORING_REGISTER_PROBE` reports `last_op = 62` and sets `IO_URING_OP_SUPPORTED` exactly for opcodes present in the op registry. Each milestone registers its opcodes from `init`, so the probe result tracks the merged set. "Registered" gives that set today (Section 1.1).
@@ -1016,6 +1043,16 @@ The tables below record each item moved between "implement" and "refuse", and ea
 | :--- | :--- | :--- |
 | Fixed buffer after `munmap`, remap, or registering `MemoryManager` release | Fixed I/O reads or writes the current mapping at the registered virtual range in the registering `MemoryManager`; unmapped pages or a released `MemoryManager` return `EFAULT`, and a fork sharer or `CLONE_BUFFERS` clone observes remaps made by the registering process. | Pinned physical pages registered at `REGISTER_BUFFERS` time stay usable regardless of later `munmap` or remap. |
 | Guest-memory buffer ring after `munmap` or remap | Selection reads the current mapping in the registering memory manager; unmapped pages return `EFAULT`. | Pinned pages stay usable. |
+| `PIPE` with an explicit direct slot | The guest receives the two slot indices. A failed copy to the guest removes both files. When the second slot is out of range, the request fails and the table does not change. | `io_pipe_fixed` copies zeros for an explicit slot. A failed copy removes the file of slot 0. When the second install fails, the first slot has already lost its old file. |
+| File opcodes that share the body of a system call | `SYNC_FILE_RANGE` with only `WAIT_BEFORE` returns `ENOSYS`, as `sync_file_range(2)` does in gVisor. `MADVISE` accepts an unaligned range for advice that has no effect. `FALLOCATE` compares the end of the range with `RLIMIT_FSIZE`, also when the file does not grow. | Linux waits for writeback, returns `EINVAL`, and compares only the new size. |
+| `MADVISE` advice values | `MADVISE` accepts the values of `madvise(2)` in gVisor. `MADV_FREE`, `MADV_COLD`, `MADV_PAGEOUT`, `MADV_POPULATE_READ`, `MADV_POPULATE_WRITE`, and other later values return `EINVAL`. `MADV_REMOVE` returns `ENOSYS`. | `madvise_behavior_valid` accepts these values (`mm/madvise.c`). |
+| Metadata attributes of read and write opcodes | `IORING_FEAT_RW_ATTR` is not advertised, and the engine ignores `attr_type_mask`. | Supports `IORING_RW_ATTR_FLAG_PI`, and returns `EINVAL` for another nonzero mask. |
+| Unknown `rw_flags` bits of `READ`, `WRITE`, `READV`, and `WRITEV` | Checked at prep. The request fails with `EOPNOTSUPP` before the file lookup and ends the submission. | `kiocb_set_rw_flags` checks them at issue, after the file and its mode. `EBADF` therefore wins, and the submission continues. |
+| `F_SETPIPE_SZ` that enlarges a full pipe | `Pipe.SetFifoSize` sends no event. A `SPLICE`, `TEE`, or `WRITE` that waits for room continues only after the next read of the pipe. `write(2)` and `poll(2)` in gVisor have the same limit. | `pipe_resize_ring` wakes the writers. |
+| `splice(2)` from a `fuse` file (not an `io_uring` opcode) | `VFSPipeFD.SpliceFromNonPipe` can pass more bytes than the pipe has room for. The pipe takes a part, and `fuse` reports no byte. A second call then delivers the same bytes again. `IORING_OP_SPLICE` does not use this path for a file that is not `Epollable`. | `do_splice_read` limits the length to the free pages of the pipe. |
+| Pipe that a slow `SPLICE` holds | A `SPLICE` or a `TEE` with only pipes and storage files waits for the pipe lock on its worker. One with a socket, `eventfd`, character device, or file on `{tmpfs, proc, sysfs, cgroup2, devtmpfs}` runs on the task, so its submitter can wait for the lock. `poll(2)`, `epoll`, and `POLL_ADD` on that pipe also wait for the lock. A `fuse` daemon that polls the pipe while it serves the read therefore deadlocks, as with `splice(2)` in gVisor. | Every `SPLICE` and `TEE` waits on `io-wq`. `pipe_poll` takes no mutex. `READ` and `WRITE` on that pipe block their submitter in Linux too, because `anon_pipe_read` and `anon_pipe_write` take the pipe mutex. |
+| `SPLICE` between a pipe and a file that polls, with a race on the pipe | The transfer does not report which end refused it. If other users of the pipe change its state during each attempt of two issues in a row, the request can wait for the end that is ready. It then continues only after an event of that end or a cancel. | A blocking `splice` on `io-wq` waits for the end that refuses. |
+| `SPLICE` from an `inotify` file | Accepted, as in `splice(2)` in gVisor. If the events do not fit into the pipe, it can receive bytes that no CQE reports, and events can be lost. | `EINVAL`, because the file has no `splice_read`. |
 | Direct descriptor from `ACCEPT` | A transient descriptor appears in the owner's table. | No transient descriptor. |
 | SQPOLL task-bound opcodes and pollable socket I/O | `SPLICE`, `TEE`, `PIPE`, socket opcodes, `WAITID`, and pollable socket I/O (`READ`, `WRITE`, `READV`, `WRITEV`, `READ_MULTISHOT`) run as task work on the creator or a compatible sibling. They can interrupt that task and complete with `ECANCELED` when no task shares the creator's address space and descriptor table. | Run on the SQPOLL kernel thread. |
 | `execve` | Surviving requests cancel immediately via the exec hook after image replacement. | Cancelled during `execve`. |
@@ -1281,6 +1318,8 @@ type Result struct {
 	Flags uint32
 	Err   error // linuxerr.ErrWouldBlock arms readiness.
 	More  bool
+
+	Offload bool // The body must run on a worker.
 }
 
 type OpArgs interface{ Release(ctx context.Context) }
@@ -1370,12 +1409,12 @@ M7a adds the fixed file table, direct descriptors, and file resource tags.
 M7b adds registered buffers by memory manager and range (Section 5.2).
 
 - **Behavior**: register opcodes 0, 1, 15, 16, 30; opcodes `READ_FIXED`, `WRITE_FIXED`, `READV_FIXED`, `WRITEV_FIXED`; feature `RSRC_TAGS`.
-- **Files**: create `pkg/sentry/iouring/buffers.go`, its opcode file, `iouringprobe/buffers.go`, and `e2e/iouring_fixedbuf_e2e_test.go`. Upstream cost: 0.
+- **Files**: create `pkg/sentry/iouring/buffers.go`, its opcode file, `iouringprobe/fixedbuf.go`, and `e2e/iouring_fixedbuf_e2e_test.go`. Upstream cost: 0.
 - **Estimate**: 550 lines.
 
 | Test | Proves |
 | :--- | :--- |
-| `TestE2EIOUringBuffers` | Subtests `read-fixed`, `write-fixed`, `readv-fixed`, `buffers-update`, `clone-buffers`, `fixed-after-munmap-efault`, `memlock-enomem`, `rsrc-tags-buffers` pass. |
+| `TestE2EIOUringBuffers` | Subtests `fixed-rw`, `fixed-rw-errors`, `readv-fixed`, `clone-buffers`, `fixed-after-munmap-efault`, `memlock-enomem`, `rsrc-tags-buffers`, `fixed-fork-sharer`, `fixed-sqpoll`, `fixed-exit-inflight` pass. |
 | `TestE2EIOUringBufferBytesArePerSandbox` | A sandbox at its `MaxRegisteredBufferBytes` cap does not reduce the cap of a concurrent sandbox. |
 
 #### M7c: Personalities, Restrictions, and Ring Descriptors
@@ -1400,7 +1439,7 @@ M8 adds buffer groups, buffer rings, and multishot reads.
 
 | Test | Proves |
 | :--- | :--- |
-| `TestE2EIOUringProvidedBuffers` | Subtests `provide-remove`, `buf-ring-user`, `buf-ring-mmap`, `pbuf-status`, `select-read`, `enobufs`, `read-multishot` pass. |
+| `TestE2EIOUringProvidedBuffers` | Subtests `provide-remove`, `buf-ring-user`, `buf-ring-mmap`, `pbuf-status`, `select-read`, `read-multishot`, `read-multishot-errors`, `read-multishot-full-cq` pass. |
 
 #### M9: Network Opcodes
 
@@ -1437,7 +1476,7 @@ M10b adds descriptor-based file opcodes and `PIPE`.
 
 | Test | Proves |
 | :--- | :--- |
-| `TestE2EIOUringFile` | Subtests `fallocate`, `ftruncate`, `fadvise`, `madvise`, `sync-file-range`, `splice-pipe`, `tee`, `pipe-op`, `pipe-op-direct` pass. |
+| `TestE2EIOUringFile` | Subtests `fallocate`, `ftruncate`, `fadvise`, `madvise`, `sync-file-range`, `splice-errors`, `splice-pipe`, `tee`, `pipe-op`, `pipe-op-direct` pass. |
 
 #### M11: MSG_RING, Futex, and Waitid
 
@@ -1467,7 +1506,7 @@ M12 implements Section 7.
 | Test | Proves |
 | :--- | :--- |
 | `TestSQPollIdleSetsNeedWakeup` | After the idle period, the goroutine sets `NEED_WAKEUP` and blocks (`synctest`). |
-| `TestE2EIOUringSQPoll` | Subtests `submit-without-enter`, `need-wakeup`, `sq-wait`, `nonfixed-file`, `socket-op`, `attach-wq`, `sq-aff`, `limit-eperm` pass. |
+| `TestE2EIOUringSQPoll` | Subtests `submit-without-enter`, `need-wakeup`, `sq-wait`, `nonfixed-file`, `socket-op`, `task-bound-op`, `attach-wq`, `sq-aff`, `limit-eperm`, `close-stops-poller`, `exit-stops-poller`, `creator-thread-exit-transfer`, `exec-eownerdead`, `idle-transition-stress`, `setup-flag-combinations` pass. |
 
 #### M13: Checkpoint and Restore (Implemented)
 
@@ -1490,6 +1529,7 @@ func Shutdown(ctx context.Context, k *kernel.Kernel)
 | `TestQuiesceInterruptsAndRequeuesRestartableWorker`, `TestQuiesceRapidResumeAndReQuiesceRestartableWorker`, `TestQuiescePreservesDeliveredFutexWake` | Restart-safe worker requeue, rapid resume/re-quiesce synchronization, and delivered `FUTEX_WAKE` preservation under `-race`. |
 | `TestQuiescePausesTimerArmedByInflightAsyncHelper`, `TestQuiesceReturnsErrBusyWhenConvergenceExhausted`, `TestQuiesceStressConcurrentTimersPollsFutexesWorkers` | Verified quiesce convergence (`assertQuiescedLocked`), pausing timers armed during quiesce, pass-exhaustion rollback, and `liveEngineGoroutines() == 0` under stress. |
 | `TestIOUringQ2RPCFSApplyThenStallWriteNoDoubleApply`, `TestIOUringQ2RPCFSOpenatCreateExclNoSpuriousEEXIST`, `TestIOUringQ2FPosReadRequeuedAndFixedOffsetBufSelectRecycled` | A real `rpcfs` mount keeps checkpoint busy for an applied-then-stalled `WRITE` and `O_CREAT|O_EXCL`, then sends exactly one remote call. It requeues a soft-interrupted `f_pos` `READ` and recycles an `IOSQE_BUFFER_SELECT` buffer across repeated quiesce cycles. |
+| `TestWorkerReturnsToPoll`, `TestWorkerReturnsToPollCancelled`, `TestIOUringNearlyFullPipe`, `TestIOUringSpliceLosersFreeWorker`, `TestIOUringSpliceFileRefuses`, `TestIOUringSpliceNoDuplicate`, `TestIOUringSpliceMessageRace`, `TestIOUringSpliceOwnerExit`, `TestIOUringSpliceBusyPipe`, `TestIOUringSpliceWaitSurvivesQuiesce` | A worker body that finds its pipe not ready returns to poll (Section 3.2). It makes one attempt for each event and holds no worker while it waits. A `SPLICE` from a file delivers each byte once. After the exit of its owner it does not park again. A `SPLICE` or a `TEE` does not block its submitter on a busy pipe. Quiesce does not end the wait. |
 | `TestQuiesceSoftInterruptRequeuesUnmarkedTrackedWorker`, `TestQuiesceSoftInterruptCompletesEINTRAfterSideEffect`, `TestQuiesceSoftInterruptCompletesEINTRForAbortableWorker`, `TestQuiesceSoftInterruptLeavesAbandonedOpenUntilCancel`, `TestQuiesceDoesNotSoftInterruptInlineOpOnWorker`, `TestQuiesceDoesNotSoftInterruptUntrackedNonIdempotentWorker` | Soft interruption rules (Section 9.2). A tracked body without a mark is requeued, and a marked body completes with `-EINTR`. An abortable body that becomes interruptible after it starts completes with `-EINTR` and no requeue. Cancellation closes `Abandoned`, and a marked body then posts `-EINTR`. An inline or untracked non-idempotent body is never soft-interrupted. |
 | `TestIOUringQuiesceTrackedRejectsLocalFiles` | Real `tmpfs` and pipe files do not report side effects. |
 | `TestIOUringCheckpointFUSEMkdirNotRequeued`, `TestRPCFSCreateExclTruncNotSplitBySoftInterrupt` | A `MKDIRAT` that a real `fuse` daemon already applied is not requeued (no second `FUSE_MKDIR`, no `EEXIST`); a soft interruption after a real local-peer `Create` does not split `OPENAT(O_CREAT|O_EXCL|O_TRUNC)`. |

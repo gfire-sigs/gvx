@@ -470,7 +470,9 @@ func isPowerOfTwoU32(v uint32) bool {
 	return v != 0 && v&(v-1) == 0
 }
 
-// ProvideBuffers appends nbufs legacy buffers to buffer group bgid.
+// ProvideBuffers appends nbufs legacy buffers to buffer group bgid. As in
+// Linux v6.18 io_add_buffers, a group holds at most 65535 buffers: a call adds
+// the buffers that fit, and fails with EOVERFLOW only when none fits.
 //
 // +checklocksexclude:r.tableMu
 func (r *Ring) ProvideBuffers(bgid uint16, addr uint64, length uint32, nbufs uint32, startBid uint16) error {
@@ -492,7 +494,15 @@ func (r *Ring) ProvideBuffers(bgid uint16, addr uint64, length uint32, nbufs uin
 		r.tableMu.Unlock()
 		return linuxerr.EINVAL
 	}
-	if !exists {
+	if exists {
+		rem := math.MaxUint16 - g.legacyLen()
+		if rem <= 0 {
+			r.tableMu.Unlock()
+			return linuxerr.EOVERFLOW
+		}
+		nbufs = min(nbufs, uint32(rem))
+	} else {
+		nbufs = min(nbufs, math.MaxUint16)
 		if err := r.registry.tryReservePbufGroup(); err != nil {
 			r.tableMu.Unlock()
 			return err
