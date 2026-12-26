@@ -2,6 +2,10 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [Unreleased]
+
+- Updated gVisor to `release-20261226.0` (`07529b78c8`). `clone(2)` and `fork(2)` inherit non-real-time scheduling policy, I/O priority, and NUMA memory policy from the parent task, and switching an Android task to `SCHED_FIFO` or `SCHED_RR` clears any prior non-real-time policy so children start in `SCHED_NORMAL`. Checkpoints from `v0.44.10002026122500` stay load-compatible.
+
 ## [v0.44.10002026122500] - 2026-12-26
 
 An unmodified Android 16 image (`redroid/redroid:16.0.0_64only-latest`) boots to `sys.boot_completed=1` with `-android-devices` on Windows `whpx`. Windows also gets a Direct3D 11 `virgl` GPU worker, and opt-in `io_uring` covers the remaining planned opcodes.
