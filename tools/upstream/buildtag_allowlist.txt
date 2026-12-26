@@ -58,6 +58,7 @@ seam pkg/sentry/fsimpl/overlay/overlay.go
 # write permission checks across overlay operations (scratch_xplat.go).
 # ensureOpenableLocked enforces MS_NODEV before delegating device opens
 # to an underlying layer mount.
+# RmdirAt and UnlinkAt check MayExec before lookup and MayWrite after lookup.
 seam pkg/sentry/fsimpl/overlay/filesystem.go
 seam pkg/sentry/fsimpl/overlay/regular_file.go
 # PrepareSave drains and latches fs.unused closed until BeforeResume
@@ -168,6 +169,11 @@ seam pkg/sentry/kernel/task.go
 # registered pre-exec, exec, and exit hooks (pkg/sentry/kernel/task_exit_hook_xplat.go).
 # Unhandled user faults pass signal number, address, access type, and page presence to
 # arch.Context64.SetFaultAccess (pkg/sentry/arch/signal_fault_xplat.go).
+# An instruction fetch fault on the vsyscall page calls emulateVsyscall
+# (pkg/sentry/kernel/seccomp_vsyscall_xplat.go). Linux 4.8 and later run the seccomp filters again
+# after the PTRACE_EVENT_SECCOMP stop (seccomp(2)), so a tracer cannot change the arguments of a
+# vsyscall to escape the filters. A vsyscall that the filters deny or that the tracer skips returns
+# to its caller.
 seam pkg/sentry/kernel/task_run.go
 seam pkg/sentry/kernel/task_sched.go
 # Timekeeper tracks lastRefreshResets and resetCounter across update and
@@ -234,6 +240,10 @@ seam pkg/sentry/socket/netstack/packetmmap/endpoint.go
 # /sys/devices/system/node/node0/cpuN links each CPU (pkg/sentry/fsimpl/sys/numa_xplat.go).
 # /sys/devices/virtual/block lists the named disks, which exist only with Android devices
 # (addNamedBlockDir in pkg/sentry/fsimpl/sys/blockclass_xplat.go).
+# /sys/class/input, /sys/devices/virtual/input, and the links 13:N of /sys/dev/char list the input
+# devices of an Android guest (addInputDirs and newCharDir in pkg/sentry/fsimpl/sys/input_xplat.go).
+# GetFilesystem also applies VFS-registered extension topologies via topologiesOf(vfsObj)
+# (pkg/sentry/fsimpl/sys/topology_xplat.go) when InternalData is nil.
 seam pkg/sentry/fsimpl/sys/sys.go
 # /proc/diskstats and /proc/partitions list the disks of the sandbox
 # (pkg/sentry/fsimpl/proc/diskstats_xplat.go).
@@ -328,6 +338,9 @@ seam pkg/sentry/socket/netlink/netfilter/protocol.go
 # An Android guest changes the bind groups, the membership of NETLINK_ROUTE, SO_TIMESTAMP, and the
 # source group of a uevent datagram. Other guests keep the result of main
 # (pkg/sentry/socket/netlink/android_xplat.go, pkg/sentry/socket/netlink/kernel_datagram_xplat.go).
+# A uevent socket records how far its reader has read. The create call of /dev/uinput then waits
+# for the reader (pkg/sentry/socket/netlink/progress_xplat.go). The seams are the progress field,
+# the start hook of RecvMsg, and one call in Readiness.
 #
 # Multicast group seams: supportedGroups includes RTNLGRP_IPV4_RULE and RTNLGRP_IPV6_RULE, and
 # joinGroups, joinGroup, and leaveGroup validate groups against joinableGroups (groups_xplat.go).
@@ -498,7 +511,7 @@ seam pkg/sentry/kernel/ptrace_amd64.go
 
 # The amd64 signal frame of a SIGSEGV or SIGBUS from a user fault holds the trap number 14 and the
 # page fault error code, as in Linux (pkg/sentry/arch/signal_amd64_fault_xplat.go). A nested Sentry
-# reads them to learn the access of the fault.
+# reads them to learn the access of the fault. SignalSetup also preserves valid ds/es selectors.
 seam pkg/sentry/arch/signal_amd64.go
 
 # A host kernel that is a Sentry may give a page fault no error code or ESR value. The platform context
@@ -516,6 +529,11 @@ seam pkg/sentry/platform/systrap/usertrap/usertrap_amd64.go
 # ran on the alternate stack, as __save_altstack in Linux sets it. The seam is in
 # deliverSignalToHandler.
 seam pkg/sentry/kernel/task_signals.go
+# Content seam: a zombie thread group leader acknowledges ignored parent notices on detach
+# and wakes its tracer and parent when the last sibling is reaped
+# (ignoreParentNoticeLocked and notifyLeaderOnLastSiblingReapLocked in
+# pkg/sentry/kernel/task_exit_xplat.go).
+seam pkg/sentry/kernel/task_exit.go
 
 # Content seams: Waiter, Sleeper, and the systrap fast-path monitor use atomic RMW swaps before
 # their paired loads. QEMU TCG on arm64 then emits a full barrier between the store and the load.

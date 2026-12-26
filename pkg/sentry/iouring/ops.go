@@ -174,6 +174,13 @@ type OpDesc struct {
 	// the save. The worker context evaluates it in BlockOn on the body's own
 	// goroutine. Nil means no abortable wait.
 	QuiesceAbortableWait func(w waiter.Waitable) bool
+	// InlineMayBlock reports whether an inline Issue of a ClassInline request
+	// can wait for storage or a guest daemon. Such a request runs on a worker,
+	// as if it had IOSQE_ASYNC. t is the submitting task, or nil off-task, and
+	// fdt is the descriptor table that Issue uses. The target can change
+	// between this check and Issue, so the check bounds the common case only.
+	// Nil means false.
+	InlineMayBlock func(t *kernel.Task, fdt *kernel.FDTable, req *Request) bool
 }
 
 // SideEffectReporter is implemented by a vfs.FilesystemImpl whose operations

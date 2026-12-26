@@ -283,7 +283,7 @@ func populateFileSlots(t *kernel.Task, dataAddr, tagsAddr hostarch.Addr, slots [
 			if file == nil {
 				return linuxerr.EBADF
 			}
-			if _, isRing := FromFile(file); isRing {
+			if !canRegisterFile(file) {
 				file.DecRef(t)
 				return linuxerr.EBADF
 			}
@@ -359,10 +359,12 @@ func (r *Ring) registerFilesUpdate(t *kernel.Task, arg hostarch.Addr, nrArgs uin
 		return 0, err
 	}
 	up.UnmarshalBytes(buf[:])
-	if up.Resv != 0 || up.Offset == linux.IORING_FILE_INDEX_ALLOC {
+	if up.Resv != 0 {
 		return 0, linuxerr.EINVAL
 	}
-	return r.updateFilesRange(t, t.FDTable(), t.MemoryManager(), up.Offset, hostarch.Addr(up.Fds), 0, nrArgs)
+	return r.updateFilesRange(t, t.FDTable(), t.MemoryManager(), filesUpdateRange{
+		offset: up.Offset, nr: nrArgs, dataAddr: hostarch.Addr(up.Fds),
+	})
 }
 
 // +checklocksexclude:r.submitMu
@@ -381,10 +383,12 @@ func (r *Ring) registerFilesUpdate2(t *kernel.Task, arg hostarch.Addr, nrArgs ui
 		return 0, err
 	}
 	up.UnmarshalBytes(buf[:])
-	if up.Nr == 0 || up.Resv != 0 || up.Resv2 != 0 || up.Offset == linux.IORING_FILE_INDEX_ALLOC {
+	if up.Nr == 0 || up.Resv != 0 || up.Resv2 != 0 {
 		return 0, linuxerr.EINVAL
 	}
-	return r.updateFilesRange(t, t.FDTable(), t.MemoryManager(), up.Offset, hostarch.Addr(up.Data), hostarch.Addr(up.Tags), up.Nr)
+	return r.updateFilesRange(t, t.FDTable(), t.MemoryManager(), filesUpdateRange{
+		offset: up.Offset, nr: up.Nr, dataAddr: hostarch.Addr(up.Data), tagsAddr: hostarch.Addr(up.Tags),
+	})
 }
 
 // UpdateFilesFromOp executes an IORING_OP_FILES_UPDATE request against r,
@@ -400,24 +404,24 @@ func (r *Ring) UpdateFilesFromOp(ctx context.Context, fdt *kernel.FDTable, uio u
 	if alloc {
 		return r.updateFilesAlloc(ctx, fdt, uio, addr, nrArgs)
 	}
-	return r.updateFilesRange(ctx, fdt, uio, offset, addr, 0, nrArgs)
+	return r.updateFilesRange(ctx, fdt, uio, filesUpdateRange{offset: offset, nr: nrArgs, dataAddr: addr})
 }
 
 // +checklocksexclude:r.submitMu
 // +checklocksexclude:r.tableMu
 // +checklocksexclude:r.mu
-func (r *Ring) updateFilesRange(ctx context.Context, fdt *kernel.FDTable, uio usermem.IO, offset uint32, dataAddr, tagsAddr hostarch.Addr, nr uint32) (int, error) {
-	if nr == 0 {
+func (r *Ring) updateFilesRange(ctx context.Context, fdt *kernel.FDTable, uio usermem.IO, up filesUpdateRange) (int, error) {
+	if up.nr == 0 {
 		return 0, linuxerr.EINVAL
+	}
+	if uint64(up.offset)+uint64(up.nr) > math.MaxUint32 {
+		return 0, linuxerr.EOVERFLOW
 	}
 	tableLen, registered := r.fileTableLen()
 	if !registered {
 		return 0, linuxerr.ENXIO
 	}
-	if uint64(offset)+uint64(nr) > math.MaxUint32 {
-		return 0, linuxerr.EOVERFLOW
-	}
-	if uint64(offset)+uint64(nr) > uint64(tableLen) {
+	if uint64(up.offset)+uint64(up.nr) > uint64(tableLen) {
 		return 0, linuxerr.EINVAL
 	}
 
@@ -425,92 +429,15 @@ func (r *Ring) updateFilesRange(ctx context.Context, fdt *kernel.FDTable, uio us
 		done    int
 		loopErr error
 		dropped []*rsrcNode
-		fdBuf   [4]byte
-		tagBuf  [8]byte
 	)
-	for i := range nr {
-		fd := int32(-1)
-		if dataAddr != 0 {
-			entryAddr, ok := elemAddr(dataAddr, i, 4)
-			if !ok {
-				loopErr = linuxerr.EFAULT
-				break
-			}
-			if err := copyInUser(ctx, uio, entryAddr, fdBuf[:]); err != nil {
-				loopErr = err
-				break
-			}
-			fd = int32(hostarch.ByteOrder.Uint32(fdBuf[:]))
-		}
-		var tag uint64
-		if tagsAddr != 0 {
-			entryAddr, ok := elemAddr(tagsAddr, i, 8)
-			if !ok {
-				loopErr = linuxerr.EFAULT
-				break
-			}
-			if err := copyInUser(ctx, uio, entryAddr, tagBuf[:]); err != nil {
-				loopErr = err
-				break
-			}
-			tag = hostarch.ByteOrder.Uint64(tagBuf[:])
-		}
-
-		if fd == linux.IORING_REGISTER_FILES_SKIP {
-			done++
-			continue
-		}
-		if fd == -1 && tag != 0 {
-			loopErr = linuxerr.EINVAL
-			break
-		}
-
-		var newNode *rsrcNode
-		if fd != -1 {
-			if fdt == nil {
-				loopErr = linuxerr.EBADF
-				break
-			}
-			file, _ := fdt.Get(fd)
-			if file == nil {
-				loopErr = linuxerr.EBADF
-				break
-			}
-			if _, isRing := FromFile(file); isRing {
-				releaseDroppedOne(ctx, r.registry, poolBase{k: r.k}, droppedRefs{file: file})
-				loopErr = linuxerr.EBADF
-				break
-			}
-			newNode = newFileRsrcNode(file, tag)
-		}
-
-		slot := offset + i
-		r.tableMu.Lock()
-		if !r.files.registered {
-			r.tableMu.Unlock()
-			if newNode != nil {
-				releaseDroppedOne(ctx, r.registry, poolBase{k: r.k}, droppedRefs{file: newNode.file})
-			}
-			loopErr = linuxerr.ENXIO
-			break
-		}
-		if uint64(slot) >= uint64(len(r.files.slots)) {
-			r.tableMu.Unlock()
-			if newNode != nil {
-				releaseDroppedOne(ctx, r.registry, poolBase{k: r.k}, droppedRefs{file: newNode.file})
-			}
-			loopErr = linuxerr.EINVAL
-			break
-		}
-		oldNode := r.files.slots[slot]
-		r.files.slots[slot] = newNode
-		if newNode == nil && slot < r.files.allocHint {
-			r.files.allocHint = slot
-		}
-		r.tableMu.Unlock()
-
+	for i := range up.nr {
+		var oldNode *rsrcNode
+		oldNode, loopErr = r.updateFileSlot(ctx, fdt, uio, up, i)
 		if oldNode != nil {
 			dropped = append(dropped, oldNode)
+		}
+		if loopErr != nil {
+			break
 		}
 		done++
 	}
@@ -522,23 +449,165 @@ func (r *Ring) updateFilesRange(ctx context.Context, fdt *kernel.FDTable, uio us
 	return 0, loopErr
 }
 
+// updateFileSlot applies entry i of up and returns the node that it removed
+// from the slot. As Linux v6.18 __io_sqe_files_update does, a descriptor that
+// cannot be registered still clears the slot.
+//
+// +checklocksexclude:r.tableMu
+func (r *Ring) updateFileSlot(ctx context.Context, fdt *kernel.FDTable, uio usermem.IO, up filesUpdateRange, i uint32) (*rsrcNode, error) {
+	fd, tag, err := up.entry(ctx, uio, i)
+	if err != nil {
+		return nil, err
+	}
+	if (fd == linux.IORING_REGISTER_FILES_SKIP || fd == -1) && tag != 0 {
+		return nil, linuxerr.EINVAL
+	}
+	if fd == linux.IORING_REGISTER_FILES_SKIP {
+		return nil, nil
+	}
+
+	var (
+		newNode *rsrcNode
+		fileErr error
+	)
+	if fd != -1 {
+		var file *vfs.FileDescription
+		if file, fileErr = r.fileForSlot(ctx, fdt, fd); fileErr == nil {
+			newNode = newFileRsrcNode(file, tag)
+		}
+	}
+	oldNode, err := r.replaceFileSlot(up.offset+i, newNode)
+	if err != nil {
+		if newNode != nil {
+			releaseDroppedOne(ctx, r.registry, poolBase{k: r.k}, droppedRefs{file: newNode.file})
+		}
+		return nil, err
+	}
+	return oldNode, fileErr
+}
+
+// replaceFileSlot stores node, which may be nil, in slot and returns the
+// previous node.
+//
+// +checklocksexclude:r.tableMu
+func (r *Ring) replaceFileSlot(slot uint32, node *rsrcNode) (*rsrcNode, error) {
+	r.tableMu.Lock()
+	defer r.tableMu.Unlock()
+	if !r.files.registered {
+		return nil, linuxerr.ENXIO
+	}
+	if uint64(slot) >= uint64(len(r.files.slots)) {
+		return nil, linuxerr.EINVAL
+	}
+	oldNode := r.files.slots[slot]
+	r.files.slots[slot] = node
+	if node == nil && slot < r.files.allocHint {
+		r.files.allocHint = slot
+	}
+	return oldNode, nil
+}
+
+// fileForSlot returns a reference on the file that fd names in fdt. It refuses
+// a ring and an O_PATH file, as Linux fget and io_is_uring_fops do.
+func (r *Ring) fileForSlot(ctx context.Context, fdt *kernel.FDTable, fd int32) (*vfs.FileDescription, error) {
+	if fdt == nil {
+		return nil, linuxerr.EBADF
+	}
+	file, _ := fdt.Get(fd)
+	if file == nil {
+		return nil, linuxerr.EBADF
+	}
+	if !canRegisterFile(file) {
+		releaseDroppedOne(ctx, r.registry, poolBase{k: r.k}, droppedRefs{file: file})
+		return nil, linuxerr.EBADF
+	}
+	return file, nil
+}
+
+// canRegisterFile reports whether file may enter the table through its
+// descriptor. A direct OPENAT with O_PATH can still install an O_PATH file, as
+// in Linux.
+func canRegisterFile(file *vfs.FileDescription) bool {
+	_, isRing := FromFile(file)
+	return !isRing && file.StatusFlags()&linux.O_PATH == 0
+}
+
+// filesUpdateRange describes an update of nr slots from offset. dataAddr is the
+// guest array of descriptors, and tagsAddr is the optional array of tags.
+type filesUpdateRange struct {
+	offset, nr         uint32
+	dataAddr, tagsAddr hostarch.Addr
+}
+
+// entry copies in the descriptor and the tag of entry i.
+func (up filesUpdateRange) entry(ctx context.Context, uio usermem.IO, i uint32) (int32, uint64, error) {
+	var (
+		buf [8]byte
+		tag uint64
+	)
+	if up.tagsAddr != 0 {
+		addr, ok := elemAddr(up.tagsAddr, i, 8)
+		if !ok {
+			return 0, 0, linuxerr.EFAULT
+		}
+		if err := copyInUser(ctx, uio, addr, buf[:]); err != nil {
+			return 0, 0, err
+		}
+		tag = hostarch.ByteOrder.Uint64(buf[:])
+	}
+	addr, ok := elemAddr(up.dataAddr, i, 4)
+	if !ok || up.dataAddr == 0 {
+		return 0, 0, linuxerr.EFAULT
+	}
+	if err := copyInUser(ctx, uio, addr, buf[:4]); err != nil {
+		return 0, 0, err
+	}
+	return int32(hostarch.ByteOrder.Uint32(buf[:4])), tag, nil
+}
+
+// allocInterrupted stops updateFilesAlloc on checkpoint quiesce, fatal task
+// kill (SIGKILL), or worker cancellation. Ordinary pending signals such as
+// Go runtime SIGURG must not abort a non-blocking FILES_UPDATE with EINTR.
+func allocInterrupted(ctx context.Context, reg *Registry) bool {
+	if reg.isQuiescing() {
+		return true
+	}
+	if ctx == nil {
+		return false
+	}
+	if t := kernel.TaskFromContext(ctx); t != nil {
+		return t.Killed()
+	}
+	return ctx.Interrupted()
+}
+
 // +checklocksexclude:r.submitMu
 // +checklocksexclude:r.tableMu
 // +checklocksexclude:r.mu
 func (r *Ring) updateFilesAlloc(ctx context.Context, fdt *kernel.FDTable, uio usermem.IO, dataAddr hostarch.Addr, nr uint32) (int, error) {
-	if _, registered := r.fileTableLen(); !registered {
+	tableLen, registered := r.fileTableLen()
+	if !registered {
 		return 0, linuxerr.ENXIO
 	}
 	if dataAddr == 0 || uio == nil {
 		return 0, linuxerr.EFAULT
 	}
 
+	// Linux io_files_update_with_index_alloc holds ctx->uring_lock across the
+	// loop so at most tableLen slots can be allocated in one call. Bounding nr
+	// to tableLen (which is <= maxFixedFilesPerRing) prevents an unbounded loop
+	// if another thread concurrently frees slots.
+	limit := min(nr, uint32(tableLen))
 	var (
 		done    int
 		loopErr error
 		fdBuf   [4]byte
 	)
-	for i := range nr {
+	for i := range limit {
+		if allocInterrupted(ctx, r.registry) {
+			loopErr = linuxerr.EINTR
+			break
+		}
 		entryAddr, ok := elemAddr(dataAddr, i, 4)
 		if !ok {
 			loopErr = linuxerr.EFAULT
@@ -548,23 +617,9 @@ func (r *Ring) updateFilesAlloc(ctx context.Context, fdt *kernel.FDTable, uio us
 			loopErr = err
 			break
 		}
-		fd := int32(hostarch.ByteOrder.Uint32(fdBuf[:]))
-		if fd < 0 {
-			loopErr = linuxerr.EINVAL
-			break
-		}
-		if fdt == nil {
-			loopErr = linuxerr.EBADF
-			break
-		}
-		file, _ := fdt.Get(fd)
-		if file == nil {
-			loopErr = linuxerr.EBADF
-			break
-		}
-		if _, isRing := FromFile(file); isRing {
-			releaseDroppedOne(ctx, r.registry, poolBase{k: r.k}, droppedRefs{file: file})
-			loopErr = linuxerr.EBADF
+		file, err := r.fileForSlot(ctx, fdt, int32(hostarch.ByteOrder.Uint32(fdBuf[:])))
+		if err != nil {
+			loopErr = err
 			break
 		}
 		newNode := newFileRsrcNode(file, 0)
@@ -590,7 +645,10 @@ func (r *Ring) updateFilesAlloc(ctx context.Context, fdt *kernel.FDTable, uio us
 	if done > 0 {
 		return done, nil
 	}
-	return 0, loopErr
+	if loopErr != nil {
+		return 0, loopErr
+	}
+	return 0, linuxerr.ENFILE
 }
 
 // +checklocksexclude:r.submitMu
@@ -671,17 +729,16 @@ func (r *Ring) registerFileAllocRange(t *kernel.Task, arg hostarch.Addr, nrArgs 
 	}
 	end := uint32(end64)
 
+	// As in Linux v6.18 io_register_file_alloc_range, a ring without a table has
+	// zero slots.
 	r.tableMu.Lock()
-	if !r.files.registered {
-		r.tableMu.Unlock()
-		return 0, linuxerr.ENXIO
-	}
 	if uint64(end) > uint64(len(r.files.slots)) {
 		r.tableMu.Unlock()
 		return 0, linuxerr.EINVAL
 	}
 	r.files.allocStart = rng.Off
 	r.files.allocEnd = end
+	r.files.allocHint = rng.Off
 	r.tableMu.Unlock()
 	return 0, nil
 }

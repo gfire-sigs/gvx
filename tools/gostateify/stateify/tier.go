@@ -68,6 +68,7 @@ var tier1Prefixes = []string{
 	"pkg/sentry/devices/ashmem/",
 	"pkg/sentry/devices/dmaheap/",
 	"pkg/sentry/devices/loopdev/",
+	"pkg/sentry/devices/input/",
 	"pkg/sentry/bpfmap/",
 	"pkg/sentry/fsimpl/chunkcache/",
 	"pkg/sentry/fsimpl/fsutilx/",

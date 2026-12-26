@@ -227,7 +227,7 @@ func TestAndroidExtensionInspectAndStats(t *testing.T) {
 	if err := bound.AttachKernel(context.Background(), &KernelEnv{VFS: vfsObj}); err != nil {
 		t.Fatalf("AttachKernel: %v", err)
 	}
-	const want = `{"file_systems":["binder"],"devices":["/dev/loop-control","/dev/dma_heap/system","/dev/ashmem","/dev/hw_random"]}`
+	const want = `{"file_systems":["binder"],"devices":["/dev/loop-control","/dev/dma_heap/system","/dev/ashmem","/dev/hw_random","/dev/uinput"]}`
 	inspect, err := bound.Inspect()
 	if err != nil || string(inspect) != want {
 		t.Errorf("Inspect = %s, %v; want %s", inspect, err, want)
@@ -237,8 +237,8 @@ func TestAndroidExtensionInspectAndStats(t *testing.T) {
 		t.Errorf("Stats = %s, %v; want %s", stats, err, want)
 	}
 	var report androidReport
-	if err := json.Unmarshal(inspect, &report); err != nil || len(report.Devices) != 4 {
-		t.Errorf("Inspect does not decode to four devices: %+v, %v", report, err)
+	if err := json.Unmarshal(inspect, &report); err != nil || len(report.Devices) != 5 {
+		t.Errorf("Inspect does not decode to five devices: %+v, %v", report, err)
 	}
 }
 

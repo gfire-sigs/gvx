@@ -86,6 +86,12 @@ type fakeRenderer struct {
 	nilResShm   bool
 
 	unrefed       []unrefCall
+	shares        bool // the fake grants the attachment of resources
+	attached      []unrefCall
+	detached      []unrefCall
+	attachErr     error
+	attachGate    chan struct{}
+	attachEntered chan struct{}
 	submits       []submitCall
 	submitErr     error
 	submitGate    chan struct{}
@@ -99,7 +105,10 @@ type fakeRenderer struct {
 	lost           bool
 }
 
-var _ Renderer = (*fakeRenderer)(nil)
+var (
+	_ Renderer       = (*fakeRenderer)(nil)
+	_ ResourceSharer = (*fakeRenderer)(nil)
+)
 
 func newFakeRenderer() *fakeRenderer {
 	capData := make([]byte, 160)
@@ -137,6 +146,14 @@ func newFakeVirglRenderer() *fakeRenderer {
 		contexts:  make(map[uint32]createCall),
 		blobViews: make(map[uint32][]byte),
 	}
+}
+
+// newFakeSharingRenderer returns a virgl fake that grants the attachment of
+// resources, as the renderer of Windows does.
+func newFakeSharingRenderer() *fakeRenderer {
+	f := newFakeVirglRenderer()
+	f.shares = true
+	return f
 }
 
 func (f *fakeRenderer) Mode() gpuproto.Mode {
@@ -595,4 +612,81 @@ func (f *fakeRenderer) wasResCanceled() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.resCanceled
+}
+
+// SharesResources implements ResourceSharer.SharesResources.
+func (f *fakeRenderer) SharesResources() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.shares
+}
+
+// AttachResource implements ResourceSharer.AttachResource.
+func (f *fakeRenderer) AttachResource(ctx stdcontext.Context, ctxID, resID uint32) error {
+	f.mu.Lock()
+	gate := f.attachGate
+	entered := f.attachEntered
+	f.mu.Unlock()
+
+	if entered != nil {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+	}
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			// A caller that gives up leaves the renderer with the request. The fake
+			// records it as the renderer would: attached, until a detach follows.
+			f.mu.Lock()
+			f.attached = append(f.attached, unrefCall{ctxID: ctxID, resID: resID})
+			f.ops = append(f.ops, fakeOp{kind: "AttachResource", ctxID: ctxID, resID: resID})
+			f.mu.Unlock()
+			return ctx.Err()
+		}
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.lost {
+		return fmt.Errorf("fakeRenderer: %w", gpuproto.ErrRendererLost)
+	}
+	if f.attachErr != nil {
+		return f.attachErr
+	}
+	f.attached = append(f.attached, unrefCall{ctxID: ctxID, resID: resID})
+	f.ops = append(f.ops, fakeOp{kind: "AttachResource", ctxID: ctxID, resID: resID})
+	return nil
+}
+
+// DetachResource implements ResourceSharer.DetachResource.
+func (f *fakeRenderer) DetachResource(ctxID, resID uint32) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.detached = append(f.detached, unrefCall{ctxID: ctxID, resID: resID})
+	f.ops = append(f.ops, fakeOp{kind: "DetachResource", ctxID: ctxID, resID: resID})
+	if f.lost {
+		return fmt.Errorf("fakeRenderer: %w", gpuproto.ErrRendererLost)
+	}
+	return nil
+}
+
+func (f *fakeRenderer) attachCalls() []unrefCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.attached)
+}
+
+func (f *fakeRenderer) detachCalls() []unrefCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.detached)
+}
+
+func (f *fakeRenderer) setAttachErr(err error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.attachErr = err
 }

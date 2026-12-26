@@ -90,6 +90,7 @@ _Static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "the protocol is littl
 #define GVX_GPU_EXIT_PROTOCOL 5
 #define GVX_GPU_EXIT_SELFTEST 6
 #define GVX_GPU_EXIT_MEMORY_LIMIT 7
+#define GVX_GPU_EXIT_DEVICE_LOST 8
 
 #define GVX_GPU_ARG_SELFTEST "--selftest"
 #define GVX_GPU_ARG_STALL_FENCES "--test-stall-fences"

@@ -197,7 +197,7 @@ flowchart TD
 
 - **Same-architecture only**: Guest binaries must match the host CPU (`linux/arm64` or `linux/amd64`); Intel Macs (`darwin/amd64`) are unsupported.
 - **Omitted kernel interfaces**: Loadable kernel modules (`insmod`), eBPF, and `nftables` are unsupported (use `IPTABLES_MODE=legacy`).
-- **Opt-in `io_uring`**: Enable `io_uring` with `-io-uring` or `gvx.Config.IOUring` (default returns `ENOSYS`). Only the `NOP`, poll, timeout, cancel, and read and write opcodes are registered so far; other opcodes return `EINVAL`. Open rings, armed requests, timers, futex waits, and `SQPOLL` rings save and restore across checkpoints; `IOPOLL`, `SQE128`, `CQE32`, `NO_MMAP`, and `URING_CMD` return `EINVAL`.
+- **Opt-in `io_uring`**: Enable `io_uring` with `-io-uring` or `gvx.Config.IOUring` (default returns `ENOSYS`). Only the `NOP`, poll, timeout, cancel, read and write, path, extended attribute, and descriptor opcodes are registered so far; other opcodes return `EINVAL`. Open rings, armed requests, timers, futex waits, and `SQPOLL` rings save and restore across checkpoints; `IOPOLL`, `SQE128`, `CQE32`, `NO_MMAP`, and `URING_CMD` return `EINVAL`.
 - **Windows `systrap` scope**: `--backend=systrap` serves trusted workloads only; AddressSanitizer and 64-bit Wine require `whpx`.
 - **Databases and default GPU scope**: Relational databases (PostgreSQL, SQLite) lack CI coverage; default pure-Go builds omit host GPU acceleration (macOS `-gpu=venus`/`-gpu=virgl` requires `-tags ext_gpu` and `gvx-gpu-renderer`).
 
@@ -306,7 +306,7 @@ See [`CONTRIBUTING.md`](CONTRIBUTING.md) for deliverables, cross-compilation, st
 | :--- | :--- |
 | `Apache-2.0` | `github.com/distribution/reference` v0.6.0, `github.com/google/btree` v1.1.2, `github.com/opencontainers/image-spec` v1.1.1 |
 | `Apache-2.0 AND BSD-3-Clause AND MIT` | `github.com/klauspost/compress` v1.20.5 |
-| `BSD-3-Clause` | `golang.org/x/arch` v0.32.0, `golang.org/x/crypto` v0.59.0, `golang.org/x/exp` v0.0.0-20250711185948-6ae5c78190dc, `golang.org/x/mod` v0.43.0, `golang.org/x/net` v0.63.0, `golang.org/x/sync` v0.25.0, `golang.org/x/sys` v0.50.0, `golang.org/x/text` v0.44.0, `golang.org/x/time` v0.15.0, `google.golang.org/protobuf` v1.36.11 |
+| `BSD-3-Clause` | `golang.org/x/arch` v0.32.0, `golang.org/x/crypto` v0.59.0, `golang.org/x/exp` v0.0.0-20250711185948-6ae5c78190dc, `golang.org/x/mod` v0.43.0, `golang.org/x/net` v0.63.0, `golang.org/x/sync` v0.25.0, `golang.org/x/sys` v0.51.0, `golang.org/x/text` v0.44.0, `golang.org/x/time` v0.15.0, `google.golang.org/protobuf` v1.36.11 |
 | `MIT` | `golang.zx2c4.com/wintun` v0.0.0-20230126152724-0fa3db229ce2, `golang.zx2c4.com/wireguard` v0.0.0-20261006164505-2631ce99a06f, `gopkg.in/yaml.v3` v3.0.1 |
 | `NOASSERTION` | `github.com/opencontainers/go-digest` v1.0.0 |
 
