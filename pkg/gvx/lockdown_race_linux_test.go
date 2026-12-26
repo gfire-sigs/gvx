@@ -101,10 +101,10 @@ func runRaceLockdownChild(t *testing.T) {
 	}
 }
 
-// TestRaceSeccompFilterEnforcesOmitInstrumentation compiles and executes the
-// production seccomp filter on Linux to verify OmitInstrumentation and
-// raceRuntimeRules directly, independent of Landlock.
-func TestRaceSeccompFilterEnforcesOmitInstrumentation(t *testing.T) {
+// compileIsolatedSentryFilter builds the SDK filter without host directories,
+// networking, or platform-specific syscall grants.
+func compileIsolatedSentryFilter(t *testing.T) bpf.Program {
+	t.Helper()
 	opt := config.Options{
 		Platform:            platform.StaticSeccompInfo{PlatformName: "test", Filters: seccomp.NewSyscallRules()},
 		HostFS:              config.HostFSNone,
@@ -128,19 +128,14 @@ func TestRaceSeccompFilterEnforcesOmitInstrumentation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("bpf.Compile: %v", err)
 	}
-	arch := testAuditArch(t)
-	execCall := func(t *testing.T, nr int32, args [6]uint64) linux.BPFAction {
-		t.Helper()
-		data := linux.SeccompData{Nr: nr, Arch: arch, Args: args}
-		buf := make([]byte, data.SizeBytes())
-		data.MarshalUnsafe(buf)
-		ret, err := bpf.Exec[bpf.NativeEndian](compiled, buf)
-		if err != nil {
-			t.Fatalf("bpf.Exec(nr=%d): %v", nr, err)
-		}
-		return linux.BPFAction(ret)
-	}
+	return compiled
+}
 
+// TestRaceSeccompFilterEnforcesOmitInstrumentation compiles and executes the
+// production seccomp filter on Linux to verify OmitInstrumentation and
+// raceRuntimeRules directly, independent of Landlock.
+func TestRaceSeccompFilterEnforcesOmitInstrumentation(t *testing.T) {
+	compiled := compileIsolatedSentryFilter(t)
 	wantEPERM := linux.SECCOMP_RET_ERRNO.WithReturnCode(uint16(unix.EPERM))
 	wantKill := linux.SECCOMP_RET_KILL_PROCESS
 	if seccompLogOnly {
@@ -218,7 +213,7 @@ func TestRaceSeccompFilterEnforcesOmitInstrumentation(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := execCall(t, tc.nr, tc.args); got != tc.want {
+			if got := execSyscallAction(t, compiled, tc.nr, tc.args); got != tc.want {
 				t.Errorf("BPF action = %#x, want %#x", got, tc.want)
 			}
 		})
