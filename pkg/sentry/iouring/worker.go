@@ -173,10 +173,18 @@ func (wp *workerPool) restoreQueued(req *Request) {
 // +checklocksexclude:wp.mu
 func (wp *workerPool) runLoop(req *Request) {
 	for {
-		req.runOnWorker()
+		back := req.runOnWorker()
 
 		wp.mu.Lock()
 		delete(wp.runningReqs, req)
+		if back != nil {
+			// returnToPoll can hand req to another worker, whose
+			// runningReqs entry this goroutine must not delete. It still
+			// counts as running, so quiesce waits for the arming.
+			wp.mu.Unlock()
+			req.returnToPoll(back)
+			wp.mu.Lock()
+		}
 		if wp.gateClosed || len(wp.queue) == 0 || wp.running > wp.maxWorkers {
 			wp.running--
 			if wp.running == 0 && wp.idleCh != nil {

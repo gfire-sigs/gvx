@@ -193,6 +193,15 @@ func resolveCancelFile(r *Ring, t *kernel.Task, id *capturedIdentity, flags uint
 	if file == nil {
 		return nil, nil, linuxerr.EBADF
 	}
+	// Linux looks fd up with fget, which refuses an O_PATH file.
+	if file.StatusFlags()&linux.O_PATH != 0 {
+		if t != nil {
+			file.DecRef(t)
+		} else {
+			r.registry.submitDrop(supervisorContext(r.k), func(ctx context.Context) { file.DecRef(ctx) })
+		}
+		return nil, nil, linuxerr.EBADF
+	}
 	return file, nil, nil
 }
 
@@ -390,10 +399,11 @@ func runningCountsForAll(cand *Request, crit *cancelCriteria) bool {
 // cancelFoundRunning reports whether a cancel that did not win cand found it
 // running, which ASYNC_CANCEL reports as -EALREADY (Linux
 // IO_WQ_CANCEL_RUNNING). A target this cancel interrupted was running when
-// found, even if its worker has since completed it. A completed target that
-// the cancel did not interrupt is not found (-ENOENT).
+// found, even if its worker has since completed it. A completing or completed
+// target that the cancel did not interrupt is not found (-ENOENT).
 func cancelFoundRunning(cand *Request, interrupted bool) bool {
-	return interrupted || cand.state.Load() != reqDone
+	st := cand.state.Load()
+	return interrupted || (st != reqCompleting && st != reqDone)
 }
 
 // copyInSyncCancelReg copies and checks struct io_uring_sync_cancel_reg. Like

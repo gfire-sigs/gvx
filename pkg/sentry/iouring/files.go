@@ -836,11 +836,12 @@ func (r *Ring) InstallDirectFile(ctx context.Context, file *vfs.FileDescription,
 
 // InstallDirectPipe installs a connected pipe pair (rFile, wFile) into the
 // ring's fixed file table and copies the two zero-based slot indices to user
-// memory at addr.
+// memory at addr. It acquires its own references on success.
 //
 // When fileIndex equals IORING_FILE_INDEX_ALLOC, it allocates two free slots
 // inside [allocStart, allocEnd). Otherwise it installs rFile at fileIndex-1
-// and wFile at fileIndex, requiring both slots to be in range and empty.
+// and wFile at fileIndex, replacing any existing entries as Linux v6.18
+// io_install_fixed_file does.
 //
 // +checklocksexclude:r.submitMu
 // +checklocksexclude:r.tableMu
@@ -852,72 +853,64 @@ func (r *Ring) InstallDirectPipe(ctx context.Context, uio usermem.IO, addr hosta
 	if rFile == nil || wFile == nil {
 		return linuxerr.EBADF
 	}
-	if uio == nil || addr == 0 {
-		return linuxerr.EFAULT
-	}
 
 	rFile.IncRef()
 	wFile.IncRef()
-	rNode := newFileRsrcNode(rFile, 0)
-	wNode := newFileRsrcNode(wFile, 0)
-
-	var (
-		slot0 uint32
-		slot1 uint32
-	)
-	r.tableMu.Lock()
-	if fileIndex == linux.IORING_FILE_INDEX_ALLOC {
-		var err error
-		slot0, err = r.allocFreeSlotLocked(rNode)
-		if err != nil {
-			r.tableMu.Unlock()
-			rFile.DecRef(ctx)
-			wFile.DecRef(ctx)
-			return err
-		}
-		slot1, err = r.allocFreeSlotLocked(wNode)
-		if err != nil {
-			r.files.slots[slot0] = nil
-			r.tableMu.Unlock()
-			rFile.DecRef(ctx)
-			wFile.DecRef(ctx)
-			return err
-		}
-	} else {
-		if !r.files.registered {
-			r.tableMu.Unlock()
-			rFile.DecRef(ctx)
-			wFile.DecRef(ctx)
-			return linuxerr.ENXIO
-		}
-		slot0 = fileIndex - 1
-		if uint64(slot0)+1 >= uint64(len(r.files.slots)) {
-			r.tableMu.Unlock()
-			rFile.DecRef(ctx)
-			wFile.DecRef(ctx)
-			return linuxerr.EINVAL
-		}
-		slot1 = slot0 + 1
-		if r.files.slots[slot0] != nil || r.files.slots[slot1] != nil {
-			r.tableMu.Unlock()
-			rFile.DecRef(ctx)
-			wFile.DecRef(ctx)
-			return linuxerr.EEXIST
-		}
-		r.files.slots[slot0] = rNode
-		r.files.slots[slot1] = wNode
+	nodes := [2]*rsrcNode{newFileRsrcNode(rFile, 0), newFileRsrcNode(wFile, 0)}
+	slots, replaced, err := r.installNodePair(nodes, fileIndex)
+	if err != nil {
+		rFile.DecRef(ctx)
+		wFile.DecRef(ctx)
+		return err
 	}
-	r.tableMu.Unlock()
+	if len(replaced) > 0 {
+		r.releaseRsrcNodes(ctx, replaced)
+	}
 
 	var outBuf [8]byte
-	hostarch.ByteOrder.PutUint32(outBuf[0:4], slot0)
-	hostarch.ByteOrder.PutUint32(outBuf[4:8], slot1)
+	hostarch.ByteOrder.PutUint32(outBuf[0:4], slots[0])
+	hostarch.ByteOrder.PutUint32(outBuf[4:8], slots[1])
 	if err := copyOutUser(ctx, uio, addr, outBuf[:]); err != nil {
-		r.rollbackAllocSlot(ctx, slot0, rNode)
-		r.rollbackAllocSlot(ctx, slot1, wNode)
+		r.rollbackAllocSlot(ctx, slots[0], nodes[0])
+		r.rollbackAllocSlot(ctx, slots[1], nodes[1])
 		return err
 	}
 	return nil
+}
+
+// installNodePair stores nodes in two slots that it allocates, or in the slots
+// fileIndex-1 and fileIndex. It returns the slots and the nodes that it
+// replaced. On error the table is unchanged.
+//
+// +checklocksexclude:r.tableMu
+func (r *Ring) installNodePair(nodes [2]*rsrcNode, fileIndex uint32) (slots [2]uint32, replaced []*rsrcNode, err error) {
+	r.tableMu.Lock()
+	defer r.tableMu.Unlock()
+	if fileIndex == linux.IORING_FILE_INDEX_ALLOC {
+		if slots[0], err = r.allocFreeSlotLocked(nodes[0]); err != nil {
+			return slots, nil, err
+		}
+		if slots[1], err = r.allocFreeSlotLocked(nodes[1]); err != nil {
+			r.files.slots[slots[0]] = nil
+			r.files.allocHint = min(r.files.allocHint, slots[0])
+			return slots, nil, err
+		}
+		return slots, nil, nil
+	}
+	if !r.files.registered {
+		return slots, nil, linuxerr.ENXIO
+	}
+	if uint64(fileIndex) >= uint64(len(r.files.slots)) {
+		return slots, nil, linuxerr.EINVAL
+	}
+	slots = [2]uint32{fileIndex - 1, fileIndex}
+	for i, slot := range slots {
+		if old := r.files.slots[slot]; old != nil {
+			replaced = append(replaced, old)
+		}
+		r.files.slots[slot] = nodes[i]
+	}
+	return slots, replaced, nil
 }
 
 // InstallDirectFileForRequest installs file into the ring's fixed file table
