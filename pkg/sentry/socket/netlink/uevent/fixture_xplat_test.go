@@ -202,14 +202,16 @@ type ueEventStack struct {
 // AddInterfaceEventSubscriber implements inet.InterfaceEventPublisher.
 func (*ueEventStack) AddInterfaceEventSubscriber(inet.InterfaceEventSubscriber) {}
 
-// ueFixture is a started kernel with a tmpfs root and one worker process. The
-// socket tests run their calls on the task of the worker.
+// ueFixture is a started kernel with a tmpfs root and two worker processes. The
+// socket tests run their calls on the tasks of the workers.
 type ueFixture struct {
 	k     *kernel.Kernel
 	plat  *uePlatform
 	mntns *vfs.MountNamespace
 	// a is the worker of each test.
 	a *ueWorker
+	// b is a second worker. A test reads a socket on b while a waits.
+	b *ueWorker
 }
 
 // ueWorker is the process of the fixture. Its task runs the calls of the test.
@@ -229,7 +231,7 @@ func (w *ueWorker) run(fn func(*kernel.Task)) {
 	<-done
 }
 
-// newUeFixture returns a started kernel with the worker a. If androidGuest is
+// newUeFixture returns a started kernel with the workers a and b. If androidGuest is
 // true, the kernel runs an Android guest. The test cleanup stops the kernel.
 func newUeFixture(t *testing.T, androidGuest bool) *ueFixture {
 	t.Helper()
@@ -313,6 +315,7 @@ func newUeFixture(t *testing.T, androidGuest bool) *ueFixture {
 
 	f := &ueFixture{k: k, plat: plat, mntns: mntns}
 	f.a = f.createWorker(t, creds)
+	f.b = f.createWorker(t, creds)
 	if err := k.Start(); err != nil {
 		t.Fatalf("Kernel.Start: %v", err)
 	}

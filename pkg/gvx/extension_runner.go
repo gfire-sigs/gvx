@@ -44,6 +44,8 @@ const defaultExtensionStopTimeout = 30 * time.Second
 type boundExtEntry struct {
 	name  string
 	bound BoundExtension
+	// builtin is true for an extension that the sandbox adds itself.
+	builtin bool
 }
 
 // procLockdownMu serializes hostlockdown.Apply, pre-lockdown opening of
@@ -231,11 +233,56 @@ func hostMappingAlignForPlatform(platName string) uint64 {
 	return align
 }
 
-func validateConfigExtensions(cfg Config, isRestore bool) error {
-	if len(cfg.Extensions) == 0 {
+// builtinExtensions returns the extensions that a sandbox adds to Config.Extensions.
+// The Android extension binds to sb, because its AttachKernel needs the root
+// network namespace of sb.
+func builtinExtensions(cfg Config, sb *Sandbox) []Extension {
+	if !cfg.AndroidDevices {
 		return nil
 	}
-	seen := make(map[string]struct{}, len(cfg.Extensions))
+	return []Extension{androidExtension{sb: sb}}
+}
+
+// isBuiltinExtension reports whether ext is one of the extensions that
+// builtinExtensions adds.
+func isBuiltinExtension(ext Extension) bool {
+	_, ok := ext.(androidExtension)
+	return ok
+}
+
+// hasUserExtension reports whether entries hold an extension that the caller
+// supplied in Config.Extensions.
+func hasUserExtension(entries []boundExtEntry) bool {
+	for _, entry := range entries {
+		if !entry.builtin {
+			return true
+		}
+	}
+	return false
+}
+
+// checkpointBlockReason names the extension that refuses a checkpoint. The
+// error text uses the name, so a caller sees which option caused the refusal.
+func checkpointBlockReason(ext Extension) string {
+	if isBuiltinExtension(ext) {
+		return "Config.AndroidDevices"
+	}
+	return fmt.Sprintf("extension %q", strings.TrimSpace(ext.Name()))
+}
+
+// sandboxExtensions returns Config.Extensions followed by the built-in
+// extensions. It returns a new slice, so the caller's Config.Extensions stays
+// unchanged.
+func sandboxExtensions(cfg Config, sb *Sandbox) []Extension {
+	return slices.Concat(cfg.Extensions, builtinExtensions(cfg, sb))
+}
+
+func validateConfigExtensions(cfg Config, isRestore bool) error {
+	exts := sandboxExtensions(cfg, nil)
+	if len(exts) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(exts))
 	env := ValidationEnv{
 		GOOS:          runtime.GOOS,
 		GOARCH:        runtime.GOARCH,
@@ -244,7 +291,7 @@ func validateConfigExtensions(cfg Config, isRestore bool) error {
 		HasCheckpoint: cfg.CheckpointDir != "",
 		IsRestore:     isRestore,
 	}
-	for i, ext := range cfg.Extensions {
+	for i, ext := range exts {
 		if ext == nil {
 			return fmt.Errorf("%w: extension[%d] is nil", ErrInvalidConfig, i)
 		}
@@ -253,6 +300,9 @@ func validateConfigExtensions(cfg Config, isRestore bool) error {
 			return fmt.Errorf("%w: extension[%d] has an empty name", ErrInvalidConfig, i)
 		}
 		if _, dup := seen[name]; dup {
+			if name == androidExtensionName && cfg.AndroidDevices {
+				return fmt.Errorf("%w: extension name %q is reserved for the built-in extension of Config.AndroidDevices", ErrInvalidConfig, name)
+			}
 			return fmt.Errorf("%w: duplicate extension %q", ErrInvalidConfig, name)
 		}
 		seen[name] = struct{}{}
@@ -264,7 +314,8 @@ func validateConfigExtensions(cfg Config, isRestore bool) error {
 }
 
 func (s *Sandbox) openExtensions(ctx context.Context) error {
-	if len(s.cfg.Extensions) == 0 {
+	exts := sandboxExtensions(s.cfg, s)
+	if len(exts) == 0 {
 		return nil
 	}
 	hostRAM, _ := hostMemory()
@@ -281,7 +332,7 @@ func (s *Sandbox) openExtensions(ctx context.Context) error {
 		recvMsgFDs []int
 		devices    deviceGrants
 	)
-	for _, ext := range s.cfg.Extensions {
+	for _, ext := range exts {
 		extName := strings.TrimSpace(ext.Name())
 		env := PreLockdownEnv{
 			PlatformName:     s.platName,
@@ -317,7 +368,7 @@ func (s *Sandbox) openExtensions(ctx context.Context) error {
 			return fmt.Errorf("gvx: extension %q returned nil BoundExtension", extName)
 		}
 		s.mu.Lock()
-		s.boundExts = append(s.boundExts, boundExtEntry{name: extName, bound: bound})
+		s.boundExts = append(s.boundExts, boundExtEntry{name: extName, bound: bound, builtin: isBuiltinExtension(ext)})
 		s.mu.Unlock()
 
 		reqs := bound.LockdownRequirements()
@@ -357,6 +408,9 @@ func (s *Sandbox) openExtensions(ctx context.Context) error {
 			}
 		}
 		if bound.CheckpointPolicy() != CheckpointSupported {
+			if !s.extCheckpointBlocked {
+				s.extCheckpointReason = checkpointBlockReason(ext)
+			}
 			s.extCheckpointBlocked = true
 		}
 		allTopos = append(allTopos, bound.SysfsTopologies()...)
@@ -420,15 +474,39 @@ func (s *Sandbox) openExtensionDevices(devices deviceGrants, alreadyLocked bool)
 	return nil
 }
 
+// checkExtensionCheckpointGuard refuses a checkpoint while a bound extension
+// refuses it. The error names the first refusing extension.
 func (s *Sandbox) checkExtensionCheckpointGuard() error {
 	s.mu.Lock()
 	blocked := s.extCheckpointBlocked
+	reason := s.extCheckpointReason
 	imp := s.shmImporter
 	s.mu.Unlock()
-	if blocked || (imp != nil && imp.HasImported()) {
+	if blocked {
+		if reason != "" {
+			return fmt.Errorf("%w: %s", ErrCheckpointExtensionUnsupported, reason)
+		}
+		return ErrCheckpointExtensionUnsupported
+	}
+	if imp != nil && imp.HasImported() {
 		return ErrCheckpointExtensionUnsupported
 	}
 	return nil
+}
+
+// checkpointRefusal returns the refusal of a restore of a sandbox with cfg. A
+// restore binds no extension and supports none, so each extension blocks it.
+// The refusal names every extension of the sandbox in order.
+func checkpointRefusal(cfg Config) error {
+	exts := sandboxExtensions(cfg, nil)
+	if len(exts) == 0 {
+		return ErrCheckpointExtensionUnsupported
+	}
+	reasons := make([]string, len(exts))
+	for i, ext := range exts {
+		reasons[i] = checkpointBlockReason(ext)
+	}
+	return fmt.Errorf("%w: %s", ErrCheckpointExtensionUnsupported, strings.Join(reasons, ", "))
 }
 
 func (s *Sandbox) attachKernelExtensions(ctx context.Context, vfsObj *vfs.VirtualFilesystem) error {
@@ -755,6 +833,7 @@ func (s *Sandbox) closeWithExtensions(attempt *closeAttempt, stopTimeout time.Du
 		}
 		s.restoredKernel = nil
 	}
+	s.rootNetNS = nil
 	if s.netStack != nil {
 		netstack.RemoveRegisteredLinks(s.netStack)
 	}

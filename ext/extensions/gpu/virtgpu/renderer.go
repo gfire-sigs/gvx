@@ -107,3 +107,19 @@ func rendererErrno(err error) error {
 	log.Warningf("virtgpu: renderer call: %v", err)
 	return linuxerr.EIO
 }
+
+// ResourceSharer is implemented by a Renderer that can use one resource in
+// several contexts. The device serves PRIME only when the renderer implements
+// it and SharesResources reports true. A renderer that grants the feature keeps
+// each resource until UnrefResource. UnrefResource names the context that made
+// the resource, also after that context ended.
+type ResourceSharer interface {
+	// SharesResources reports whether the renderer granted the feature. It does no I/O.
+	SharesResources() bool
+	// AttachResource makes resID usable in ctxID and waits for the reply. A
+	// caller that gives up on the reply can not know the result.
+	AttachResource(ctx stdcontext.Context, ctxID, resID uint32) error
+	// DetachResource ends the use of resID in ctxID and returns without waiting
+	// for the reply. The resource stays.
+	DetachResource(ctxID, resID uint32) error
+}

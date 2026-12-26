@@ -41,7 +41,9 @@ type Dirent struct {
 }
 
 // ReadDir returns the entries of a directory, without "." and "..". It reads one block
-// at a time, and it reads at most maxDirBytes of the directory.
+// at a time, and it reads at most maxDirBytes of the directory. The directories that one
+// Image reads hold at most the size of the image in bytes. A valid image gives each
+// directory its own blocks, so ReadDir gives ErrCorrupt for a read that passes the size.
 func (m *Image) ReadDir(i *Inode) ([]Dirent, error) {
 	if i.Mode&modeTypeMask != modeDir {
 		return nil, fmt.Errorf("inode %d is not a directory: %w", i.Number, ErrUnsupported)
@@ -49,6 +51,11 @@ func (m *Image) ReadDir(i *Inode) ([]Dirent, error) {
 	bs := uint64(m.blockSize)
 	if i.Size%bs != 0 || i.Size > maxDirBytes {
 		return nil, fmt.Errorf("directory %d of %d bytes: %w", i.Number, i.Size, ErrCorrupt)
+	}
+	// The budget is charged before the read, so a refused read reads no block.
+	if m.dirBytes.Add(int64(i.Size)) > m.size {
+		return nil, fmt.Errorf("directories read past the image size of %d bytes at directory %d: %w",
+			m.size, i.Number, ErrCorrupt)
 	}
 	var out []Dirent
 	seen := make(map[string]struct{})

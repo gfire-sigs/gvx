@@ -27,12 +27,9 @@ import (
 	"z.gfire.dev/gvx/pkg/fspath"
 	"z.gfire.dev/gvx/pkg/sentry/blockdev"
 	"z.gfire.dev/gvx/pkg/sentry/checkpoint"
-	"z.gfire.dev/gvx/pkg/sentry/devices/ashmem"
-	"z.gfire.dev/gvx/pkg/sentry/devices/loopdev"
 	"z.gfire.dev/gvx/pkg/sentry/devices/memdev"
 	"z.gfire.dev/gvx/pkg/sentry/devices/ttydev"
 	"z.gfire.dev/gvx/pkg/sentry/devices/tundev"
-	"z.gfire.dev/gvx/pkg/sentry/fsimpl/binderfs"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/cgroup2fs"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/dev"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/devpts"
@@ -62,9 +59,11 @@ import (
 // devtmpfs is also internal-only. Linux restricts devtmpfs mounts to the initial
 // user namespace, and gVisor's devtmpfs assigns device nodes to the caller.
 //
-// androidDevices adds the binder file system, /dev/ashmem, the loop devices,
-// and the ext4 mount of a loop device. The loop devices send their kernel
-// events to the uevent sockets of rootNetNS. See Config.AndroidDevices.
+// androidDevices selects the ext4ro wrapper for the ext4 file system type so an
+// Android guest can mount loop-device images. The built-in Android extension
+// registers loop devices, the DMA heap, binderfs, ashmem, hw_random, and the
+// block-device uevent sender in AttachKernel before /proc, /sys, and /dev are
+// mounted. See Config.AndroidDevices.
 func registerKernelVFS(vfsObj *vfs.VirtualFilesystem, rootNetNS *inet.Namespace, androidDevices bool) error {
 	vfsObj.MustRegisterFilesystemType("erofs", erofs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{})
 	vfsObj.MustRegisterFilesystemType("overlay", overlay.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true})
@@ -79,8 +78,9 @@ func registerKernelVFS(vfsObj *vfs.VirtualFilesystem, rootNetNS *inet.Namespace,
 	vfsObj.MustRegisterFilesystemType(fuse.Name, &fuse.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true})
 	vfsObj.MustRegisterFilesystemType(hostfs.Name, hostfs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserList: true})
 	if androidDevices {
-		// An Android guest mounts the images of loop devices with ext4. The volume
-		// driver serves the mounts that carry InternalData.
+		// The VFS refuses a second registration of a file system name, so core
+		// selects the ext4 type here. An Android guest mounts loop-device
+		// images via ext4ro while mounts carrying InternalData go to ext4lite.
 		vfsObj.MustRegisterFilesystemType(ext4lite.Name, ext4ro.FilesystemType{Inner: ext4lite.FilesystemType{}}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true})
 	} else {
 		vfsObj.MustRegisterFilesystemType(ext4lite.Name, ext4lite.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true})
@@ -105,19 +105,6 @@ func registerKernelVFS(vfsObj *vfs.VirtualFilesystem, rootNetNS *inet.Namespace,
 		if err := tundev.Register(vfsObj); err != nil {
 			return fmt.Errorf("gvx: register tun device: %w", err)
 		}
-	}
-	if androidDevices {
-		vfsObj.MustRegisterFilesystemType(binderfs.Name, binderfs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true})
-		if err := ashmem.Register(vfsObj); err != nil {
-			return fmt.Errorf("gvx: register ashmem: %w", err)
-		}
-		if _, err := loopdev.Register(vfsObj); err != nil {
-			return fmt.Errorf("gvx: register loop devices: %w", err)
-		}
-		if err := memdev.RegisterHWRandom(vfsObj); err != nil {
-			return fmt.Errorf("gvx: register hw_random: %w", err)
-		}
-		blockdev.Of(vfsObj).SetEventSender(newUeventSender(rootNetNS).send)
 	}
 	return nil
 }
@@ -153,10 +140,45 @@ func (s *Sandbox) buildKernelRootMountNamespace(sctx gvcontext.Context, k *kerne
 	return mntns, nil
 }
 
-// rootUpperOptions are the options of the tmpfs that holds the writes of the
-// guest to its root file system. That tmpfs has no default size limit. The
-// memory guard limits it.
-var rootUpperOptions = vfs.GetFilesystemOptions{InternalData: tmpfs.FilesystemOpts{DisableDefaultSizeLimit: true}}
+// memoryTmpfsOptions returns the options of a tmpfs that keeps the writes of
+// the guest in memory. Such a tmpfs is the root of a guest without an image,
+// the upper layer of the root overlay, or an image volume. The tmpfs does not
+// get the default size of half the RAM, because the memory guard limits it. A
+// sizeBytes above zero sets the size option: statfs(2) reports that size, and a
+// write past it fails with ENOSPC. Zero keeps the tmpfs without a size.
+//
+// WHY: A tmpfs without a size reports 2^51 - 1 blocks of 4 KiB (8 EiB), so the
+// byte count is almost the int64 limit. Guest code that adds or multiplies such
+// counts overflows. On an Android guest, dumpsys diskstats then reports
+// "Invalid stat" for /data. In some boots, android.ext.services also stops,
+// because CacheQuotaHint.Builder.setQuota refuses the cache quota that it
+// computes from that size.
+func memoryTmpfsOptions(sizeBytes uint64) vfs.GetFilesystemOptions {
+	opts := vfs.GetFilesystemOptions{InternalData: tmpfs.FilesystemOpts{DisableDefaultSizeLimit: true}}
+	if sizeBytes > 0 {
+		opts.Data = fmt.Sprintf("size=%d", sizeBytes)
+	}
+	return opts
+}
+
+// memoryTmpfsBytes returns the size of a tmpfs that keeps guest writes in
+// memory. When a memory limit is configured, that limit sets the size so
+// statfs(2) matches the sandbox's reported memory rather than exposing host
+// RAM. Without a configured limit, host RAM sets the size so statfs(2) stays
+// finite instead of reporting 8 EiB. It returns zero when neither is available.
+func memoryTmpfsBytes(configured int64, hostRAM uint64) uint64 {
+	if configured > 0 {
+		return uint64(configured)
+	}
+	return hostRAM
+}
+
+// guestMemoryTmpfsOptions returns the options of a tmpfs that keeps the writes
+// of the guest of s in memory. See memoryTmpfsOptions and memoryTmpfsBytes.
+func (s *Sandbox) guestMemoryTmpfsOptions() vfs.GetFilesystemOptions {
+	hostRAM, _ := hostMemory()
+	return memoryTmpfsOptions(memoryTmpfsBytes(s.cfg.Resources.MemoryBytes, hostRAM))
+}
 
 // mountGuestRoot creates the disconnected root mount of the guest: an overlay
 // of a tmpfs or ext4lite upper layer on the EROFS layers, or a plain tmpfs
@@ -166,7 +188,7 @@ func (s *Sandbox) mountGuestRoot(sctx gvcontext.Context, vfsObj *vfs.VirtualFile
 		if s.rootVolume != nil {
 			return nil, fmt.Errorf("%w: RootVolume requires OCI image layers", ErrInvalidConfig)
 		}
-		mnt, err := vfsObj.MountDisconnected(sctx, creds, "", "tmpfs", &vfs.MountOptions{GetFilesystemOptions: rootUpperOptions})
+		mnt, err := vfsObj.MountDisconnected(sctx, creds, "", "tmpfs", &vfs.MountOptions{GetFilesystemOptions: s.guestMemoryTmpfsOptions()})
 		if err != nil {
 			return nil, fmt.Errorf("gvx: create tmpfs root: %w", err)
 		}
@@ -210,7 +232,7 @@ func (s *Sandbox) mountGuestRoot(sctx gvcontext.Context, vfsObj *vfs.VirtualFile
 		}
 		s.rootUpperExisting = upperExisting
 	} else {
-		upperFS, upperRootDentry, err := tmpfs.FilesystemType{}.GetFilesystem(sctx, vfsObj, creds, "", rootUpperOptions)
+		upperFS, upperRootDentry, err := tmpfs.FilesystemType{}.GetFilesystem(sctx, vfsObj, creds, "", s.guestMemoryTmpfsOptions())
 		if err != nil {
 			return nil, fmt.Errorf("gvx: create tmpfs upper layer: %w", err)
 		}
@@ -509,13 +531,11 @@ func (s *Sandbox) mountStandardSubfilesystems(ctx context.Context, sctx gvcontex
 	if err := mountSubfs("/proc", "proc", dataOpts("")); err != nil {
 		return err
 	}
-	sysOpts := dataOpts("")
-	if len(s.extSysfsTopologies) > 0 {
-		sysOpts.GetFilesystemOptions.InternalData = &sys.InternalData{
-			Topologies: s.extSysfsTopologies,
-		}
-	}
-	if err := mountSubfs("/sys", "sysfs", sysOpts); err != nil {
+	// Every mount of sysfs in the sandbox reads these topologies from the store of
+	// its VFS. This mount has no InternalData, so it shows the same nodes as the
+	// mount of init.
+	sys.SetTopologies(vfsObj, s.extSysfsTopologies)
+	if err := mountSubfs("/sys", "sysfs", dataOpts("")); err != nil {
 		return err
 	}
 	if err := mountSubfs("/dev", "devtmpfs", dataOpts("")); err != nil {

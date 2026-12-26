@@ -593,3 +593,63 @@ func TestExt4roSparseFileLoadWritesOnlyData(t *testing.T) {
 		}
 	}
 }
+
+// TestExt4roAliasedExtentsMmapIsEUCLEAN maps the physical block 1 of default4k through four
+// extents. The file maps more data bytes than the image holds, which a valid image never does.
+// The first mapping gives EUCLEAN, and the load writes no more bytes than the size of the image.
+func TestExt4roAliasedExtentsMmapIsEUCLEAN(t *testing.T) {
+	f := newExFixture(t)
+	data := exLoadImage(t, "default4k")
+	img := exOpenImage(t, data)
+	helloNo := exImageNode(t, img, "/hello.txt").Number
+	bs := uint64(img.BlockSize())
+	size := uint64(len(data))
+	// Four extents of length blocks hold more than size bytes.
+	length := size/(4*bs) + 1
+	patched, off := exInodeBytes(t, data, helloNo)
+	// The i_block holds a depth-0 node of four entries. The entries follow the 12-byte header.
+	binary.LittleEndian.PutUint16(patched[off+40:], 0xF30A)
+	binary.LittleEndian.PutUint16(patched[off+42:], 4)
+	binary.LittleEndian.PutUint16(patched[off+44:], 4)
+	binary.LittleEndian.PutUint16(patched[off+46:], 0)
+	for k := range 4 {
+		e := off + 52 + k*12
+		binary.LittleEndian.PutUint32(patched[e:], uint32(uint64(k)*length))
+		binary.LittleEndian.PutUint16(patched[e+4:], uint16(length))
+		binary.LittleEndian.PutUint16(patched[e+6:], 0)
+		binary.LittleEndian.PutUint32(patched[e+8:], 1)
+	}
+	total := 4 * length * bs
+	binary.LittleEndian.PutUint32(patched[off+4:], uint32(total))
+	binary.LittleEndian.PutUint32(patched[off+108:], uint32(total>>32))
+
+	m := f.mount(t, &exBacking{data: patched})
+	fd, err := m.open("/hello.txt", linux.O_RDONLY)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	defer fd.DecRef(f.sctx)
+	opts := exMapOpts(exPageRound(bs))
+	if err := fd.ConfigureMMap(f.sctx, &opts); err != linuxerr.EUCLEAN {
+		t.Fatalf("ConfigureMMap: %v, want EUCLEAN", err)
+	}
+	inode := fd.Impl().(*regularFileFD).inode
+	inode.memMu.Lock()
+	kept := inode.mem
+	inode.memMu.Unlock()
+	if kept != nil {
+		t.Errorf("the failed load kept a memory file")
+	}
+
+	var written uint64
+	err = inode.loadRuns(func(off uint64, p []byte) error {
+		written += uint64(len(p))
+		return nil
+	})
+	if err != linuxerr.EUCLEAN {
+		t.Fatalf("loadRuns: %v, want EUCLEAN", err)
+	}
+	if written > size {
+		t.Fatalf("the load wrote %d bytes, want at most the image size %d", written, size)
+	}
+}

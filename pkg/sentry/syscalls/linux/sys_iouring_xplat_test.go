@@ -3960,7 +3960,8 @@ func awaitTaskWorkResult(t *testing.T, done <-chan error, what string) {
 	}
 }
 
-// awaitSiblingExit waits up to 5 seconds for sib to exit and leave tg.
+// awaitSiblingExit waits up to 5 seconds for sib to exit and leave tg, and for
+// its exit hooks to return. The hooks run after sib leaves tg.
 func awaitSiblingExit(t *testing.T, sib *kernel.Task, tg *kernel.ThreadGroup) {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
@@ -3973,6 +3974,12 @@ func awaitSiblingExit(t *testing.T, sib *kernel.Task, tg *kernel.ThreadGroup) {
 	for tg.Count() > 1 {
 		if time.Now().After(deadline) {
 			t.Fatal("sibling issuer thread did not leave thread group")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	for sib.TaskGoroutineState() != kernel.TaskGoroutineNonexistent {
+		if time.Now().After(deadline) {
+			t.Fatal("exit hooks of the sibling issuer thread did not return")
 		}
 		time.Sleep(time.Millisecond)
 	}

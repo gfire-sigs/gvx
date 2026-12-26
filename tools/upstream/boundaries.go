@@ -200,8 +200,8 @@ var boundaryRules = []importRule{
 		pkg:           "ext",
 		tier:          Tier1Additive,
 		subtree:       true,
-		skipTrees:     []string{"ext/extensions/gpu/virtgpu", "ext/extensions/nvproxy"},
-		allowed:       []string{"ext/*", "pkg/gvx", "pkg/gvx/shm", "pkg/rungvx", "pkg/sentry/fsimpl/sys", "pkg/sentry/vfs", "pkg/sentry/memmap", "pkg/sentry/kernel/auth", "pkg/context", "pkg/errors/linuxerr", "pkg/abi/linux", "pkg/usermem", "pkg/fd", xSysUnix},
+		skipTrees:     []string{"ext/extensions/gpu/virtgpu", "ext/extensions/nvproxy", "ext/workers/gpu-renderer-windows"},
+		allowed:       []string{"ext/*", "pkg/gvx", "pkg/gvx/shm", "pkg/gvx/helperhandles", "pkg/rungvx", "pkg/sentry/fsimpl/sys", "pkg/sentry/vfs", "pkg/sentry/memmap", "pkg/sentry/kernel/auth", "pkg/context", "pkg/errors/linuxerr", "pkg/abi/linux", "pkg/usermem", "pkg/fd", xSysUnix, xSysWindows},
 		forbidden:     []string{"internal/*", "pkg/hostlockdown/*", "pkg/netbackend/*", "pkg/sentry/kernel", "pkg/sentry/platform/*", "cmd/*", "tools/*", "scripts/*", "runsc/*", "shim/*"},
 		forbiddenProd: []string{"pkg/gvx/exttest", "ext/extensions/gpu/client/gpurendertest"},
 	},
@@ -225,9 +225,19 @@ var boundaryRules = []importRule{
 		forbiddenProd: []string{"pkg/gvx/exttest", "pkg/sentry/platform/*", "ext/extensions/gpu/client/gpurendertest"},
 	},
 	{
+		// The GPU renderer worker for Windows is a separate Go module that runs as a separate host
+		// process. It is the only package that imports the ggfx renderer.
+		pkg:           "ext/workers/gpu-renderer-windows",
+		tier:          Tier1Additive,
+		subtree:       true,
+		allowed:       []string{"ext/extensions/gpu/gpuproto", "pkg/gvx/helperhandles", "github.com/ironpark/ggfx/virgl/*", xSysWindows},
+		forbidden:     []string{"internal/*", "pkg/hostlockdown/*", "pkg/netbackend/*", "pkg/sentry/kernel", "pkg/sentry/platform/*", "cmd/*", "tools/*", "scripts/*", "runsc/*", "shim/*"},
+		forbiddenProd: []string{"pkg/gvx/exttest"},
+	},
+	{
 		pkg:       "pkg/gvx",
 		tier:      Tier1Additive,
-		allowed:   []string{"pkg/gvx/control", "pkg/gvx/shm", "pkg/oci", "pkg/netbackend", "pkg/hostlockdown", "internal/kvspec", pkgSentryAll, "pkg/fd", "pkg/state", "pkg/tcpip/*"},
+		allowed:   []string{"pkg/gvx/control", "pkg/gvx/shm", "pkg/gvx/helperhandles", "pkg/oci", "pkg/netbackend", "pkg/hostlockdown", "internal/kvspec", pkgSentryAll, "pkg/fd", "pkg/state", "pkg/tcpip/*"},
 		forbidden: []string{"cmd/*", "ext/*", "pkg/rungvx/*", "pkg/gvx/exttest", "internal/gvxshim/*", "e2e/*", "tools/*", "scripts/*", "shim/*"},
 	},
 	{
@@ -238,7 +248,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/gvx/exttest",
 		tier:      Tier1Additive,
-		allowed:   []string{"pkg/gvx", "internal/hvtest", "internal/systraptest", "internal/testimage", "internal/acceptprog"},
+		allowed:   []string{"pkg/gvx", "pkg/sentry/fsimpl/sys", "internal/hvtest", "internal/systraptest", "internal/testimage", "internal/acceptprog"},
 		forbidden: []string{"cmd/*", "ext/*", "pkg/rungvx/*", "internal/gvxshim/*", "tools/*", "scripts/*", "runsc/*", "shim/*"},
 	},
 	{
@@ -277,6 +287,11 @@ var boundaryRules = []importRule{
 		pkg:       "pkg/gvx/tuning",
 		tier:      Tier1Additive,
 		forbidden: append([]string{"pkg/gvx", "pkg/gvx/control/*", "pkg/gvx/hostcerts/*", pkgSentryAll, "pkg/oci/*", "pkg/netbackend/*", "pkg/hostlockdown/*", "pkg/tcpip/*", "internal/*"}, runtimeOuterBans...),
+	},
+	{
+		pkg:       "pkg/gvx/helperhandles",
+		tier:      Tier1Additive,
+		forbidden: append([]string{"pkg/gvx", "pkg/gvx/control/*", "pkg/gvx/hostcerts/*", "pkg/gvx/shm/*", "pkg/gvx/tuning/*", pkgSentryAll, "pkg/oci/*", "pkg/netbackend/*", "pkg/hostlockdown/*", "pkg/tcpip/*", "internal/*"}, runtimeOuterBans...),
 	},
 	{
 		pkg:       "pkg/gvx/hostcerts",
@@ -431,6 +446,37 @@ var boundaryRules = []importRule{
 		tier:          Tier1Additive,
 		subtree:       true,
 		allowed:       []string{"pkg/abi/linux", "pkg/sync", "pkg/sentry/arch", "pkg/sentry/fsimpl/tmpfs", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/vfs"},
+		forbidden:     tier2UpperBans,
+		forbiddenProd: []string{"pkg/sentry/platform/*"},
+	},
+	// The DMA heap allocates buffers from tmpfs files of the sandbox. The
+	// pages of a buffer are guest memory, so the heap uses no Sentry memory
+	// file directly.
+	{
+		pkg:           "pkg/sentry/devices/dmaheap",
+		tier:          Tier1Additive,
+		allowed:       []string{"pkg/abi/linux", "pkg/sync", "pkg/sentry/arch", "pkg/sentry/fsimpl/tmpfs", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/usage", "pkg/sentry/vfs"},
+		forbidden:     tier2UpperBans,
+		forbiddenProd: []string{"pkg/sentry/platform/*"},
+	},
+	// The evdev core holds the input devices, the clients, and the event queues.
+	// It is pure Go and never imports the Sentry. The event files and uinput are
+	// in the package pkg/sentry/devices/input, which has its own rule.
+	// The core is not in sentryAPIUsers, because that list adds the exceptions
+	// of a Sentry package, such as pkg/context and pkg/log.
+	{
+		pkg:       "pkg/sentry/devices/input/evdev",
+		tier:      Tier1Additive,
+		allowed:   []string{"pkg/errors/linuxerr", "pkg/sync"},
+		forbidden: append([]string{pkgSentryAll}, tier2UpperBans...),
+	},
+	// The event files copy bytes between guest memory and the evdev core. Each
+	// VFS has its own table of input devices. The package registers the minors of
+	// the event files and holds no host handle.
+	{
+		pkg:           "pkg/sentry/devices/input",
+		tier:          Tier1Additive,
+		allowed:       []string{"internal/weakmap", "pkg/abi/linux", "pkg/sync", "pkg/waiter", "pkg/sentry/arch", "pkg/sentry/devices/input/evdev", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/ktime", "pkg/sentry/vfs"},
 		forbidden:     tier2UpperBans,
 		forbiddenProd: []string{"pkg/sentry/platform/*"},
 	},
@@ -893,14 +939,14 @@ var boundaryRules = []importRule{
 	{
 		pkg:           "pkg/sentry/fsimpl/proc",
 		tier:          Tier2Sibling,
-		allowed:       []string{"pkg/abi/linux", "pkg/atomicbitops", "pkg/context", "pkg/errors/linuxerr", "pkg/hostarch", "pkg/sentry/blockdev", "pkg/sentry/fsimpl/kernfs", "pkg/sentry/inet", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/socket/netstack", "pkg/sentry/vfs", "pkg/state", "pkg/sync", "pkg/tcpip/*", "pkg/usermem", "pkg/waiter"},
+		allowed:       []string{"internal/weakmap", "pkg/abi/linux", "pkg/atomicbitops", "pkg/context", "pkg/errors/linuxerr", "pkg/hostarch", "pkg/sentry/blockdev", "pkg/sentry/fsimpl/kernfs", "pkg/sentry/inet", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/socket/netstack", "pkg/sentry/usage", "pkg/sentry/vfs", "pkg/state", "pkg/sync", "pkg/tcpip/*", "pkg/usermem", "pkg/waiter"},
 		forbidden:     append([]string{xSysWindows}, append(slices.Clone(platformSiblings), tier2UpperBans...)...),
 		forbiddenProd: []string{"pkg/sentry/platform/*"},
 	},
 	{
 		pkg:       "pkg/sentry/fsimpl/sys",
 		tier:      Tier2Sibling,
-		allowed:   []string{"internal/weakmap", "pkg/abi/linux", "pkg/atomicbitops", "pkg/context", "pkg/errors/linuxerr", "pkg/fspath", "pkg/hostarch", "pkg/ipset", "pkg/sentry/blockdev", "pkg/sentry/fsimpl/kernfs", "pkg/sentry/inet", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/socket/netfilter", "pkg/sentry/socket/netstack", "pkg/sentry/vfs", "pkg/tcpip/*", "pkg/usermem"},
+		allowed:   []string{"internal/weakmap", "pkg/abi/linux", "pkg/atomicbitops", "pkg/context", "pkg/errors/linuxerr", "pkg/fspath", "pkg/hostarch", "pkg/ipset", "pkg/sentry/blockdev", "pkg/sentry/devices/input", "pkg/sentry/fsimpl/kernfs", "pkg/sentry/inet", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/socket/netfilter", "pkg/sentry/socket/netstack", "pkg/sentry/vfs", "pkg/tcpip/*", "pkg/usermem"},
 		forbidden: append([]string{xSysWindows, "pkg/sentry/platform/*"}, tier2UpperBans...),
 	},
 	{
@@ -1047,7 +1093,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/sentry/socket/netlink/route",
 		tier:      Tier2Sibling,
-		allowed:   []string{"pkg/abi/linux", "pkg/context", "pkg/marshal/primitive", "pkg/sentry/inet", "pkg/sentry/socket/netlink", "pkg/sentry/socket/netlink/nlmsg", "pkg/sentry/socket/netstack", "pkg/syserr", "pkg/tcpip/*"},
+		allowed:   []string{"pkg/abi/linux", "pkg/context", "pkg/marshal/primitive", "pkg/sentry/inet", "pkg/sentry/kernel", "pkg/sentry/socket/netlink", "pkg/sentry/socket/netlink/nlmsg", "pkg/sentry/socket/netstack", "pkg/syserr", "pkg/tcpip/*"},
 		forbidden: append([]string{xSysWindows, "pkg/sentry/platform/*"}, tier2UpperBans...),
 	},
 	{
@@ -1138,6 +1184,8 @@ var sentryAPIUsers = []string{
 	"pkg/sentry/fsimpl/fsutilx",
 	"pkg/sentry/devices/binder",
 	"pkg/sentry/devices/ashmem",
+	"pkg/sentry/devices/dmaheap",
+	"pkg/sentry/devices/input",
 	"pkg/sentry/devices/loopdev",
 	"pkg/sentry/fsimpl/binderfs",
 	"pkg/sentry/platform/whpx",
@@ -1185,9 +1233,11 @@ var boundaryExceptions = []importException{
 	{[]string{"pkg/sentry/platform/systrap"}, "pkg/sentry/platform/systrap/rseqarea", "Linux systrap siblings reference rseqarea layout definitions"},
 	{[]string{"pkg/sentry/platform/systrap"}, "pkg/sentry/platform/systrap/stubfilter", "Linux stub seccomp builder imports stubfilter"},
 	{[]string{"pkg/sentry/platform/systrap"}, "pkg/hostsyscall", "the mseal probe child makes raw system calls after beforeFork, as forkStub does"},
+	{[]string{"pkg/sentry/arch"}, "pkg/cpuid", "ptrace_amd64_xplat.go passes the CPU feature set to PtraceSetRegSet"},
 	{[]string{"pkg/sentry/kernel"}, "pkg/hostarch", "addrhole_xplat.go returns platform address holes as hostarch.AddrRange"},
 	{[]string{"pkg/sentry/kernel"}, "pkg/errors/linuxerr", "kmsg_xplat.go returns EINVAL for /dev/kmsg writes above 1024 bytes"},
 	{[]string{"pkg/sentry/kernel"}, "pkg/waiter", "kmsg_xplat.go wakes /dev/kmsg and syslog readers via waiter.Queue"},
+	{[]string{"pkg/sentry/kernel"}, "pkg/metric", "seccomp_vsyscall_xplat.go counts each vsyscall in the weirdness metric"},
 	{[]string{"pkg/cpuid"}, "pkg/log", "arm64 feature discovery logs unrecognized CPU register fields"},
 	{[]string{"pkg/cpuid"}, "pkg/sentry/platform/hvcommon", "windows arm64 reads guest MIDR_EL1 and ID register definitions from hvcommon"},
 
@@ -1225,6 +1275,7 @@ var boundaryExceptions = []importException{
 
 	// ext/extensions/gpu/virtgpu: EXECBUFFER installs DRM sync_file descriptors into kernel.FDTable.
 	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/sentry/kernel", "EXECBUFFER FENCE_FD_OUT installs sync_file descriptors into kernel.FDTable"},
+	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/sentry/ktime", "input fence waits of EXECBUFFER read the monotonic clock of the kernel as a ktime.Clock"},
 
 	// pkg/sentry/iouring: the execution capability of a goroutine.
 	{[]string{"pkg/sentry/iouring"}, "pkg/goid", "reference drops verify that the caller runs on the task or lane worker goroutine it claims"},
@@ -1232,10 +1283,24 @@ var boundaryExceptions = []importException{
 	{[]string{"pkg/sentry/fsimpl/binderfs"}, "pkg/refs", "binderfs directory nodes count references with refs.RefCounter"},
 	// Android guest netlink: the SO_TIMESTAMP getter returns the result type of GetSockOpt.
 	{[]string{"pkg/sentry/socket/netlink"}, "pkg/marshal", "the Android SO_TIMESTAMP getter returns marshal.Marshallable, as GetSockOpt does"},
+	// The read progress of a uevent socket reads the readiness mask of Readiness.
+	{[]string{"pkg/sentry/socket/netlink"}, "pkg/waiter", "the read progress of a uevent socket reads the waiter.EventMask of Readiness"},
 }
 
 // boundaryTestExceptions apply to _test.go files only.
 var boundaryTestExceptions = []importException{
+	{[]string{"pkg/sentry/kernel"}, "pkg/bpf", "seccomp order tests build a syscall filter"},
+	{[]string{"pkg/sentry/kernel"}, "pkg/cpuid", "seccomp order tests initialize the CPU features of the arch context"},
+	{[]string{"pkg/sentry/kernel"}, "pkg/sentry/arch", "seccomp order tests build the registers of a task"},
+	{[]string{"pkg/sentry/kernel"}, "pkg/context", "vsyscall tests build the memory manager of a task"},
+	{[]string{"pkg/sentry/kernel"}, "pkg/memutil", "vsyscall tests create the memory file that backs the stack of a task"},
+	{[]string{"pkg/sentry/kernel"}, "pkg/sentry/limits", "vsyscall tests give the memory manager its limits"},
+	{[]string{"pkg/sentry/kernel"}, "pkg/sentry/memmap", "vsyscall tests map the stack of a task"},
+	{[]string{"pkg/sentry/kernel"}, "pkg/sentry/mm", "vsyscall tests read the return address from the stack of a task"},
+	{[]string{"pkg/sentry/kernel"}, "pkg/sentry/pgalloc", "vsyscall tests allocate the pages of the stack of a task"},
+	{[]string{"pkg/sentry/kernel"}, "pkg/usermem", "vsyscall tests write the return address to the stack of a task"},
+	{[]string{"pkg/sentry/kernel"}, "pkg/sentry/usage", "group exit tests give each task and thread group the I/O usage record that the exit path accumulates into"},
+	{[]string{"pkg/sentry/devices/loopdev"}, "pkg/sentry/fsimpl/sys", "loop tests read the loop folder through the sysfs mount"},
 	{[]string{"pkg/sentry/fsimpl/proc", "pkg/sentry/vfs", "pkg/sentry/iouring"}, "pkg/sentry/fsimpl/nsfs", "sysctl, mount and worker identity tests use reference-counted namespace inodes"},
 	{[]string{"pkg/sentry/vfs"}, "pkg/refs", "the mount namespace clone fixture implements NamespaceInodeGetter"},
 	{[]string{"internal/gvxshim"}, "github.com/containerd/containerd/v2/*", "interop tests exercise the pinned containerd lifecycle"},
@@ -1287,6 +1352,8 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/fsimpl/overlay"}, "pkg/sentry/fsimpl/tmpfs", "overlay save and restore tests mount tmpfs layers"},
 	{[]string{"pkg/sentry/devices/memdev", "pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/fsimpl/overlay", "pkg/sentry/fsimpl/proc", "pkg/sentry/fsimpl/sys", "pkg/sentry/mm", "pkg/sentry/loader"}, "pkg/sentry/limits", "unit tests attach a limits.LimitSet to test contexts"},
 	{[]string{"pkg/sentry/fsimpl/sys"}, "pkg/syserr", "sysfs unit tests compare syserr error codes"},
+	{[]string{"pkg/sentry/fsimpl/sys"}, "pkg/sentry/devices/input/evdev", "input sysfs tests describe each device with evdev.Caps"},
+	{[]string{"pkg/sentry/fsimpl/sys"}, "pkg/refs", "input sysfs tests turn on the leak checker for the reference counts of the folders"},
 	{[]string{"pkg/sentry/mm", "pkg/sentry/loader", "pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts"}, "pkg/sentry/arch", "unit tests construct arch.Context64 address spaces or syscall tables"},
 	{[]string{"pkg/sentry/loader", "pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/syscalls/linux"}, "pkg/abi", "unit tests pass abi.Linux to arch or syscall table registration"},
 	{[]string{"pkg/sentry/loader", "pkg/sentry/mm"}, "pkg/abi/linux", "unit tests construct Linux ABI headers and exercise marshal CopyIn/CopyOut paths"},
@@ -1321,6 +1388,7 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/socket/netlink/uevent"}, "pkg/sentry/vfs", "uevent kernel fixture mounts the root file system through the VFS"},
 	{[]string{"pkg/sentry/socket/netlink/uevent"}, "pkg/sentry/ktime", "uevent unit tests pass a zero deadline to RecvMsg"},
 	{[]string{"pkg/sentry/socket/netlink/uevent"}, "pkg/abi/linux/errno", "uevent unit tests assert Linux errno constants"},
+	{[]string{"pkg/sentry/socket/netlink/uevent"}, "pkg/waiter", "uevent unit tests poll a socket with Readiness"},
 	{[]string{"pkg/sentry/socket/netfilter", "pkg/tcpip/transport/tcp", "tools/gostateify"}, "pkg/state", "stateify round-trip unit tests serialize and restore structs with pkg/state"},
 	{[]string{"pkg/sentry/pgalloc"}, "pkg/sentry/state/stateio", "save and restore unit tests construct stateio async page streams"},
 	{[]string{"pkg/sentry/pgalloc"}, "pkg/compressio", "save and restore unit tests round-trip streams through compressio"},
@@ -1330,6 +1398,8 @@ var boundaryTestExceptions = []importException{
 	{[]string{"ext/extensions/gpu/virtgpu"}, "ext/extensions/gpu/client", "integration tests for virtgpu drive the host renderer client"},
 	{[]string{"ext/extensions/gpu/virtgpu"}, "ext/extensions/gpu/client/gpurendertest", "integration tests for virtgpu launch the test renderer binary"},
 	{[]string{"ext/extensions/gpu/virtgpu"}, xSysUnix, "Darwin tests for virtgpu allocate host shared-memory descriptors with unix"},
+	{[]string{"ext/extensions/gpu/virtgpu"}, xSysWindows, "Windows tests for virtgpu allocate host shared-memory sections with windows"},
+	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/errors", "ioctl tests for virtgpu declare the expected errno with the errors.Error type"},
 	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/gvx/exttest", "Darwin HVF tests for virtgpu use exttest hypervisor helpers"},
 	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/fspath", "VFS unit tests for virtgpu parse virtual paths with fspath.Parse"},
 	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/memutil", "blob tests for virtgpu map host shared memory with memutil"},
@@ -1342,6 +1412,10 @@ var boundaryTestExceptions = []importException{
 	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/sentry/platform", "blob tests for virtgpu exercise platform.AddressSpace mappings"},
 	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/sentry/platform/hvf", "Darwin HVF tests for virtgpu map shared blobs into HVF"},
 	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/sentry/uniqueid", "VFS fixtures for virtgpu provide uniqueid.Provider on test contexts"},
+	{[]string{"ext/workers/gpu-renderer-windows"}, "ext/extensions/gpu/client", "program tests drive the Windows worker through the real renderer client"},
+	{[]string{"ext/workers/gpu-renderer-windows"}, "pkg/gvx", "helper process tests start the Windows worker with the sandbox spawn of pkg/gvx"},
+	{[]string{"ext/workers/gpu-renderer-windows"}, "pkg/gvx/exttest", "helper process tests start the Windows worker with exttest.SpawnHelper"},
+	{[]string{"ext/workers/gpu-renderer-windows"}, "pkg/gvx/shm", "program tests import the shared memory of a blob as the device does"},
 
 	// Android guest device tests build a kernel fixture, as the other VFS tests do.
 	{androidDevicePkgs, "pkg/abi", "unit tests build a kernel with the Linux ABI table"},
@@ -1396,7 +1470,7 @@ var boundaryTestExceptions = []importException{
 }
 
 // androidDevicePkgs lists the Android guest device packages that have unit tests.
-var androidDevicePkgs = []string{"pkg/sentry/devices/binder", "pkg/sentry/devices/ashmem", "pkg/sentry/devices/loopdev", "pkg/sentry/fsimpl/binderfs", "pkg/sentry/fsimpl/ext4ro"}
+var androidDevicePkgs = []string{"pkg/sentry/devices/binder", "pkg/sentry/devices/ashmem", "pkg/sentry/devices/dmaheap", "pkg/sentry/devices/input", "pkg/sentry/devices/loopdev", "pkg/sentry/fsimpl/binderfs", "pkg/sentry/fsimpl/ext4ro"}
 
 // kernelFixturePkgs lists the packages that have a copy of the kernel task fixture of ashmem.
 var kernelFixturePkgs = []string{"pkg/sentry/syscalls/linux", "pkg/sentry/fsimpl/proc", "pkg/sentry/socket/netlink", "pkg/sentry/socket/netlink/uevent"}

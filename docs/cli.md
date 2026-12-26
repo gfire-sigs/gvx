@@ -212,13 +212,13 @@ These flags configure execution backends, volumes, host lockdown, networking lim
 | `-platform BACKEND` | Legacy alias for `--backend` without a slash; values with a slash select image platform. |
 | `-allow-unconfined-systrap` | Allow Windows `--backend=auto` fallback to `systrap` when `whpx` is unavailable (trusted workloads only). |
 | `-io-uring` | Enable the experimental in-Sentry `io_uring` engine (default off). |
-| `-gpu MODE` | Enable optional virtio-gpu (`off`, `venus`, or `virgl`; requires a `-tags ext_gpu` build on macOS 26+ `arm64`, Section 4.15). |
+| `-gpu MODE` | Enable optional virtio-gpu (`off`, `venus`, or `virgl`; requires a `-tags ext_gpu` build on macOS 26+ `arm64`, or `virgl` on Windows with `whpx`, Section 4.15). |
 | `-gpu-renderer PATH` | Select the `gvx-gpu-renderer` binary for `-gpu=venus` or `-gpu=virgl` (overrides `GVX_GPU_RENDERER`). |
 | `-gpu-memory-limit SIZE` | Cap imported GPU shared memory per sandbox (for example `512m` or `2g`; requires `-gpu`). |
 | `--gpus all` | Pass the host NVIDIA GPUs to the guest through nvproxy (requires a Linux build with `-tags ext_nvproxy,nvproxy` or `-tags ext_all,nvproxy`, Section 4.17). |
 | `--gpu-driver-version VERSION` | Use this supported nvproxy driver version when the host driver is unsupported (overrides `GVX_GPU_DRIVER_VERSION`; requires `--gpus`). |
 | `--gpu-caps LIST` | NVIDIA driver capabilities exposed to the guest, as in `NVIDIA_DRIVER_CAPABILITIES` (default `compute,utility`; requires `--gpus`). |
-| `-android-devices` | Register `binderfs` and the `ashmem` device for Android guests (off by default; checkpoint refuses the sandbox). |
+| `-android-devices` | Register the Android devices for Android guests: `binderfs`, `/dev/ashmem`, `/dev/hw_random`, `/dev/dma_heap/system`, `/dev/loop-control`, and `/dev/loop0` to `/dev/loop7`. It also adds the `ext4` type for loop-device images, the uevent sender of the loop disks, and the `/proc/pressure`, `/proc/vmstat`, and `/proc/zoneinfo` files. It also changes guest kernel behavior. With this option, the guest kernel accepts BPF commands but runs no program that `bpf(2)` loads, and it reports release `5.4.289-gvisor`. It stores real-time policies without effect, and it clears two `PR_SET_SECUREBITS` lock bits. The kernel does not enforce those lock bits. Off by default. The sandbox refuses checkpoint and restore. See [`android-guest.md`](android-guest.md) for the full list. |
 | `-arch ARCH` | Legacy alias for selecting guest architecture (defaults to host CPU architecture). |
 | `--cpu-profile PROFILE` | Limit the CPU features that the guest sees: `host` (default), `portable`, `x86-64-v2`, `x86-64-v3`, `armv8.0`, `armv8.1`, or `armv8.2` (Section 4.16). |
 | `-workspace DIR`, `-ro` | Mount an existing host directory at `/workspace` (optionally read-only). Unlike `-v`, `DIR` must exist. |
@@ -409,16 +409,24 @@ Rules evaluate first-match, unreadable fields fail closed, and `-net=nat,isolate
 
 ### 4.15 GPU Extension (`-tags ext_gpu`)
 
-Download the prebuilt `rungvx-<VERSION>-darwin-arm64-ext.tar.gz` archive (alongside `gvx-gpu-renderer-<VERSION>-darwin-arm64.tar.gz`) from GitHub Releases, or build `ext/cmd/rungvx` with `-tags ext_gpu` (or `-tags ext_all`), to include `-gpu=venus` and `-gpu=virgl`. Both active modes require Apple Silicon (`darwin/arm64`), macOS 26 or later, the `hvf` backend, and `gvx-gpu-renderer`. Confirm support with `rungvx version -V`, which prints `extension gpu: modes=venus,virgl`.
+Download the prebuilt `rungvx-<VERSION>-darwin-arm64-ext.tar.gz` archive (alongside `gvx-gpu-renderer-<VERSION>-darwin-arm64.tar.gz`) from GitHub Releases, or build `ext/cmd/rungvx` with `-tags ext_gpu` (or `-tags ext_all`), to include `-gpu=venus` and `-gpu=virgl`. On macOS, both active modes require Apple Silicon (`darwin/arm64`), macOS 26 or later, the `hvf` backend, and `gvx-gpu-renderer`. On Windows (`windows/amd64` and `windows/arm64`), only `-gpu=virgl` runs, on the `whpx` backend, and it needs `gvx-gpu-renderer` too. On Windows, `-gpu=venus` and the `systrap` backend fail with a platform error. `--backend=auto` works when it resolves to `whpx`. Confirm support with `rungvx version -V`, which prints `extension gpu: modes=venus,virgl`. That line lists the modes of the build, not the modes that the host accepts.
 
 | Rule | Behavior |
 | :--- | :--- |
-| **Renderer search** | Checks `-gpu-renderer`, `GVX_GPU_RENDERER`, `gvx-gpu-renderer/bin/gvx-gpu-renderer` beside `rungvx`, then `../libexec/gvx-gpu-renderer/bin/gvx-gpu-renderer`. |
+| **Renderer search** | Tries `-gpu-renderer`, `GVX_GPU_RENDERER`, `gvx-gpu-renderer/bin/gvx-gpu-renderer` beside `rungvx`, then `../libexec/gvx-gpu-renderer/bin/gvx-gpu-renderer`. On Windows, the file name of both bundle paths ends with `.exe`. |
 | **Missing renderer** | Exits with an error listing searched paths or stderr output. Never falls back silently to software rendering. |
 | **Guest drivers** | `venus` requires guest `mesa-vulkan-drivers`; `virgl` requires guest `libgl1-mesa-dri` and `libegl-mesa0`. |
 | **Checkpointing** | Refuses `-checkpoint-dir`, `rungvx restore`, and control-socket checkpoints. Other control subcommands stay active. |
 | **Memory cap** | Defaults to the smaller of 4 GiB and 25% of host RAM; override with `-gpu-memory-limit`. |
 | **Renderer exit** | Returns I/O errors to guest GPU calls without restarting the worker. |
+| **Windows worker module** | `ext/workers/gpu-renderer-windows` is its own module, outside `ext/go.work`. Its `replace` line names a fork of `ggfx` carrying the `virgl` decoder until upstreamed. Run its `go` commands with `GOWORK=off`. CI builds, vets, and tests the module on Windows WARP in `ext.yml`. |
+| **Windows worker build** | In the module folder, `GOWORK=off go build -trimpath -buildvcs=false -ldflags="-buildid=" -o <dir of rungvx>/gvx-gpu-renderer/bin/gvx-gpu-renderer.exe .` writes the worker where the renderer search finds it. |
+| **Windows confinement** | The sandbox starts the worker before the host lockdown, in a Job Object (`ActiveProcessLimit=2`, optional `JOB_OBJECT_LIMIT_JOB_MEMORY`) with a restricted Low-IL token and a protected restrictive process/thread DACL. The worker compiles each shader in a child process at Untrusted IL with its own protected restrictive DACL and nested job. |
+| **Windows compiler limits** | The nested job holds one process with 1 GiB of committed memory. One compile try gets 5 s with a 15 s cumulative budget per `SUBMIT`. Timed-out compiles are not retried; unexpected compiler crashes retry once in a new process, and then the device records the failure. |
+| **Windows device loss** | The worker ends with exit code 8 when the host removes or resets the GPU device, and the error names `device lost`. The worker never opens a second device. |
+| **Windows memory cap** | Enforced by the Windows Job Object (`JOB_OBJECT_LIMIT_JOB_MEMORY`), Go's soft memory limit (`debug.SetMemoryLimit`), and render-node resource accounting. |
+
+[GPU Path on Windows](android-guest.md#gpu-path-on-windows) gives the procedure for an Android guest, the limits of the Windows worker, and the measured runs.
 
 [`components/gpu-extension.md`](components/gpu-extension.md) maps the extension to its files.
 

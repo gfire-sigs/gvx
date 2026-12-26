@@ -913,7 +913,6 @@ func PrepareAfterRestore(_ goctx.Context, k *kernel.Kernel) error {
 				}
 				req.inflightSlot = i + 1
 				req.inRingList.Store(1)
-				req.chainPinsProcess = chainHasProcessPin(req)
 				if req.bufMM != nil || len(req.extraMMs) > 0 || len(req.extraFDTables) > 0 {
 					req.hasTransientPin.Store(1)
 				}

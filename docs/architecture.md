@@ -188,8 +188,9 @@ Strict top-down import directionality keeps host OS bindings out of the pure-Go 
 | `tools/gostateify` | Reflection-free `pkg/state` generator and drift checker. | `golang.org/x/tools/*` | Production `pkg/*`, `cmd/*`, `internal/*` |
 | `cmd/rungvx` | Thin pure-Go CLI entrypoint. | `pkg/rungvx` | `pkg/gvx/*`, `pkg/sentry/*`, `ext/*`, `WinHvPlatform.dll` |
 | `pkg/rungvx` | CLI subcommands and `CLIPlugin` runner. | `pkg/gvx`, `pkg/gvx/control`, `pkg/gvx/tuning`, `pkg/oci`, `gopkg.in/yaml.v3` | `pkg/sentry/*`, `pkg/gvx/exttest`, `pkg/hostlockdown/*`, `cmd/*`, `ext/*` |
-| `ext/` | Optional compile-time extension submodule. | `ext/*`, `pkg/gvx`, `pkg/gvx/shm`, `pkg/rungvx`, `pkg/fd`, `golang.org/x/sys/unix`, VFS/sysfs SPI | `internal/*`, `pkg/hostlockdown/*`, `pkg/netbackend/*`, `pkg/sentry/kernel`, `pkg/sentry/platform/*`, `cmd/*` |
-| `ext/extensions/gpu/virtgpu` | DRM render-node driver for virtio-gpu in the Sentry. | `gpuproto`, `pkg/gvx/shm`, `pkg/sentry/{vfs,memmap,fsutil,arch,fsimpl/sys}`, `kernel.FDTable` | `internal/*`, `pkg/gvx`, `pkg/rungvx/*`, `pkg/hostlockdown/*`, `pkg/netbackend/*`, prod `pkg/sentry/platform/*` |
+| `ext/` | Optional compile-time extension submodule. | `ext/*`, `pkg/gvx`, `pkg/gvx/shm`, `pkg/rungvx`, `pkg/fd`, `golang.org/x/sys/{unix,windows}`, VFS/sysfs SPI | `internal/*`, `pkg/hostlockdown/*`, `pkg/netbackend/*`, `pkg/sentry/kernel`, `pkg/sentry/platform/*`, `cmd/*` |
+| `ext/extensions/gpu/virtgpu` | DRM render-node driver for virtio-gpu in the Sentry. | `gpuproto`, `pkg/gvx/shm`, `pkg/sentry/{vfs,memmap,fsutil,arch,fsimpl/sys}`, `kernel.FDTable`, `ktime.Clock` | `internal/*`, `pkg/gvx`, `pkg/rungvx/*`, `pkg/hostlockdown/*`, `pkg/netbackend/*`, prod `pkg/sentry/platform/*` |
+| `ext/workers/gpu-renderer-windows` | GPU renderer worker for Windows, a separate Go module and host process. | `gpuproto`, `pkg/gvx/helperhandles`, `github.com/ironpark/ggfx/virgl/*`, `golang.org/x/sys/windows` | `internal/*`, `pkg/hostlockdown/*`, `pkg/netbackend/*`, `pkg/sentry/kernel`, `pkg/sentry/platform/*`, `cmd/*` |
 | `pkg/gvx` | Orchestrates OCI, mounts, networking, lockdown, Sentry, and C/R. | `pkg/gvx/{control,shm,tuning,hostcerts}`, `pkg/oci`, `pkg/netbackend`, `pkg/hostlockdown`, `pkg/sentry/*`, `pkg/fd`, `pkg/state`, `pkg/tcpip/*` | `cmd/*`, `ext/*`, `pkg/rungvx/*`, `pkg/gvx/exttest`, `internal/gvxshim/*` |
 | `pkg/gvx/shm` | Cross-OS imported shared-memory regions and byte quotas. | `pkg/context`, `pkg/errors/linuxerr`, `pkg/hostarch`, `pkg/safemem`, `pkg/sentry/memmap`, OS syscalls | `pkg/gvx`, `pkg/sentry/{kernel,vfs,platform}/*`, `cmd/*`, `ext/*` |
 | `pkg/gvx/exttest` | Narrow shared test helpers for `ext/e2e`. | `pkg/gvx`, `internal/{hvtest,systraptest,testimage}` | Production packages (`cmd/*`, `pkg/gvx`, `ext/*` production files) |
@@ -209,7 +210,12 @@ Strict top-down import directionality keeps host OS bindings out of the pure-Go 
 | `pkg/sentry/devices/binder/bcore` | Binder protocol state: nodes, references, transactions, buffers. No Sentry import. | `pkg/abi/linux`, `pkg/errors/linuxerr`, `pkg/sync` | `pkg/sentry/*`, `pkg/gvx/*` |
 | `pkg/sentry/devices/ashmem` | `/dev/ashmem`, the Android shared memory device, on `tmpfs` files. | `pkg/sentry/fsimpl/tmpfs`, `pkg/sentry/{arch,kernel,kernel/auth,vfs}`, `pkg/abi/linux`, `pkg/sync` | `pkg/gvx/*`, `pkg/sentry/platform/*` |
 | `pkg/sentry/fsimpl/binderfs` | `binderfs`: each mount holds its own binder devices (`BINDER_CTL_ADD`). | `pkg/sentry/devices/binder`, `pkg/sentry/fsimpl/kernfs`, `pkg/sentry/{arch,kernel,kernel/auth,vfs}`, `pkg/refs` | `pkg/gvx/*`, `pkg/sentry/platform/*` |
+| `pkg/sentry/devices/dmaheap` | DMA heap `/dev/dma_heap/system`; its buffers are tmpfs files, and their pages are guest memory. | `pkg/abi/linux`, `pkg/context`, `pkg/errors/linuxerr`, `pkg/hostarch`, `pkg/sentry/{arch,fsimpl/tmpfs,kernel,kernel/auth,memmap,usage,vfs}`, `pkg/sync`, `pkg/usermem` | `pkg/gvx/*`, `pkg/sentry/platform/*` |
+| `pkg/sentry/devices/loopdev` | Loop control device, the loop devices `/dev/loop0` to `/dev/loop7`, and the named loop disks. | `pkg/abi/linux`, `pkg/context`, `pkg/errors/linuxerr`, `pkg/hostarch`, `pkg/usermem`, `pkg/sync`, `pkg/sentry/{arch,blockdev,kernel,kernel/auth,memmap,vfs}` | `pkg/gvx/*`, `pkg/sentry/platform/*` |
+| `pkg/sentry/bpfmap` | BPF map types, the size limits of maps, and map data in Go memory. | `pkg/errors/linuxerr`, standard library only | `pkg/gvx/*`, `pkg/sentry/platform/*` |
 | `pkg/sentry/fsimpl/ext4lite` | Single-file JBD2-journaled ext4 volume driver. | `pkg/sentry/vfs`, `pkg/sentry/blockdev`, `chunkcache`, `fsutilx`, `pkg/abi/linux`, `pkg/fd` | `pkg/sentry/platform/*`, `cmd/*` |
+| `pkg/sentry/blockdev` | Disk registry (`Registry`) and atomic I/O counters for each disk. | `pkg/context`, `pkg/errors/linuxerr`, `pkg/state`, `pkg/sync`, `pkg/sentry/vfs` | `pkg/sentry/platform/*`, `pkg/sentry/kernel/*`, `pkg/gvx/*` |
+| `pkg/sentry/fsimpl/ext4ro` | Read-only `ext4` file system type for loop-device images. Its `image` subpackage parses the image and uses the standard library only. | `pkg/abi/linux`, `pkg/atomicbitops`, `pkg/context`, `pkg/errors/linuxerr`, `pkg/fspath`, `pkg/log`, `pkg/sync`, `pkg/usermem`, `pkg/sentry/{devices/loopdev,fsimpl/ext4ro/image,fsimpl/kernfs,fsimpl/tmpfs,kernel,kernel/auth,memmap,vfs}` | `pkg/gvx/*`, `pkg/sentry/platform/*` |
 | `pkg/sentry/fsimpl/rpcfs` | Client-served proxy VFS2 driver for `rungvx mount serve`. | `pkg/sentry/vfs`, `pkg/abi/linux`, `pkg/errors/linuxerr`, `pkg/usermem` | `pkg/gvx/*`, `pkg/sentry/platform/*`, `pkg/hostlockdown` |
 | `pkg/sync`, `pkg/memutil`, `pkg/fd` | Host futexes, shared memory views, and handle wrappers. | `golang.org/x/sys/windows`, `internal/xsys/unix` | `pkg/sentry/*` |
 
@@ -219,7 +225,7 @@ Repository files fall into three isolation tiers so upstream synchronization rem
 
 | Isolation Tier | File Paths | Upstream Overlap | Maintenance Rule |
 | :--- | :--- | ---: | :--- |
-| **Tier 1: Additive Packages** | `cmd/{rungvx,containerd-shim-gvx-v2}/`, `pkg/rungvx/`, `pkg/gvx/`, `pkg/oci/`, `pkg/netbackend/`, `pkg/ipset/`, `pkg/tcpip/link/{vxlan,wgtun}/`, `pkg/hostlockdown/`, `pkg/sentry/iouring/`, `pkg/sentry/devices/{binder,ashmem}/`, `pkg/sentry/fsimpl/binderfs/`, `pkg/sentry/socket/netlink/genetlink/`, `pkg/sentry/platform/{whpx,hvf,hvcommon}/`, `pkg/sentry/blockdev/`, `pkg/sentry/fsimpl/{chunkcache,fsutilx,hostfs,ext4lite,rpcfs}/`, `ext/`, `e2e/`, `internal/`, `scripts/`, `.github/`, `tools/`, `android/`, `docs/` | `0.0%` | Owned wholly by `gvx`; protected by `tools/upstream/file_mask.txt`. |
+| **Tier 1: Additive Packages** | `cmd/{rungvx,containerd-shim-gvx-v2}/`, `pkg/rungvx/`, `pkg/gvx/`, `pkg/oci/`, `pkg/netbackend/`, `pkg/ipset/`, `pkg/tcpip/link/{vxlan,wgtun}/`, `pkg/hostlockdown/`, `pkg/sentry/iouring/`, `pkg/sentry/devices/{binder,ashmem,dmaheap,input,loopdev}/`, `pkg/sentry/bpfmap/`, `pkg/sentry/fsimpl/binderfs/`, `pkg/sentry/socket/netlink/genetlink/`, `pkg/sentry/platform/{whpx,hvf,hvcommon}/`, `pkg/sentry/blockdev/`, `pkg/sentry/fsimpl/{chunkcache,ext4ro,fsutilx,hostfs,ext4lite,rpcfs}/`, `ext/`, `e2e/`, `internal/`, `scripts/`, `.github/`, `tools/`, `android/`, `docs/` | `0.0%` | Owned wholly by `gvx`; protected by `tools/upstream/file_mask.txt`. |
 | **Tier 2: Sibling Files** | `*_windows*`, `*_darwin*`, and `*_xplat*` files placed inside upstream packages | `0.0%` | Selected by Go build tags beside unmodified `*_linux.go` files; zero diff budget. |
 | **Tier 3: Build-Tag and Seam Patches** | Allowlisted pure-Go upstream files (`tools/upstream/buildtag_allowlist.txt`) | `< 5.0%` | Re-applied by `tools/upstream -mode=retag`; `runsc`/`shim`/`gofer` fences stay separate. |
 
@@ -516,7 +522,7 @@ Endpoint paths hash owner, normalized containerd address, namespace, ID, and bun
 | `NETLINK_GENERIC`, in-guest `wireguard`, `vxlan`, neighbor/FDB netlink | `genetlink` (Tier 1), `tcpip/link/vxlan` (Tier 1), `neigh_xplat.go`, `neighbor_gc_xplat.go` | Chunked `genetlink.Dumper`; `wireguard` link lifecycle; RFC 7348 `vxlan`; per-netns `gc_thresh1..3`. |
 | `cgroup2` `memory.max`, `cpu.max`, `io.stat`, `pids.max` | `fsimpl/cgroup2fs/{memory,cpu,io}_xplat.go`, `kernel/*cpu_bandwidth*_xplat.go` | Polling OOM guard; CFS quota enforcement; `io.stat` accounting for `ext4lite`/overlay (`io.max`/`io.weight` store without throttling). |
 | `/dev/kmsg`, `syslog(2)`, node sysctls, `MemTotal`, online CPUs | `devices/memdev/kmsg_xplat.go`, `kernel/{kmsg,total_memory}_xplat.go`, `fsimpl/proc/tasks_sys*_xplat.go` | Power-of-two log ring (`kernel.log_buf_len`); per-netns port/keepalive sysctls; per-sandbox RAM/CPUs. |
-| Block statistics & `/sys/fs/bpf` | `pkg/sentry/blockdev`, `fsimpl/{proc/diskstats,sys/blockclass,sys/bpffs}_xplat.go` | 17-field atomic counters exposed via `/proc/diskstats`, `/sys/block/vd*`, and `rungvx stats`; stub `bpf` mountpoint (`0xcafe4a11`). |
+| Block statistics & `/sys/fs/bpf` | `pkg/sentry/blockdev`, `fsimpl/{proc/diskstats,sys/blockclass,sys/bpffs}_xplat.go` | 17-field atomic counters exposed via `/proc/diskstats`, `/sys/block/vd*`, and `rungvx stats`; other guests get a stub `bpf` mount with the magic number `0xcafe4a11`. In an Android guest, `bpffs` stores each pinned BPF object as a regular file. |
 
 ### 3.12 State Shared Across Sandboxes in One Process
 
@@ -534,6 +540,7 @@ Because `pkg/gvx`, `e2e/`, and shims run multiple sandboxes inside one process, 
 | Capability probes, `cachedHostTHP`, `memutil` arena index, `lastPIDNSID`, `hostlockdown` state, `procLockdownMu`, `extLockdownRecvMsgFD`, `extLockdownDevices`, `hostDevDirFD`, `nvproxy.hostDevDirFDPlusOne`, `nvproxy.cachedHostProbe`, `liveHelpers`, `tuning` registry, `log.SetLevel` | Respective packages | Host facts, monotonic counters, one-way lockdown serialization (`ErrLockdownActive` on incompatible spawns), pinned `/dev` descriptor for extension device grants, or `CapDebug` logging. |
 | `io_uring` test hooks (`test*Hook` `atomic.Pointer` variables) and `quiesceMaxPasses` (`atomic.Int32`) | `pkg/sentry/iouring` | Only package tests set them; production code leaves each hook nil and the pass bound at 16. They hold no guest-visible state. |
 | `GVX_STRACE` trace bits (`traceOnce`) | `pkg/gvx`, `pkg/sentry/strace` | The syscall tables are process-wide. The variable is read once, at the first kernel start, and applies to every later sandbox. A value that is not a list of known call names traces every call. It never fails a sandbox. |
+| Identity map of ext4lite ACL IDs (`initialUserNS`) | `fsimpl/ext4lite` | Maps each ID to itself and never changes, so no sandbox needs its own copy. |
 | Unused `runsc`-only globals (`seccheck.Global`, `nftables`, `gofer.globalDentryCache`, `time.tscOffset`) | Upstream Sentry | Never initialized by `gvx`. |
 
 | Per-Sandbox Owned State | Owning Key |
@@ -541,6 +548,9 @@ Because `pkg/gvx`, `e2e/`, and shims run multiple sandboxes inside one process, 
 | Memory usage accounting, `/proc/meminfo`, `memory.current`/`memory.stat`, OOM enforcer, WireGuard memory charge | `pgalloc.MemoryFile.Accounting` |
 | Engine fault cause, reported total memory, `/dev/kmsg` ring (`kernelExtState`), node sysctls, `shm_rmid_forced`, cgroup registry, `io_uring` `Registry` (limits, rings, inflight accounting) | `kernel.Kernel` or namespace |
 | Policy-routing FIB, `rp_filter`, proxy ARP, bridge netfilter switches, `xt_recent`, `ipset`, `vxlan`, WireGuard links, `stackExtState`, disk registry | Network stack or VFS |
+| BPF object table: at most 4096 live objects and 256 MiB of object bytes. Maps and inert programs count toward both limits | `kernel.Kernel` (weak map `bpfTables`) |
+| BPF attach tables: one slot for each of the 35 attach type values, and gvx stores 16 of them. Attachments end when the garbage collector frees the cgroup value, and removing the cgroup alone does not release them | `*kernel.Cgroup2BPF` of each cgroup (weak map `attachTables`) |
+| PSI pressure state: at most 64 triggers for each sandbox | `kernel.Kernel` (weak map `pressureStates`) |
 
 > [!IMPORTANT]
 > Never add a package variable for guest-visible state. Any change to accounting, limits, or IDs requires a concurrent two-sandbox test (modeled on `TestE2EMemoryAccountingIsPerSandbox`).
@@ -612,7 +622,17 @@ During restore, `gvx.Restore` validates `IOUring.Enabled` equality across manife
 
 ### 3.16 Android Guest Devices: `binder`, `binderfs`, and `ashmem`
 
-The binder driver and the ashmem device let an unmodified Android guest run `servicemanager` and binder clients. The option `-android-devices` (`Config.AndroidDevices`) registers `binderfs` and the `ashmem` device. The option is off by default.
+The binder driver and the ashmem device let an unmodified Android guest run `servicemanager` and binder clients. The option `-android-devices` (`Config.AndroidDevices`) registers the Android devices in two places. The core registers the loop control device, `/dev/loop0` to `/dev/loop7`, the `/dev/dma_heap/system` DMA heap, and the `ext4` type for loop-device images. The core also sets the Android guest flag, which the kernel reads for its Android behavior. The built-in Android extension registers `binderfs`, `/dev/ashmem`, and `/dev/hw_random`, and it sets the uevent sender of the disks. The option is off by default.
+
+#### Registration
+
+The core registers the loop devices and the DMA heap before the mounts of `/proc` and `/sys`. It registers them in `registerKernelVFS`. The core also sets the guest flag with `SetAndroidGuest` in `initFreshKernel`, before those mounts.
+
+The order matters for these items. The mount of `/sys` builds `/sys/devices/virtual/block` only from the named disks that exist at that time, so the loop devices must exist first. The mount of `/proc` takes the first dynamic character major for `/proc/gvisor/checkpoint`, so a DMA heap that registers later gets another major number. The `/proc` mount reads the flag at mount time, and it adds the pressure files. Other subsystems read the flag at run time.
+
+The core registers one `ext4` type, chosen by the option. The VFS refuses a second registration of a file system name, so the option decides the type once, in the core.
+
+The Android extension (`androidExtension` in `pkg/gvx/android_extension.go`) registers the rest in `AttachKernel`. The attach runs after the mounts of `/proc` and `/sys` and before the mount of `/dev`. It registers `binderfs`, `/dev/ashmem`, and `/dev/hw_random`, and it sets the uevent sender of the disks.
 
 #### Layers
 
@@ -636,7 +656,7 @@ Each mount and each device has its own state. No binder or ashmem state is proce
 
 #### Checkpoint Refusal
 
-A sandbox with `AndroidDevices` refuses a checkpoint. `Sandbox.Checkpoint` and `Sandbox.CheckpointStream` return `ErrCheckpointAndroidDevices`. A control request for a checkpoint stream fails with the same message. `gvx.Restore` returns the same error before it reads `manifest.json`.
+An Android sandbox (`Config.AndroidDevices`) refuses checkpoint and restore. The built-in Android extension reports `CheckpointUnsupported`. `Sandbox.Checkpoint` and `Sandbox.CheckpointStream` return `ErrCheckpointExtensionUnsupported`. A control request for a checkpoint stream fails with the same message. `gvx.Restore` returns the same error before it reads `manifest.json`, when `RestoreOptions.Dir` is not empty. A checkpoint error names the first extension that refuses checkpoints, or `Config.AndroidDevices`. A restore error names each extension of the sandbox in order, with `Config.AndroidDevices` last.
 
 #### Fork Difference
 
