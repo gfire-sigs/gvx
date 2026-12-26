@@ -12,11 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package ctrl is a client of the control socket of a gvx sandbox, for the
-// method input.touch only. It holds its own copy of the wire format: the frame
-// header, HELLO, REQUEST, RESPONSE, and the reply to PING. It skips the other
-// frames that a server can send. It uses only the standard library, and its
-// errors start with "ctrl: ".
+// Package ctrl is a client of the control socket of a gvx sandbox. It sends touch
+// lists (input.touch), runs commands (exec.start), imports files (fs.import), and
+// pauses and continues the sandbox (lifecycle.pause and lifecycle.unpause). It
+// holds its own copy of the wire format: the frame header, each frame type, and
+// the credit of a stream. Dial names the capabilities that the caller needs. A
+// connection runs one request at a time.
+//
+// The client obeys the frame limit of the HELLO of the server and the credit of
+// each stream. The caller gives the time limit of each request with its context,
+// except for a touch list. After GOAWAY, the client sends touch lists only. The
+// package uses only the standard library, and its errors start with "ctrl: ".
 package ctrl
 
 import "time"
@@ -50,19 +56,58 @@ const (
 	framePong         = 0x09
 	frameGoAway       = 0x0A
 
-	// maxPayload is the largest payload that the client writes or reads. The
-	// server reads at most this much before HELLO, and a touch reply is smaller.
+	// flagEndStream ends the data of one channel of a stream.
+	flagEndStream = 0x01
+
+	// The channels of a DATA frame.
+	channelGeneric = 0 // the tar stream of fs.import
+	channelStdin   = 1
+	channelStdout  = 2
+	channelStderr  = 3
+
+	// maxPayload is the largest payload before the end of the handshake, and the
+	// largest payload that the client writes after it.
 	maxPayload = 64 << 10
+	// maxFrameBytes is the largest limit that a server can give in HELLO.
+	maxFrameBytes = 4 << 20
+	// defaultFrameBytes is the limit when HELLO gives no valid one.
+	defaultFrameBytes = 256 << 10
+
+	// streamCredit is the number of DATA bytes that each side can send on a new
+	// stream before a WINDOW_UPDATE.
+	streamCredit = 1 << 20
+	// creditStep is the number of received DATA bytes that makes the client send
+	// a WINDOW_UPDATE.
+	creditStep = 256 << 10
 
 	// maxTokenBytes is the largest token file that the client reads.
 	maxTokenBytes = 256
 
-	// methodTouch is the method of a touch list.
-	methodTouch = "input.touch"
-	// capTouch is the capability in HELLO that allows methodTouch.
-	capTouch = "input.touch"
+	// The methods of the requests.
+	methodTouch   = "input.touch"
+	methodExec    = "exec.start"
+	methodImport  = "fs.import"
+	methodPause   = "lifecycle.pause"
+	methodUnpause = "lifecycle.unpause"
+
+	// The events of exec.start.
+	eventSignal = "exec.signal" // the client sends a signal to the process
+	eventExit   = "exec.exit"   // the process ended
+
 	// clientName is the client name in HELLO.
 	clientName = "gvx-viewer"
+)
+
+// The capabilities in HELLO that allow the requests of the client.
+const (
+	// CapTouch allows Touch.
+	CapTouch = "input.touch"
+	// CapExec allows Exec.
+	CapExec = "exec"
+	// CapImport allows Import.
+	CapImport = "fs.import"
+	// CapPause allows Pause and Unpause.
+	CapPause = "lifecycle.pause"
 )
 
 // The limits of one touch list. The server refuses a list that breaks one.
@@ -81,5 +126,5 @@ const (
 	CodeLimitExceeded = "LIMIT_EXCEEDED"
 )
 
-// Timeout limits the handshake, and each request with its reply, to this long.
+// Timeout limits the handshake, and each touch list with its reply, to this long.
 const Timeout = 10 * time.Second

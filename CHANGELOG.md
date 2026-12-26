@@ -15,7 +15,7 @@ Checkpoints from earlier builds won't load on this release because `io_uring` ri
 - Opt-in `io_uring` (`-io-uring` / `gvx.Config.IOUring`) registers opcodes 0 through 62 except `URING_CMD` and `RECV_ZC`, which return `EINVAL`. This completes the read/write, fixed-buffer, provided-buffer, path, xattr, descriptor, file, `epoll`, futex, `WAITID`, `MSG_RING`, and socket opcode groups. See `docs/components/io-uring.md` for the full opcode table and documented divergences.
 - `ext4lite` volumes support POSIX ACLs (`system.posix_acl_access` and `system.posix_acl_default`), including permission checks, directory inheritance, and `chmod` mask updates.
 - Lower idle CPU overhead under Windows host lockdown: the thread sweeper checks new threads every 2ms and scans all threads every 20ms instead of snapshotting every host thread every 2ms. Idle guest usage drops from roughly 0.6 of a core to about 0.04, and threads spawned while lockdown is being applied also receive the restricted token.
-- **Guest screen viewer (`cmd/gvx-viewer`)**: Adds an isolated Go module with an RFB viewer for guest screens. The viewer draws with `ggfx` in a `ggwd` window through the renderer `ggui/wdfx`, accepts only a loopback address unless `-allow-remote` is set, and shares the clipboard only with `-clipboard`. `-snapshot` writes a PNG of the screen and exits.
+- **Guest screen viewer (`cmd/gvx-viewer`)**: Adds an isolated Go module with an RFB viewer for guest screens. The viewer draws with `ggfx` in a `ggwd` window through the renderer `ggui/wdfx`, accepts only a loopback address unless `-allow-remote` is set, and shares the clipboard only with `-clipboard`. `-snapshot` writes a PNG of the screen and exits. The snapshot waits for the first complete screen update.
 - **Touch input of the viewer (`cmd/gvx-viewer`, `cmd/gvx-viewer/ctrl`)**: `-control PATH` names the Unix control socket of the sandbox. With the flag, each touch change of the window sends the full list of contacts through the control request `input.touch`. A touch never goes over RFB, and the mouse and the keys still go over RFB. When the window loses the focus or closes, the viewer lifts every contact. Without the flag, the viewer asks for no touch events.
   - `PATH` can start with `unix://` or `unix:`, and the viewer removes that prefix. The viewer reads the token from the socket path plus `.token`, when that file exists.
   - The viewer exits with the code 1 when it cannot connect, or when the socket does not list `input.touch`.
@@ -25,6 +25,35 @@ Checkpoints from earlier builds won't load on this release because `io_uring` ri
   - The touch input needs a control socket that lists `input.touch`. A sandbox with `-android-devices` serves that request.
   - The `replace` line of `cmd/gvx-viewer/go.mod` names a fork of `ggwd` with the touch events for Windows.
   - Measured: In each of three runs of 2026-12-21, the viewer sent two contacts from its window to the Android image. Android reported two pointers, and no touch reached the input device of the VNC server.
+- **Control client with commands (`cmd/gvx-viewer/ctrl`, `cmd/gvx-viewer/gate`)**: The control client of the viewer module runs commands (`exec.start`), imports one file (`fs.import`), and pauses and continues the sandbox. The viewer runs commands only with `-android`.
+  - The client reads frames up to the `max_frame_bytes` of the server and obeys the credit of each stream. The limit was 64 KiB before, so a larger frame ended the connection.
+  - When the context of a command ends, the client sends `SIGKILL` to its process and waits at most 2 s for the end. The signal does not reach the children of the process.
+  - A frame on a stream that the client never opened ends the connection. The client skipped such a frame before.
+  - `bash cmd/gvx-viewer/gate/android.sh client` runs the client against a small Linux guest. `GVX_RUNGVX` names `rungvx`.
+  - Measured: On 2026-12-23, this gate passed on `windows/amd64` with 3 MiB of output, 3 MiB of input, and an import of 64 MiB. Each SHA-256 value of the guest was equal to the value of the host.
+- **Rotation of an Android guest (`cmd/gvx-viewer`, `cmd/gvx-viewer/android`)**: `-android` turns the picture of the viewer with the screen of an Android guest. Each click and each touch goes to the place that the user sees. The flag needs `-control` and a socket that lists `exec` and `input.touch`.
+  - A change between portrait and landscape exchanges the width and the height of the window, unless the window has the new shape already. A window that is maximized, full screen, or minimized takes the new shape when it is normal again. On Linux, the viewer does not see a full screen that the window manager starts, and on Wayland it does not see a minimized window. A change in such a state can change the size at once, or it can have no effect on the window.
+  - The viewer reads each new rotation from a `logcat` in the guest. The `logcat` ends with the viewer, also when the viewer crashes.
+  - The viewer can start before Android. It tries the screen connection each second for at most 180 s, and it sends its first touch list after the boot is complete. The title of the window shows the state.
+  - With `-snapshot`, the PNG file has the direction that the user sees. The viewer exits with the code 3 when the guest gives no rotation in 60 s. After a `-snapshot-after` of more than 50 s, this limit is 10 s after the delay.
+  - Without `-android`, the viewer works as before.
+  - `bash cmd/gvx-viewer/gate/android.sh rotation` and the stage `early` test the viewer against Android on a Windows host. The script now also needs `GVX_GPU_RENDERER`, and `GVX_GATE_PORT` sets its host port.
+- **Control panel for an Android guest (`cmd/gvx-viewer/panel`, `cmd/gvx-viewer`, `cmd/gvx-viewer/android`)**: `-android` also opens a control panel in a second window beside the viewer. Its buttons press the keys of the phone, turn the screen, take a screenshot, and record the screen. They also set the size of the screen, the location, and the battery, and they pause the sandbox.
+  - The panel is a page in a browser of the host. Chrome, Edge, Brave, and Vivaldi show it in a window without tabs, and so does Chromium on Linux and macOS. Without them, the default browser shows it. The page draws a universe in the cube of the gvx logo. The cube rises when Android runs, and it goes down during a pause.
+  - The command `gvx-viewer panel` serves the page in its own process on a loopback address. Each press on a button and each request for the state need a key. When the panel does not start, the title of the viewer gives the reason, and the viewer goes on. The panel closes when the viewer closes.
+  - The panel needs a control socket that lists `exec`. The button Pause also needs `lifecycle.pause`.
+  - The files go to the folder `gvx` in the folder for pictures of the user. The panel overwrites no file, and it removes an incomplete one.
+  - A close during a recording first saves the recording. A close also continues a sandbox that the panel paused. The end of the viewer and Ctrl+C in its terminal do the same. When this work fails while the viewer runs, the title of the viewer gives the reason.
+  - Android ends a recording after 180 s. A recording of a still screen has one frame and the length 0.
+  - `bash cmd/gvx-viewer/gate/android.sh panel` runs each action against Android and reads its effect with other commands.
+- **Drop of files on the viewer (`cmd/gvx-viewer/drop`, `cmd/gvx-viewer`, `cmd/gvx-viewer/android`)**: With `-android`, a drop of files on the window sends them to the Android guest. The viewer installs a file with the suffix `.apk` and puts each other file into the folder Download. The control socket must list `exec` and `fs.import`.
+  - The viewer overwrites no file. A second `note.txt` becomes `note-2.txt`. Each file has the time of its transfer.
+  - The title shows how many files arrived, and the name and the reason of the first failure or of a lost connection. It shows the newest message of the guest, of the control panel, or of a drop.
+  - A drop has at most 100 files, and a dropped folder gives a message. A second drop waits for the first one, and both give one result. A third one gives a message.
+  - While a request of a drop waits for a paused sandbox, the title shows "Waits for Continue".
+  - A refusal of the control server gives the text of the server as the reason, also in the control panel. An example is `no space left on device`.
+  - A close of the window during a drop ends the transfer, removes the temporary file, and writes one line to standard error. The exit code does not change.
+  - `bash cmd/gvx-viewer/gate/android.sh drop` sends files to Android and reads the result with other commands. `go run ./gate/drop` in `cmd/gvx-viewer` tests the file system that `ggwd` makes for real paths of Windows.
 
 ### Behavior Changes
 

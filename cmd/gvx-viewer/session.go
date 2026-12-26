@@ -77,16 +77,22 @@ type session struct {
 	closed  bool
 	err     error
 	resized bool // the frame was resized since the last update was read
-	painted bool // a pixel was painted since the frame was last resized
+	drawn   bool // a pixel was drawn since the frame was last resized
+	painted bool // an update with drawn pixels ended since the frame was last resized
 }
 
-// dial connects to the RFB server at addr and runs the handshake.
-func dial(addr string) (*session, error) {
-	nc, err := net.DialTimeout("tcp", dialAddr(addr), dialTimeout)
+// connectFunc connects to an address within a time limit. net.DialTimeout is the
+// production value.
+type connectFunc func(network, addr string, limit time.Duration) (net.Conn, error)
+
+// dial connects to the RFB server at addr with connect and runs the handshake.
+// Each of the two steps must finish within limit.
+func dial(connect connectFunc, addr string, limit time.Duration) (*session, error) {
+	nc, err := connect("tcp", dialAddr(addr), limit)
 	if err != nil {
 		return nil, fmt.Errorf("connect: %w", err)
 	}
-	s, err := handshake(nc)
+	s, err := handshake(nc, limit)
 	if err != nil {
 		nc.Close()
 		return nil, err
@@ -104,11 +110,10 @@ func dialAddr(addr string) string {
 	return net.JoinHostPort("127.0.0.1", port)
 }
 
-// handshake runs the RFB handshake on nc. The handshake must finish within
-// dialTimeout. The deadline is removed after a success. The caller closes nc
-// after an error.
-func handshake(nc net.Conn) (*session, error) {
-	if err := nc.SetDeadline(time.Now().Add(dialTimeout)); err != nil {
+// handshake runs the RFB handshake on nc. The handshake must finish within limit.
+// The deadline is removed after a success. The caller closes nc after an error.
+func handshake(nc net.Conn, limit time.Duration) (*session, error) {
+	if err := nc.SetDeadline(time.Now().Add(limit)); err != nil {
 		return nil, err
 	}
 	conn, err := rfb.Handshake(nc)
@@ -238,7 +243,7 @@ func (s *session) read() {
 		}
 		switch ev {
 		case rfb.EventUpdate:
-			resized := s.takeResized()
+			resized := s.endUpdate()
 			s.wakeApp()
 			if err := s.requestFrame(!resized); err != nil {
 				s.fail(err)
@@ -262,16 +267,19 @@ func (s *session) wakeApp() {
 	}
 }
 
-// takeResized reports whether the frame was resized since the last call, and clears the mark.
-func (s *session) takeResized() bool {
+// endUpdate records the end of an update, which makes its pixels painted. It reports
+// whether the update resized the frame.
+func (s *session) endUpdate() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.painted = s.drawn
 	resized := s.resized
 	s.resized = false
 	return resized
 }
 
-// paintedNow reports whether the frame holds painted pixels at the time of the call.
+// paintedNow reports whether the frame holds painted pixels at the time of the call. The
+// pixels of an update that is not complete do not count.
 func (s *session) paintedNow() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -330,7 +338,7 @@ func (k lockedSink) SetRow(x, y int, rgba []byte) error {
 	if err := k.s.frame.SetRow(x, y, rgba); err != nil {
 		return err
 	}
-	k.s.painted = true
+	k.s.drawn = true
 	return nil
 }
 
@@ -341,7 +349,7 @@ func (k lockedSink) Fill(r image.Rectangle, c [4]byte) error {
 	if err := k.s.frame.Fill(r, c); err != nil {
 		return err
 	}
-	k.s.painted = true
+	k.s.drawn = true
 	return nil
 }
 
@@ -352,7 +360,7 @@ func (k lockedSink) Copy(dst image.Rectangle, src image.Point) error {
 	if err := k.s.frame.Copy(dst, src); err != nil {
 		return err
 	}
-	k.s.painted = true
+	k.s.drawn = true
 	return nil
 }
 
@@ -367,7 +375,7 @@ func (k lockedSink) Resize(w, h int) error {
 	defer k.s.mu.Unlock()
 	k.s.frame = f
 	k.s.resized = true
-	k.s.painted = false
+	k.s.drawn, k.s.painted = false, false
 	return nil
 }
 

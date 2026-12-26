@@ -26,13 +26,21 @@ import (
 	"time"
 
 	"github.com/ironpark/ggwd"
+	"z.gfire.dev/gvx/cmd/gvx-viewer/panel"
 )
 
 // fakeWindow records the calls of a window.
 type fakeWindow struct {
 	titles []string
-	frames int // calls of RequestFrame
-	closes int // calls of Close
+	frames int                // calls of RequestFrame
+	closes int                // calls of Close
+	w, h   float64            // the size
+	max    bool               // the window is maximized
+	full   bool               // the window is full screen
+	min    bool               // the window is minimized
+	x, y   float64            // the position
+	closed bool               // the window has no monitor
+	onSize func(w, h float64) // runs after a change of the size; nil for none
 }
 
 // SetTitle records the title.
@@ -44,6 +52,32 @@ func (w *fakeWindow) RequestFrame() { w.frames++ }
 // Close counts the call.
 func (w *fakeWindow) Close() { w.closes++ }
 
+// SetSize stores the size.
+func (w *fakeWindow) SetSize(width, height float64) {
+	changed := width != w.w || height != w.h
+	w.w, w.h = width, height
+	if changed && w.onSize != nil {
+		w.onSize(width, height)
+	}
+}
+
+// IsMaximized returns the fake state.
+func (w *fakeWindow) IsMaximized() bool { return w.max }
+
+// IsFullscreen returns the fake state.
+func (w *fakeWindow) IsFullscreen() bool { return w.full }
+
+// IsMinimized returns the fake state.
+func (w *fakeWindow) IsMinimized() bool { return w.min }
+
+// Position returns the fake position.
+func (w *fakeWindow) Position() (x, y float64) { return w.x, w.y }
+
+// Monitor returns the monitor of the test.
+func (w *fakeWindow) Monitor() (m monitor, ok bool) {
+	return monitor{x: -1920, y: 100, work: panel.Rect{X: 0, Y: 0, W: 1920, H: 1040}, scale: 1.25}, !w.closed
+}
+
 // fakeHost records the calls of the ggwd functions of an app. onWake runs on each
 // call of Wake, which the timers of a snapshot run make from other goroutines.
 type fakeHost struct {
@@ -54,6 +88,7 @@ type fakeHost struct {
 	clipErr  error  // the error of ClipboardText
 	reads    int    // calls of ClipboardText
 	writes   []string
+	win      *fakeWindow // the window that NewWindow returned
 }
 
 var (
@@ -83,6 +118,12 @@ func (h *fakeHost) SetClipboardText(text string) error {
 
 // RequestBackgroundFrame counts the request.
 func (h *fakeHost) RequestBackgroundFrame() { h.bgFrames++ }
+
+// NewWindow returns a fake window with the title and the size of o.
+func (h *fakeHost) NewWindow(o *ggwd.WindowOptions) (window, error) {
+	h.win = &fakeWindow{titles: []string{o.Title}, w: o.Width, h: o.Height}
+	return h.win, nil
+}
 
 func TestFrameFits(t *testing.T) {
 	tests := []struct {
@@ -249,6 +290,36 @@ func TestAppSnapshotOnce(t *testing.T) {
 			t.Errorf("snapAction after the snapshot = %d, want snapWait", got)
 		}
 	})
+	t.Run("asked again after a background frame without painted pixels", func(t *testing.T) {
+		h := &fakeHost{}
+		s := liveSession(t, 1)
+		a := &app{
+			cfg:     config{snapshot: "out.png"},
+			s:       s,
+			win:     &fakeWindow{},
+			host:    h,
+			iw:      320,
+			ih:      240,
+			started: time.Now(),
+		}
+		sink := lockedSink{s: s}
+		for want := 1; want <= 2; want++ {
+			if err := sink.SetRow(0, 0, []byte{1, 2, 3, 255}); err != nil {
+				t.Fatal(err)
+			}
+			s.endUpdate()
+			a.onWake()
+			if h.bgFrames != want {
+				t.Errorf("background frames asked %d times, want %d", h.bgFrames, want)
+			}
+			// The server clears the frame before the background frame comes.
+			if err := sink.Resize(320, 240); err != nil {
+				t.Fatal(err)
+			}
+			s.take(320, 240)
+			a.onBackground()
+		}
+	})
 	t.Run("not taken after the session ended", func(t *testing.T) {
 		s := liveSession(t, 1)
 		s.fail(errors.New("rfb: read a message: EOF"))
@@ -274,6 +345,45 @@ func TestAppSnapshotOnce(t *testing.T) {
 }
 
 func TestAppSnapshotTimers(t *testing.T) {
+	t.Run("the end after a resize that comes behind both timers", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			s, win := liveSession(t, 1), &fakeWindow{}
+			wakes := make(chan struct{}, 1)
+			a := &app{
+				cfg:     config{snapshot: "out.png", snapshotAfter: 90 * time.Second},
+				s:       s,
+				win:     win,
+				host:    &fakeHost{onWake: func() { wakes <- struct{}{} }},
+				iw:      320,
+				ih:      240,
+				started: time.Now(),
+			}
+			sink := lockedSink{s: s}
+			if err := sink.SetRow(0, 0, []byte{1, 2, 3, 255}); err != nil {
+				t.Fatal(err)
+			}
+			s.endUpdate()
+			a.startTimers()
+			for range 2 {
+				<-wakes
+				a.onWake()
+			}
+			// The server clears the frame before the background frame, and then it stops.
+			if err := sink.Resize(320, 240); err != nil {
+				t.Fatal(err)
+			}
+			s.take(320, 240)
+			a.onBackground()
+			select {
+			case <-wakes:
+				a.onWake()
+			case <-time.After(time.Hour):
+			}
+			if win.closes != 1 || !a.timedOut {
+				t.Errorf("the window closed %d times, timedOut = %t; want 1 and true", win.closes, a.timedOut)
+			}
+		})
+	})
 	t.Run("wake at the delay and at 60s", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			var mu sync.Mutex
@@ -416,6 +526,7 @@ func TestAppEndStates(t *testing.T) {
 		if err := sink.SetRow(0, 0, []byte{1, 2, 3, 255}); err != nil {
 			t.Fatal(err)
 		}
+		s.endUpdate()
 		w := &fakeWindow{}
 		a := &app{
 			cfg:     config{snapshot: "out.png", snapshotAfter: 90 * time.Second},
@@ -508,6 +619,7 @@ func frameApp(t *testing.T, painted bool) *app {
 		if err := (lockedSink{s: s}).SetRow(0, 0, []byte{1, 2, 3, 255}); err != nil {
 			t.Fatal(err)
 		}
+		s.endUpdate()
 	}
 	return &app{
 		cfg:     config{snapshot: "out.png", snapshotAfter: 5 * time.Second},

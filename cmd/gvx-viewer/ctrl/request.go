@@ -1,0 +1,450 @@
+// Copyright 2026 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package ctrl
+
+import (
+	"archive/tar"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"strings"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	// killWait is the longest time that Exec waits for the end of the process
+	// after SIGKILL.
+	killWait = 2 * time.Second
+	// cancelWait is the longest time that the write of CANCEL waits for a server
+	// that does not read.
+	cancelWait = 100 * time.Millisecond
+	// stderrLimit is the number of bytes of standard error that Exec keeps.
+	stderrLimit = 4 << 10
+)
+
+// errGoingAway tells that the server sent GOAWAY. The request then sends nothing.
+var errGoingAway = errors.New("ctrl: the server ends the connection and takes no new request")
+
+// ExecRequest is one command for the guest. It runs as the user of the sandbox.
+type ExecRequest struct {
+	// Argv holds the program and its arguments.
+	Argv []string
+	// Stdin is the standard input of the process. A nil Stdin is an empty input.
+	// Exec reads nothing from Stdin before the server accepts the command. When
+	// the process ends before the input, one Read can still run after Exec
+	// returned.
+	Stdin io.Reader
+	// Stdout gets the standard output of the process. A nil Stdout drops it. A
+	// Write that blocks also blocks the guest and the return of Exec.
+	Stdout io.Writer
+	// Interrupt sends SIGINT to the process when it closes.
+	Interrupt <-chan struct{}
+}
+
+// ExecResult is the result of a command.
+type ExecResult struct {
+	// ExitCode is the exit code of the process, or 128 plus the number of the
+	// signal that ended it.
+	ExitCode int
+	// Stderr holds the first 4 KiB of the standard error.
+	Stderr []byte
+}
+
+// execParams is the params object of exec.start.
+type execParams struct {
+	Argv  []string `json:"argv"`
+	Stdin bool     `json:"stdin,omitempty"`
+}
+
+// exitEvent is the part of an EVENT frame that Exec reads. The data has an exit
+// code only in the event eventExit.
+type exitEvent struct {
+	Type string `json:"type"`
+	Data struct {
+		ExitCode int `json:"exit_code"`
+	} `json:"data"`
+}
+
+// importParams is the params object of fs.import.
+type importParams struct {
+	DestPath string `json:"dest_path"`
+}
+
+// Exec runs one command in the guest and waits for the end of its process. A
+// refusal of the server gives an *Error. An exit code that is not 0 gives no
+// error.
+//
+// When ctx ends first, Exec sends SIGKILL to the process and waits at most 2
+// seconds for its end. Then it closes the connection and returns the cause of
+// the end of ctx. An error of Stdin or Stdout has the same effect. The signal
+// reaches only the process, not its children. After any other error, Exec sends
+// no signal, and the process can stay in the guest.
+func (c *Client) Exec(ctx context.Context, req ExecRequest) (ExecResult, error) {
+	x := execution{stdin: req.Stdin, stdout: req.Stdout}
+	if x.stdout == nil {
+		x.stdout = io.Discard
+	}
+	params := execParams{Argv: req.Argv, Stdin: req.Stdin != nil}
+	err := c.do(ctx, methodExec, params, func(ctx context.Context, r *request) error {
+		go func() {
+			select {
+			case <-req.Interrupt:
+				r.signal("SIGINT")
+			case <-ctx.Done():
+			}
+		}()
+		return x.run(ctx, r)
+	})
+	return x.res, err
+}
+
+// execution is the state of one command.
+type execution struct {
+	// stdin is nil when the command has no input or its copy started.
+	stdin  io.Reader
+	stdout io.Writer
+	res    ExecResult
+}
+
+// run reads the frames of the command until its process ends.
+func (x *execution) run(ctx context.Context, r *request) error {
+	for {
+		f, err := r.next()
+		if err != nil {
+			return err
+		}
+		exited := false
+		switch f.typ {
+		case frameResponse:
+			err = x.started(ctx, r, f.payload)
+		case frameData:
+			// The server starts the process before it sends RESPONSE, so DATA
+			// can come first.
+			err = x.output(r, f)
+		case frameEvent:
+			exited, err = x.event(f.payload)
+		}
+		if err != nil || exited {
+			return err
+		}
+	}
+}
+
+// started reads the reply of the server and starts the copy of the input.
+func (x *execution) started(ctx context.Context, r *request, reply []byte) error {
+	if err := decodeReply(reply); err != nil {
+		return err
+	}
+	if x.stdin != nil {
+		go r.sendStdin(ctx, x.stdin)
+		x.stdin = nil
+	}
+	return nil
+}
+
+// output stores one part of the output and gives its credit back.
+func (x *execution) output(r *request, f frame) error {
+	if len(f.payload) == 0 {
+		return nil // the end of an output
+	}
+	if len(f.payload) > r.window {
+		return fmt.Errorf("ctrl: the server sent %d bytes, above its credit of %d bytes", len(f.payload), r.window)
+	}
+	switch f.channel {
+	case channelStdout:
+		if _, err := x.stdout.Write(f.payload); err != nil {
+			r.fail(fmt.Errorf("write standard output: %w", err))
+			x.stdout = io.Discard
+		}
+	case channelStderr:
+		n := min(len(f.payload), stderrLimit-len(x.res.Stderr))
+		x.res.Stderr = append(x.res.Stderr, f.payload[:n]...)
+	}
+	return r.consume(len(f.payload))
+}
+
+// event reports whether the event is the end of the process, and it stores the
+// exit code.
+func (x *execution) event(payload []byte) (exited bool, err error) {
+	var e exitEvent
+	if err := json.Unmarshal(payload, &e); err != nil {
+		return false, fmt.Errorf("ctrl: decode the event: %w", err)
+	}
+	if e.Type != eventExit {
+		return false, nil
+	}
+	x.res.ExitCode = e.Data.ExitCode
+	return true, nil
+}
+
+// Import writes the file name into the guest folder dir. The file has the size
+// bytes of src, the mode 0644, and the present time. An existing file gets the
+// new content. src must have exactly size bytes. When Import returns an error,
+// a part of the file can stay in the guest, and one Read of src can still run.
+//
+// When ctx ends first, Import cancels the request, closes the connection, and
+// returns the cause of the end of ctx. An error of src has the same effect.
+func (c *Client) Import(ctx context.Context, dir, name string, size int64, src io.Reader) error {
+	// The server accepts an empty name and ".", but it writes no file. It also
+	// changes a backslash to a slash, so the file would get a different path.
+	if name == "." || !fs.ValidPath(name) || strings.Contains(name, "\\") {
+		return fmt.Errorf("ctrl: %q is not a file name", name)
+	}
+	return c.do(ctx, methodImport, importParams{DestPath: dir}, func(ctx context.Context, r *request) error {
+		go func() {
+			w := &dataWriter{ctx: ctx, r: r, channel: channelGeneric}
+			if err := writeTar(w, name, size, src); err != nil {
+				r.fail(fmt.Errorf("send the file: %w", err))
+				return
+			}
+			w.end()
+		}()
+		return r.reply()
+	})
+}
+
+// Pause pauses the sandbox. Its network also pauses, as with rungvx pause. When
+// ctx ends first, Pause cancels the request, closes the connection, and returns
+// the cause of the end of ctx. The sandbox can then be paused or not.
+func (c *Client) Pause(ctx context.Context) error {
+	return c.unary(ctx, methodPause)
+}
+
+// Unpause continues a paused sandbox. The end of ctx has the effect that Pause
+// describes.
+func (c *Client) Unpause(ctx context.Context) error {
+	return c.unary(ctx, methodUnpause)
+}
+
+// unary sends a request without params and waits for its RESPONSE.
+func (c *Client) unary(ctx context.Context, method string) error {
+	return c.do(ctx, method, nil, func(_ context.Context, r *request) error { return r.reply() })
+}
+
+// request is one active request.
+type request struct {
+	c      *Client
+	stream uint32
+	fail   context.CancelCauseFunc // ends the request with an error
+
+	window int           // the DATA bytes that the server can still send
+	credit atomic.Int64  // the DATA bytes that the client can still send
+	more   chan struct{} // holds a signal after a WINDOW_UPDATE
+}
+
+// newRequest returns a request on the next stream.
+func (c *Client) newRequest() *request {
+	r := &request{c: c, stream: c.next, window: streamCredit, more: make(chan struct{}, 1)}
+	r.credit.Store(streamCredit)
+	c.next += 2
+	return r
+}
+
+// do sends a request and calls body, which reads the frames of the request until
+// its end. The context of body ends when do returns.
+//
+// When ctx ends or r.fail runs before the end of body, do ends the request. It
+// first makes the reads of body end: after killWait for exec.start, and at once
+// for each other method. Then it sends CANCEL and closes the connection. It
+// returns the cause of the end.
+func (c *Client) do(ctx context.Context, method string, params any, body func(context.Context, *request) error) error {
+	if c.goingAway {
+		return errGoingAway
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("ctrl: %s: %w", method, err)
+	}
+	p, err := json.Marshal(requestPayload{Method: method, Params: params})
+	if err != nil {
+		return fmt.Errorf("ctrl: encode the request: %w", err)
+	}
+	// The deadline of the handshake or of the last touch list still applies.
+	if err := c.nc.SetDeadline(time.Time{}); err != nil {
+		return fmt.Errorf("ctrl: set the deadline: %w", err)
+	}
+	r := c.newRequest()
+	ctx, r.fail = context.WithCancelCause(ctx)
+	defer r.fail(nil)
+
+	ended := make(chan struct{})
+	// The lock keeps SIGKILL behind the request. The server drops an event of a
+	// stream that it does not know, and the process would then stay.
+	c.writeMu.Lock()
+	stop := context.AfterFunc(ctx, func() {
+		defer close(ended)
+		r.end(method)
+	})
+	err = c.writeLocked(frame{typ: frameRequest, stream: r.stream, payload: p})
+	c.writeMu.Unlock()
+	if err != nil {
+		err = fmt.Errorf("ctrl: write the request: %w", err)
+	} else {
+		err = body(ctx, r)
+	}
+	if stop() {
+		return c.closeAfter(err)
+	}
+	<-ended
+	c.nc.SetWriteDeadline(time.Now().Add(cancelWait))
+	c.write(frame{typ: frameCancel, stream: r.stream})
+	c.nc.Close()
+	return fmt.Errorf("ctrl: %s: %w", method, context.Cause(ctx))
+}
+
+// end limits the reads and the writes of a request whose context ended. It sends
+// SIGKILL to the process of exec.start.
+func (r *request) end(method string) {
+	now := time.Now()
+	if method != methodExec {
+		r.c.nc.SetReadDeadline(now)
+		r.c.nc.SetWriteDeadline(now.Add(cancelWait))
+		return
+	}
+	r.c.nc.SetDeadline(now.Add(killWait))
+	r.signal("SIGKILL")
+}
+
+// signal sends a signal to the process of exec.start. After a failed write, the
+// connection is closed, so the next read gives the error.
+func (r *request) signal(name string) {
+	p := []byte(`{"type":"` + eventSignal + `","data":{"signal":"` + name + `"}}`)
+	r.c.write(frame{typ: frameEvent, stream: r.stream, payload: p})
+}
+
+// next returns the next RESPONSE, DATA, or EVENT of the request. It takes the
+// credit of a WINDOW_UPDATE. A CANCEL gives an error.
+func (r *request) next() (frame, error) {
+	for {
+		f, err := r.c.read(r.stream)
+		if err != nil {
+			return frame{}, err
+		}
+		switch f.typ {
+		case frameWindowUpdate:
+			if len(f.payload) != 4 {
+				return frame{}, fmt.Errorf("ctrl: a WINDOW_UPDATE has %d bytes, want 4", len(f.payload))
+			}
+			r.credit.Add(int64(binary.BigEndian.Uint32(f.payload)))
+			select {
+			case r.more <- struct{}{}:
+			default:
+			}
+		case frameCancel:
+			return frame{}, fmt.Errorf("ctrl: the server canceled the request: %q", f.payload)
+		default:
+			return f, nil
+		}
+	}
+}
+
+// reply reads frames until the RESPONSE of the request, and returns its error.
+// DATA and EVENT have no effect.
+func (r *request) reply() error {
+	for {
+		f, err := r.next()
+		if err != nil {
+			return err
+		}
+		if f.typ == frameResponse {
+			return decodeReply(f.payload)
+		}
+	}
+}
+
+// consume takes n bytes from the credit of the server. When creditStep bytes are
+// used, it gives the full credit back with a WINDOW_UPDATE.
+func (r *request) consume(n int) error {
+	r.window -= n
+	used := streamCredit - r.window
+	if used < creditStep {
+		return nil
+	}
+	r.window = streamCredit
+	p := binary.BigEndian.AppendUint32(nil, uint32(used))
+	if err := r.c.write(frame{typ: frameWindowUpdate, stream: r.stream, payload: p}); err != nil {
+		return fmt.Errorf("ctrl: write WINDOW_UPDATE: %w", err)
+	}
+	return nil
+}
+
+// sendStdin sends src to the standard input of the process, and then its end.
+func (r *request) sendStdin(ctx context.Context, src io.Reader) {
+	w := &dataWriter{ctx: ctx, r: r, channel: channelStdin}
+	if _, err := io.Copy(w, src); err != nil {
+		r.fail(fmt.Errorf("send standard input: %w", err))
+		return
+	}
+	w.end()
+}
+
+// writeTar writes a tar stream with one file to w.
+func writeTar(w io.Writer, name string, size int64, src io.Reader) error {
+	tw := tar.NewWriter(w)
+	h := &tar.Header{Typeflag: tar.TypeReg, Name: name, Size: size, Mode: 0o644, ModTime: time.Now()}
+	if err := tw.WriteHeader(h); err != nil {
+		return err
+	}
+	if _, err := io.Copy(tw, src); err != nil {
+		return err
+	}
+	return tw.Close()
+}
+
+// dataWriter sends DATA frames on one channel of a request. It obeys the credit
+// of the server. A request has at most one dataWriter.
+type dataWriter struct {
+	ctx     context.Context
+	r       *request
+	channel uint16
+}
+
+// Write sends p. It waits for credit until ctx ends.
+func (w *dataWriter) Write(p []byte) (int, error) {
+	sent := 0
+	for sent < len(p) {
+		if err := w.ctx.Err(); err != nil {
+			return sent, err
+		}
+		n := min(len(p)-sent, w.r.c.sendLimit(), int(w.r.credit.Load()))
+		if n == 0 {
+			select {
+			case <-w.r.more:
+			case <-w.ctx.Done():
+			}
+			continue
+		}
+		w.r.credit.Add(-int64(n))
+		f := frame{typ: frameData, channel: w.channel, stream: w.r.stream, payload: p[sent : sent+n]}
+		if err := w.r.c.write(f); err != nil {
+			return sent, err
+		}
+		sent += n
+	}
+	return sent, nil
+}
+
+// end ends the data of the channel, unless ctx ended. After a failed write, the
+// connection is closed, so the next read gives the error.
+func (w *dataWriter) end() {
+	if w.ctx.Err() != nil {
+		return // the connection can serve another request now
+	}
+	w.r.c.write(frame{typ: frameData, flags: flagEndStream, channel: w.channel, stream: w.r.stream})
+}

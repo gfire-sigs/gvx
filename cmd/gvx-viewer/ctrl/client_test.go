@@ -194,7 +194,7 @@ func TestWireRecordedSession(t *testing.T) {
 			st("client-touch-3.bin", "server-invalid.bin"),
 			st("client-touch-4.bin", "server-limit.bin"),
 		})
-		c, err := dialWith(recordedToken, dial)
+		c, err := dialWith(recordedToken, dial, CapTouch)
 		if err != nil {
 			failDial(t, err, server, done)
 		}
@@ -216,7 +216,7 @@ func TestWireRecordedRefusals(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			dial, server := pipeDialer()
 			done := replay(t, server, []step{st("client-hello-notoken.bin", "server-hello-unauthorized.bin")})
-			_, err := dialWith(filepath.Join(t.TempDir(), "x.sock"), dial)
+			_, err := dialWith(filepath.Join(t.TempDir(), "x.sock"), dial, CapTouch)
 			wantCode(t, err, "UNAUTHORIZED", false)
 			if err := <-done; err != nil {
 				t.Errorf("fake server: %v", err)
@@ -227,7 +227,7 @@ func TestWireRecordedRefusals(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			dial, server := pipeDialer()
 			done := replay(t, server, []step{st("client-hello.bin", "server-hello-nocaps.bin")})
-			c, err := dialWith(recordedToken, dial)
+			c, err := dialWith(recordedToken, dial, CapTouch)
 			if err == nil {
 				c.Close()
 			}
@@ -248,7 +248,7 @@ func TestWireRecordedRefusals(t *testing.T) {
 			}
 			dial, server := pipeDialer()
 			serveRequest(server, len(readTestdata(t, "client-hello.bin")), other)
-			c, err := dialWith(recordedToken, dial)
+			c, err := dialWith(recordedToken, dial, CapTouch)
 			if err == nil {
 				c.Close()
 			}
@@ -267,7 +267,7 @@ func TestWireRecordedFrames(t *testing.T) {
 				st("client-pong.bin", "server-event.bin", "server-data.bin", "server-ok.bin"),
 				st("client-touch-2.bin", "server-cancel.bin", "server-goaway.bin", "server-ok-3.bin"),
 			})
-			c, err := dialWith(recordedToken, dial)
+			c, err := dialWith(recordedToken, dial, CapTouch)
 			if err != nil {
 				failDial(t, err, server, done)
 			}
@@ -292,7 +292,7 @@ func TestWireRecordedFrames(t *testing.T) {
 				st("client-hello.bin", "server-hello.bin"),
 				st("client-touch-1.bin", "server-cancel.bin"),
 			})
-			c, err := dialWith(recordedToken, dial)
+			c, err := dialWith(recordedToken, dial, CapTouch)
 			if err != nil {
 				failDial(t, err, server, done)
 			}
@@ -312,7 +312,7 @@ func TestWireRecordedFrames(t *testing.T) {
 				st("client-touch-1.bin", "server-ok.bin"),
 				st("client-touch-2.bin", "server-ok.bin", "server-busy.bin"),
 			})
-			c, err := dialWith(recordedToken, dial)
+			c, err := dialWith(recordedToken, dial, CapTouch)
 			if err != nil {
 				failDial(t, err, server, done)
 			}
@@ -349,7 +349,7 @@ func helloSession(t *testing.T) (*Client, net.Conn, int) {
 	t.Helper()
 	dial, server := pipeDialer()
 	serveRequest(server, len(readTestdata(t, "client-hello.bin")), readTestdata(t, "server-hello.bin"))
-	c, err := dialWith(recordedToken, dial)
+	c, err := dialWith(recordedToken, dial, CapTouch)
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
@@ -362,7 +362,7 @@ func TestWireLimits(t *testing.T) {
 			c, server, n := helloSession(t)
 			defer c.Close()
 			hdr := bytes.Clone(readTestdata(t, "server-ok.bin")[:headerSize])
-			binary.BigEndian.PutUint32(hdr[offLength:headerSize], maxPayload+1)
+			binary.BigEndian.PutUint32(hdr[offLength:headerSize], 262_145)
 			serveRequest(server, n, hdr)
 			err := c.Touch(recordedLists[0])
 			if err == nil || !strings.Contains(err.Error(), "limit") {
@@ -390,7 +390,7 @@ func TestWireLimits(t *testing.T) {
 			defer server.Close()
 			go io.Copy(io.Discard, server)
 			start := time.Now()
-			if _, err := dialWith(recordedToken, dial); err == nil {
+			if _, err := dialWith(recordedToken, dial, CapTouch); err == nil {
 				t.Error("dial with a silent server succeeded")
 			}
 			if d := time.Since(start); d != Timeout {
@@ -494,7 +494,7 @@ func TestWireSocketPath(t *testing.T) {
 				// The recorded HELLO holds the token, so the client read the token
 				// file of the path without the prefix.
 				done := replay(t, server, []step{st("client-hello.bin", "server-hello.bin")})
-				c, err := dialWith(prefix+recordedToken, dial)
+				c, err := dialWith(prefix+recordedToken, dial, CapTouch)
 				if err != nil {
 					failDial(t, err, server, done)
 				}
@@ -511,7 +511,7 @@ func TestWireSocketPath(t *testing.T) {
 	t.Run("a prefix without a path", func(t *testing.T) {
 		dial, server := pipeDialer()
 		defer server.Close()
-		if _, err := dialWith("unix://", dial); err == nil || !strings.Contains(err.Error(), "empty") {
+		if _, err := dialWith("unix://", dial, CapTouch); err == nil || !strings.Contains(err.Error(), "empty") {
 			t.Errorf("dial of unix:// = %v, want an error about the empty path", err)
 		}
 	})

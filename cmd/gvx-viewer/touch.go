@@ -128,18 +128,6 @@ func (s *touchState) held(cid uint32) bool {
 	return false
 }
 
-// touchCoord maps the pixel p of a frame side of n pixels to the touch screen. The
-// first pixel gives 0, and the last pixel gives ctrl.MaxCoordinate. The value is
-// round(p * MaxCoordinate / (n - 1)), with a half rounded up. A side of one pixel
-// gives 0. The caller passes a pixel from 0 to n - 1.
-func touchCoord(p, n int) int32 {
-	if n <= 1 {
-		return 0
-	}
-	p = min(max(p, 0), n-1)
-	return int32((2*p*ctrl.MaxCoordinate + n - 1) / (2 * (n - 1)))
-}
-
 // toucher sends one touch list to the sandbox. *ctrl.Client satisfies it.
 type toucher interface {
 	Touch(contacts []ctrl.Contact) error

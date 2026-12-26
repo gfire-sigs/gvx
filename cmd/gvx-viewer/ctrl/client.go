@@ -25,6 +25,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -35,6 +36,9 @@ type Contact struct {
 	X  int32  `json:"x"`
 	Y  int32  `json:"y"`
 }
+
+// ErrNotAllowed tells that the server does not list a capability that the caller named.
+var ErrNotAllowed = errors.New("ctrl: the socket does not allow")
 
 // Error is an error that the server gives in a reply.
 type Error struct {
@@ -62,16 +66,17 @@ type helloRequest struct {
 
 // helloReply is the part of the HELLO frame of the server that the client reads.
 type helloReply struct {
-	OK           bool     `json:"ok"`
-	Version      int      `json:"version"`
-	Capabilities []string `json:"capabilities"`
-	Error        *Error   `json:"error"`
+	OK            bool     `json:"ok"`
+	Version       int      `json:"version"`
+	MaxFrameBytes int      `json:"max_frame_bytes"`
+	Capabilities  []string `json:"capabilities"`
+	Error         *Error   `json:"error"`
 }
 
-// touchRequest is the payload of a REQUEST frame of input.touch.
-type touchRequest struct {
-	Method string      `json:"method"`
-	Params touchParams `json:"params"`
+// requestPayload is the payload of a REQUEST frame.
+type requestPayload struct {
+	Method string `json:"method"`
+	Params any    `json:"params,omitempty"`
 }
 
 // touchParams is the params object of input.touch: the full list of contacts.
@@ -79,41 +84,49 @@ type touchParams struct {
 	Contacts []Contact `json:"contacts"`
 }
 
-// reply is the payload of a RESPONSE frame. The result of input.touch is empty,
-// so the client does not read it.
+// reply is the payload of a RESPONSE frame. The client reads no result.
 type reply struct {
 	OK    bool   `json:"ok"`
 	Error *Error `json:"error"`
 }
 
-// frame is one frame that the client read. The client reads no flags and no channel.
+// frame is one frame. The client reads no flags.
 type frame struct {
 	typ     byte
+	flags   byte
+	channel uint16
 	stream  uint32
 	payload []byte
 }
 
 // Client is one connection to the control socket of a sandbox. It sends one
 // request at a time. Close may run during a request, and it ends the request.
+//
+// After an *Error, the connection serves the next request. Each other error of a
+// request can close the connection. Each later request then gives an error.
 type Client struct {
-	nc      net.Conn
-	timeout time.Duration // the limit of the handshake and of each request
-	next    uint32        // the stream ID of the next request; odd
+	nc         net.Conn
+	timeout    time.Duration // the limit of the handshake and of each touch list
+	next       uint32        // the stream ID of the next request; odd
+	frameLimit int           // the largest payload that the client reads
+	goingAway  bool          // the server sent GOAWAY
+
+	writeMu sync.Mutex // one frame at a time
 }
 
 // Dial connects to the control socket at path and runs the handshake. The path
 // can start with unix:// or unix:, as the address of the server can. Dial reads
 // the token from the file of the socket path + ".token" when that file exists.
-// It fails when the server does not allow input.touch.
-func Dial(path string) (*Client, error) {
+// It fails when the server does not list each of capabilities.
+func Dial(path string, capabilities ...string) (*Client, error) {
 	return dialWith(path, func(p string) (net.Conn, error) {
 		return net.DialTimeout("unix", p, Timeout)
-	})
+	}, capabilities...)
 }
 
 // dialWith removes the scheme from path, reads the token of the socket, connects
-// with connect, and runs the handshake.
-func dialWith(path string, connect func(string) (net.Conn, error)) (*Client, error) {
+// with connect, and runs the handshake with capabilities.
+func dialWith(path string, connect func(string) (net.Conn, error), capabilities ...string) (*Client, error) {
 	path = socketPath(path)
 	if path == "" {
 		return nil, errors.New("ctrl: the socket path is empty")
@@ -126,7 +139,7 @@ func dialWith(path string, connect func(string) (net.Conn, error)) (*Client, err
 	if err != nil {
 		return nil, fmt.Errorf("ctrl: connect: %w", err)
 	}
-	c, err := handshake(nc, token, Timeout)
+	c, err := handshake(nc, token, Timeout, capabilities)
 	if err != nil {
 		nc.Close()
 		return nil, err
@@ -166,9 +179,9 @@ func ReadToken(path string) (string, error) {
 }
 
 // handshake writes the preface and HELLO with token on nc, and reads the HELLO of
-// the server. The handshake must end within timeout. The caller closes nc after
-// an error.
-func handshake(nc net.Conn, token string, timeout time.Duration) (*Client, error) {
+// the server. That HELLO must list each of capabilities. The handshake must end
+// within timeout. The caller closes nc after an error.
+func handshake(nc net.Conn, token string, timeout time.Duration, capabilities []string) (*Client, error) {
 	if err := nc.SetDeadline(time.Now().Add(timeout)); err != nil {
 		return nil, fmt.Errorf("ctrl: set the deadline: %w", err)
 	}
@@ -176,14 +189,14 @@ func handshake(nc net.Conn, token string, timeout time.Duration) (*Client, error
 	if err != nil {
 		return nil, fmt.Errorf("ctrl: encode HELLO: %w", err)
 	}
-	msg, err := appendFrame([]byte(preface), frameHello, 0, p)
+	msg, err := appendFrame([]byte(preface), frame{typ: frameHello, payload: p}, maxPayload)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("ctrl: write HELLO: %w", err)
 	}
 	if _, err := nc.Write(msg); err != nil {
 		return nil, fmt.Errorf("ctrl: write HELLO: %w", err)
 	}
-	f, err := readFrame(nc)
+	f, err := readFrame(nc, maxPayload)
 	if err != nil {
 		return nil, fmt.Errorf("ctrl: read HELLO: %w", err)
 	}
@@ -203,10 +216,21 @@ func handshake(nc net.Conn, token string, timeout time.Duration) (*Client, error
 	if r.Version != protocolVersion {
 		return nil, fmt.Errorf("ctrl: the server speaks version %d, want %d", r.Version, protocolVersion)
 	}
-	if !slices.Contains(r.Capabilities, capTouch) {
-		return nil, fmt.Errorf("ctrl: the socket does not allow %s: the sandbox has no touch screen, or the policy of the socket refuses touch input", capTouch)
+	for _, name := range capabilities {
+		if slices.Contains(r.Capabilities, name) {
+			continue
+		}
+		reason := "the policy of the socket refuses it"
+		if name == CapTouch {
+			reason = "the sandbox has no touch screen, or the policy of the socket refuses touch input"
+		}
+		return nil, fmt.Errorf("%w %s: %s", ErrNotAllowed, name, reason)
 	}
-	return &Client{nc: nc, timeout: timeout, next: 1}, nil
+	limit := r.MaxFrameBytes
+	if limit < 1 || limit > maxFrameBytes {
+		limit = defaultFrameBytes
+	}
+	return &Client{nc: nc, timeout: timeout, next: 1, frameLimit: limit}, nil
 }
 
 // Touch sends one list of contacts through input.touch and waits for the reply.
@@ -222,66 +246,79 @@ func (c *Client) Touch(contacts []Contact) error {
 		// sends the empty list that the document names.
 		contacts = []Contact{}
 	}
-	p, err := json.Marshal(touchRequest{Method: methodTouch, Params: touchParams{Contacts: contacts}})
+	p, err := json.Marshal(requestPayload{Method: methodTouch, Params: touchParams{Contacts: contacts}})
 	if err != nil {
 		return fmt.Errorf("ctrl: encode the request: %w", err)
 	}
-	stream := c.next
-	c.next += 2
-	msg, err := appendFrame(nil, frameRequest, stream, p)
-	if err != nil {
-		return err
-	}
+	r := c.newRequest()
 	if err := c.nc.SetDeadline(time.Now().Add(c.timeout)); err != nil {
 		return fmt.Errorf("ctrl: set the deadline: %w", err)
 	}
-	if _, err := c.nc.Write(msg); err != nil {
+	if err := c.write(frame{typ: frameRequest, stream: r.stream, payload: p}); err != nil {
 		return fmt.Errorf("ctrl: write the request: %w", err)
 	}
-	return c.readReply(stream)
+	return c.closeAfter(r.reply())
 }
 
-// readReply reads frames until the RESPONSE of stream. It answers a PING on
-// stream 0 with a PONG. A server can also send frames that do not end the
-// request. readReply skips them: DATA, EVENT, WINDOW_UPDATE, PONG, GOAWAY, and a
-// RESPONSE or CANCEL of another stream. A CANCEL of stream ends the request with
-// an error. HELLO, REQUEST, a PING on another stream, and an unknown type are
-// errors.
-func (c *Client) readReply(stream uint32) error {
+// closeAfter closes the connection when err is not nil and not an *Error. It
+// returns err.
+func (c *Client) closeAfter(err error) error {
+	if _, ok := errors.AsType[*Error](err); err != nil && !ok {
+		c.nc.Close()
+	}
+	return err
+}
+
+// read returns the next frame of stream, which has the type RESPONSE, DATA,
+// EVENT, WINDOW_UPDATE, or CANCEL. It answers a PING with a PONG, and it skips a
+// PONG. It drops the frames of an earlier stream. A frame of a stream that the
+// client never opened gives an error, and so does each other type.
+func (c *Client) read(stream uint32) (frame, error) {
 	for {
-		f, err := readFrame(c.nc)
+		f, err := readFrame(c.nc, c.frameLimit)
 		if err != nil {
-			return fmt.Errorf("ctrl: read the reply: %w", err)
+			return frame{}, fmt.Errorf("ctrl: read the reply: %w", err)
 		}
 		switch {
-		case f.typ == frameResponse && f.stream == stream:
-			return decodeReply(f.payload)
-		case f.typ == frameCancel && f.stream == stream:
-			return fmt.Errorf("ctrl: the server canceled the request: %q", f.payload)
-		case f.typ == framePing && f.stream == 0:
-			if err := c.pong(f.payload); err != nil {
-				return err
+		case f.stream == 0 && f.typ == framePing:
+			if err := c.write(frame{typ: framePong, payload: f.payload}); err != nil {
+				return frame{}, fmt.Errorf("ctrl: write PONG: %w", err)
 			}
-		case f.typ == frameResponse, f.typ == frameCancel, f.typ == frameData,
-			f.typ == frameEvent, f.typ == frameWindowUpdate, f.typ == framePong,
-			f.typ == frameGoAway:
-			// The frame does not end the request.
-		default:
-			return fmt.Errorf("ctrl: the server sent the frame type %#x on stream %d during the request on stream %d", f.typ, f.stream, stream)
+		case f.stream == 0 && f.typ == framePong:
+		case f.stream == 0 && f.typ == frameGoAway:
+			c.goingAway = true
+		case f.typ < frameResponse || f.typ > frameCancel || f.stream%2 == 0 || f.stream >= c.next:
+			return frame{}, fmt.Errorf("ctrl: the server sent the frame type %#x on stream %d during the request on stream %d", f.typ, f.stream, stream)
+		case f.stream == stream:
+			return f, nil
 		}
 	}
 }
 
-// pong answers a PING with a PONG on stream 0 that carries the same payload.
-func (c *Client) pong(payload []byte) error {
-	msg, err := appendFrame(nil, framePong, 0, payload)
+// write writes one frame. It closes the connection after a failed write, because
+// the server can have a part of the frame.
+func (c *Client) write(f frame) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return c.writeLocked(f)
+}
+
+// writeLocked is write for a caller that holds writeMu.
+func (c *Client) writeLocked(f frame) error {
+	msg, err := appendFrame(nil, f, c.sendLimit())
 	if err != nil {
 		return err
 	}
 	if _, err := c.nc.Write(msg); err != nil {
-		return fmt.Errorf("ctrl: write PONG: %w", err)
+		c.nc.Close()
+		return err
 	}
 	return nil
+}
+
+// sendLimit is the largest payload that the client sends.
+func (c *Client) sendLimit() int {
+	return min(maxPayload, c.frameLimit)
 }
 
 // decodeReply returns nil for a RESPONSE payload that is ok, and the error of
@@ -300,7 +337,8 @@ func decodeReply(payload []byte) error {
 	return r.Error
 }
 
-// Close closes the connection.
+// Close closes the connection. It sends no signal, so a process of Exec can stay
+// in the guest.
 func (c *Client) Close() error {
 	return c.nc.Close()
 }
@@ -325,34 +363,40 @@ func validateList(contacts []Contact) error {
 	return nil
 }
 
-// appendFrame appends a frame of type typ on stream with the payload p to b. The
-// flags and the channel are 0. A payload above maxPayload gives an error.
-func appendFrame(b []byte, typ byte, stream uint32, p []byte) ([]byte, error) {
-	if len(p) > maxPayload {
-		return nil, fmt.Errorf("ctrl: a payload of %d bytes is above the limit of %d bytes", len(p), maxPayload)
+// appendFrame appends f to b. A payload above limit gives an error.
+func appendFrame(b []byte, f frame, limit int) ([]byte, error) {
+	if len(f.payload) > limit {
+		return nil, fmt.Errorf("a payload of %d bytes is above the limit of %d bytes", len(f.payload), limit)
 	}
 	var h [headerSize]byte
-	h[offType] = typ
-	binary.BigEndian.PutUint32(h[offStream:offLength], stream)
-	binary.BigEndian.PutUint32(h[offLength:headerSize], uint32(len(p)))
+	h[offType] = f.typ
+	h[offFlags] = f.flags
+	binary.BigEndian.PutUint16(h[offChannel:offStream], f.channel)
+	binary.BigEndian.PutUint32(h[offStream:offLength], f.stream)
+	binary.BigEndian.PutUint32(h[offLength:headerSize], uint32(len(f.payload)))
 	b = append(b, h[:]...)
-	return append(b, p...), nil
+	return append(b, f.payload...), nil
 }
 
-// readFrame reads one frame from r. A payload length above maxPayload gives an
-// error before the payload is read.
-func readFrame(r io.Reader) (frame, error) {
+// readFrame reads one frame from r. A payload length above limit gives an error
+// before the payload is read.
+func readFrame(r io.Reader, limit int) (frame, error) {
 	var h [headerSize]byte
 	if _, err := io.ReadFull(r, h[:]); err != nil {
 		return frame{}, err
 	}
 	n := binary.BigEndian.Uint32(h[offLength:headerSize])
-	if n > maxPayload {
-		return frame{}, fmt.Errorf("a payload of %d bytes is above the limit of %d bytes", n, maxPayload)
+	if uint64(n) > uint64(limit) {
+		return frame{}, fmt.Errorf("a payload of %d bytes is above the limit of %d bytes", n, limit)
 	}
 	p := make([]byte, n)
 	if _, err := io.ReadFull(r, p); err != nil {
 		return frame{}, err
 	}
-	return frame{typ: h[offType], stream: binary.BigEndian.Uint32(h[offStream:offLength]), payload: p}, nil
+	return frame{
+		typ:     h[offType],
+		channel: binary.BigEndian.Uint16(h[offChannel:offStream]),
+		stream:  binary.BigEndian.Uint32(h[offStream:offLength]),
+		payload: p,
+	}, nil
 }
