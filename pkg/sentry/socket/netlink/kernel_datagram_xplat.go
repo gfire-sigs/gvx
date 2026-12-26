@@ -18,7 +18,6 @@ import (
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
-	"z.gfire.dev/gvx/pkg/sentry/socket/unix/transport"
 	"z.gfire.dev/gvx/pkg/syserr"
 )
 
@@ -31,7 +30,8 @@ import (
 // The caller may hold the netlink multicast table lock, as the route event
 // handlers do. The call does not take that lock.
 func (s *Socket) SendKernelDatagram(ctx context.Context, payload []byte) *syserr.Error {
-	return s.sendBufs(ctx, [][]byte{payload}, transport.ControlMessages{Credentials: kernelCreds}, 0)
+	_, err := s.QueueKernelDatagram(ctx, payload)
+	return err
 }
 
 // recvGroupsXplat returns the multicast group that RecvMsg reports in the

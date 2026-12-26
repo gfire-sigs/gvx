@@ -528,11 +528,18 @@ func epollEventFDMode(name string, flags uint32) error {
 // from the eventfd efd.
 func waitRingEpollAndEventFD(name string, epfd, efd int) error {
 	var outEv [1]unix.EpollEvent
-	nEv, err := unix.EpollWait(epfd, outEv[:], 3000)
-	if name == "coop" && err == unix.EINTR {
-		// COOP_TASKRUN interrupts a blocked owner independent of pollers;
-		// retrying epoll_wait observes the ready EPOLLIN event immediately.
-		nEv, err = unix.EpollWait(epfd, outEv[:], 3000)
+	deadline := time.Now().Add(3 * time.Second)
+	var nEv int
+	var err error
+	for {
+		rem := time.Until(deadline).Milliseconds()
+		if rem <= 0 {
+			rem = 1
+		}
+		nEv, err = unix.EpollWait(epfd, outEv[:], int(rem))
+		if err != unix.EINTR || !time.Now().Before(deadline) {
+			break
+		}
 	}
 	if err != nil || nEv != 1 || outEv[0].Events&unix.EPOLLIN == 0 {
 		return fmt.Errorf("%s epoll_wait = (%d, %#x, %w), want (1, EPOLLIN, nil)", name, nEv, outEv[0].Events, err)

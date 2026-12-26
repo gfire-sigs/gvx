@@ -704,11 +704,13 @@ type Config struct {
 	// kernel also accepts the bpf(2) commands but runs no program that bpf(2)
 	// loads. It reports the release 5.4.289-gvisor and stores real-time scheduler
 	// policies without effect. It clears two lock bits of PR_SET_SECUREBITS, so the
-	// kernel does not enforce them. A sandbox with this option refuses checkpoint
-	// and restore. The option is off by default, because it adds kernel surface
-	// that a normal guest does not need. While this option is set, the built-in
-	// Android extension reserves the name "android", so Config.Extensions cannot
-	// hold an extension with it.
+	// kernel does not enforce them. Without a terminal, the guest gets no
+	// /dev/console, because Android init would start its console shell again
+	// every 5 s. A sandbox with this option refuses checkpoint and restore. The
+	// option is off by default, because it adds kernel surface that a normal
+	// guest does not need. While this option is set, the built-in Android
+	// extension reserves the name "android", so Config.Extensions cannot hold an
+	// extension with it.
 	AndroidDevices bool
 
 	// WorkDir is the initial guest working directory (defaults to "/workspace"

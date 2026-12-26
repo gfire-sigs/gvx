@@ -676,3 +676,66 @@ func TestIOUringTaskExitClosesPipeBeforeLingeringSocketDrop(t *testing.T) {
 	lc.end()
 	waitDrained(t, h, 0, "after the linger ended")
 }
+
+// TestIOUringSQPollBatchReleasesFDTableBeforeLingeringSocket runs an SQPOLL
+// IORING_OP_CLOSE of the last descriptor of a lingering socket. The poller
+// batch borrows the creator's descriptor table, which holds the only writer
+// of a pipe. While the socket release lingers, the creator exits. The
+// batch's table reference must not wait for the socket release, so the pipe
+// reports end of file at once.
+func TestIOUringSQPollBatchReleasesFDTableBeforeLingeringSocket(t *testing.T) {
+	h := bootCkptIOUringKernel(t, "iouring-sqpoll-fdt-before-linger")
+	lc := newLingerControl(t)
+	creator := spawnCkptPeerTask(t, h)
+
+	var pipeR *vfs.FileDescription
+	creator.run(t, func(task *kernel.Task) error {
+		var err error
+		pipeR, err = newTestPipe(task)
+		if err != nil {
+			return err
+		}
+		ringFD, params, ringsAddr, sqesAddr, err := ckptSetupRing(task, creator.scratch, 8, linux.IORING_SETUP_SQPOLL|linux.IORING_SETUP_NO_SQARRAY)
+		if err != nil {
+			return err
+		}
+		sockFD, err := installLingeringFD(task, lc.file(), "[test-lingering-socket]")
+		if err != nil {
+			return err
+		}
+		if err := ckptPutSQE(task, sqesAddr, 0, linux.IOUringSqe{
+			Opcode:   linux.IORING_OP_CLOSE,
+			Fd:       sockFD,
+			UserData: 0x7901,
+		}, 0); err != nil {
+			return err
+		}
+		if err := ckptPutU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
+			return err
+		}
+		_, err = ckptInvokeSyscall(task, 426, arch.SyscallArguments{
+			{Value: uintptr(ringFD)}, {Value: 0}, {Value: 0}, {Value: linux.IORING_ENTER_SQ_WAKEUP},
+		})
+		return err
+	})
+	t.Cleanup(func() { pipeR.DecRef(h.k.SupervisorContext()) })
+	lc.waitStarted(t, "the SQPOLL CLOSE")
+
+	exited := killThreadGroup(t, creator)
+	if !waitPipeHangup(pipeR, 3*time.Second) {
+		lc.end()
+		<-exited
+		t.Fatal("the SQPOLL batch kept the creator's descriptor table, and its pipe writer, behind a lingering socket release")
+	}
+	select {
+	case <-exited:
+	case <-time.After(3 * time.Second):
+		lc.end()
+		<-exited
+		t.Fatal("the creator's exit waited for a lingering socket release on the poller")
+	}
+	pauseMustReturnPromptly(t, h, lc, "a lingering socket release of an SQPOLL batch")
+
+	lc.end()
+	waitDrained(t, h, 0, "after the linger ended")
+}

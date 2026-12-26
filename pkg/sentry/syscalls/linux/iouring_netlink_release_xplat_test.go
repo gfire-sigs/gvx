@@ -21,7 +21,6 @@ import (
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
-	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	_ "z.gfire.dev/gvx/pkg/sentry/socket/netlink"
 	_ "z.gfire.dev/gvx/pkg/sentry/socket/netlink/route"
@@ -49,20 +48,6 @@ func (n *netTest) waitSQConsumed() {
 			n.failf("the SQPOLL goroutine did not take SQE %d", n.sqTail)
 		}
 		time.Sleep(time.Millisecond)
-	}
-}
-
-// waitRingsReleased waits until the sandbox of h has no ring and no worker.
-func waitRingsReleased(t *testing.T, h *ioUringTaskHarness) {
-	t.Helper()
-	for deadline := time.Now().Add(2 * time.Second); ; time.Sleep(time.Millisecond) {
-		st := iouring.SandboxStats(h.k)
-		if st.Rings == 0 && st.Workers == 0 {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("stats = %+v, want no ring and no worker", st)
-		}
 	}
 }
 
@@ -111,7 +96,7 @@ func TestIOUringNetlinkLastRefDropsOnTaskExit(t *testing.T) {
 	}
 	child.pctx.Interrupt()
 	child.task.ThreadGroup().WaitExited()
-	waitRingsReleased(t, h)
+	waitRingsReleased(t, h.k)
 }
 
 // TestIOUringNetlinkLastRefDropsOnSQPollRingClose drops the socket while the
@@ -125,5 +110,5 @@ func TestIOUringNetlinkLastRefDropsOnSQPollRingClose(t *testing.T) {
 		n.syscall("munmap SQEs", Munmap, uintptr(n.sqesAddr), hostarch.PageSize)
 		n.closeFD(n.ringFD)
 	})
-	waitRingsReleased(t, h)
+	waitRingsReleased(t, h.k)
 }

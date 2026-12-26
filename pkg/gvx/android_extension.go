@@ -21,9 +21,11 @@ import (
 	"fmt"
 	"sync"
 
+	gvcontext "z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/sentry/blockdev"
 	"z.gfire.dev/gvx/pkg/sentry/devices/ashmem"
 	"z.gfire.dev/gvx/pkg/sentry/devices/dmaheap"
+	"z.gfire.dev/gvx/pkg/sentry/devices/input"
 	"z.gfire.dev/gvx/pkg/sentry/devices/loopdev"
 	"z.gfire.dev/gvx/pkg/sentry/devices/memdev"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/binderfs"
@@ -72,6 +74,12 @@ type androidBound struct {
 	mu          sync.Mutex
 	fileSystems []string
 	devices     []string
+
+	// emit replaces the delivery of the uevents when it is not nil. The sandbox
+	// never sets it, so the events go to the sockets of the root network
+	// namespace. A test sets it before AttachKernel, to keep the events. It returns
+	// the wait function of the event, or nil.
+	emit func(ctx gvcontext.Context, payload []byte) (wait func(gvcontext.Context))
 }
 
 // NeedsHelperSpawn implements BoundExtension.NeedsHelperSpawn. The extension
@@ -94,7 +102,9 @@ func (*androidBound) SysfsTopologies() []sys.TopologyAddition { return nil }
 // AttachKernel implements BoundExtension.AttachKernel. mountStandardSubfilesystems
 // runs AttachKernel before mounting /proc, /sys, and /dev, so loop disks appear
 // under /sys/devices/virtual/block, the DMA heap claims its dynamic character
-// major before /proc/gvisor/checkpoint, and every device appears in /dev.
+// major before /proc/gvisor/checkpoint, and every device appears in /dev. It
+// also registers the input event minors and /dev/uinput and shares one uevent
+// sender between block disks and input devices.
 func (b *androidBound) AttachKernel(_ context.Context, kenv *KernelEnv) error {
 	vfsObj := kenv.VFS
 	if _, err := loopdev.Register(vfsObj); err != nil {
@@ -117,7 +127,19 @@ func (b *androidBound) AttachKernel(_ context.Context, kenv *KernelEnv) error {
 		return fmt.Errorf("gvx: register hw_random: %w", err)
 	}
 	b.addDevice("/dev/hw_random")
-	blockdev.Of(vfsObj).SetEventSender(newUeventSender(b.sb.rootNetworkNamespace()).send)
+	if err := input.Register(vfsObj); err != nil {
+		return fmt.Errorf("gvx: register input event files: %w", err)
+	}
+	if err := input.RegisterUinput(vfsObj); err != nil {
+		return fmt.Errorf("gvx: register uinput: %w", err)
+	}
+	b.addDevice("/dev/uinput")
+	sender := newUeventSender(b.sb.rootNetworkNamespace())
+	if b.emit != nil {
+		sender = newUeventSenderEmit(b.emit)
+	}
+	blockdev.Of(vfsObj).SetEventSender(sender.send)
+	input.Of(vfsObj).SetEventSender(sender.sendFields)
 	return nil
 }
 

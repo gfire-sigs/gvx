@@ -25,9 +25,14 @@ import (
 
 // Independent Linux uapi constants for SQPOLL from include/uapi/linux/io_uring.h.
 const (
-	ioRingSetupSQPoll = 1 << 1
+	ioRingSetupSQPoll   = 1 << 1
+	ioRingSetupSQAff    = 1 << 2
+	ioRingSetupAttachWQ = 1 << 5
+
+	ioRingFeatSQPollNonFixed = 1 << 7
 
 	ioRingEnterSQWakeup = 1 << 1
+	ioRingEnterSQWait   = 1 << 2
 
 	ioRingSQNeedWakeup = 1 << 0
 )

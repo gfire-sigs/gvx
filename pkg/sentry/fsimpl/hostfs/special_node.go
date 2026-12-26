@@ -277,7 +277,8 @@ func (fs *filesystem) retireSpecialLocked(ino *inode, links uint32) {
 	if !ino.isSpecial() || links > 1 {
 		return
 	}
-	if fs.inodes[ino.id] == ino {
-		delete(fs.inodes, ino.id)
+	virtual, key := ino.mapIdentity()
+	if !virtual && fs.inodes[key] == ino {
+		delete(fs.inodes, key)
 	}
 }

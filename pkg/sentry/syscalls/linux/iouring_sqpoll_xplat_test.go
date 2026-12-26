@@ -609,3 +609,90 @@ func TestIOUringSQPollDataAccessAfterMMExitGivesErrorCQE(t *testing.T) {
 		return nil
 	})
 }
+
+// TestIOUringSQPollPathAfterUnshareFSAndMntNSUsesCreatorRoot verifies BL-1:
+// after a chrooted SQPOLL creator sets a non-zero umask and calls
+// unshare(CLONE_FS) and unshare(CLONE_NEWNS), SQPOLL path opcodes continue
+// resolving inside the creator's chroot and mount namespace with the creator's
+// umask rather than falling back to the global init root or umask 0.
+func TestIOUringSQPollPathAfterUnshareFSAndMntNSUsesCreatorRoot(t *testing.T) {
+	h := bootIOUringTestTask(t, "sqpoll-unshare-fs-root")
+	h.run(t, func(task *kernel.Task) error {
+		if err := makeTaskDir(task, "/jail", 0o755); err != nil {
+			return err
+		}
+		if _, err := createTaskRegularFD(task, "/secret", nil); err != nil {
+			return fmt.Errorf("create /secret: %w", err)
+		}
+		if err := taskChdir(task, "/jail", true); err != nil {
+			return err
+		}
+		task.FSContext().SwapUmask(0o077)
+
+		ring, err := newTaskSQPollRing(task, h.scratch, 8, 5000)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if rf := task.FDTable().Remove(task, ring.ringFD); rf != nil {
+				rf.DecRef(task)
+			}
+		}()
+		arena := newUserArena(task, h.scratch)
+		secret, created := arena.str("/secret"), arena.str("/created")
+		if arena.err != nil {
+			return arena.err
+		}
+
+		openSecret := openatSQE(secret, linux.O_RDONLY)
+		enoent := errRes(linuxerr.ENOENT)
+		cqe, err := ring.sqpollOne(openSecret)
+		if err != nil {
+			return err
+		}
+		if cqe.Res != enoent {
+			return fmt.Errorf("control: OPENAT(/secret) inside chroot = %d, want -ENOENT", cqe.Res)
+		}
+
+		if err := task.Unshare(linux.CLONE_FS | linux.CLONE_NEWNS); err != nil {
+			return fmt.Errorf("unshare(CLONE_FS|CLONE_NEWNS): %w", err)
+		}
+
+		// /secret outside /jail must remain inaccessible to the poller.
+		cqe, err = ring.sqpollOne(openSecret)
+		if err != nil {
+			return err
+		}
+		if cqe.Res != enoent {
+			return fmt.Errorf("after unshare(CLONE_FS|CLONE_NEWNS): SQPOLL OPENAT(/secret) = %d, want -ENOENT", cqe.Res)
+		}
+
+		// A file created inside /jail must obey the creator's umask of 0o077.
+		create := openatSQE(created, linux.O_CREAT|linux.O_RDWR)
+		create.length = 0o666
+		cqe, err = ring.sqpollOne(create)
+		if err != nil {
+			return err
+		}
+		if cqe.Res < 0 {
+			return fmt.Errorf("SQPOLL OPENAT(/created) = %d, want >= 0", cqe.Res)
+		}
+		return expectFileMode(task, cqe.Res, 0o600)
+	})
+}
+
+// sqpollOne publishes sqe on an SQPOLL ring whose poller is awake, and waits
+// for its CQE without an enter call.
+func (r *taskRingHelper) sqpollOne(sqe rawIOUringSQE) (linux.IOUringCqe, error) {
+	if err := putUserSQERaw(r.task, r.sqesAddr, r.sqTail&(r.params.SqEntries-1), sqe); err != nil {
+		return linux.IOUringCqe{}, err
+	}
+	r.sqTail++
+	if err := putUserU32(r.task, r.ringsAddr+hostarch.Addr(r.params.SqOff.Tail), r.sqTail); err != nil {
+		return linux.IOUringCqe{}, err
+	}
+	if err := waitUserCQTail(r.task, r.ringsAddr, r.params, r.sqTail, 5*time.Second); err != nil {
+		return linux.IOUringCqe{}, err
+	}
+	return getUserCQEByMask(r.task, r.ringsAddr, r.params, r.sqTail-1)
+}

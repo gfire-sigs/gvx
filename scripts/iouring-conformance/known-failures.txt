@@ -6,5 +6,4 @@
 # on any regression not listed here (as well as any listed case that starts
 # passing so this list shrinks monotonically).
 
-wave3/rw-ops Wave 3: path, file, provided-buffer, and wait data-path ops not yet registered
 wave3/zero-copy-buffers Wave 3: RECV_ZC and IOU_PBUF_RING_INC are refused with EINVAL
