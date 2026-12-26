@@ -2,7 +2,7 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
-## [Unreleased]
+## [v0.44.10002026122500] - 2026-12-26
 
 An unmodified Android 16 image (`redroid/redroid:16.0.0_64only-latest`) boots to `sys.boot_completed=1` with `-android-devices` on Windows `whpx`. Windows also gets a Direct3D 11 `virgl` GPU worker, and opt-in `io_uring` covers the remaining planned opcodes.
 
