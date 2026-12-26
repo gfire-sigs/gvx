@@ -1028,7 +1028,7 @@ func (r *Ring) resolveRequestFile(ctx context.Context, t *kernel.Task, sub *sqPo
 		return linuxerr.EBADF
 	}
 	_, isRing := FromFile(file)
-	if isRing && req.desc.Caps&OpCapAllowRingFD == 0 {
+	if err := requestFileError(file, isRing, req.desc); err != nil {
 		if sub != nil {
 			sub.deferDrop(droppedRefs{file: file})
 		} else if inInflight || t == nil {
@@ -1036,7 +1036,7 @@ func (r *Ring) resolveRequestFile(ctx context.Context, t *kernel.Task, sub *sqPo
 		} else {
 			file.DecRef(ctx)
 		}
-		return linuxerr.EINVAL
+		return err
 	}
 	if inInflight {
 		r.mu.Lock()
@@ -1050,6 +1050,19 @@ func (r *Ring) resolveRequestFile(ctx context.Context, t *kernel.Task, sub *sqPo
 		if isRing {
 			req.trackInflight = true
 		}
+	}
+	return nil
+}
+
+// requestFileError reports why desc cannot use file from a descriptor table.
+// Linux v6.18 io_file_get_normal calls fget, which refuses an O_PATH file. A
+// file in a fixed table does not pass through this check.
+func requestFileError(file *vfs.FileDescription, isRing bool, desc OpDesc) error {
+	if file.StatusFlags()&linux.O_PATH != 0 {
+		return linuxerr.EBADF
+	}
+	if isRing && desc.Caps&OpCapAllowRingFD == 0 {
+		return linuxerr.EINVAL
 	}
 	return nil
 }

@@ -429,6 +429,13 @@ func (req *Request) MarkRetryPending() {
 	req.retryPending.Store(1)
 }
 
+// TrackInflight makes the exit of the submitter cancel req on every kind of
+// ring, as Linux v6.18 io_uring/io_uring.c:io_req_track_inflight does. Prep
+// calls it, before req is published.
+func (req *Request) TrackInflight() {
+	req.trackInflight = true
+}
+
 // --- Atomic state transition helpers (all callers governed by Invariant I5) ---
 
 func (req *Request) tryEnterIssuingFromPrepared() bool {
@@ -490,6 +497,13 @@ func (req *Request) tryEnterIssuingFromRunning() bool {
 // tryWinCompletionFromIssuing transitions reqIssuing to reqCompleting.
 func (req *Request) tryWinCompletionFromIssuing() bool {
 	return req.state.CompareAndSwap(reqIssuing, reqCompleting)
+}
+
+// tryWinCompletionFromWaiting transitions reqWaiting to reqCompleting for a
+// futex watcher that received a wake. A cancel never sees the request in
+// reqIssuing, which it would report as running (-EALREADY).
+func (req *Request) tryWinCompletionFromWaiting() bool {
+	return req.state.CompareAndSwap(reqWaiting, reqCompleting)
 }
 
 // tryWinCompletionFromRunning transitions reqRunning to reqCompleting.
@@ -669,14 +683,52 @@ func (req *Request) cancelOffload(ctx context.Context) bool {
 // interrupted a live worker context. When the cancel loses the claim after
 // interrupting, the worker may complete req with -EINTR before the caller
 // reads its state; the target was still running when the cancel found it.
+//
+// If req publishes from its futex watcher and ctx is a task that may wait
+// (IORING_REGISTER_SYNC_CANCEL), tryCancel waits for that watcher, so won is
+// false if a FUTEX_WAKE had already taken req (W-2). A signal ends the wait
+// with won set. With any other ctx, won reports only the claim.
 func (req *Request) tryCancel(ctx context.Context, offload bool) (won, interrupted bool) {
-	return req.tryCancelFor(ctx, offload, nil, nil)
+	if won, interrupted = req.claimCancel(); !won {
+		return false, interrupted
+	}
+	ws := req.futexWS
+	t, _ := ctx.(*kernel.Task)
+	wait := ws != nil && t != nil && !offload
+	if wait {
+		ws.published = make(chan struct{})
+	}
+	req.finalizeCollect(ctx, req.canceledResult(ctx, offload), true, offload, nil)
+	if wait && t.Block(ws.published) == nil {
+		won = !ws.lostCancel
+	}
+	return won, interrupted
 }
 
-// tryCancelFor is tryCancel for an ASYNC_CANCEL self. If self wins req and
-// req publishes from its futex watcher, self becomes req's partner through
-// *pp, which tryCancelFor allocates on first use.
+// tryCancelFor is tryCancel for an ASYNC_CANCEL self, or for an issuer that
+// passes a nil self because it must not wait. If self wins req and req
+// publishes from its futex watcher, self becomes req's partner through *pp,
+// which tryCancelFor allocates on first use. won is then provisional: the
+// watcher corrects the result of self if a FUTEX_WAKE had taken req (W-2).
 func (req *Request) tryCancelFor(ctx context.Context, offload bool, self *Request, pp **partner) (won, interrupted bool) {
+	if won, interrupted = req.claimCancel(); !won {
+		return false, interrupted
+	}
+	// claimCancel ordered this read after ParkFutexWait stored futexWS, and
+	// only req's owner clears it.
+	if self != nil && req.futexWS != nil {
+		if *pp == nil {
+			*pp = &partner{req: self, pending: 1}
+		}
+		req.ring.attachPartner(req, *pp)
+	}
+	req.finalizeCollect(ctx, req.canceledResult(ctx, offload), true, offload, nil)
+	return true, interrupted
+}
+
+// claimCancel marks req cancelled, interrupts a running worker, and tries to
+// move req to reqCompleting. If won, the caller must finalize req.
+func (req *Request) claimCancel() (won, interrupted bool) {
 	// A completed request is not found, as Linux io-wq clears cur_work
 	// before it completes the work. Neither mark it nor interrupt its
 	// stale context.
@@ -688,19 +740,7 @@ func (req *Request) tryCancelFor(ctx context.Context, offload bool, self *Reques
 		wctx.Interrupt()
 		interrupted = true
 	}
-	if !req.tryWinCancel() {
-		return false, interrupted
-	}
-	// tryWinCancel ordered this read after ParkFutexWait stored futexWS, and
-	// only req's owner clears it.
-	if self != nil && req.futexWS != nil {
-		if *pp == nil {
-			*pp = &partner{req: self, pending: 1}
-		}
-		req.ring.attachPartner(req, *pp)
-	}
-	req.finalizeCollect(ctx, req.canceledResult(ctx, offload), true, offload, nil)
-	return true, interrupted
+	return req.tryWinCancel(), interrupted
 }
 
 // DeferFileDrop attaches f to req so its DecRef runs after Ring.inflightWG.Done
@@ -929,7 +969,7 @@ func (req *Request) releaseOwnedRefs(ctx context.Context) bool {
 //     finalizeCollect detaches the watcher and settles it with a
 //     continuation; the watcher unqueues every waiter via fm.WaitComplete
 //     and then runs that continuation, which finalizes req. When a wake wins
-//     tryEnterIssuingFromWaiting, finishFromIssuing enters finalizeCollect,
+//     tryWinCompletionFromWaiting, the watcher calls finalizeCollect,
 //     which acquires TryIncRef before inflightWG.Done and drops it after
 //     follow-ups and external refs finish.
 //   - Child-event callback (ThreadGroup.EventRegisterChildren for WAITID): uses
@@ -969,10 +1009,19 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 	req.workerCtx.Store(nil)
 	// Phase 3 (settle): a request parked on a futex publishes from its
 	// watcher after fm.WaitComplete, so the caller never waits for a
-	// contended futex bucket (W-1).
+	// contended futex bucket (W-1). Only a cancel claims such a request, and
+	// it loses to a wake that took a waiter first (W-2).
 	if ws := r.takeFutexWatch(req); ws != nil {
-		ws.settle(func(wctx context.Context, _ bool, _ int) {
+		ws.settle(func(wctx context.Context, woken bool, idx int) {
+			if woken {
+				res = futexWokenResult(ws.waitv, idx)
+				r.loseCancel(req)
+			}
 			req.finalizeCollect(wctx, res, async, false, nil)
+			if ws.published != nil {
+				ws.lostCancel = woken
+				close(ws.published)
+			}
 		})
 		return false
 	}
