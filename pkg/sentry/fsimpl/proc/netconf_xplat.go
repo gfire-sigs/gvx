@@ -16,7 +16,6 @@ package proc
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -206,7 +205,7 @@ type netLinkSysctlData struct {
 var _ vfs.WritableDynamicBytesSource = (*netLinkSysctlData)(nil)
 
 func translateLinkSysctlErr(err error) error {
-	if errors.Is(err, linuxerr.ENODEV) {
+	if linuxerr.Equals(linuxerr.ENODEV, err) {
 		return linuxerr.ENOENT
 	}
 	return err
