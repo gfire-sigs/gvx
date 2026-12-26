@@ -542,6 +542,14 @@ func prepIOUringTee(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.R
 	return nil
 }
 
+func dropIOUringFile(ic *iouring.IssueContext, req *iouring.Request, f *vfs.FileDescription) {
+	if ic.Task == nil {
+		req.DeferFileDrop(f)
+	} else {
+		f.DecRef(ic.Ctx)
+	}
+}
+
 func resolveSpliceInFile(ic *iouring.IssueContext, req *iouring.Request, args *spliceArgs) (*vfs.FileDescription, error) {
 	if args.inFile != nil {
 		return args.inFile, nil
@@ -550,6 +558,9 @@ func resolveSpliceInFile(ic *iouring.IssueContext, req *iouring.Request, args *s
 		inFile, err := req.ResolveFixedFile(args.InFD)
 		if err != nil {
 			return nil, err
+		}
+		if inFile == nil || inFile.StatusFlags()&linux.O_PATH != 0 {
+			return nil, linuxerr.EBADF
 		}
 		args.inFile = inFile
 		args.inFileOwned = false
@@ -564,12 +575,12 @@ func resolveSpliceInFile(ic *iouring.IssueContext, req *iouring.Request, args *s
 	if inFile == nil {
 		return nil, linuxerr.EBADF
 	}
+	if inFile.StatusFlags()&linux.O_PATH != 0 {
+		dropIOUringFile(ic, req, inFile)
+		return nil, linuxerr.EBADF
+	}
 	if _, isRing := iouring.FromFile(inFile); isRing {
-		if ic.Task == nil {
-			req.DeferFileDrop(inFile)
-		} else {
-			inFile.DecRef(ic.Ctx)
-		}
+		dropIOUringFile(ic, req, inFile)
 		return nil, linuxerr.EINVAL
 	}
 	args.inFile = inFile

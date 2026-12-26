@@ -195,6 +195,17 @@ func TestIOUringSpliceErrors(t *testing.T) {
 		if err != nil {
 			return err
 		}
+		pathFD, err := openTmpfsFileFD(r.task, "/in.dat", linux.O_PATH)
+		if err != nil {
+			return err
+		}
+		fixedFDs := hostarch.Addr(r.arena.reserve(4))
+		if err := putInt32Slice(r.task, fixedFDs, []int32{pathFD}); err != nil {
+			return err
+		}
+		if err := registerIOUringOp(r.task, r.ringFD, linux.IORING_REGISTER_FILES, fixedFDs, 1); err != nil {
+			return fmt.Errorf("REGISTER_FILES: %w", err)
+		}
 		rfd, wfd, err := r.pipe(0)
 		if err != nil {
 			return err
@@ -215,6 +226,12 @@ func TestIOUringSpliceErrors(t *testing.T) {
 			{"length 0 skips the file checks", spliceSQE(wfd, rfd, 0), 0},
 			{"TEE length 0 skips the file checks", teeSQE(wfd, rfd, 0), 0},
 			{"length 0 needs an input file", spliceSQE(-1, wfd, 0), errRes(linuxerr.EBADF)},
+			{"length 0 O_PATH input", spliceSQE(pathFD, wfd, 0), errRes(linuxerr.EBADF)},
+			{"TEE length 0 O_PATH input", teeSQE(pathFD, wfd, 0), errRes(linuxerr.EBADF)},
+			{"length 0 fixed O_PATH input", withOpFlags(spliceSQE(0, wfd, 0), linux.SPLICE_F_FD_IN_FIXED), errRes(linuxerr.EBADF)},
+			{"TEE length 0 fixed O_PATH input", withOpFlags(teeSQE(0, wfd, 0), linux.SPLICE_F_FD_IN_FIXED), errRes(linuxerr.EBADF)},
+			{"length 0 O_PATH output", spliceSQE(rfd, pathFD, 0), errRes(linuxerr.EBADF)},
+			{"TEE length 0 O_PATH output", teeSQE(rfd, pathFD, 0), errRes(linuxerr.EBADF)},
 			{"input not readable", spliceSQE(wfd, wfd, 4), errRes(linuxerr.EBADF)},
 			{"output not writable", spliceSQE(rfd, rfd, 4), errRes(linuxerr.EBADF)},
 			{"no pipe", spliceSQE(file, file, 4), einval},

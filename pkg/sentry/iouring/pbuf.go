@@ -495,11 +495,12 @@ func (r *Ring) ProvideBuffers(bgid uint16, addr uint64, length uint32, nbufs uin
 		return linuxerr.EINVAL
 	}
 	if exists {
-		nbufs = min(nbufs, uint32(math.MaxUint16-g.legacyLen()))
-		if nbufs == 0 {
+		rem := math.MaxUint16 - g.legacyLen()
+		if rem <= 0 {
 			r.tableMu.Unlock()
 			return linuxerr.EOVERFLOW
 		}
+		nbufs = min(nbufs, uint32(rem))
 	} else {
 		nbufs = min(nbufs, math.MaxUint16)
 		if err := r.registry.tryReservePbufGroup(); err != nil {

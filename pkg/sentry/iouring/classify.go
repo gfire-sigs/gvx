@@ -52,11 +52,22 @@ func isMemoryBackedFS(fsName string) bool {
 // a guest daemon without a way to poll for it. It never calls Stat, which can
 // itself wait for the daemon.
 func FileMayBlock(file *vfs.FileDescription) bool {
-	mnt := file.Mount()
-	if mnt == nil || file.Epollable() {
+	if file == nil || file.Epollable() {
 		return false
 	}
-	return !isMemoryBackedFS(mnt.Filesystem().FilesystemType().Name())
+	mnt := file.Mount()
+	if mnt == nil {
+		return false
+	}
+	fs := mnt.Filesystem()
+	if fs == nil {
+		return false
+	}
+	fst := fs.FilesystemType()
+	if fst == nil {
+		return false
+	}
+	return !isMemoryBackedFS(fst.Name())
 }
 
 // isNowaitInlineFS reports whether fsName can execute RWF_NOWAIT regular-file

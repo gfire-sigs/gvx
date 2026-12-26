@@ -1374,7 +1374,7 @@ M6 adds explicit polling and the two `epoll` opcodes.
 
 | Test | Proves |
 | :--- | :--- |
-| `TestE2EIOUringPoll` | Subtests `poll-oneshot`, `poll-multishot`, `poll-level`, `poll-update`, `poll-remove`, `poll-32bits`, `poll-ring-fd-close` pass. The subtests `epoll-ctl` and `epoll-wait` land with the `epoll` group. |
+| `TestE2EIOUringPoll` | Subtests `poll-oneshot`, `poll-multishot`, `poll-level`, `poll-update`, `poll-remove`, `poll-32bits`, `poll-ring-fd-close`, `epoll-ctl`, `epoll-wait` pass. |
 
 #### M7a: Fixed Files and Direct Descriptors
 
