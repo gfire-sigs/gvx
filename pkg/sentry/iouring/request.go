@@ -89,10 +89,9 @@ type Request struct {
 	// submitExecGen is ownerTaskCtx.execGen when ownerTaskCtx was bound.
 	// A mismatch means the owner called execve since then (LC-6). It is
 	// zero after restore, as is taskCtx.execGen.
-	submitExecGen    uint64 `state:"nosave"`
-	trackInflight    bool
-	chainPinsProcess bool
-	dispatchedSite   execSite
+	submitExecGen  uint64 `state:"nosave"`
+	trackInflight  bool
+	dispatchedSite execSite
 
 	state          atomicbitops.Uint32
 	woken          atomicbitops.Uint32
@@ -527,7 +526,6 @@ func (r *Ring) admitLocked(req *Request) bool {
 //
 // +checklocks:r.mu
 func (r *Ring) insertInflightLocked(req *Request) {
-	req.chainPinsProcess = chainHasProcessPin(req)
 	r.inflight = append(r.inflight, req)
 	req.inflightSlot = len(r.inflight)
 	r.inflightWG.Add(1)
@@ -1252,13 +1250,13 @@ func (req *Request) runOnWorker() {
 	// interruptForQuiesce sees it or this goroutine sees the closed gate.
 	class := req.quiesceClassOf()
 	wctx.quiesceClass.Store(class)
-	// Non-blocking ClassInline opcodes dispatched with IOSQE_ASYNC (such as
-	// ASYNC_CANCEL, POLL_REMOVE, TIMEOUT_REMOVE, CLOSE, EPOLL_CTL) hold a
+	// ClassInline opcodes dispatched with IOSQE_ASYNC or InlineMayBlock (such
+	// as ASYNC_CANCEL, POLL_REMOVE, TIMEOUT_REMOVE, CLOSE, EPOLL_CTL) hold a
 	// Ring file reference across Issue and finishFromRunning, so no nested
 	// completion or external drop inside Issue closes the ring under them
-	// (Invariant B-1b). Release would not wait for this worker either: the
-	// request's teardown reference keeps ring memory live until it finishes
-	// (T-1).
+	// (Invariant B-1b). A CLOSE that waits for a flush therefore delays
+	// Release until the flush returns. The request's teardown reference keeps
+	// ring memory live until it finishes (T-1).
 	if r != nil && req.desc.Class == ClassInline {
 		if !r.vfsfd.TryIncRef() {
 			wctx.Interrupt()

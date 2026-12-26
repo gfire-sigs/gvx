@@ -23,6 +23,7 @@ const (
 	ckptSysExecve          = 59
 	ckptSysIOUringRegister = 427
 	ckptSysGetpid          = 39
+	ckptSysUnshare         = 272
 )
 
 // ckptLoadSyscall loads sysno and args into ac as the amd64 syscall ABI does.

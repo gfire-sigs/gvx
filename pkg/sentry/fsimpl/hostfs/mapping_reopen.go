@@ -251,7 +251,7 @@ func (c *fileData) openMappingHandle(writable, hasMH bool, mhID hostID) (*hostHa
 				if !hasMH || info.id == mhID {
 					return h, info.id, nil
 				}
-			} else if info.id == wantID {
+			} else if info.id == wantID && !c.ino.replacedBy(info) {
 				return h, info.id, nil
 			}
 		}

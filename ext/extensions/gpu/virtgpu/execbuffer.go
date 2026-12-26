@@ -46,7 +46,7 @@ type execbufRefusal uint8
 
 const (
 	refuseUnknownFlags execbufRefusal = iota // flag bits outside VIRTGPU_EXECBUF_FLAGS
-	refuseFenceFDIn                          // VIRTGPU_EXECBUF_FENCE_FD_IN
+	refuseFenceFDIn                          // FENCE_FD_IN without a sync file of the device
 	refuseInSyncobjs                         // num_in_syncobjs != 0
 	refuseOutSyncobjs                        // num_out_syncobjs != 0
 )
@@ -95,10 +95,6 @@ func (fd *renderFD) execbuffer(ctx context.Context, uio usermem.IO, arg []byte) 
 		fd.logRefusedExecbuf(ctx, refuseUnknownFlags, linuxerr.EINVAL)
 		return linuxerr.EINVAL
 	}
-	if req.Flags&virtgpuExecbufFenceFDIn != 0 {
-		fd.logRefusedExecbuf(ctx, refuseFenceFDIn, linuxerr.EINVAL)
-		return linuxerr.EINVAL
-	}
 	if req.NumInSyncobjs != 0 || req.NumOutSyncobjs != 0 {
 		kind := refuseOutSyncobjs
 		if req.NumInSyncobjs != 0 {
@@ -110,6 +106,8 @@ func (fd *renderFD) execbuffer(ctx context.Context, uio usermem.IO, arg []byte) 
 	if req.Size%4 != 0 || req.Size > gpuproto.MaxSubmitBytes {
 		return linuxerr.EINVAL
 	}
+	// A file without a context gets the implicit context of virgl after the
+	// input fence wait, with no rings.
 	c := fd.ctx.Load()
 	if c == nil {
 		if fd.dev.modes&modeVirgl == 0 {
@@ -118,13 +116,7 @@ func (fd *renderFD) execbuffer(ctx context.Context, uio usermem.IO, arg []byte) 
 		if req.Flags&virtgpuExecbufRingIdx != 0 {
 			return linuxerr.EINVAL
 		}
-		var err error
-		c, err = fd.ensureContext(ctx)
-		if err != nil {
-			return err
-		}
 	}
-
 	var ring uint32
 	if req.Flags&virtgpuExecbufRingIdx != 0 {
 		if req.RingIdx >= c.numRings {
@@ -132,11 +124,40 @@ func (fd *renderFD) execbuffer(ctx context.Context, uio usermem.IO, arg []byte) 
 		}
 		ring = req.RingIdx
 	}
-	if fd.dev.lost.Load() || c.lost.Load() {
+	if fd.dev.lost.Load() || (c != nil && c.lost.Load()) {
 		return linuxerr.EIO
 	}
 	if req.NumBoHandles > maxBoHandles {
 		return linuxerr.EINVAL
+	}
+
+	wantFenceFD := req.Flags&virtgpuExecbufFenceFDOut != 0
+	var fdt *kernel.FDTable
+	if req.Flags&(virtgpuExecbufFenceFDIn|virtgpuExecbufFenceFDOut) != 0 {
+		inst, ok := ctx.(fdInstaller)
+		if !ok {
+			log.Warningf("virtgpu: EXECBUFFER with a fence descriptor called without fdInstaller context")
+			return linuxerr.EINVAL
+		}
+		fdt = inst.FDTable()
+		if fdt == nil {
+			log.Warningf("virtgpu: EXECBUFFER with a fence descriptor called with nil FDTable")
+			return linuxerr.EINVAL
+		}
+	}
+
+	// The input fence wait comes before any change of state. So a restart
+	// after an interrupt repeats no part of the call.
+	if req.Flags&virtgpuExecbufFenceFDIn != 0 {
+		if err := fd.waitInputFence(ctx, fdt, req.FenceFD); err != nil {
+			return err
+		}
+	}
+	if c == nil {
+		var err error
+		if c, err = fd.ensureContext(ctx); err != nil {
+			return err
+		}
 	}
 
 	// Reserve the command buffer and the handle arrays before the first
@@ -173,21 +194,6 @@ func (fd *renderFD) execbuffer(ctx context.Context, uio usermem.IO, arg []byte) 
 		fd.gemMu.Unlock()
 	}
 
-	wantFenceFD := req.Flags&virtgpuExecbufFenceFDOut != 0
-	var fdt *kernel.FDTable
-	if wantFenceFD {
-		inst, ok := ctx.(fdInstaller)
-		if !ok {
-			log.Warningf("virtgpu: EXECBUFFER FENCE_FD_OUT called without fdInstaller context")
-			return linuxerr.EINVAL
-		}
-		fdt = inst.FDTable()
-		if fdt == nil {
-			log.Warningf("virtgpu: EXECBUFFER FENCE_FD_OUT called with nil FDTable")
-			return linuxerr.EINVAL
-		}
-	}
-
 	var cmd []byte
 	if req.Size > 0 {
 		cmd = make([]byte, req.Size)
@@ -208,9 +214,9 @@ func (fd *renderFD) execbuffer(ctx context.Context, uio usermem.IO, arg []byte) 
 		committed bool
 	)
 	if wantFenceFD {
-		preFence = &fence{ring: ring}
+		preFence = &fence{ctxID: c.id, ring: ring, clock: c.clock}
 		var err error
-		syncFile, err = newSyncFile(ctx, fd.dev.vfs, preFence)
+		syncFile, err = newSyncFile(ctx, fd.dev.vfs, fd.dev, fenceObjName(preFence), []*fence{preFence})
 		if err != nil {
 			return err
 		}
@@ -242,7 +248,7 @@ func (fd *renderFD) execbuffer(ctx context.Context, uio usermem.IO, arg []byte) 
 	}
 	if f != nil && len(objs) > 0 {
 		fd.gemMu.Lock()
-		fd.gem.recordFence(objs, f)
+		fd.gem.recordFence(objs, c.id, f)
 		fd.gemMu.Unlock()
 	}
 	if !wantFenceFD {
@@ -260,7 +266,8 @@ func (fd *renderFD) execbuffer(ctx context.Context, uio usermem.IO, arg []byte) 
 // allocating a new fence. It holds c.submitMu from fence ID allocation until
 // Submit returns, so fence IDs reach the renderer in increasing order on every
 // ring of c (I-6b.3). The fence is in the pending list before Submit, so a
-// FENCE_DONE that arrives at once finds it.
+// FENCE_DONE that arrives at once finds it. submit sets f.committed after the
+// renderer accepted the fence.
 func (d *Device) submit(c *fileContext, ring uint32, cmd []byte, withFence bool, f *fence) (*fence, error) {
 	c.submitMu.Lock()
 	defer c.submitMu.Unlock()
@@ -272,7 +279,7 @@ func (d *Device) submit(c *fileContext, ring uint32, cmd []byte, withFence bool,
 		return nil, rendererErrno(d.renderer.Submit(c.id, cmd, nil))
 	}
 	if f == nil {
-		f = &fence{ring: ring}
+		f = &fence{ctxID: c.id, ring: ring, clock: c.clock}
 	}
 	f.id = d.lastFenceID.Add(1)
 	if err := c.addPending(f, d.limits.FenceTimeout, func() { d.fenceTimedOut(c, f) }); err != nil {
@@ -285,5 +292,25 @@ func (d *Device) submit(c *fileContext, ring uint32, cmd []byte, withFence bool,
 		c.removePending(f)
 		return nil, rendererErrno(err)
 	}
+	f.committed.Store(true)
 	return f, nil
+}
+
+// waitInputFence waits until each fence of the sync file of descriptor n
+// signals. The file must be a sync file of this device, or the call gives
+// EINVAL. An interrupt of the task gives ERESTARTSYS. A fence of a lost
+// context signals, so the wait also ends then.
+func (fd *renderFD) waitInputFence(ctx context.Context, fdt *kernel.FDTable, n int32) error {
+	file, _ := fdt.Get(n)
+	if file == nil {
+		fd.logRefusedExecbuf(ctx, refuseFenceFDIn, linuxerr.EINVAL)
+		return linuxerr.EINVAL
+	}
+	defer file.DecRef(ctx)
+	sf, ok := file.Impl().(*syncFileFD)
+	if !ok || sf.dev != fd.dev {
+		fd.logRefusedExecbuf(ctx, refuseFenceFDIn, linuxerr.EINVAL)
+		return linuxerr.EINVAL
+	}
+	return sf.waitSignaled(ctx)
 }

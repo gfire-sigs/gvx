@@ -30,7 +30,7 @@ const (
 )
 
 type roCacheEntry struct {
-	id        hostID
+	key       inodeKey
 	size      int64
 	mtimeNano int64
 	ctimeNano int64
@@ -41,22 +41,23 @@ type roCacheEntry struct {
 }
 
 // roContentCache is a bounded per-Workspace LRU cache of small regular-file
-// contents enabled strictly for read-only directory mounts. Entries are
-// validated on every lookup against fresh host metadata (hostID, size, mtime,
-// and ctime), so external host edits become visible as soon as the inode's
-// cacheTTL expires or the host watcher invalidates it.
+// contents enabled strictly for read-only directory mounts. Entries are keyed by
+// inodeKey (hostID plus fid when fidOK) and validated on every lookup against
+// fresh host metadata (size, mtime, and ctime), so external host edits or
+// reused inode numbers become visible as soon as the inode's cacheTTL expires
+// or the host watcher invalidates it.
 type roContentCache struct {
 	mu         sync.Mutex
 	maxBytes   int64
 	totalBytes int64
-	entries    map[hostID]*roCacheEntry
+	entries    map[inodeKey]*roCacheEntry
 	head, tail *roCacheEntry
 }
 
 func newROContentCache(maxBytes int64) *roContentCache {
 	return &roContentCache{
 		maxBytes: maxBytes,
-		entries:  make(map[hostID]*roCacheEntry),
+		entries:  make(map[inodeKey]*roCacheEntry),
 	}
 }
 
@@ -64,9 +65,10 @@ func (c *roContentCache) get(info hostInfo) ([]byte, hostInfo, bool) {
 	if info.id == (hostID{}) {
 		return nil, hostInfo{}, false
 	}
+	key := inodeKeyFor(info)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	e := c.entries[info.id]
+	e := c.entries[key]
 	if e == nil {
 		return nil, hostInfo{}, false
 	}
@@ -87,13 +89,14 @@ func (c *roContentCache) put(info hostInfo, data []byte) {
 	if info.id == (hostID{}) || entrySize > c.maxBytes {
 		return
 	}
+	key := inodeKeyFor(info)
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if old := c.entries[info.id]; old != nil {
+	if old := c.entries[key]; old != nil {
 		c.removeLocked(old)
 	}
 	e := &roCacheEntry{
-		id:        info.id,
+		key:       key,
 		size:      info.size,
 		mtimeNano: info.mtime.UnixNano(),
 		ctimeNano: info.ctime.UnixNano(),
@@ -101,7 +104,7 @@ func (c *roContentCache) put(info hostInfo, data []byte) {
 		data:      data,
 	}
 	c.pushFrontLocked(e)
-	c.entries[info.id] = e
+	c.entries[key] = e
 	c.totalBytes += entrySize
 	for c.totalBytes > c.maxBytes && c.tail != nil {
 		c.removeLocked(c.tail)
@@ -144,6 +147,6 @@ func (c *roContentCache) unlinkLocked(e *roCacheEntry) {
 
 func (c *roContentCache) removeLocked(e *roCacheEntry) {
 	c.unlinkLocked(e)
-	delete(c.entries, e.id)
+	delete(c.entries, e.key)
 	c.totalBytes -= roCacheEntrySize(e.data)
 }

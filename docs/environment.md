@@ -27,13 +27,14 @@ These variables configure or trace a running sandbox.
 | `GVX_SYSTRAP_DISABLE_SYSCALL_PATCHING` | Linux `amd64` `systrap`: `1`, `true`, or `on` disables `usertrap` syscall patching and routes guest syscalls through the `SIGSYS` trap path (syscall user dispatch or seccomp). `0`, `false`, or `off` overrides gVisor host-kernel detection (host-sealed `[0x60000, 0x70000)` pages still disable patching). `auto` detects gVisor host kernels via `uname(2)`. Unknown values warn and fall back to `auto`. | `auto` (on inside gVisor; off elsewhere) | `pkg/sentry/platform/systrap/unmap_regions_xplat.go` |
 | `GVX_ALLOW_NO_HYPERVISOR` | `1` lets `--backend=auto` and checkpoint restore accept Windows `systrap`. Hypervisor tests skip when the hypervisor is absent. | Off | `pkg/gvx/sandbox.go`, `pkg/gvx/restore.go`, `internal/hvtest/hvtest.go`, `pkg/gvx/extension_conformance_test.go`, `pkg/sentry/platform/hvf/hvf_darwin_test.go`, `pkg/sentry/platform/hvf/hypervisor_darwin_test.go`, `e2e/sandbox_e2e_test.go`, `pkg/gvx/sandbox_hw_test.go`, `pkg/rungvx/main_hw_test.go`, `pkg/gvx/guest_features_darwin_arm64_test.go`, `pkg/gvx/vdso_hvf_darwin_test.go` |
 
-`gvx` sets these three internal variables for child processes; only `GVX_HVF_SIGNED` documents a caller override.
+`gvx` sets these four internal variables for child processes; only `GVX_HVF_SIGNED` documents a caller override.
 
 | Variable | Set By | Purpose | Source |
 | :--- | :--- | :--- | :--- |
 | `GVX_SYSTRAP_STUBHOST` | The Windows `systrap` platform | Marks the re-executed process running the Windows `systrap` stub host loop. | `pkg/sentry/platform/systrap/stubhost_windows.go` |
 | `GVX_HVF_SIGNED` | The `hvf` platform | Marks the re-executed binary carrying the hypervisor entitlement to prevent re-signing. Setting any value before launch disables self-signing. | `pkg/sentry/platform/hvf/entitlement_darwin.go`, `pkg/sentry/platform/hvf/entitlement_darwin_test.go` |
 | `GVX_HVF_TEMP_DIR` | The `hvf` platform | Temporary directory holding the self-signed binary. | `pkg/sentry/platform/hvf/entitlement_darwin.go` |
+| `GVX_HELPER_HANDLES` | The Windows helper spawn of gvx | Lists the inherited handles of a helper process in decimal, separated by commas. The GPU renderer worker for Windows finds its pipes there. | `pkg/gvx/helperhandles/helperhandles.go`, `ext/workers/gpu-renderer-windows/main_windows.go`, `ext/workers/gpu-renderer-windows/program_windows_test.go`, `ext/workers/gpu-renderer-windows/compiler_windows_test.go`, `ext/extensions/gpu/client/client_windows_test.go`, `pkg/gvx/helper_proc_windows_test.go` |
 
 ---
 
@@ -69,7 +70,7 @@ CI sets some of these variables to select and shape test suites. The others are 
 | `GVX_PREBUILT_DIR` | Directory of prebuilt guest binaries. A missing file fails the test. `e2e/sandbox_e2e_test.go` and `e2e/nested_gvx_linux_test.go` also look there for a prebuilt `rungvx` binary. | Build with the Go toolchain | `internal/acceptprog/acceptprog.go`, `e2e/sandbox_e2e_test.go`, `e2e/nested_gvx_linux_test.go` |
 | `GVX_E2E_DIND_CACHE_DIR` | Layer cache of the `docker:dind` tests. | Shared temporary directory | `e2e/docker_build_e2e_test.go` |
 | `GVX_E2E_CPUMAX_CHECKS` | Comma-separated `cpumaxprobe` checks that `TestE2ECPUMaxEnforcement` runs. | All checks | `e2e/cpumax_e2e_test.go` |
-| `GVX_E2E_ANDROID` | `1` runs the Android guest gates against `redroid/redroid:16.0.0_64only-latest`. `TestE2EGateAndroidServiceManager` runs the unmodified `servicemanager` over binder. `TestE2EGateAndroidBoot` boots the image to `sys.boot_completed=1`, and it skips unless the automatic backend is whpx or hvf. Both gates skip on hosts other than `amd64` and with `GVX_E2E_OFFLINE=1`. | Skip | `e2e/gate_binder_test.go`, `e2e/gate_android_boot_test.go` |
+| `GVX_E2E_ANDROID` | `1` runs the Android guest gates against `redroid/redroid:16.0.0_64only-latest`. `TestE2EGateAndroidServiceManager` runs the unmodified `servicemanager` over binder. `TestE2EGateAndroidBoot` boots the image to `sys.boot_completed=1`. `TestE2EGateAndroidStream` boots the image in its stream mode and verifies the input devices, the VNC server port, and `input.touch`. The boot and stream gates skip unless the automatic backend is whpx or hvf. All three gates skip on hosts other than `amd64` and with `GVX_E2E_OFFLINE=1`. | Skip | `e2e/gate_binder_test.go`, `e2e/gate_android_boot_test.go` |
 | `GVX_E2E_BENCH` | `1` runs `TestE2EMicroBench`. | Skip | `e2e/microbench_e2e_test.go` |
 | `GVX_E2E_BENCH_REPEAT` | Repetitions of each micro-benchmark. A value below `1` fails the test. | `3` | `e2e/microbench_e2e_test.go` |
 | `GVX_E2E_BENCH_ONLY` | Comma-separated names of the micro-benchmarks to run. | All | `e2e/microbench_e2e_test.go` |
@@ -113,6 +114,7 @@ These gates run in `ext/e2e/` and pull images of roughly 1 GB. Consult [`compone
 | `GVX_PROBE_LAYOUT` | Enables the stub layout measurement. The value is the stub count. | Skip | `pkg/sentry/platform/systrap/probe_layout_windows_test.go` |
 | `GVX_PROBE_BRINGUP` | Enables the stub bring-up measurement. The value is the number of requests. | Skip | `pkg/sentry/platform/systrap/probe_bringup_windows_test.go` |
 | `GVX_SLOT_STRESS_SECONDS` | Duration for the Windows `systrap` fast-path slot stress test. A positive value overrides the default. | `3` seconds | `pkg/sentry/platform/systrap/fastisland_reclaim_windows_test.go` |
+| `GVX_IOURING_PATH_ROOT` | Parent directory for the temporary directories of the `iouringprobe` path tests. | `os.TempDir()` | `internal/acceptprog/iouringprobe/path.go` |
 | `GVX_GATE_PORT` | Host port that a guest gate of `gvx-viewer` publishes for the guest VNC server. | `5901` | `cmd/gvx-viewer/gate/run.sh`, `cmd/gvx-viewer/gate/android.sh` |
 | `GVX_CACHE_DIR` | Image cache folder that a guest gate of `gvx-viewer` passes to `rungvx` with `-cache-dir`. | The default cache of `rungvx` | `cmd/gvx-viewer/gate/run.sh`, `cmd/gvx-viewer/gate/android.sh` |
 | `GVX_RUNGVX` | Path to the program `rungvx` that the Android guest gate of `gvx-viewer` runs. | None; the gate stops with an error | `cmd/gvx-viewer/gate/android.sh` |

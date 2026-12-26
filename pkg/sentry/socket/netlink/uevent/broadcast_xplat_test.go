@@ -286,9 +286,9 @@ func TestUeventBroadcastContinuesAfterError(t *testing.T) {
 	}
 
 	calls := 0
-	fail := func(*netlink.Socket, context.Context, []byte) *syserr.Error {
+	fail := func(*netlink.Socket, context.Context, []byte) (netlink.DatagramMark, *syserr.Error) {
 		calls++
-		return syserr.ErrMessageTooLong
+		return netlink.DatagramMark{}, syserr.ErrMessageTooLong
 	}
 	f.a.run(func(task *kernel.Task) {
 		broadcast(task, f.k.RootNetworkNamespace(), []byte(ueEventPayload), fail)
@@ -308,9 +308,9 @@ func TestUeventBroadcastEmptyPayload(t *testing.T) {
 	ueBind(t, f.a, s2, 1)
 
 	calls := 0
-	count := func(*netlink.Socket, context.Context, []byte) *syserr.Error {
+	count := func(*netlink.Socket, context.Context, []byte) (netlink.DatagramMark, *syserr.Error) {
 		calls++
-		return nil
+		return netlink.DatagramMark{}, nil
 	}
 	f.a.run(func(task *kernel.Task) {
 		broadcast(task, f.k.RootNetworkNamespace(), nil, count)

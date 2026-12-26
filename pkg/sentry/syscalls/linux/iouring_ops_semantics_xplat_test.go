@@ -142,3 +142,28 @@ func TestIOUringHardlinkPreservedAcrossLinkTimeout(t *testing.T) {
 		return nil
 	})
 }
+
+// TestIOUringCloseFixedFileReturnsEBADF verifies Linux 6.12
+// io_uring/openclose.c:io_close_prep returns -EBADF when IOSQE_FIXED_FILE is set.
+func TestIOUringCloseFixedFileReturnsEBADF(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-close-fixed")
+	h.run(t, func(task *kernel.Task) error {
+		ring, err := newTaskRingHelper(task, h.scratch, 16, 0)
+		if err != nil {
+			return err
+		}
+		cqe, err := ring.submitAndWait(rawIOUringSQE{
+			opcode:   linux.IORING_OP_CLOSE,
+			flags:    linux.IOSQE_FIXED_FILE,
+			fd:       0,
+			userData: 7,
+		})
+		if err != nil {
+			return err
+		}
+		if cqe.Res != -int32(linuxerr.EBADF.Errno()) {
+			return fmt.Errorf("CLOSE|IOSQE_FIXED_FILE Res = %d, want %d (-EBADF)", cqe.Res, -int32(linuxerr.EBADF.Errno()))
+		}
+		return nil
+	})
+}

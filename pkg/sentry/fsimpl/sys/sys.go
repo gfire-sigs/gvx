@@ -235,19 +235,22 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 				return nil, nil, err
 			}
 		}
+	} else if err := fs.applyTopologies(ctx, creds, topologiesOf(vfsObj), devicesSub, classSub, busSub, pciDevices, pciDrivers, charSub); err != nil {
+		return nil, nil, err
 	}
 	busSub["pci"] = fs.newBusPCIDir(ctx, creds, pciDevices, pciDrivers)
 	devicesSub["system"] = fs.newDir(ctx, creds, defaultSysDirMode, systemSub)
 
 	fs.addDMIDirs(ctx, creds, classSub, devicesSub)
 	fs.addNamedBlockDir(ctx, creds, devicesSub)
+	fs.addInputDirs(ctx, creds, classSub, devicesSub)
 	root := fs.newDir(ctx, creds, defaultSysDirMode, map[string]kernfs.Inode{
 		"block": fs.newBlockListDir(ctx, creds, byDiskName),
 		"bus":   fs.newDir(ctx, creds, defaultSysDirMode, busSub),
 		"class": fs.newDir(ctx, creds, defaultSysDirMode, classSub),
 		"dev": fs.newDir(ctx, creds, defaultSysDirMode, map[string]kernfs.Inode{
 			"block": fs.newBlockListDir(ctx, creds, byDiskNumber),
-			"char":  fs.newDir(ctx, creds, defaultSysDirMode, charSub),
+			"char":  fs.newCharDir(ctx, creds, charSub),
 		}),
 		"devices":  fs.newDir(ctx, creds, defaultSysDirMode, devicesSub),
 		"firmware": fs.newDir(ctx, creds, defaultSysDirMode, nil),

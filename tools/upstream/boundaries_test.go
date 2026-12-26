@@ -169,6 +169,16 @@ func TestBoundaryAllowListsFollowSpecTable(t *testing.T) {
 			bad:     []string{m + "pkg/sentry/kernel", m + "pkg/sentry/vfs"},
 		},
 		{
+			name: "evdev core uses linuxerr and sync only", file: "pkg/sentry/devices/input/evdev/client.go",
+			imports: []string{"encoding/binary", "slices", m + "pkg/errors/linuxerr", m + "pkg/sync"},
+			bad:     []string{m + "pkg/sentry/kernel", m + "pkg/sentry/vfs", m + "pkg/sentry/memmap", m + "pkg/usermem", m + "pkg/gvx"},
+		},
+		{
+			name: "input event files use the VFS, the kernel, and the evdev core", file: "pkg/sentry/devices/input/eventfile.go",
+			imports: []string{"slices", m + "pkg/sentry/devices/input/evdev", m + "pkg/sentry/vfs", m + "pkg/sentry/kernel", m + "pkg/sentry/kernel/auth", m + "pkg/sentry/arch", m + "pkg/sentry/ktime", m + "pkg/waiter", m + "pkg/sync", m + "pkg/errors/linuxerr", m + "pkg/hostarch", m + "pkg/context", m + "pkg/usermem", m + "pkg/abi/linux"},
+			bad:     []string{m + "pkg/sentry/platform/systrap", m + "pkg/gvx", m + "pkg/sentry/pgalloc", m + "pkg/sentry/fsimpl/tmpfs", m + "pkg/sentry/usage"},
+		},
+		{
 			name: "dma heap device uses the VFS and tmpfs", file: "pkg/sentry/devices/dmaheap/dmaheap.go",
 			imports: []string{m + "pkg/sentry/fsimpl/tmpfs", m + "pkg/sentry/vfs", m + "pkg/sentry/kernel", m + "pkg/sentry/kernel/auth", m + "pkg/sentry/usage", m + "pkg/sentry/arch", m + "pkg/abi/linux", m + "pkg/errors/linuxerr", m + "pkg/hostarch", m + "pkg/context", m + "pkg/usermem"},
 			bad:     []string{m + "pkg/sentry/platform/systrap", m + "pkg/gvx", m + "pkg/sentry/pgalloc"},
@@ -535,11 +545,11 @@ func TestVerifyBoundariesFailsClosedOnUncoveredPackages(t *testing.T) {
 	upstream := &UpstreamTree{
 		SHA: testSHA,
 		Files: map[string][]byte{
-			"pkg/rand/rng.go":              []byte("package rand\n"),
-			"pkg/sentry/kernel/kernel.go":  []byte("package kernel\n"),
-			"pkg/sentry/kernel/pipe/p.go":  []byte("package pipe\n"),
-			"pkg/sync/mutex.go":            []byte("package sync\n"),
-			"tools/checklocks/analyzer.go": []byte("package checklocks\n"),
+			"pkg/rand/rng.go":                 []byte("package rand\n"),
+			"pkg/sentry/kernel/kernel.go":     []byte("package kernel\n"),
+			"pkg/sentry/kernel/msgqueue/m.go": []byte("package msgqueue\n"),
+			"pkg/sync/mutex.go":               []byte("package sync\n"),
+			"tools/checklocks/analyzer.go":    []byte("package checklocks\n"),
 		},
 	}
 
@@ -585,10 +595,10 @@ func TestVerifyBoundariesFailsClosedOnUncoveredPackages(t *testing.T) {
 		{
 			name: "unlisted Tier 2 windows sibling under parent subtree rule",
 			files: map[string]string{
-				"pkg/sentry/kernel/pipe/p.go":         "package pipe\n",
-				"pkg/sentry/kernel/pipe/p_windows.go": "package pipe\n",
+				"pkg/sentry/kernel/msgqueue/m.go":         "package msgqueue\n",
+				"pkg/sentry/kernel/msgqueue/m_windows.go": "package msgqueue\n",
 			},
-			wantPkg:  "pkg/sentry/kernel/pipe",
+			wantPkg:  "pkg/sentry/kernel/msgqueue",
 			wantTier: Tier2Sibling,
 		},
 		{
