@@ -247,11 +247,22 @@ func (req *Request) inlineMayBlock(t *kernel.Task, sub *sqPollBatch) bool {
 // also true for a directory of these filesystems, which Linux closes inline.
 // Its type is unknown without a Stat, which can itself wait for the daemon.
 func FileHasFlush(file *vfs.FileDescription) bool {
+	if file == nil {
+		return false
+	}
 	mnt := file.Mount()
 	if mnt == nil {
 		return false
 	}
-	switch mnt.Filesystem().FilesystemType().Name() {
+	fs := mnt.Filesystem()
+	if fs == nil {
+		return false
+	}
+	fst := fs.FilesystemType()
+	if fst == nil {
+		return false
+	}
+	switch fst.Name() {
 	case "fuse", "overlay":
 		return true
 	default:

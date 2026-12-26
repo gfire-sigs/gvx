@@ -924,7 +924,7 @@ var boundaryRules = []importRule{
 		pkg:       "pkg/sentry/kernel",
 		tier:      Tier2Sibling,
 		subtree:   true,
-		allowed:   []string{"internal/weakmap", "pkg/abi/linux", "pkg/atomicbitops", "pkg/sentry/platform", "pkg/sentry/vfs", "pkg/state", "pkg/sync"},
+		allowed:   []string{"internal/weakmap", "pkg/abi/linux", "pkg/atomicbitops", "pkg/context", "pkg/sentry/platform", "pkg/sentry/vfs", "pkg/state", "pkg/sync"},
 		forbidden: append([]string{xSysWindows}, tier2UpperBans...),
 	},
 	{

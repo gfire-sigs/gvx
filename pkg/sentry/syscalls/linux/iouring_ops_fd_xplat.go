@@ -21,6 +21,7 @@ import (
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
 
 // closeArgs holds submit-time arguments for IORING_OP_CLOSE.
@@ -147,29 +148,14 @@ func issueIOUringClose(ic *iouring.IssueContext, req *iouring.Request) iouring.R
 	if fdt == nil {
 		return iouring.Result{Err: linuxerr.EBADF}
 	}
-	file, _ := fdt.Get(args.FD)
-	if file == nil {
+	removed, ok := fdt.RemoveCond(ic.Ctx, args.FD, func(file *vfs.FileDescription) bool {
+		_, isRing := iouring.FromFile(file)
+		return !isRing
+	})
+	if !ok || removed == nil {
 		return iouring.Result{Err: linuxerr.EBADF}
 	}
-	_, isRing := iouring.FromFile(file)
-	if ic.Task == nil {
-		req.DeferFileDrop(file)
-	} else {
-		file.DecRef(ic.Ctx)
-	}
-	if isRing {
-		return iouring.Result{Err: linuxerr.EBADF}
-	}
-
-	removed := fdt.Remove(ic.Ctx, args.FD)
-	if removed == nil {
-		return iouring.Result{Err: linuxerr.EBADF}
-	}
-	if ic.Task == nil {
-		req.DeferFileDrop(removed)
-	} else {
-		defer removed.DecRef(ic.Ctx)
-	}
+	defer dropIOUringFile(ic, req, removed)
 
 	if err := removed.OnClose(ic.Ctx); err != nil {
 		return iouring.Result{Err: err}

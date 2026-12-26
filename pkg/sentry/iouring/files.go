@@ -569,19 +569,29 @@ func (up filesUpdateRange) entry(ctx context.Context, uio usermem.IO, i uint32) 
 // +checklocksexclude:r.tableMu
 // +checklocksexclude:r.mu
 func (r *Ring) updateFilesAlloc(ctx context.Context, fdt *kernel.FDTable, uio usermem.IO, dataAddr hostarch.Addr, nr uint32) (int, error) {
-	if _, registered := r.fileTableLen(); !registered {
+	tableLen, registered := r.fileTableLen()
+	if !registered {
 		return 0, linuxerr.ENXIO
 	}
 	if dataAddr == 0 || uio == nil {
 		return 0, linuxerr.EFAULT
 	}
 
+	// Linux io_files_update_with_index_alloc holds ctx->uring_lock across the
+	// loop so at most tableLen slots can be allocated in one call. Bounding nr
+	// to tableLen (which is <= maxFixedFilesPerRing) prevents an unbounded loop
+	// if another thread concurrently frees slots.
+	limit := min(nr, uint32(tableLen))
 	var (
 		done    int
 		loopErr error
 		fdBuf   [4]byte
 	)
-	for i := range nr {
+	for i := range limit {
+		if (ctx != nil && ctx.Interrupted()) || r.registry.isQuiescing() {
+			loopErr = linuxerr.EINTR
+			break
+		}
 		entryAddr, ok := elemAddr(dataAddr, i, 4)
 		if !ok {
 			loopErr = linuxerr.EFAULT
@@ -619,7 +629,10 @@ func (r *Ring) updateFilesAlloc(ctx context.Context, fdt *kernel.FDTable, uio us
 	if done > 0 {
 		return done, nil
 	}
-	return 0, loopErr
+	if loopErr != nil {
+		return 0, loopErr
+	}
+	return 0, linuxerr.ENFILE
 }
 
 // +checklocksexclude:r.submitMu
