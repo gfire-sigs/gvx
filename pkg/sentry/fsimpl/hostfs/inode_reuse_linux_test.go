@@ -50,7 +50,7 @@ func TestReusedInodeNumberOnTheHostVolume(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	number := func(name string) uint64 {
+	statInfo := func(name string) hostInfo {
 		t.Helper()
 		info, err := ws.host.lstat(name)
 		if err != nil {
@@ -59,7 +59,7 @@ func TestReusedInodeNumberOnTheHostVolume(t *testing.T) {
 		if !info.fidOK {
 			t.Skip("the volume reports no usable file identity")
 		}
-		return info.id.ino
+		return info
 	}
 
 	write("a", 100)
@@ -68,34 +68,40 @@ func TestReusedInodeNumberOnTheHostVolume(t *testing.T) {
 	swapped := false
 	for range attempts {
 		clock.advance(2 * cacheTTL)
-		oldB := number("b")
+		oldB := statInfo("b")
 		e.mustStat("a")
 		e.mustStat("b")
 		if err := os.Remove(filepath.Join(dir, "b")); err != nil {
 			t.Fatal(err)
 		}
+		// Advance past a coarse kernel clock tick so the recreated file gets
+		// a distinct birth time on ext4 before Linux 6.13.
+		time.Sleep(5 * time.Millisecond)
 		write("a.new", 300)
 		if err := os.Rename(filepath.Join(dir, "a.new"), filepath.Join(dir, "a")); err != nil {
 			t.Fatal(err)
 		}
 		write("b", 7000)
-		if number("a") == oldB {
+		aInfo := statInfo("a")
+		if aInfo.id.ino == oldB.id.ino && aInfo.fid != oldB.fid {
 			swapped = true
 			break
 		}
 	}
 	if !swapped {
-		t.Skipf("the volume did not reuse an inode number in %d attempts", attempts)
+		t.Skipf("the volume did not reuse an inode number with a new birth time in %d attempts", attempts)
 	}
 
 	clock.advance(2 * cacheTTL)
+	wantA := statInfo("a").id.ino
+	wantB := statInfo("b").id.ino
 	for round := range 5 {
 		a, b := e.mustStat("a"), e.mustStat("b")
-		if a.Size != 300 || a.Ino != number("a") {
-			t.Errorf("round %d: a has size %d and inode %d, want 300 and %d", round, a.Size, a.Ino, number("a"))
+		if a.Size != 300 || a.Ino != wantA {
+			t.Errorf("round %d: a has size %d and inode %d, want 300 and %d", round, a.Size, a.Ino, wantA)
 		}
-		if b.Size != 7000 || b.Ino != number("b") {
-			t.Errorf("round %d: b has size %d and inode %d, want 7000 and %d", round, b.Size, b.Ino, number("b"))
+		if b.Size != 7000 || b.Ino != wantB {
+			t.Errorf("round %d: b has size %d and inode %d, want 7000 and %d", round, b.Size, b.Ino, wantB)
 		}
 		clock.advance(cacheTTL * 3 / 4)
 	}
