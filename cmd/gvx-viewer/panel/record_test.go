@@ -314,7 +314,8 @@ func TestSaveAgainWithoutFile(t *testing.T) {
 	})
 }
 
-// The end of the viewer, or of the window itself, does not end the work of a close.
+// The user can close the window, and the viewer can end. The second one of these does not end
+// the work of the first one.
 func TestEndDuringClose(t *testing.T) {
 	for _, tt := range []struct {
 		name string
@@ -322,6 +323,7 @@ func TestEndDuringClose(t *testing.T) {
 	}{
 		{"viewer", func(b *bench) { closeAtEnd(b.Runner, strings.NewReader("")) }},
 		{"window", func(b *bench) { go b.Finish() }},
+		{"close", func(b *bench) { b.Close() }},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -354,24 +356,6 @@ func TestEndDuringClose(t *testing.T) {
 	}
 }
 
-// The user closes the panel after the end of the viewer. That is the second close.
-func TestCloseAfterEndOfViewer(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		s := newServer()
-		s.commands["cat"] = endless
-		b := start(t, s)
-		b.Record()
-		b.wait(time.Second)
-		closeAtEnd(b.Runner, strings.NewReader(""))
-		b.wait(time.Second)
-		b.Close()
-		b.wait(0)
-		if !b.ended() {
-			t.Error("the panel did not end")
-		}
-	})
-}
-
 // Finish returns the reason of work that failed after the close, because the window is gone.
 func TestFinishTellsFailure(t *testing.T) {
 	full := func(b *bench) { b.Runner.dir = "a\x00b" }
@@ -379,7 +363,6 @@ func TestFinishTellsFailure(t *testing.T) {
 		name  string
 		press func(r *Runner)
 		fault func(b *bench)
-		again bool
 		want  string // the start of the text; empty for no error
 	}{
 		{name: "copy", press: (*Runner).Record, fault: func(b *bench) { b.s.commands["cat"] = fails("cat: I/O error\n") }, want: "Recording: cat: I/O error"},
@@ -389,7 +372,6 @@ func TestFinishTellsFailure(t *testing.T) {
 		{name: "continue without a reply", press: (*Runner).Sandbox, fault: func(b *bench) { b.s.mute = true }, want: "Continue: no answer in 30 s"},
 		{name: "continue of a sandbox that runs", press: (*Runner).Sandbox, fault: func(b *bench) { b.s.setPaused(false) }},
 		{name: "continue refused", press: (*Runner).Sandbox, fault: func(b *bench) { b.s.broken = true }, want: "Continue: "},
-		{name: "second close", press: (*Runner).Record, fault: func(b *bench) { b.s.commands["cat"] = endless }, again: true},
 		{name: "screenshot", press: (*Runner).Screenshot, fault: func(*bench) {}},
 		{name: "failure before the close", press: (*Runner).ResetBattery, fault: func(b *bench) { b.status("Battery: no service", "") }},
 		{name: "good recording", press: (*Runner).Record, fault: func(*bench) {}},
@@ -405,9 +387,6 @@ func TestFinishTellsFailure(t *testing.T) {
 				tt.fault(b)
 				b.Close()
 				b.wait(0)
-				if tt.again {
-					b.Close()
-				}
 				err := b.Finish()
 				if tt.want == "" && err != nil || tt.want != "" && (err == nil || !strings.HasPrefix(err.Error(), tt.want)) {
 					t.Errorf("Finish gives the error %v, want %q", err, tt.want)
@@ -486,31 +465,6 @@ func TestCloseDuringEndlessRecording(t *testing.T) {
 			}
 			b.requests(recordCall)
 			b.files(nil)
-		})
-	}
-}
-
-// The second close ends the panel at once and removes the incomplete file.
-func TestSecondClose(t *testing.T) {
-	for _, during := range []string{"screenrecord", "cat"} {
-		synctest.Test(t, func(t *testing.T) {
-			s := newServer()
-			s.commands[during] = func(p *process) (int, string) { p.write("a part"); return endless(p) }
-			b := start(t, s)
-			b.Record()
-			b.wait(time.Second)
-			b.Close()
-			b.wait(time.Second)
-			b.Close()
-			b.wait(0)
-			if !b.ended() {
-				t.Errorf("%s: the panel did not end", during)
-			}
-			b.Finish()
-			b.files(nil)
-			if s.open != 0 || s.kills != 1 {
-				t.Errorf("%s: %d connections are open and %d commands got SIGKILL, want 0 and 1", during, s.open, s.kills)
-			}
 		})
 	}
 }

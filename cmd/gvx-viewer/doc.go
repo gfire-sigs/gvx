@@ -61,24 +61,39 @@
 // commands in the guest through exec. The button Pause also needs lifecycle.pause, and
 // without it the button stays off.
 //
+// The panel is a page in a browser of this computer. Chrome, Edge, Brave, and Vivaldi show it
+// in a window without tabs, and so does Chromium on Linux and macOS. A browser that runs
+// already comes first, because one more window needs less memory than one more browser.
+// Without these browsers, the default browser shows the page.
+//
+// On Windows, the window without tabs opens beside the viewer, and the viewer keeps the focus. While
+// the user works in another program, the window stays below that program. On another system, the new
+// window can take the focus. There, the page moves its own window, and the browser or the desktop
+// can refuse this. A zoom of the browser above 100 % makes the window larger, so the window can cover
+// a part of the viewer. The default browser opens the page where it wants.
+//
 // The files go to the folder gvx in the folder for pictures of the user. On Windows,
 // OneDrive can hold that folder, and it then uploads the files. The button for the size of
 // the screen changes only the screen of Android. The screen connection keeps the size of
 // its frame.
 //
-// The panel is another process of this program with the command "gvx-viewer panel". The
-// viewer starts it one time, when its window does not change. When Android is ready, the
-// viewer first waits for the rotation, for at most 5 seconds. When the panel fails, the
-// title gives the reason, and the viewer goes on. The panel closes when the viewer closes,
-// and the viewer stays when the user closes the panel. With -snapshot, there is no panel.
+// The panel is another process of this program with the command "gvx-viewer panel". It serves
+// the page on a loopback address. Each press on a button and each request for the state need a
+// key, and the page gets this key one time. Another program of the same user can still use the
+// panel. A browser extension that can read each page can do this too, and so can a program at
+// the debugging port of the browser.
+//
+// The viewer starts the panel one time, when its window does not change. When Android is
+// ready, the viewer first waits for the rotation, for at most 5 seconds. When the panel
+// fails, the title gives the reason, and the viewer goes on. The panel closes when the viewer
+// closes, and the viewer stays when the user closes the panel. With -snapshot, there is no
+// panel.
 //
 // Before its end, the panel saves a recording, which can take more than a minute, and it
-// continues a sandbox that it paused. It does this also after Ctrl+C in the terminal of
-// the viewer. The end of the viewer counts as the first close of the panel. A second close
-// by the user ends this work at once. The recording is then lost, and the sandbox can stay
-// paused.
+// continues a sandbox that it paused. It does this also after the user closed its window, and
+// after Ctrl+C in the terminal of the viewer.
 //
-// After a crash of the panel, the pause also stays. The command "rungvx unpause" ends it.
+// After a crash of the panel, the pause stays. The command "rungvx unpause" ends it.
 // The next panel removes the recordings in the guest that are older than one day.
 //
 // With -android, the viewer sends the files that the user drops on its window to the

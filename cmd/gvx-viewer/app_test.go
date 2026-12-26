@@ -74,8 +74,8 @@ func (w *fakeWindow) IsMinimized() bool { return w.min }
 func (w *fakeWindow) Position() (x, y float64) { return w.x, w.y }
 
 // Monitor returns the monitor of the test.
-func (w *fakeWindow) Monitor() (id string, work panel.Rect, ok bool) {
-	return "monitor 1", panel.Rect{X: 0, Y: 0, W: 1920, H: 1040}, !w.closed
+func (w *fakeWindow) Monitor() (m monitor, ok bool) {
+	return monitor{x: -1920, y: 100, work: panel.Rect{X: 0, Y: 0, W: 1920, H: 1040}, scale: 1.25}, !w.closed
 }
 
 // fakeHost records the calls of the ggwd functions of an app. onWake runs on each

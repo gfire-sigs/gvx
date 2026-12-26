@@ -72,19 +72,20 @@ func (a *app) openControls() {
 	if a.guest.state == android.Ready && !a.guest.found && time.Now().Before(a.controls.limit) {
 		return
 	}
-	id, work, ok := a.win.Monitor()
+	m, ok := a.win.Monitor()
 	if !ok {
 		return
 	}
 	x, y := a.win.Position()
-	at := panel.Place(panel.Rect{X: x, Y: y, W: a.winW, H: a.winH}, work)
+	at := panel.Place(panel.Rect{X: x, Y: y, W: a.winW, H: a.winH}, m.work)
+	at.X, at.Y = at.X+m.x, at.Y+m.y
 	start := a.controls.start
 	a.controls.start = nil
 	failed := func(reason string) {
 		a.controls.failed <- reason // the first and only failure
 		a.wake()
 	}
-	input, err := start(panel.Args(a.cfg.control, id, at), failed)
+	input, err := start(panel.Args(a.cfg.control, at, m.scale), failed)
 	if err != nil {
 		failed(err.Error())
 		return

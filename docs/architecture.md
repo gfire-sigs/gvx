@@ -674,7 +674,7 @@ Linux does not copy the buffer map on `fork`. The Sentry copies the map. Only th
 | `cmd/gvx-viewer/screen` | Holds the frame, the damaged regions, the geometry, and the key map. Its type `View` maps a window position to a frame pixel and to the touch screen for each rotation. It opens no window. |
 | `cmd/gvx-viewer/android` | Holds the commands that the viewer, its control panel, and a drop run in an Android guest. It also parses their output and the text fields. It has no window code and no network code. |
 | `cmd/gvx-viewer/ctrl` | Holds its own copy of the `gvx-ctrl/2` frames. It sends touch lists, runs commands, imports files, and pauses the sandbox. It reads the token file, sends `HELLO`, and fails when the server does not list each capability that the caller named. It obeys the frame limit of the server and the credit of each stream, and its own frames have a payload limit of 64 KiB. The handshake and each touch list with its reply have a deadline of 10 s. The caller sets the time limit of each other request. |
-| `cmd/gvx-viewer/panel` | Holds the control panel of an Android guest: its window with `ggui`, its place beside the viewer, and its actions with their time limits. The type `Runner` has no window, so the tests and the gate use it alone. |
+| `cmd/gvx-viewer/panel` | Holds the control panel of an Android guest. It serves the page, starts a browser, and puts the window beside the viewer. It also runs the actions with their time limits. The folder `page` holds the page. The type `Runner` has no window, so the tests and the gate use it alone. |
 | `cmd/gvx-viewer/drop` | Reads the file system of a drop and sends its files to an Android guest. It has no window code, so the tests and the gate use it alone. |
 | `cmd/gvx-viewer/request` | Holds the rules that the follower of the rotation, the control panel, and a drop share for a request to the guest. It holds the limits of one question (10 s and 4 MiB) and the timer of a limit that can start again. It also gives the reason of a failure. The caller sets each other limit. |
 | `cmd/gvx-viewer` | Owns the window, the connection, the input queue, and the snapshot. It draws with `ggfx` in a `ggwd` window. The package `ggui/wdfx` connects the two. |
@@ -695,15 +695,29 @@ The viewer obeys these rules for an Android guest:
 - The screen server is a program of Android. While Android starts, the viewer tries the screen connection each second, for at most 180 s.
 - With `-snapshot`, the viewer starts no `logcat`. It waits for the delay of `-snapshot-after` and then asks for the rotation until an answer gives it. It saves the picture in the direction that the user sees.
 
-With `-android`, the viewer starts its own program again with the command `panel`. This second process owns the window of the control panel, because the viewer and `ggui` each own a window loop. A failure of the panel does not end the viewer. The viewer holds the standard input of the panel open and does not wait for the panel.
+With `-android`, the viewer starts its own program again with the command `panel`. This second process runs the control panel. It can save a recording and continue its pause also after a crash of the viewer. A failure of the panel does not end the viewer. The viewer holds the standard input of the panel open and does not wait for the panel.
 
-The panel opens when the viewer window is quiet for 300 ms. When Android is ready, the panel first waits for the rotation, for at most 5 s. The panel does not follow a later change of the window. The panel obeys these rules:
+The panel is a page in a browser of the host, so its process needs no window library. An installed Chrome, Edge, Brave, or Vivaldi shows it in a window without tabs, and so does Chromium on Linux and macOS. A browser that runs already comes first, because one more window needs less memory than one more browser. Without such a browser, the default browser shows the page. The server of the page obeys these rules:
+
+- The server listens on `127.0.0.1`, and it refuses a request with another `Host` header.
+- The files of the page have no secret. The view and each press need a key in the header `Authorization`.
+- The address of the page has a ticket for its first request only. The reply to this request has the key.
+- Other users can see a command line. So the browser gets the path of a file that only this user can read, and the file opens the address. The panel removes the file after the first request.
+- A press has the name of a button and the texts of its fields. The page can start no other command in the guest.
+- Another program of the same user can also use the panel. So can a browser extension that can read each page, and a program at the debugging port of the browser.
+- Each user of the computer can connect to the port. So a connection without a request or without a reader ends after 10 s.
+- The page reads the view as lines of JSON from one reply that stays open. Only a new view gives a line.
+- The panel ends when no page has a connection for 3 s. So a reload keeps the panel, and the close of the window ends it.
+
+The panel opens when the viewer window is quiet for 300 ms. When Android is ready, the panel first waits for the rotation, for at most 5 s. On Windows, the panel then moves the window without tabs beside the viewer and gives the focus back. The window comes above the viewer, but it stays below another program in which the user works. On another host, the page moves its own window. There, the window can take the focus, and the browser or the desktop can refuse the place.
+
+The panel does not follow a later change of the viewer window, and it obeys these rules:
 
 - Each action has its own connection to the control socket, and each of its commands has a time limit. So an action that does not end blocks no other one.
 - The panel reads `sys.boot_completed` each second until Android is ready. A lost connection or the error `ALREADY_PAUSED` turns the actions off and starts these reads again.
 - Each command is an argument list. A text of the user becomes a number before it reaches a command.
 - A screenshot and a recording go into new files on the host, and a failure removes the incomplete file.
-- The panel saves a recording and continues its own pause before it closes. The end of the viewer counts as the first close of the panel. A second close by the user ends this work. The recording is then lost, and the sandbox can stay paused.
+- The panel saves a recording and continues its own pause before it ends. It does this also after the close of its window and after the end of the viewer.
 - The panel has no terminal, so Ctrl+C in the terminal of the viewer ends only the viewer.
 - When this last work fails, the panel exits with the code 1. The title of the viewer gives the reason while the viewer runs. The standard error of the viewer also gives it.
 - A recording whose copy fails stays in the guest, and the user can save it again. The first panel after one day removes it.

@@ -1,0 +1,350 @@
+// Copyright 2026 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package panel
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"embed"
+	"encoding/json"
+	"errors"
+	"io/fs"
+	"net"
+	"net/http"
+	"path"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"z.gfire.dev/gvx/cmd/gvx-viewer/android"
+)
+
+// pages holds the files of the page in the folder page.
+//
+//go:embed page
+var pages embed.FS
+
+// types are the types of the files of the page. The server does not use the types of the
+// system, because another program can change them there.
+var types = map[string]string{
+	".html":  "text/html; charset=utf-8",
+	".css":   "text/css; charset=utf-8",
+	".js":    "text/javascript; charset=utf-8",
+	".txt":   "text/plain; charset=utf-8",
+	".svg":   "image/svg+xml",
+	".woff2": "font/woff2",
+}
+
+// policy lets the page load only files of its own server, and it lets no other page show
+// the page in a frame.
+const policy = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; " +
+	"connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+
+// The limits of the server.
+const (
+	// startLimit is the longest time until a browser shows the page.
+	startLimit = 30 * time.Second
+	// reloadTime is the longest time for a reload of the page. After it, the window is closed.
+	reloadTime = 3 * time.Second
+	// netLimit is the longest time to read a request, and to write a file or a line of the view. It
+	// is also the longest time between two requests of a connection. Each user of the computer can
+	// connect.
+	netLimit = 10 * time.Second
+	// endLimit is the longest time for the end of the connections.
+	endLimit = time.Second
+	// pressBytes is the size of the longest press.
+	pressBytes = 4 << 10
+)
+
+// errNoPage tells that no browser asked for the view.
+var errNoPage = errors.New("no browser showed the page in 30 s")
+
+// site shows the panel in a browser. It has a loopback address. Each request for the view
+// and each press on a button needs a key.
+type site struct {
+	r       *Runner
+	buttons map[string]func(f fields)
+	host    string // the header Host of each request
+	at      Rect   // see Place
+	// place moves the window with a title to at. It is nil when the page moves the window.
+	place func(title string)
+	token string        // the key of the page
+	came  chan struct{} // closed at the first request for the view
+	left  *time.Timer   // fires when no page is there any more
+
+	mu      sync.Mutex
+	ticket  string        // the key for the first request of the page; empty after it
+	changes chan struct{} // closed at the next change of the view
+	open    int           // the number of the pages
+}
+
+// newSite returns a site for the page of a runner. The caller sets the runner with use.
+func newSite(at Rect, place func(title string)) *site {
+	return &site{
+		at: at, place: place, token: rand.Text(), ticket: rand.Text(),
+		came: make(chan struct{}), changes: make(chan struct{}),
+	}
+}
+
+// use sets the runner of the page.
+func (s *site) use(r *Runner) { s.r, s.buttons = r, buttons(r) }
+
+// changed tells each page that the view has another value.
+func (s *site) changed() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	close(s.changes)
+	s.changes = make(chan struct{})
+}
+
+// run serves the page on l until its window is closed, or until the runner is done. show
+// shows the page at an address, and clean removes what show made for that.
+func (s *site) run(l net.Listener, show func(address string) (clean func(), err error)) error {
+	s.host = l.Addr().String()
+	s.left = time.NewTimer(startLimit)
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /{file}", s.serveFile)
+	mux.HandleFunc("GET /{$}", s.serveFile)
+	mux.HandleFunc("GET /view", s.serveView)
+	mux.HandleFunc("POST /press", s.servePress)
+	web := &http.Server{Handler: s.guard(mux), ReadTimeout: netLimit, WriteTimeout: netLimit}
+	go web.Serve(l)
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), endLimit)
+		defer cancel()
+		web.Shutdown(ctx)
+		web.Close()
+	}()
+	clean, err := show("http://" + s.host + "/#" + s.ticket)
+	if err != nil {
+		return err
+	}
+	select {
+	case <-s.came:
+		clean()
+		<-s.left.C
+	case <-s.left.C:
+		clean()
+		if !s.done() {
+			return errNoPage
+		}
+	}
+	return nil
+}
+
+// done reports whether the runner is done.
+func (s *site) done() bool {
+	select {
+	case <-s.r.Done():
+		return true
+	default:
+		return false
+	}
+}
+
+// guard adds the headers of each reply. It refuses a request for another host, because a
+// foreign page can give its own name the loopback address.
+func (s *site) guard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		h := w.Header()
+		h.Set("Content-Security-Policy", policy)
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("Cross-Origin-Resource-Policy", "same-origin")
+		h.Set("Cache-Control", "no-store")
+		if req.Host != s.host {
+			http.Error(w, "wrong host", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, req)
+	})
+}
+
+// serveFile gives a file of the page. The files have no secret.
+func (s *site) serveFile(w http.ResponseWriter, req *http.Request) {
+	name := req.PathValue("file")
+	if name == "" {
+		name = "index.html"
+	}
+	data, err := fs.ReadFile(pages, path.Join("page", name))
+	if err != nil {
+		http.NotFound(w, req)
+		return
+	}
+	w.Header().Set("Content-Type", types[path.Ext(name)])
+	w.Write(data) //nolint:gosec // The data is a file of this program.
+}
+
+// knows reports whether req has the key.
+func knows(req *http.Request, key string) bool {
+	got, _ := strings.CutPrefix(req.Header.Get("Authorization"), "Bearer ")
+	return key != "" && subtle.ConstantTimeCompare([]byte(got), []byte(key)) == 1
+}
+
+// first reports whether req is the first request of the page. That request has the ticket,
+// which the address of the page shows. So the ticket has no effect after it.
+func (s *site) first(req *http.Request) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !knows(req, s.ticket) {
+		return false
+	}
+	s.ticket = ""
+	close(s.came)
+	return true
+}
+
+// count adds n to the number of the pages. Without a page, it starts the time for a reload.
+func (s *site) count(n int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.open += n
+	switch {
+	case s.open > 0:
+		s.left.Stop()
+	case s.done():
+		s.left.Reset(0)
+	default:
+		s.left.Reset(reloadTime)
+	}
+}
+
+// line is one line of the reply to a request for the view.
+type line struct {
+	View
+	Key   string `json:"key,omitempty"`   // the key of the page, in the first line
+	Title string `json:"title,omitempty"` // the title for the time while the server moves the window
+	At    *Rect  `json:"at,omitempty"`    // the place of the window, in the next line after Title
+	End   bool   `json:"end,omitempty"`   // the panel ended, and the page closes its window
+}
+
+// serveView gives the view of the runner, and each new view after a change.
+func (s *site) serveView(w http.ResponseWriter, req *http.Request) {
+	first := s.first(req)
+	if !first && !knows(req, s.token) {
+		http.Error(w, "wrong key", http.StatusForbidden)
+		return
+	}
+	s.count(1)
+	defer s.count(-1)
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	out, control := json.NewEncoder(w), http.NewResponseController(w)
+	send := func(l line) bool {
+		control.SetWriteDeadline(time.Now().Add(netLimit))
+		if out.Encode(l) != nil || control.Flush() != nil {
+			return false
+		}
+		// The next line can come much later, and a deadline that passed can never change.
+		return control.SetWriteDeadline(time.Time{}) == nil
+	}
+	next := line{}
+	if first {
+		next = line{Key: s.token, At: &s.at}
+		if s.place != nil {
+			title := "gvx " + rand.Text()
+			if !send(line{Key: s.token, Title: title}) {
+				return
+			}
+			s.place(title)
+			next.Key = ""
+		}
+	}
+	for sent := (View{}); ; {
+		s.mu.Lock()
+		changes := s.changes
+		s.mu.Unlock()
+		next.End = s.done()
+		next.View = s.r.View()
+		if next != (line{View: sent}) && !send(next) || next.End {
+			return
+		}
+		sent, next = next.View, line{}
+		select {
+		case <-changes:
+		case <-s.r.Done():
+		case <-req.Context().Done():
+			return
+		}
+	}
+}
+
+// fields are the values of the fields beside a button.
+type fields struct {
+	Latitude  string `json:"latitude"`
+	Longitude string `json:"longitude"`
+	Level     string `json:"level"`
+	Charge    charge `json:"charge"`
+}
+
+// charge is a state of the battery. The page gives its name.
+type charge struct{ android.Charge }
+
+// UnmarshalText finds the state with the name text.
+func (c *charge) UnmarshalText(text []byte) error {
+	i := slices.IndexFunc(android.Charges[:], func(c android.Charge) bool { return c.Name == string(text) })
+	if i < 0 {
+		return errors.New("unknown state of the battery")
+	}
+	c.Charge = android.Charges[i]
+	return nil
+}
+
+// servePress presses a button of the page. The view shows the result.
+func (s *site) servePress(w http.ResponseWriter, req *http.Request) {
+	if !knows(req, s.token) {
+		http.Error(w, "wrong key", http.StatusForbidden)
+		return
+	}
+	var p struct {
+		Button string `json:"button"`
+		fields
+	}
+	err := json.NewDecoder(http.MaxBytesReader(w, req.Body, pressBytes)).Decode(&p)
+	press := s.buttons[p.Button]
+	if err != nil || press == nil {
+		http.Error(w, "wrong button", http.StatusBadRequest)
+		return
+	}
+	press(p.fields)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// buttons returns the action of each button of the page.
+func buttons(r *Runner) map[string]func(f fields) {
+	turn := func(name string, t android.Turn) func(fields) {
+		return func(fields) { r.Turn(name, t) }
+	}
+	list := map[string]func(f fields){
+		"Rotate left":        turn("Rotate left", android.TurnLeft),
+		"Rotate right":       turn("Rotate right", android.TurnRight),
+		"Automatic":          func(fields) { r.Automatic() },
+		"Screenshot":         func(fields) { r.Screenshot() },
+		"Record":             func(fields) { r.Record() },
+		"Set the location":   func(f fields) { r.SetLocation(f.Latitude, f.Longitude) },
+		"Clear the location": func(fields) { r.ClearLocation() },
+		"Set the battery":    func(f fields) { r.SetBattery(f.Level, f.Charge.Charge) },
+		"Reset the battery":  func(fields) { r.ResetBattery() },
+		"Sandbox":            func(fields) { r.Sandbox() },
+	}
+	for _, k := range android.Keys {
+		list[k.Name] = func(fields) { r.Key(k) }
+	}
+	for _, p := range android.Profiles {
+		list["Profile "+p.Name] = func(fields) { r.SetProfile(p) }
+	}
+	return list
+}

@@ -20,35 +20,38 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
+	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
 
-	"github.com/ironpark/ggui"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/ctrl"
 )
 
 // config holds the settings from the command line.
 type config struct {
-	control string // the control socket of the sandbox
-	screen  string // the ID of the monitor; empty for the one that the system chooses
-	at      Rect   // the place and the size of the window on the monitor
+	control string  // the control socket of the sandbox
+	at      Rect    // the place of the window on the desktop, see Place
+	scale   float64 // pixels for each device-independent pixel on the monitor of at
 }
 
-// Args returns the arguments of Main for a panel at the place at on the monitor screen.
-func Args(control, screen string, at Rect) []string {
+// Args returns the arguments of Main for a panel at the place at on the desktop. scale is the
+// number of pixels for each device-independent pixel there.
+func Args(control string, at Rect, scale float64) []string {
 	var numbers []string
 	for _, v := range []float64{at.X, at.Y, at.W, at.H} {
 		numbers = append(numbers, strconv.FormatFloat(v, 'f', -1, 64))
 	}
-	return []string{"-control", control, "-screen", screen, "-at", strings.Join(numbers, ",")}
+	return []string{"-control", control, "-scale", strconv.FormatFloat(scale, 'f', -1, 64), "-at", strings.Join(numbers, ",")}
 }
 
 // Main runs the control panel with the command line arguments args and returns the exit
-// code. The panel closes when its window closes and when stdin ends. Each error goes to
-// stderr in one line that starts with "gvx-viewer: panel: ".
+// code. The panel is a page in a browser. It ends when its window closes and when stdin
+// ends. Each error goes to stderr in one line that starts with "gvx-viewer: panel: ".
 func Main(args []string, stdin io.Reader, stderr io.Writer) int {
 	// The viewer can end first, and stderr is then a broken pipe. A line of text must not
 	// end the panel while it saves a recording.
@@ -75,14 +78,14 @@ func parseFlags(args []string, stderr io.Writer) (config, error) {
 	fs := flag.NewFlagSet("panel", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	fs.StringVar(&c.control, "control", "", "control socket PATH of the sandbox; the token is in PATH.token")
-	fs.StringVar(&c.screen, "screen", "", "ID of the monitor for the window")
-	fs.Func("at", "place and size of the window on the monitor, X,Y,W,H", func(s string) (err error) {
+	fs.Float64Var(&c.scale, "scale", 1, "pixels for each device-independent pixel")
+	fs.Func("at", "place of the window on the desktop and size of its page, X,Y,W,H", func(s string) (err error) {
 		c.at, err = parseRect(s)
 		return err
 	})
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			fmt.Fprintln(stderr, "usage: gvx-viewer panel -control PATH -at X,Y,W,H [-screen ID]")
+			fmt.Fprintln(stderr, "usage: gvx-viewer panel -control PATH -at X,Y,W,H [-scale S]")
 			fs.SetOutput(stderr)
 			fs.PrintDefaults()
 		}
@@ -95,6 +98,8 @@ func parseFlags(args []string, stderr io.Writer) (config, error) {
 		return config{}, errors.New("the flag -control is required")
 	case c.at == Rect{}:
 		return config{}, errors.New("the flag -at is required")
+	case !(c.scale > 0 && c.scale < 100):
+		return config{}, errors.New("the flag -scale must be above 0 and below 100")
 	}
 	return c, nil
 }
@@ -119,62 +124,58 @@ func parseRect(s string) (Rect, error) {
 	return Rect{X: v[0], Y: v[1], W: v[2], H: v[3]}, nil
 }
 
-// open opens the window of the panel and returns after its end.
+// open shows the page of the panel and returns after its end.
 func open(cfg config, stdin io.Reader) error {
 	pictures, err := picturesFolder()
 	if err != nil {
 		return fmt.Errorf("find the folder for the pictures: %w", err)
 	}
-	w := newWindow()
-	app := ggui.NewApp(appConfig(cfg), func(ggui.Build) ggui.Widget { return w.build() })
-	w.connect(app.MainWindow(), func(changed func()) *Runner {
-		return Start(Dialer(cfg.control), filepath.Join(pictures, "gvx"), changed)
-	})
-	return serve(w.r, stdin, app.Run, app.Quit)
-}
-
-// appConfig returns the settings of the window. The window takes no focus at the start, so
-// the keys still go to the viewer.
-func appConfig(cfg config) ggui.AppConfig {
-	return ggui.AppConfig{
-		ID:        "dev.gfire.z.gvx.panel",
-		Title:     "Android controls",
-		Width:     int(cfg.at.W),
-		Height:    int(cfg.at.H),
-		Position:  &ggui.Point{X: cfg.at.X, Y: cfg.at.Y},
-		Screen:    cfg.screen,
-		Unfocused: true,
+	files := filepath.Join(pictures, "gvx")
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return err
 	}
+	s := newSite(cfg.at, mover(cfg.at, cfg.scale, os.Getppid())) // the viewer starts the panel
+	r := Start(Dialer(cfg.control), files, s.changed)
+	s.use(r)
+	return serve(s, l, stdin, func(address string) (func(), error) { return showPage(files, address) })
 }
 
-// serve runs the window of r with run. It closes r at the end of stdin, and it ends run with
-// quit when the window must close. It returns after the work of r, with the error of run and
-// the failures of that work.
-func serve(r *Runner, stdin io.Reader, run func() error, quit func()) error {
-	go closeAtEnd(r, stdin)
-	ended := make(chan struct{})
-	go func() {
-		select {
-		case <-r.Done():
-			quit()
-		case <-ended:
+// serve runs s until the end of its page or of stdin. It returns after the work of the runner.
+// The error is that of s or that of the work. Without a page, there is no work.
+func serve(s *site, l net.Listener, stdin io.Reader, show func(address string) (func(), error)) error {
+	go closeAtEnd(s.r, stdin)
+	err := s.run(l, show)
+	return errors.Join(err, s.r.Finish())
+}
+
+// showPage shows the page at address in a browser. files is the folder for the pictures. clean
+// removes the file that opens the page.
+func showPage(files, address string) (clean func(), err error) {
+	dir := files // a browser of Linux in a snap can read no hidden folder and no temporary folder
+	if runtime.GOOS != "linux" {
+		cache, err := os.UserCacheDir()
+		if err != nil {
+			return nil, err
 		}
-	}()
-	err := run()
-	close(ended)
-	switch failed := r.Finish(); {
-	case err == nil:
-		return failed
-	case failed != nil:
-		return fmt.Errorf("%w; %w", err, failed)
+		dir = filepath.Join(cache, "gvx-viewer")
 	}
-	return err
+	name, err := writeStart(dir, address)
+	if err != nil {
+		return nil, fmt.Errorf("write the start page: %w", err)
+	}
+	clean = func() { os.Remove(name) }
+	if err := startFirst(commands(installed(), defaultBrowser(), name)); err != nil {
+		clean()
+		return nil, err
+	}
+	return clean, nil
 }
 
 // closeAtEnd closes r at the end of stdin, which the viewer holds open.
 func closeAtEnd(r *Runner, stdin io.Reader) {
 	io.Copy(io.Discard, stdin)
-	r.End()
+	r.Close()
 }
 
 // Dialer returns the function that connects a Runner to the control socket at path.

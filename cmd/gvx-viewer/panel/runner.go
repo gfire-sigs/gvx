@@ -16,6 +16,7 @@ package panel
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"sync"
@@ -50,6 +51,9 @@ var errNoRotation = errors.New("the guest gave no rotation")
 // Control is a group of controls that act as one button.
 type Control int
 
+// names are the names of the groups in the page.
+var names = [controls]string{"keys", "rotation", "screenshot", "record", "profile", "location", "battery", "sandbox"}
+
 // The groups of controls.
 const (
 	ControlKeys Control = iota
@@ -63,13 +67,36 @@ const (
 	controls // the number of groups
 )
 
-// View is what the window of the panel shows.
+// Switches tells for each group of controls whether the user can use it.
+type Switches [controls]bool
+
+// MarshalJSON returns the list of the names of the groups that the user can use.
+func (s Switches) MarshalJSON() ([]byte, error) {
+	on := []string{}
+	for c, usable := range s {
+		if usable {
+			on = append(on, names[c])
+		}
+	}
+	return json.Marshal(on)
+}
+
+// View is what the page of the panel shows. The page reads its JSON form.
 type View struct {
-	State   string         // why the actions are off, or empty
-	Status  string         // the result of the last action
-	On      [controls]bool // the controls that the user can use
-	Record  string         // the text of the record button
-	Sandbox string         // the text of the pause button
+	Mode    string    `json:"mode"`           // starting, ready, paused, foreign, or lost
+	State   string    `json:"state"`          // why the actions are off, or empty
+	Status  string    `json:"status"`         // the result of the last action
+	File    string    `json:"file"`           // the file of the last action, or empty
+	On      Switches  `json:"on"`             // the controls that the user can use
+	Record  string    `json:"record"`         // the text of the record button
+	Began   time.Time `json:"began,omitzero"` // the start of the recording that runs, or zero
+	Sandbox string    `json:"sandbox"`        // the text of the pause button
+	Profile string    `json:"profile"`        // the last profile that the panel set, or empty
+}
+
+// modes are the names of the states of the guest in the page.
+var modes = map[android.State]string{
+	android.Starting: "starting", android.Ready: "ready", android.Paused: "paused", android.NotAndroid: "foreign",
 }
 
 // Conn is a connection to the control socket of a sandbox. *ctrl.Client satisfies it.
@@ -86,31 +113,32 @@ type Conn interface {
 type Runner struct {
 	dial    func(capabilities ...string) (Conn, error)
 	dir     string // the folder of the screenshots and of the recordings
-	changed func() // tells the window that View gives another value
+	changed func() // tells the page that View gives another value
 
-	// actions ends at the first close, and all ends at the second one. The recording and
-	// the request of the pause button use all, because they end in their own way.
-	actions, all         context.Context
-	stopActions, stopAll context.CancelFunc
+	// actions ends at the close of the panel. The recording and the request of the pause
+	// button do not use it, because they end in their own way.
+	actions     context.Context
+	stopActions context.CancelFunc
 
-	jobs sync.WaitGroup // the goroutines of the runner
-	kept sync.WaitGroup // the goroutines that use all
+	jobs sync.WaitGroup // the goroutines of the actions
+	kept sync.WaitGroup // the goroutines that a close waits for
 	look chan struct{}  // asks for a read of the state at once
-	done chan struct{}  // closed when the window must close
-	end  sync.Once      // closes done
+	done chan struct{}  // closed after the work of the close
 
-	mu     sync.Mutex
-	state  android.State
-	lost   string   // why there is no connection, or empty
-	reads  int      // changes when each read of the state that runs is too old
-	pauses bool     // the socket allows the pause button
-	mine   bool     // the panel paused the sandbox
-	closed bool     // the close of the panel started
-	failed []string // the failures after the close
-	status string
-	busy   [controls]bool
-	keys   []android.Key // the running key press and the waiting ones
-	rec    recording
+	mu      sync.Mutex
+	state   android.State
+	lost    string   // why there is no connection, or empty
+	reads   int      // changes when each read of the state that runs is too old
+	pauses  bool     // the socket allows the pause button
+	mine    bool     // the panel paused the sandbox
+	closed  bool     // the close of the panel started
+	failed  []string // the failures after the close
+	status  string
+	file    string // the file that status names, or empty
+	profile string // the name of the last profile that the panel set
+	busy    [controls]bool
+	keys    []android.Key // the running key press and the waiting ones
+	rec     recording
 	// cleaned tells that the removal of the old recordings started.
 	cleaned bool
 }
@@ -120,19 +148,21 @@ type Runner struct {
 // to the folder dir. The runner calls changed after each change of View.
 func Start(dial func(capabilities ...string) (Conn, error), dir string, changed func()) *Runner {
 	r := &Runner{dial: dial, dir: dir, changed: changed, look: make(chan struct{}, 1), done: make(chan struct{})}
-	r.all, r.stopAll = context.WithCancel(context.Background())
-	r.actions, r.stopActions = context.WithCancel(r.all)
+	r.actions, r.stopActions = context.WithCancel(context.Background())
 	r.jobs.Go(r.follow)
 	return r
 }
 
-// View returns what the window shows now.
+// View returns what the page shows now.
 func (r *Runner) View() View {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	v := View{State: r.lost, Status: r.status, Record: r.rec.text(), Sandbox: "Pause"}
+	v := View{
+		Mode: "lost", State: r.lost, Status: r.status, File: r.file,
+		Record: r.rec.text(), Began: r.rec.began, Sandbox: "Pause", Profile: r.profile,
+	}
 	if v.State == "" {
-		v.State = r.state.Message()
+		v.Mode, v.State = modes[r.state], r.state.Message()
 	}
 	if r.state == android.Paused {
 		v.Sandbox = "Continue"
@@ -259,8 +289,8 @@ func (r *Runner) connect(capability string, f func(c Conn) (string, error)) (str
 	return f(c)
 }
 
-// report shows the result of an action: text, or err when it is not nil. An action
-// without a text is done. An error of the connection turns all actions off, and so does
+// report shows the result of an action: the file text, or err when it is not nil. An action
+// without a file is done. An error of the connection turns all actions off, and so does
 // a pause of another program. The end of an action by a close has no line. After a close,
 // nobody reads the line, so Finish also returns the error. The caller holds mu.
 func (r *Runner) report(name, text string, err error) {
@@ -274,11 +304,14 @@ func (r *Runner) report(name, text string, err error) {
 		r.lost = e.Error()
 		r.lookNow()
 	}
+	r.file = ""
 	switch {
 	case err != nil:
 		text = err.Error()
 	case text == "":
 		text = "done"
+	default:
+		r.file = text
 	}
 	r.status = name + ": " + text
 	if r.closed && err != nil {
@@ -286,26 +319,13 @@ func (r *Runner) report(name, text string, err error) {
 	}
 }
 
-// Close closes the panel for the user. The first close ends each action. It keeps a
-// recording, saves it, and continues a pause of the panel. The second close ends also this
-// work at once. An earlier End counts as the first close. See Done for the end.
+// Close closes the panel. It ends each action, but it saves a recording and continues a
+// pause of the panel. A second close has no effect. See Done for the end of this work.
 func (r *Runner) Close() {
-	if !r.close() {
-		r.stopAll()
-		r.end.Do(func() { close(r.done) })
-	}
-}
-
-// End closes the panel after the end of the viewer or of the window. It is never the
-// second close, so it ends no work of an earlier close.
-func (r *Runner) End() { r.close() }
-
-// close starts the first close. It reports false when the first close started before.
-func (r *Runner) close() bool {
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
-		return false
+		return
 	}
 	r.closed = true
 	r.stopActions()
@@ -313,32 +333,29 @@ func (r *Runner) close() bool {
 		r.endRecording()
 	}
 	if r.rec.phase == recordSaves {
-		r.status = savingText
+		r.saving()
 	}
 	r.mu.Unlock()
 	r.changed()
 	go func() {
 		r.kept.Wait()
 		r.continueMine()
-		r.end.Do(func() { close(r.done) })
+		close(r.done)
 	}()
-	return true
 }
 
-// Done returns a channel that closes when the window must close: after the work of the
-// first close, or after the second close.
+// Done returns a channel that closes after the work of the close.
 func (r *Runner) Done() <-chan struct{} { return r.done }
 
-// Finish ends the runner after the end of its window, and it calls End. Finish waits for
-// Done. Then it waits until each request ended and its incomplete file is gone, but at most
-// closeWait. It returns the failures of the work after the close.
+// Finish calls Close and waits for Done. Then it waits until each request ended and its
+// incomplete file is gone, but at most closeWait. It returns the failures of the work after
+// the close.
 func (r *Runner) Finish() error {
-	r.End()
+	r.Close()
 	<-r.done
 	ended := make(chan struct{})
 	go func() {
 		r.jobs.Wait()
-		r.kept.Wait()
 		close(ended)
 	}()
 	select {

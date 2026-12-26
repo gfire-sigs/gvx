@@ -29,7 +29,6 @@ import (
 	"github.com/ironpark/ggwd"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/android"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/ctrl"
-	"z.gfire.dev/gvx/cmd/gvx-viewer/panel"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/screen"
 )
 
@@ -231,8 +230,8 @@ func (d *desktop) IsMaximized() bool  { return d.copied.max }
 func (d *desktop) IsFullscreen() bool { return d.copied.full }
 func (d *desktop) IsMinimized() bool  { return d.copied.min }
 
-func (d *desktop) Position() (x, y float64)            { return d.copied.Position() }
-func (d *desktop) Monitor() (string, panel.Rect, bool) { return d.copied.Monitor() }
+func (d *desktop) Position() (x, y float64) { return d.copied.Position() }
+func (d *desktop) Monitor() (monitor, bool) { return d.copied.Monitor() }
 
 // Wake puts a WakeEvent into the queue.
 func (d *desktop) Wake() { d.push(ggwd.WakeEvent{}) }

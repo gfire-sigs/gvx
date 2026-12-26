@@ -46,9 +46,16 @@ type window interface {
 	IsMinimized() bool
 	// Position returns the place of the top-left corner of the content on the monitor.
 	Position() (x, y float64)
-	// Monitor returns the ID and the work area of the monitor that the window is on. It
-	// reports false when the window is closed.
-	Monitor() (id string, work panel.Rect, ok bool)
+	// Monitor returns the monitor that the window is on. It reports false when the window is
+	// closed.
+	Monitor() (m monitor, ok bool)
+}
+
+// monitor is a monitor of the desktop in device-independent pixels.
+type monitor struct {
+	x, y  float64    // the top-left corner on the desktop
+	work  panel.Rect // the part for windows, from the top-left corner
+	scale float64    // pixels for each device-independent pixel
 }
 
 // host is the part of ggwd that the app calls. ggwdHost is the production value.
@@ -100,14 +107,16 @@ func (ggwdHost) NewWindow(o *ggwd.WindowOptions) (window, error) {
 // ggwdWindow is a ggwd window.
 type ggwdWindow struct{ *ggwd.Window }
 
-// Monitor returns the ID and the work area of the monitor.
-func (w ggwdWindow) Monitor() (id string, work panel.Rect, ok bool) {
-	m := w.Window.Monitor()
-	if m == nil {
-		return "", panel.Rect{}, false
+// Monitor returns the monitor of the window.
+func (w ggwdWindow) Monitor() (m monitor, ok bool) {
+	now := w.Window.Monitor()
+	if now == nil {
+		return monitor{}, false
 	}
-	work.X, work.Y, work.W, work.H = m.WorkArea()
-	return m.ID(), work, true
+	m.x, m.y = now.Position()
+	m.work.X, m.work.Y, m.work.W, m.work.H = now.WorkArea()
+	m.scale = now.DeviceScaleFactor()
+	return m, true
 }
 
 // app is the ggwd handler of the viewer. ggwd calls it on its event goroutine,
@@ -423,12 +432,12 @@ func (a *app) turnWindow() {
 // fitMonitor returns the size w x h, or the largest size with the same shape that the work
 // area of the monitor holds together with a title bar.
 func (a *app) fitMonitor(w, h float64) (float64, float64) {
-	_, work, ok := a.win.Monitor()
-	high := work.H - panel.TitleBar
-	if !ok || (w <= work.W && h <= high) {
+	m, ok := a.win.Monitor()
+	high := m.work.H - panel.TitleBar
+	if !ok || (w <= m.work.W && h <= high) {
 		return w, h
 	}
-	scale := min(work.W/w, high/h)
+	scale := min(m.work.W/w, high/h)
 	return math.Floor(w * scale), math.Floor(h * scale)
 }
 

@@ -94,7 +94,15 @@ func (r *Runner) Screenshot() {
 
 // SetProfile gives the screen the size and the density of p.
 func (r *Runner) SetProfile(p android.Profile) {
-	r.act(ControlProfile, "Profile", r.sequence(p.Commands()))
+	r.act(ControlProfile, "Profile", func(c Conn) (string, error) {
+		_, err := r.sequence(p.Commands())(c)
+		if err == nil {
+			r.mu.Lock()
+			r.profile = p.Name
+			r.mu.Unlock()
+		}
+		return "", err
+	})
 }
 
 // SetLocation puts the guest at a place. A text that is not a number of the correct
@@ -144,7 +152,7 @@ func (r *Runner) setPaused(c Conn, pause bool) error {
 	if r.actions.Err() != nil {
 		return context.Cause(r.actions) // the close came during the dial
 	}
-	ctx, cancel := context.WithTimeoutCause(r.all, commandLimit, request.LimitError(commandLimit))
+	ctx, cancel := context.WithTimeoutCause(context.Background(), commandLimit, request.LimitError(commandLimit))
 	defer cancel()
 	send := c.Unpause
 	if pause {
@@ -179,7 +187,7 @@ func (r *Runner) continueMine() {
 		return
 	}
 	_, err := r.connect(ctrl.CapPause, func(c Conn) (string, error) {
-		ctx, cancel := context.WithTimeoutCause(r.all, commandLimit, request.LimitError(commandLimit))
+		ctx, cancel := context.WithTimeoutCause(context.Background(), commandLimit, request.LimitError(commandLimit))
 		defer cancel()
 		return "", request.Result(ctx, c.Unpause(ctx))
 	})

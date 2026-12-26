@@ -290,24 +290,46 @@ close_viewer() {
 	fi
 }
 
-# panel_shown succeeds when the viewer has a control panel with a window. The process of
-# the panel is then in $panel_pid.
-panel_shown() {
-	panel_pid=$(viewer_window 'foreach ($c in Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id)") { if ((Get-Process -Id $c.ProcessId).MainWindowTitle -eq "Android controls") { $c.ProcessId } }' 2>"$TMP/powershell.log")
-	[ -n "$panel_pid" ]
+# has_panel_windows succeeds when $1 windows have the title of the control panel. They belong
+# to a browser.
+has_panel_windows() {
+	[ "$(powershell 'Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes; $title = New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::NameProperty), "Android controls"; [Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children, $title).Count' 2>"$TMP/powershell.log")" = "$1" ]
 }
 
-# expect_panel fails when the viewer shows no control panel within 30 seconds.
+# need_no_panel fails when a control panel is open before the start of the sandbox.
+need_no_panel() {
+	has_panel_windows 0 || fail "close each window with the title Android controls first"
+}
+
+# panel_shown succeeds when the viewer has a control panel, and a browser shows its window. The
+# process of the panel is then in $panel_pid.
+panel_shown() {
+	panel_pid=$(viewer_window 'Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id)" | Where-Object CommandLine -match " panel " | ForEach-Object ProcessId' 2>"$TMP/powershell.log")
+	[ -n "$panel_pid" ] && has_panel_windows 1
+}
+
+# panel_beside succeeds when the window of the control panel is beside that of the viewer and does
+# not have the keyboard focus. The panel can be higher than a viewer that is low on its monitor. A
+# new window of a browser can first take the focus.
+panel_beside() {
+	[ "$(viewer_window '$ErrorActionPreference = "Stop"; Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes; Add-Type -Namespace Gate -Name User32 -MemberDefinition "[DllImport(`"user32.dll`")] public static extern IntPtr GetForegroundWindow();"; $title = New-Object Windows.Automation.PropertyCondition ([Windows.Automation.AutomationElement]::NameProperty), "Android controls"; $panel = [Windows.Automation.AutomationElement]::RootElement.FindFirst([Windows.Automation.TreeScope]::Children, $title).Current; $a = $panel.BoundingRectangle; $b = [Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle).Current.BoundingRectangle; $space = [Math]::Max($a.Left - $b.Right, $b.Left - $a.Right); $focus = [Gate.User32]::GetForegroundWindow() -eq [IntPtr]$panel.NativeWindowHandle; [Console]::Error.WriteLine("viewer $b, panel $a, space $space, focus $focus"); $space -gt -20 -and $space -lt 60 -and $a.Top -lt $b.Top + 20 -and $a.Bottom -gt $b.Top -and -not $focus' 2>"$TMP/powershell.log")" = True ]
+}
+
+# expect_panel fails when the viewer shows no control panel within 30 seconds, or when the panel is
+# not in its place 2 seconds later.
 expect_panel() {
 	within 30 panel_shown || fail "the viewer has no control panel: $(cat "$TMP/viewer.log")"
+	sleep 2
+	panel_beside || fail "the control panel is not beside the viewer, or it has the focus: $(cat "$TMP/powershell.log")"
 }
 
-# panel_ended succeeds when the process of the control panel has ended.
+# panel_ended succeeds when the process of the control panel has ended and its window is
+# closed. Only a page with a connection to the process closes its window at the end.
 panel_ended() {
-	[ "$(powershell "@(Get-Process | Where-Object Id -eq $panel_pid).Count")" = 0 ]
+	[ "$(powershell "@(Get-Process | Where-Object Id -eq $panel_pid).Count")" = 0 ] && has_panel_windows 0
 }
 
-# expect_no_panel fails when the control panel runs 20 seconds after the end of the viewer
+# expect_no_panel fails when the control panel is open 20 seconds after the end of the viewer
 # by $1, or when it wrote an error.
 expect_no_panel() {
 	within 20 panel_ended || fail "the control panel did not end after $1"
@@ -965,6 +987,7 @@ drop)
 	drop_stage
 	;;
 *)
+	need_no_panel
 	(cd "$mod" && go build -o "$TMP/gvx-viewer$exe" . && go build -o "$TMP/pointer$exe" ./gate/pointer &&
 		go build -o "$TMP/comparepng$exe" ./gate/comparepng && go test -c -o "$TMP/viewer.test$exe" .)
 	start_android

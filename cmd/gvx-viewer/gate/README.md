@@ -85,7 +85,7 @@ The stage `rotation` proves these facts about the viewer with `-android`:
 - For the rotations 1, 2, and 3, the PNG file of `-snapshot` is equal to a screenshot of Android.
 - A viewer that starts after a rotation has a window in the landscape shape. The log of Android then has 200 other lines after the rotation.
 - A window that is open takes the portrait shape when Android turns back.
-- The control panel shows its window. Its process ends after its viewer closes, and also after a kill of the viewer.
+- A browser shows the window of the control panel beside the viewer, and the window does not keep the focus. It closes and the process of the panel ends after the viewer closes, and also after a kill of the viewer.
 - No `logcat` of the viewer runs in Android 3 seconds after its window closes or after a kill of its process.
 - No `logcat` stays when the input of the command ends directly after its start. The test repeats this ten times.
 - A press of the mouse and a touch reach the logical point that the user sees, for each of the three rotations.
@@ -99,7 +99,7 @@ The program `pointer` sends each press through the geometry of the viewer. It th
 The stage `early` starts the viewer while Android starts. It proves these facts:
 
 - Android gives `/dev/input/event0` to its own input device and `/dev/input/event1` to the touch screen of the viewer.
-- The control panel shows its window, and its process ends after the viewer closes.
+- A browser shows the window of the control panel beside the viewer, and the window does not keep the focus. It closes and the process of the panel ends after the viewer closes.
 - A press of the mouse and a touch then reach the correct point.
 
 The stage `panel` runs each action of the control panel with the program `actions`. This program uses the code of the panel without its window. The stage then reads the effect with other commands of Android. It proves these facts:
@@ -130,7 +130,9 @@ The stage `drop` gives files to the program `send`, which uses the code of the v
 
 The program `send` sends files in one drop, for example `send -control SOCKET note.txt app.apk`. It prints each message that the title of the viewer shows. With `-break`, it also prints a line before it ends the connection. The exit code is 0 only when all files arrived.
 
-The host needs a Go toolchain, rungvx, and the GPU worker of the same build. The first run also needs a network, because rungvx pulls the image. The stages `client`, `panel`, and `drop` open no window. The stages `rotation` and `early` need a Windows host with a desktop session, because the script closes a window as the user does. Each stage with Android publishes its screen server on a loopback port. rungvx must have the option `-android-devices`.
+The host needs a Go toolchain, rungvx, and the GPU worker of the same build. The first run also needs a network, because rungvx pulls the image. rungvx must have the option `-android-devices`. Each stage with Android publishes its screen server on a loopback port.
+
+The stages `client`, `panel`, and `drop` open no window. The stages `rotation` and `early` need a Windows host with a desktop session, because the script closes a window as the user does. They also need Chrome, Edge, Brave, or Vivaldi for the control panel, and a monitor with room for both windows. A window with the title "Android controls" that is open before one of these stages ends the script.
 
 | Variable | Default | Effect |
 | :--- | :--- | :--- |

@@ -56,6 +56,7 @@ const (
 type recording struct {
 	phase recordPhase
 	stop  chan struct{} // ends the recording when it closes
+	began time.Time     // the start of the recording, or zero after its end
 	file  string        // the file in the guest whose copy failed, or empty
 }
 
@@ -85,7 +86,7 @@ func (r *Runner) Record() {
 		r.startRecording(func(c Conn) (string, error) { return r.save(c, file) })
 	default:
 		stop := make(chan struct{})
-		r.rec = recording{phase: recordRuns, stop: stop}
+		r.rec = recording{phase: recordRuns, stop: stop, began: time.Now()}
 		r.startRecording(func(c Conn) (string, error) { return r.record(c, stop) })
 	}
 	r.mu.Unlock()
@@ -94,8 +95,14 @@ func (r *Runner) Record() {
 
 // endRecording asks the guest for the end of the recording. The caller holds mu.
 func (r *Runner) endRecording() {
-	r.rec.phase = recordSaves
+	r.rec.phase, r.rec.began = recordSaves, time.Time{}
 	close(r.rec.stop)
+}
+
+// saving shows that the panel copies a recording. The caller holds mu.
+func (r *Runner) saving() {
+	r.rec.phase, r.rec.began = recordSaves, time.Time{}
+	r.status, r.file = savingText, ""
 }
 
 // startRecording runs f on its own goroutine with a new connection. The caller holds mu.
@@ -103,7 +110,7 @@ func (r *Runner) startRecording(f func(c Conn) (string, error)) {
 	r.kept.Go(func() {
 		text, err := r.connect(ctrl.CapExec, f)
 		r.mu.Lock()
-		r.rec.phase = recordIdle
+		r.rec.phase, r.rec.began = recordIdle, time.Time{}
 		r.report("Recording", text, err)
 		r.mu.Unlock()
 		r.changed()
@@ -134,7 +141,7 @@ func (r *Runner) record(c Conn, stop <-chan struct{}) (string, error) {
 // second failure of the guest, the file can be gone, so the user can record again.
 func (r *Runner) save(c Conn, file string) (string, error) {
 	r.mu.Lock()
-	r.rec.phase, r.status = recordSaves, savingText
+	r.saving()
 	r.mu.Unlock()
 	r.changed()
 	path, err := r.copyFile(c, file)
@@ -149,7 +156,7 @@ func (r *Runner) save(c Conn, file string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if _, err := request.Command(r.all, c, android.RemoveCommand(file), commandLimit, commandBytes); err != nil {
+	if _, err := request.Command(context.Background(), c, android.RemoveCommand(file), commandLimit, commandBytes); err != nil {
 		return "", fmt.Errorf("%s: the file in the guest stays: %w", path, err)
 	}
 	return path, nil
@@ -169,10 +176,9 @@ func (r *Runner) copyFile(c Conn, file string) (string, error) {
 	return out.finish(err)
 }
 
-// runLong runs a command with the time of b. The first close of the panel starts b.Last,
-// and the second one ends the command.
+// runLong runs a command with the time of b. The close of the panel starts b.Last.
 func (r *Runner) runLong(c Conn, req ctrl.ExecRequest, size int64, b request.Budget) (ctrl.ExecResult, error) {
-	ctx, cancel := context.WithCancelCause(r.all)
+	ctx, cancel := context.WithCancelCause(context.Background())
 	defer cancel(nil)
 	b.Closing = r.actions.Done()
 	go b.Watch(ctx, cancel)

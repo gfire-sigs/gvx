@@ -693,9 +693,9 @@ func TestCleanStatus(t *testing.T) {
 }
 
 func TestArgs(t *testing.T) {
-	at := Rect{-1.5, 32, 320, 600}
-	cfg, err := parseFlags(Args(`C:\a b.sock`, `\\?\DISPLAY#1`, at), nil)
-	if want := (config{`C:\a b.sock`, `\\?\DISPLAY#1`, at}); err != nil || cfg != want {
+	at := Rect{-1.5, 32, 360, 720}
+	cfg, err := parseFlags(Args(`C:\a b.sock`, at, 1.25), nil)
+	if want := (config{`C:\a b.sock`, at, 1.25}); err != nil || cfg != want {
 		t.Errorf("parseFlags gives %+v and %v, want %+v", cfg, err, want)
 	}
 	for _, tt := range []struct{ args, message string }{
@@ -706,6 +706,8 @@ func TestArgs(t *testing.T) {
 		{"-control a -at 1,2,x,4", `invalid value "1,2,x,4" for flag -at: "x" is not a number`},
 		{"-control a -at NaN,2,3,4", `invalid value "NaN,2,3,4" for flag -at: "NaN" is not a number`},
 		{"-control a -at 1,2,0,4", `invalid value "1,2,0,4" for flag -at: the size must be at least 1`},
+		{"-control a -at 1,2,3,4 -scale 0", "the flag -scale must be above 0 and below 100"},
+		{"-control a -at 1,2,3,4 -scale NaN", "the flag -scale must be above 0 and below 100"},
 	} {
 		var stderr strings.Builder
 		if code := Main(strings.Fields(tt.args), nil, &stderr); code != 2 || stderr.String() != "gvx-viewer: panel: "+tt.message+"\n" {

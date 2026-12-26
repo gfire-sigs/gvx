@@ -14,15 +14,19 @@
 
 package panel
 
-// Rect is a rectangle on a monitor in device-independent pixels. X and Y belong to the
-// top-left corner of the content of a window, without its title bar.
-type Rect struct{ X, Y, W, H float64 }
+// Rect is a rectangle in device-independent pixels.
+type Rect struct {
+	X float64 `json:"x"`
+	Y float64 `json:"y"`
+	W float64 `json:"w"`
+	H float64 `json:"h"`
+}
 
 // The numbers of Place.
 const (
-	panelWidth  = 320
-	panelHeight = 640
-	workSpare   = 40 // the part of the height of the work area that the panel does not use
+	panelWidth  = 360
+	panelHeight = 720
+	frame       = 48 // the most that the title bar and the borders add to a side of the page
 	gap         = 16 // the space between the viewer and the panel
 	margin      = 8  // the space between the panel and the side of the work area
 )
@@ -30,12 +34,15 @@ const (
 // TitleBar is the height of the title bar of a window in device-independent pixels.
 const TitleBar = 32
 
-// Place returns the place and the size of the panel window. viewer is the viewer
-// window, and work is the part of its monitor for windows. The panel comes to the right
-// of the viewer. Without room there, it comes to the left. Without room there also, it
-// comes to the right side of the work area and covers a part of the viewer.
+// Place returns the place of the panel. viewer is the content of the viewer window without
+// its title bar, and work is the part of its monitor for windows. X and Y of the result belong
+// to the window of the panel with its title bar. W and H are the size of the page.
+//
+// The panel comes to the right of the viewer. Without room there, it comes to the left.
+// Without room there also, it comes to the right side of the work area and covers a part of
+// the viewer.
 func Place(viewer, work Rect) Rect {
-	p := Rect{W: panelWidth, H: min(panelHeight, work.H-workSpare)}
+	p := Rect{W: panelWidth, H: min(panelHeight, work.H-frame)}
 	right, end := viewer.X+viewer.W, work.X+work.W
 	switch {
 	case right+gap+p.W+margin <= end:
@@ -45,6 +52,6 @@ func Place(viewer, work Rect) Rect {
 	default:
 		p.X = end - margin - p.W
 	}
-	p.Y = max(min(viewer.Y, work.Y+work.H-p.H), work.Y+TitleBar)
+	p.Y = max(min(viewer.Y-TitleBar, work.Y+work.H-frame-p.H), work.Y)
 	return p
 }

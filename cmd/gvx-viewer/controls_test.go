@@ -200,8 +200,8 @@ func (p *panelStarts) Close() error {
 // picture.
 func TestPanelPlace(t *testing.T) {
 	const (
-		portrait  = "566,80,320,640"
-		landscape = "916,80,320,640"
+		portrait  = "-1354,148,360,720"
+		landscape = "-1004,148,360,720"
 	)
 	rotated := func() (string, error) { time.Sleep(time.Second); return "    mRotation=1 a\n", nil }
 	for _, tt := range []struct {
@@ -297,7 +297,7 @@ func TestViewerStartsPanel(t *testing.T) {
 				}
 				var want [][]string
 				if tt.starts {
-					want = [][]string{{"-control", "c.sock", "-screen", "monitor 1", "-at", "566,80,320,640"}}
+					want = [][]string{{"-control", "c.sock", "-scale", "1.25", "-at", "-1354,148,360,720"}}
 				}
 				if !slices.EqualFunc(p.args, want, slices.Equal) {
 					t.Errorf("the starts of the panel are %q, want %q", p.args, want)
