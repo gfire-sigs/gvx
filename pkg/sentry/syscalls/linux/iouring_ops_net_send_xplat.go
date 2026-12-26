@@ -290,17 +290,18 @@ func issueIOUringSend(ic *iouring.IssueContext, req *iouring.Request) iouring.Re
 	if err != nil {
 		return finishSendError(req, args, err)
 	}
+	// Release any control message rights that SendMsg did not transfer.
+	// AF_UNIX sockets clear RightsFiles via TransferRights when queuing
+	// them, so unconditional Release is a no-op once transferred and
+	// prevents reference leaks on sockets (such as AF_NETLINK) that ignore
+	// cms.
+	defer cms.Release(ic.Ctx)
 	src := usermem.IOSequence{
 		IO:    uio,
 		Addrs: hostarch.AddrRangeSeqFromSlice(args.Ranges),
 	}
 	flags := int(args.MsgFlags&^linux.MSG_WAITALL) | linux.MSG_DONTWAIT
 	n, se := s.SendMsg(ic.Task, src, args.To, flags, false, ktime.Time{}, cms)
-	// A send that accepted bytes consumed cms with the first segment, even
-	// if a later segment would block.
-	if n == 0 {
-		cms.Release(ic.Ctx)
-	}
 	if se != nil {
 		err = se.ToError()
 	}
@@ -391,6 +392,12 @@ func sendOutcome(req *iouring.Request, s socket.Socket, args *sendArgs, n int, e
 		args.Ranges = dropAddrRanges(args.Ranges, int64(n))
 		args.ControlLen = 0
 		if args.short() && !args.dontWait() && netRetriesPartial(s) && (err == nil || wouldBlock) {
+			if err == nil {
+				// The socket accepted bytes without reporting EWOULDBLOCK, so
+				// it may still be writable and emit no new readiness event.
+				// Mark retry pending so rearmPoll re-enqueues immediately.
+				req.MarkRetryPending()
+			}
 			return iouring.Result{Err: linuxerr.ErrWouldBlock}
 		}
 		return finishSendResult(req, args, args.short())

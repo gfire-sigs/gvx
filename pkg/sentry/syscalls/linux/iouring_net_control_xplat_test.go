@@ -20,6 +20,9 @@ import (
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
+	"z.gfire.dev/gvx/pkg/marshal/primitive"
+	"z.gfire.dev/gvx/pkg/sentry/socket"
+	"z.gfire.dev/gvx/pkg/sentry/socket/control"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/waiter"
 )
@@ -281,5 +284,83 @@ func TestIOUringDirectAcceptReferences(t *testing.T) {
 		}
 		n.register("UNREGISTER_FILES", linux.IORING_UNREGISTER_FILES, 0, 0)
 		n.waitReady(client, waiter.EventRdHUp)
+	})
+}
+
+// TestIOUringSendMsgNetlinkRightsNoLeak verifies that SENDMSG with SCM_RIGHTS
+// targeting an AF_NETLINK socket releases the passed file description
+// reference even though netlink SendMsg ignores control messages and returns
+// n > 0.
+func TestIOUringSendMsgNetlinkRightsNoLeak(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-sendmsg-netlink-rights")
+	runNetTest(t, h, 0, func(n *netTest) {
+		nl := n.syscall("socket", Socket, linux.AF_NETLINK, uintptr(linux.SOCK_RAW), linux.NETLINK_ROUTE)
+		fd := n.eventfd()
+		refs := n.refsOf(fd)
+
+		// Build a minimal 16-byte NLMSG_NOOP message so netlink SendMsg
+		// succeeds with n == 16 and nil error.
+		var nlHdr [linux.NetlinkMessageHeaderSize]byte
+		hostarch.ByteOrder.PutUint32(nlHdr[0:4], linux.NetlinkMessageHeaderSize)
+		hostarch.ByteOrder.PutUint16(nlHdr[4:6], linux.NLMSG_NOOP)
+		payload := n.put(nlHdr[:])
+
+		send := netMsgSQE(linux.IORING_OP_SENDMSG, nl, n.rightsMsg(payload, uint64(len(nlHdr)), fd))
+		n.expect("SENDMSG with SCM_RIGHTS on AF_NETLINK", send, int32(len(nlHdr)), 0)
+		refs.want("after SENDMSG on AF_NETLINK", 0)
+	})
+}
+
+// TestIOUringPackRecvControlMessagesBoundedAlloc verifies that
+// packRecvControlMessages does not allocate a maxControlLen buffer when
+// controlCap is large and control messages are absent or small, while keeping
+// MSG_CTRUNC truncation intact for small buffers.
+func TestIOUringPackRecvControlMessagesBoundedAlloc(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-pack-cmsg-alloc")
+	runNetTest(t, h, 0, func(n *netTest) {
+		_, b := n.pair(linux.SOCK_DGRAM)
+		bf := n.file(b)
+		defer bf.DecRef(n.task)
+		s := bf.Impl().(socket.Socket)
+
+		// No control messages and SO_PASSCRED disabled: zero allocation.
+		var empty socket.ControlMessages
+		data, mflags := packRecvControlMessages(n.task, s, &empty, 0, maxControlLen, 0)
+		if data != nil || cap(data) != 0 || mflags != 0 {
+			n.failf("empty cmsgs: len=%d cap=%d flags=%#x, want nil slice and 0 flags", len(data), cap(data), mflags)
+		}
+
+		// Small SCM_RIGHTS with 10 MiB controlCap: allocates only what is needed.
+		fd := n.eventfd()
+		refs := n.refsOf(fd)
+		rights, err := control.NewSCMRights(n.task, []primitive.Int32{primitive.Int32(fd)})
+		n.check("NewSCMRights", err)
+		rightsCMS := socket.ControlMessages{}
+		rightsCMS.Unix.Rights = rights
+		data, mflags = packRecvControlMessages(n.task, s, &rightsCMS, 0, maxControlLen, 0)
+		rightsCMS.Release(n.task)
+		if mflags != 0 || len(data) != 24 || cap(data) > 64 {
+			n.failf("single SCM_RIGHTS: len=%d cap=%d flags=%#x, want len=24 cap<=64 flags=0", len(data), cap(data), mflags)
+		}
+		installedFD := int32(hostarch.ByteOrder.Uint32(data[16:20]))
+		n.closeFD(installedFD)
+		refs.want("after closing installed FD", 0)
+
+		// Enable SO_PASSCRED on b.
+		one := n.u32(1)
+		n.syscall("setsockopt SO_PASSCRED", SetSockOpt, uintptr(b), linux.SOL_SOCKET, linux.SO_PASSCRED, uintptr(one), 4)
+
+		// SO_PASSCRED with 10 MiB controlCap: allocates only 32 bytes.
+		var credCMS socket.ControlMessages
+		data, mflags = packRecvControlMessages(n.task, s, &credCMS, 0, maxControlLen, 0)
+		if mflags != 0 || len(data) != 32 || cap(data) > 64 {
+			n.failf("SO_PASSCRED: len=%d cap=%d flags=%#x, want len=32 cap<=64 flags=0", len(data), cap(data), mflags)
+		}
+
+		// SO_PASSCRED with a small 20-byte controlCap: truncates with MSG_CTRUNC.
+		data, mflags = packRecvControlMessages(n.task, s, &credCMS, 0, 20, 0)
+		if mflags&linux.MSG_CTRUNC == 0 || len(data) != 20 {
+			n.failf("truncated SO_PASSCRED: len=%d flags=%#x, want len=20 and MSG_CTRUNC", len(data), mflags)
+		}
 	})
 }

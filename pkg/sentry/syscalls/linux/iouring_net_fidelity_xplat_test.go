@@ -16,13 +16,24 @@ package linux
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"testing"
 	"time"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
+	"z.gfire.dev/gvx/pkg/marshal"
+	"z.gfire.dev/gvx/pkg/sentry/fsimpl/sockfs"
+	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/ktime"
+	"z.gfire.dev/gvx/pkg/sentry/socket"
+	"z.gfire.dev/gvx/pkg/sentry/vfs"
+	"z.gfire.dev/gvx/pkg/syserr"
+	"z.gfire.dev/gvx/pkg/usermem"
+	"z.gfire.dev/gvx/pkg/waiter"
 )
 
 // These tests hold the SEND and receive opcodes to Linux v6.18 io_uring/net.c.
@@ -554,6 +565,223 @@ func TestIOUringSendWaitAllResumes(t *testing.T) {
 				_, _ = ioUringEnterWithin(n.task, n.ringFD, 0, 1, 0, time.Millisecond)
 			}
 			n.want("SEND with MSG_WAITALL", netCQE{20, size, 0})
+		}
+	})
+}
+
+// partialSendSocket is a stream socket test double whose SendMsg accepts at
+// most chunk bytes per call and returns (n, nil) while remaining permanently
+// writable without firing waiter notifications.
+type partialSendSocket struct {
+	vfsfd vfs.FileDescription
+	vfs.FileDescriptionDefaultImpl
+	vfs.DentryMetadataFileDescriptionImpl
+	vfs.NoLockFD
+	socket.SendReceiveTimeout
+
+	wq    waiter.Queue
+	chunk int
+	calls int
+	got   []byte
+}
+
+var _ socket.Socket = (*partialSendSocket)(nil)
+
+func (*partialSendSocket) Release(context.Context) {}
+
+func (*partialSendSocket) Epollable() bool { return true }
+
+func (s *partialSendSocket) Readiness(mask waiter.EventMask) waiter.EventMask {
+	return mask & waiter.WritableEvents
+}
+
+func (s *partialSendSocket) EventRegister(e *waiter.Entry) error {
+	s.wq.EventRegister(e)
+	return nil
+}
+
+func (s *partialSendSocket) EventUnregister(e *waiter.Entry) {
+	s.wq.EventUnregister(e)
+}
+
+func (*partialSendSocket) Connect(*kernel.Task, []byte, bool) *syserr.Error {
+	return syserr.ErrNotSupported
+}
+
+func (*partialSendSocket) Accept(*kernel.Task, bool, int, bool) (int32, linux.SockAddr, uint32, *syserr.Error) {
+	return 0, nil, 0, syserr.ErrNotSupported
+}
+
+func (*partialSendSocket) Bind(*kernel.Task, []byte) *syserr.Error {
+	return syserr.ErrNotSupported
+}
+
+func (*partialSendSocket) Listen(*kernel.Task, int) *syserr.Error {
+	return syserr.ErrNotSupported
+}
+
+func (*partialSendSocket) Shutdown(*kernel.Task, int) *syserr.Error {
+	return syserr.ErrNotSupported
+}
+
+func (*partialSendSocket) GetSockOpt(*kernel.Task, int, int, hostarch.Addr, int) (marshal.Marshallable, *syserr.Error) {
+	return nil, syserr.ErrNotSupported
+}
+
+func (*partialSendSocket) SetSockOpt(*kernel.Task, int, int, []byte) *syserr.Error {
+	return syserr.ErrNotSupported
+}
+
+func (*partialSendSocket) GetSockName(*kernel.Task) (linux.SockAddr, uint32, *syserr.Error) {
+	return nil, 0, syserr.ErrNotSupported
+}
+
+func (*partialSendSocket) GetPeerName(*kernel.Task) (linux.SockAddr, uint32, *syserr.Error) {
+	return nil, 0, syserr.ErrNotSupported
+}
+
+func (*partialSendSocket) GetPeerCreds(*kernel.Task) (marshal.Marshallable, *syserr.Error) {
+	return nil, syserr.ErrNotSupported
+}
+
+func (*partialSendSocket) RecvMsg(*kernel.Task, usermem.IOSequence, int, bool, ktime.Time, bool, uint64) (int, int, linux.SockAddr, uint32, socket.ControlMessages, *syserr.Error) {
+	return 0, 0, nil, 0, socket.ControlMessages{}, syserr.ErrNotSupported
+}
+
+func (s *partialSendSocket) SendMsg(t *kernel.Task, src usermem.IOSequence, _ []byte, _ int, _ bool, _ ktime.Time, _ socket.ControlMessages) (int, *syserr.Error) {
+	s.calls++
+	want := min(int(src.NumBytes()), s.chunk)
+	buf := make([]byte, want)
+	n, err := src.CopyIn(t, buf)
+	if err != nil {
+		return n, syserr.FromError(err)
+	}
+	s.got = append(s.got, buf[:n]...)
+	return n, nil
+}
+
+func (*partialSendSocket) State() uint32 { return linux.TCP_ESTABLISHED }
+
+func (*partialSendSocket) Type() (int, linux.SockType, int) {
+	return linux.AF_INET, linux.SOCK_STREAM, linux.IPPROTO_TCP
+}
+
+func installPartialSendSocket(n *netTest, chunk int) (int32, *partialSendSocket) {
+	s := &partialSendSocket{chunk: chunk}
+	mnt := n.task.Kernel().SocketMount()
+	d := sockfs.NewDentry(n.task, mnt)
+	defer d.DecRef(n.task)
+	err := s.vfsfd.Init(s, linux.O_RDWR, n.task.Credentials(), mnt, d, &vfs.FileDescriptionOptions{
+		DenyPRead:         true,
+		DenyPWrite:        true,
+		UseDentryMetadata: true,
+		SpecialFile:       true,
+	})
+	n.check("init partialSendSocket", err)
+	defer s.vfsfd.DecRef(n.task)
+	fd, err := n.task.NewFDFrom(0, &s.vfsfd, kernel.FDFlags{})
+	n.check("NewFDFrom partialSendSocket", err)
+	return fd, s
+}
+
+// TestIOUringSendWaitAllPartialNilErrContinues verifies that MSG_WAITALL sends
+// continue when a still-writable socket returns (n > 0, err == nil) instead of
+// parking forever in rearmPoll.
+func TestIOUringSendWaitAllPartialNilErrContinues(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-send-waitall-nil-err")
+	const payload = "0123456789abcdef"
+	for _, pollFirst := range []bool{false, true} {
+		for _, tc := range []struct {
+			name     string
+			op       uint8
+			isMsg    bool
+			zeroCopy bool
+		}{
+			{"SEND", linux.IORING_OP_SEND, false, false},
+			{"SENDMSG", linux.IORING_OP_SENDMSG, true, false},
+			{"SEND_ZC", linux.IORING_OP_SEND_ZC, false, true},
+			{"SENDMSG_ZC", linux.IORING_OP_SENDMSG_ZC, true, true},
+		} {
+			t.Run(fmt.Sprintf("%s_pollfirst_%t", tc.name, pollFirst), func(t *testing.T) {
+				runNetTest(t, h, 0, func(n *netTest) {
+					fd, sock := installPartialSendSocket(n, 4)
+					data := n.str(payload)
+					var sqe rawIOUringSQE
+					if tc.isMsg {
+						sqe = netMsgSQE(tc.op, fd, n.bufMsg(data, uint64(len(payload))))
+					} else {
+						sqe = netSQE(tc.op, fd, data, uint32(len(payload)))
+					}
+					sqe.opFlags = linux.MSG_WAITALL
+					if pollFirst {
+						sqe.ioPrio = linux.IORING_RECVSEND_POLL_FIRST
+					}
+					if tc.zeroCopy {
+						n.expectNotif(tc.name, sqe, int32(len(payload)), 0)
+					} else {
+						n.expect(tc.name, sqe, int32(len(payload)), 0)
+					}
+					if string(sock.got) != payload {
+						n.failf("%s: received %q, want %q", tc.name, sock.got, payload)
+					}
+					if sock.calls != 4 {
+						n.failf("%s: SendMsg calls = %d, want 4", tc.name, sock.calls)
+					}
+				})
+			})
+		}
+	}
+}
+
+// TestIOUringRecvMsgHighBitControlLen verifies that msg_controllen >= 1<<63
+// does not wrap negative in AF_UNIX RecvMsg and drop SCM_CREDENTIALS or
+// SCM_RIGHTS.
+func TestIOUringRecvMsgHighBitControlLen(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-recvmsg-highbit-controllen")
+	runNetTest(t, h, 0, func(n *netTest) {
+		a, b := n.pair(linux.SOCK_DGRAM)
+		one := n.u32(1)
+		n.syscall("setsockopt SO_PASSCRED", SetSockOpt, uintptr(b), linux.SOL_SOCKET, linux.SO_PASSCRED, uintptr(one), 4)
+
+		passedFD := n.eventfd()
+		refs := n.refsOf(passedFD)
+		sendControl, sendControlLen := n.rights(passedFD)
+		send := n.msg(MessageHeader64{
+			Iov: n.iov([2]uint64{uint64(n.str("x")), 1}), IovLen: 1, Control: sendControl, ControlLen: sendControlLen,
+		})
+
+		buf := n.reserve(8)
+		controlBuf := n.reserve(128)
+		for _, tc := range []struct {
+			name   string
+			length uint64
+		}{
+			{"1<<63", 1 << 63},
+			{"MaxUint64", math.MaxUint64},
+		} {
+			n.expect("SENDMSG", netMsgSQE(linux.IORING_OP_SENDMSG, a, send), 1, 0)
+			msg := n.msg(MessageHeader64{
+				Iov:        n.iov([2]uint64{uint64(buf), 8}),
+				IovLen:     1,
+				Control:    uint64(controlBuf),
+				ControlLen: tc.length,
+			})
+			n.expect("RECVMSG with msg_controllen "+tc.name, netMsgSQE(linux.IORING_OP_RECVMSG, b, msg), 1, 0)
+			m := n.peekMsg(msg)
+			// 32 bytes for SCM_CREDENTIALS + 24 bytes for 1-FD SCM_RIGHTS = 56 bytes.
+			if m.Flags != 0 || m.ControlLen != 56 {
+				n.failf("%s: msg_controllen = %d and msg_flags = %#x, want 56 and 0", tc.name, m.ControlLen, m.Flags)
+			}
+			raw := n.peek(controlBuf, int(m.ControlLen))
+			if typ := hostarch.ByteOrder.Uint32(raw[12:16]); typ != linux.SCM_CREDENTIALS {
+				n.failf("%s: first cmsg type = %d, want SCM_CREDENTIALS", tc.name, typ)
+			}
+			if typ := hostarch.ByteOrder.Uint32(raw[32+12 : 32+16]); typ != linux.SCM_RIGHTS {
+				n.failf("%s: second cmsg type = %d, want SCM_RIGHTS", tc.name, typ)
+			}
+			gotFD := int32(hostarch.ByteOrder.Uint32(raw[32+16 : 32+20]))
+			n.closeFD(gotFD)
+			refs.want(tc.name+": after closing received FD", 0)
 		}
 	})
 }

@@ -18,6 +18,7 @@ import (
 	"math"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/bits"
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
@@ -65,13 +66,15 @@ func (m *recvMsgMeta) name(limit uint32) []byte {
 	return encoded[:min(limit, m.senderLen, uint32(len(encoded)))]
 }
 
-// controlCap returns the control buffer size of a single-shot receive. As
-// Linux put_cmsg does, a NULL msg_control takes no control data.
+// controlCap returns the control buffer size of a single-shot receive,
+// capped at maxControlLen so signed-int conversions and host socket
+// allocations stay bounded. As Linux put_cmsg does, a NULL msg_control takes
+// no control data.
 func (a *recvMsgArgs) controlCap() uint64 {
 	if a.ControlAddr == 0 {
 		return 0
 	}
-	return a.ControlLen
+	return min(a.ControlLen, maxControlLen)
 }
 
 // prepIOUringRecvMsg mirrors Linux v6.18 io_recvmsg_prep. It leaves sqe.len
@@ -273,18 +276,37 @@ func packRecvControlMessages(t *kernel.Task, s socket.Socket, cms *socket.Contro
 		}
 		return nil, mflags
 	}
-	controlData := make([]byte, 0, min(controlCap, maxControlLen))
-	controlData = control.PackControlMessages(t, *cms, controlData)
-	if cr, ok := s.(passcreder); ok && cr.Passcred() {
-		creds, _ := cms.Unix.Credentials.(control.SCMCredentials)
-		controlData, mflags = control.PackCredentials(t, creds, controlData, mflags)
+	width := t.Arch().Width()
+	needed := uint64(control.CmsgsSpace(t, *cms))
+	cr, ok := s.(passcreder)
+	passcred := ok && cr.Passcred()
+	if passcred {
+		needed += uint64(linux.SizeOfControlMessageHeader + bits.AlignUp(linux.SizeOfControlMessageCredentials, width))
 	}
+	var rights control.SCMRights
 	if cms.Unix.Rights != nil {
-		rights, trunc := getSCMRights(t, cms.Unix.Rights)
+		var trunc bool
+		rights, trunc = getSCMRights(t, cms.Unix.Rights)
 		cms.Unix.Rights = rights
 		if trunc {
 			mflags |= linux.MSG_CTRUNC
 		}
+		if rf, ok := rights.(*control.RightsFiles); ok {
+			needed += uint64(linux.SizeOfControlMessageHeader + bits.AlignUp(max(len(*rf), 1)*linux.SizeOfControlMessageRight, width))
+		} else {
+			needed = min(controlCap, maxControlLen)
+		}
+	}
+	if needed == 0 {
+		return nil, mflags
+	}
+	controlData := make([]byte, 0, min(controlCap, needed, maxControlLen))
+	controlData = control.PackControlMessages(t, *cms, controlData)
+	if passcred {
+		creds, _ := cms.Unix.Credentials.(control.SCMCredentials)
+		controlData, mflags = control.PackCredentials(t, creds, controlData, mflags)
+	}
+	if rights != nil {
 		controlData, mflags = control.PackRights(t, rights, flags&linux.MSG_CMSG_CLOEXEC != 0, controlData, mflags)
 	}
 	return controlData, mflags
@@ -309,13 +331,14 @@ func recvMsgIOUringMultishotOnce(ic *iouring.IssueContext, req *iouring.Request,
 	}
 	payload := hostarch.AddrRange{Start: ar.Start + hostarch.Addr(metaLen), End: ar.End}
 	dst := usermem.IOSequence{IO: uio, Addrs: hostarch.AddrRangeSeqOf(payload)}
-	got, err := recv.attempt(ic.Task, file, s, dst, args.NameLen != 0, args.ControlLen)
+	controlCap := min(args.ControlLen, maxControlLen)
+	got, err := recv.attempt(ic.Task, file, s, dst, args.NameLen != 0, controlCap)
 	defer got.control.Release(ic.Task)
 	if err != nil {
 		return recv.failed(ic, req, err), netStepFinal
 	}
 	meta := recvMsgMeta{sender: got.sender, senderLen: got.senderLen}
-	meta.control, meta.flags = packRecvControlMessages(ic.Task, s, &got.control, recv.MsgFlags, args.ControlLen, got.flags)
+	meta.control, meta.flags = packRecvControlMessages(ic.Task, s, &got.control, recv.MsgFlags, controlCap, got.flags)
 	if err := writeMultishotHeader(ic.Ctx, uio, ar.Start, args.NameLen, uint32(got.n), &meta); err != nil {
 		ic.Ring.RecycleBuffer(req)
 		return iouring.Result{Err: err}, netStepFinal
