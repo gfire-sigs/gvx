@@ -133,7 +133,7 @@ func buildPopulatedTier2SysDir(ctx context.Context, procfs *filesystem, creds *a
 	dir.OrderedChildren.Populate(children)
 	dir.populated.Store(true)
 	if st != nil && (path == netIPv4ConfPath || path == netIPv6ConfPath || path == netIPv4NeighPath || path == netIPv6NeighPath) {
-		return &netConfDir{lazySysDir: dir, stack: st}
+		return &netConfDir{lazySysDir: dir}
 	}
 	return dir
 }
@@ -222,6 +222,8 @@ func TestProcTier2NodesAndOpenFDsSaveLoadRoundTrip(t *testing.T) {
 		"/partitions",
 		"/sys/kernel/kptr_restrict",
 		"/sys/vm/mmap_rnd_bits",
+		"/sys/net/ipv6/conf/lo/accept_ra",
+		"/sys/net/ipv4/conf",
 	}
 	openFDs := openProcCheckpointFiles(t, ctx, root, openPaths)
 
@@ -323,6 +325,37 @@ func TestProcTier2NodesAndOpenFDsSaveLoadRoundTrip(t *testing.T) {
 	}
 	if got := readProcPath(t, loadCtx, restoredVFS, restoredCreds, restoredRoot, "/sys/net/ipv4/conf/lo/rp_filter"); got != "2\n" {
 		t.Errorf("/sys/net/ipv4/conf/lo/rp_filter after restore = %q, want \"2\\n\"", got)
+	}
+	if got := readProcFD(t, loadCtx, restoredFDs[5]); got != "2\n" {
+		t.Errorf("restored open FD /sys/net/ipv4/conf/lo/arp_ignore = %q, want \"2\\n\"", got)
+	}
+	if _, err := restoredFDs[6].PWrite(loadCtx, usermem.BytesIOSequence([]byte("1\n")), 0, vfs.WriteOptions{}); err != nil {
+		t.Fatalf("PWrite on restored lo/route_localnet FD: %v", err)
+	}
+	if got := readProcPath(t, loadCtx, restoredVFS, restoredCreds, restoredRoot, "/sys/net/ipv4/conf/lo/route_localnet"); got != "1\n" {
+		t.Errorf("/sys/net/ipv4/conf/lo/route_localnet after restore = %q, want \"1\\n\"", got)
+	}
+	if got := readProcFD(t, loadCtx, restoredFDs[13]); got != "2\n" {
+		t.Errorf("restored open FD /sys/net/ipv6/conf/lo/accept_ra = %q, want \"2\\n\"", got)
+	}
+	var confEntries []string
+	if err := restoredFDs[14].IterDirents(loadCtx, vfs.IterDirentsCallbackFunc(func(d vfs.Dirent) error {
+		confEntries = append(confEntries, d.Name)
+		return nil
+	})); err != nil {
+		t.Fatalf("IterDirents on restored /sys/net/ipv4/conf FD: %v", err)
+	}
+	for _, want := range []string{".", "..", "all", "default", "lo"} {
+		found := false
+		for _, got := range confEntries {
+			if got == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("restored /sys/net/ipv4/conf dirents = %v, missing %q", confEntries, want)
+		}
 	}
 
 	// Verify restored open FDs for /diskstats and /partitions read from kRestored's blockdev registry.

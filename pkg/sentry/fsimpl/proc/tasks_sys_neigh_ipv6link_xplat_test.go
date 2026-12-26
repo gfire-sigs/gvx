@@ -23,6 +23,7 @@ import (
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/fspath"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/kernfs"
+	"z.gfire.dev/gvx/pkg/sentry/inet"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/socket/netstack"
@@ -49,12 +50,17 @@ func mountNeighLinksFor(t *testing.T, android bool, st *netstack.Stack) (context
 	if android {
 		k.SetAndroidGuest()
 	}
-	ctx := newProcStateCtx(k, creds, st)
+	baseCtx := newProcStateCtx(k, creds, st)
 
 	vfsObj := &vfs.VirtualFilesystem{}
-	if err := vfsObj.Init(ctx); err != nil {
+	if err := vfsObj.Init(baseCtx); err != nil {
 		t.Fatalf("VirtualFilesystem.Init: %v", err)
 	}
+	t.Cleanup(func() { vfsObj.Release(baseCtx) })
+	nsMnt := newProcNamespaceMount(t, baseCtx, vfsObj)
+	ns := inet.NewRootNamespace(st, nil, creds.UserNamespace)
+	bindProcNamespace(t, baseCtx, nsMnt, ns)
+	ctx := &netnsBoundContext{baseCtx, ns}
 	devMinor, err := vfsObj.GetAnonBlockDevMinor()
 	if err != nil {
 		t.Fatalf("GetAnonBlockDevMinor: %v", err)
@@ -74,10 +80,9 @@ func mountNeighLinksFor(t *testing.T, android bool, st *netstack.Stack) (context
 	root := vfs.MakeVirtualDentry(mnt, rootD.VFSDentry())
 	root.IncRef()
 	t.Cleanup(func() {
-		root.DecRef(ctx)
-		mnt.DecRef(ctx)
-		procfs.VFSFilesystem().DecRef(ctx)
-		vfsObj.Release(ctx)
+		root.DecRef(baseCtx)
+		mnt.DecRef(baseCtx)
+		procfs.VFSFilesystem().DecRef(baseCtx)
 	})
 	return ctx, vfsObj, creds, root
 }
