@@ -112,6 +112,57 @@ func TestReusedInodeNumberKeepsNamesApart(t *testing.T) {
 	}
 }
 
+func mustWriteHostFile(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func mustLstatHost(t *testing.T, host *identityHost, rel string) hostInfo {
+	t.Helper()
+	info, err := host.hostBackend.lstat(rel)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info
+}
+
+func replaceFileReusingID(t *testing.T, host *identityHost, dir string, oldA hostInfo, newBody string) {
+	t.Helper()
+	mustWriteHostFile(t, filepath.Join(dir, "a.new"), newBody)
+	if err := host.hostBackend.rename("a.new", "a"); err != nil {
+		t.Fatal(err)
+	}
+	newA := mustLstatHost(t, host, "a")
+	host.set(func(info hostInfo) hostInfo {
+		if info.fid == newA.fid {
+			info.id = oldA.id
+			info.fid = oldA.fid
+			info.fid.btime++
+			info.fidOK = true
+		}
+		return info
+	})
+}
+
+func assertOldInodeUnchanged(t *testing.T, e *env, oldFD *vfs.FileDescription, oldIno *inode, wantBody string) {
+	t.Helper()
+	if got := oldFD.Dentry().Impl().(*dentry).inode; got != oldIno {
+		t.Fatalf("oldFD inode changed across replacement")
+	}
+	oldStat, err := oldFD.Stat(e.ctx, vfs.StatOptions{Mask: linux.STATX_BASIC_STATS})
+	if err != nil {
+		t.Fatalf("oldFD.Stat: %v", err)
+	}
+	if oldStat.Size != uint64(len(wantBody)) {
+		t.Fatalf("oldFD.Stat().Size = %d, want %d", oldStat.Size, len(wantBody))
+	}
+	if got := string(e.readAll(oldFD)); got != wantBody {
+		t.Fatalf("read(oldFD) = %q, want %q", got, wantBody)
+	}
+}
+
 // TestReusedInodeNumberInPlaceReplacement exercises inode.matches() directly by
 // replacing a single path in place with a new file that reuses the old file's
 // own hostID (with a new fid) while a cached dentry and open FD exist.
@@ -140,13 +191,8 @@ func TestReusedInodeNumberInPlaceReplacement(t *testing.T) {
 
 	const oldBody = "old-content"
 	const newBody = "new-replacement-content"
-	if err := os.WriteFile(filepath.Join(dir, "a"), []byte(oldBody), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	oldA, err := host.hostBackend.lstat("a")
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustWriteHostFile(t, filepath.Join(dir, "a"), oldBody)
+	oldA := mustLstatHost(t, host, "a")
 	if !oldA.fidOK {
 		t.Skip("the volume reports no usable file identity")
 	}
@@ -163,48 +209,13 @@ func TestReusedInodeNumberInPlaceReplacement(t *testing.T) {
 		t.Fatalf("initial stat(a).Size = %d, want %d", got, len(oldBody))
 	}
 
-	// Replace "a" in place on the host and make the replacement reuse oldA's
-	// hostID with a distinct fid.
-	if err := os.WriteFile(filepath.Join(dir, "a.new"), []byte(newBody), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := host.hostBackend.rename("a.new", "a"); err != nil {
-		t.Fatal(err)
-	}
-	newA, err := host.hostBackend.lstat("a")
-	if err != nil {
-		t.Fatal(err)
-	}
-	host.set(func(info hostInfo) hostInfo {
-		if info.fid == newA.fid {
-			info.id = oldA.id
-			info.fid = oldA.fid
-			info.fid.btime++
-			info.fidOK = true
-		}
-		return info
-	})
-
+	replaceFileReusingID(t, host, dir, oldA, newBody)
 	clock.advance(2 * cacheTTL)
 	st := e.mustStat("a")
 	if st.Size != uint64(len(newBody)) || st.Ino != oldA.id.ino {
 		t.Fatalf("stat(a) after replacement = (size=%d, ino=%d), want (size=%d, ino=%d)", st.Size, st.Ino, len(newBody), oldA.id.ino)
 	}
-
-	// The old FD must keep its original inode, attributes, and content.
-	if got := oldFD.Dentry().Impl().(*dentry).inode; got != oldIno {
-		t.Fatalf("oldFD inode changed across replacement")
-	}
-	oldStat, err := oldFD.Stat(e.ctx, vfs.StatOptions{Mask: linux.STATX_BASIC_STATS})
-	if err != nil {
-		t.Fatalf("oldFD.Stat: %v", err)
-	}
-	if oldStat.Size != uint64(len(oldBody)) {
-		t.Fatalf("oldFD.Stat().Size = %d, want %d", oldStat.Size, len(oldBody))
-	}
-	if got := string(e.readAll(oldFD)); got != oldBody {
-		t.Fatalf("read(oldFD) = %q, want %q", got, oldBody)
-	}
+	assertOldInodeUnchanged(t, e, oldFD, oldIno, oldBody)
 
 	newFD := e.mustOpen("a", linux.O_RDONLY)
 	defer newFD.DecRef(e.ctx)
@@ -217,8 +228,8 @@ func TestReusedInodeNumberInPlaceReplacement(t *testing.T) {
 	}
 
 	// Closing oldFD destroys oldIno and must not evict newIno from fs.inodes.
-	oldKey := oldIno.key
-	newKey := newIno.key
+	_, oldKey := oldIno.mapIdentity()
+	_, newKey := newIno.mapIdentity()
 	oldFD.DecRef(e.ctx)
 	oldClosed = true
 
@@ -227,14 +238,10 @@ func TestReusedInodeNumberInPlaceReplacement(t *testing.T) {
 	gotNew := fs.inodes[newKey]
 	gotOld := fs.inodes[oldKey]
 	fs.mu.Unlock()
-	if gotNew != newIno {
-		t.Fatalf("closing oldFD evicted newIno from fs.inodes: got %p, want %p", gotNew, newIno)
-	}
-	if gotOld != nil {
-		t.Fatalf("closing oldFD left oldIno in fs.inodes: got %p", gotOld)
+	if gotNew != newIno || gotOld != nil {
+		t.Fatalf("fs.inodes after closing oldFD = (new=%p, old=%p), want (new=%p, old=nil)", gotNew, gotOld, newIno)
 	}
 
-	// A new lookup/hard link still resolves onto newIno.
 	if err := e.link("a", "a-link"); err != nil {
 		t.Fatalf("link(a, a-link): %v", err)
 	}
@@ -397,11 +404,36 @@ func TestWatcherDetectsReusedInodeReplacement(t *testing.T) {
 	})
 }
 
+func replaceSubdirReusingID(t *testing.T, host *identityHost, dir string, oldInfo hostInfo, btimeDelta int64, child string) {
+	t.Helper()
+	sub := filepath.Join(dir, "sub")
+	if err := os.RemoveAll(sub); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mustWriteHostFile(t, filepath.Join(sub, child), child)
+	newInfo := mustLstatHost(t, host, "sub")
+	host.set(func(info hostInfo) hostInfo {
+		if info.fid == newInfo.fid {
+			info.id = oldInfo.id
+			info.fid = oldInfo.fid
+			info.fid.btime += btimeDelta
+			info.fidOK = true
+		}
+		return info
+	})
+}
+
 func TestDirPinRetiresOnReusedDirInodeNumber(t *testing.T) {
 	dir := resolvedTempDir(t)
+	clock := &testClock{}
+	clock.advance(time.Hour)
 	host := &identityHost{}
 	ws, err := openWorkspace(dir, false, workspaceOptions{
 		coalesce:   time.Hour,
+		clock:      clock.now,
 		noOrphanGC: true,
 		wrapHost: func(b hostBackend) hostBackend {
 			host.hostBackend = b
@@ -416,49 +448,19 @@ func TestDirPinRetiresOnReusedDirInodeNumber(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(dir, "sub"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "sub", "old"), []byte("1"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	oldInfo, err := host.hostBackend.lstat("sub")
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustWriteHostFile(t, filepath.Join(dir, "sub", "old"), "1")
+	oldInfo := mustLstatHost(t, host, "sub")
 	if !oldInfo.fidOK {
 		t.Skip("the volume reports no usable file identity")
 	}
 
-	// Pin "sub" via a lookup below it.
 	if _, err := ws.lookupIn("sub", "old"); err != nil {
 		t.Fatalf("lookupIn(sub, old): %v", err)
 	}
 
-	// Replace "sub" on the host with a fresh directory that reuses oldInfo.id
-	// with a newer birth time.
-	if err := os.RemoveAll(filepath.Join(dir, "sub")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(filepath.Join(dir, "sub"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "sub", "fresh"), []byte("2"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	newInfo, err := host.hostBackend.lstat("sub")
-	if err != nil {
-		t.Fatal(err)
-	}
-	host.set(func(info hostInfo) hostInfo {
-		if info.fid == newInfo.fid {
-			info.id = oldInfo.id
-			info.fid = oldInfo.fid
-			info.fid.btime++
-			info.fidOK = true
-		}
-		return info
-	})
-
-	// checkPin via lookupIn(".", "sub") must retire the stale pin even though
-	// the hostID matches.
+	// checkPin via lookupIn(".", "sub") must retire the stale pin even while
+	// within cacheTTL and with the same hostID.
+	replaceSubdirReusingID(t, host, dir, oldInfo, 1, "fresh")
 	if _, err := ws.lookupIn(".", "sub"); err != nil {
 		t.Fatalf("lookupIn(., sub): %v", err)
 	}
@@ -466,36 +468,14 @@ func TestDirPinRetiresOnReusedDirInodeNumber(t *testing.T) {
 		t.Fatalf("lookupIn(sub, fresh) after checkPin: %v", err)
 	}
 
-	// Also verify acquireFreshPin (pinStillNamedLocked) retires a stale pin.
+	// acquireFreshPin (pinStillNamedLocked) must also retire a stale pin.
 	pin1, err := ws.acquirePin("sub")
 	if err != nil {
 		t.Fatalf("acquirePin(sub): %v", err)
 	}
 	ws.releasePin(pin1)
 
-	if err := os.RemoveAll(filepath.Join(dir, "sub")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(filepath.Join(dir, "sub"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "sub", "newest"), []byte("3"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	newestInfo, err := host.hostBackend.lstat("sub")
-	if err != nil {
-		t.Fatal(err)
-	}
-	host.set(func(info hostInfo) hostInfo {
-		if info.fid == newestInfo.fid {
-			info.id = oldInfo.id
-			info.fid = oldInfo.fid
-			info.fid.btime += 2
-			info.fidOK = true
-		}
-		return info
-	})
-
+	replaceSubdirReusingID(t, host, dir, oldInfo, 2, "newest")
 	pin2, err := ws.acquireFreshPin("sub")
 	if err != nil {
 		t.Fatalf("acquireFreshPin(sub): %v", err)
