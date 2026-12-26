@@ -347,6 +347,11 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/syscalls/linux/iouring_ops_fixed_xplat.go` | fixedRWArgs holds submit-time parameters for READ_FIXED, WRITE_FIXED, READV_FIXED, and WRITEV_FIXED requests. |
 | `pkg/sentry/syscalls/linux/iouring_ops_futex_xplat.go` | futexWord names one 32-bit futex word. |
 | `pkg/sentry/syscalls/linux/iouring_ops_msgring_xplat.go` | msgRingArgs holds the submit-time fields for IORING_OP_MSG_RING. |
+| `pkg/sentry/syscalls/linux/iouring_ops_net_recv_xplat.go` | recvArgs holds the submit-time options and the progress of RECV and RECVMSG. |
+| `pkg/sentry/syscalls/linux/iouring_ops_net_recvmsg_xplat.go` | passcreder matches socket implementations that expose SO_PASSCRED without importing pkg/sentry/socket/unix/transport from a Tier 2 sibling file. |
+| `pkg/sentry/syscalls/linux/iouring_ops_net_send_xplat.go` | sendArgs holds submit-time copied ranges and options for SEND, SEND_ZC, SENDMSG, and SENDMSG_ZC. |
+| `pkg/sentry/syscalls/linux/iouring_ops_net_socket_xplat.go` | socketArgs holds submit-time parameters for IORING_OP_SOCKET. |
+| `pkg/sentry/syscalls/linux/iouring_ops_net_xplat.go` | checkTaskFDTable reports whether an SCM_RIGHTS body of req may use the current descriptor table of ic.Task. |
 | `pkg/sentry/syscalls/linux/iouring_ops_path_xplat.go` | openatArgs stores submit-time copied arguments for IORING_OP_OPENAT and IORING_OP_OPENAT2. |
 | `pkg/sentry/syscalls/linux/iouring_ops_pbuf_xplat.go` | maxReadMultishotBatch bounds the number of consecutive chunks read in one task-work pass so multishot reads never spin the task goroutine. |
 | `pkg/sentry/syscalls/linux/iouring_ops_rw_xplat.go` | rwArgs holds submit-time copied buffer ranges and options for READ, WRITE, READV, and WRITEV requests. |

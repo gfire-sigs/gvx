@@ -239,6 +239,9 @@ var landedOps = []int{
 	ioRingOpProvideBuffers, ioRingOpRemoveBuffers, ioRingOpReadMultishot,
 	ioRingOpEpollCtl, ioRingOpEpollWait, ioRingOpMsgRing, ioRingOpWaitid,
 	ioRingOpFutexWait, ioRingOpFutexWake, ioRingOpFutexWaitv,
+	ioRingOpSendMsg, ioRingOpRecvMsg, ioRingOpAccept, ioRingOpConnect,
+	ioRingOpSend, ioRingOpRecv, ioRingOpShutdown, ioRingOpSocket,
+	ioRingOpSendZC, ioRingOpSendMsgZC, ioRingOpBind, ioRingOpListen,
 }
 
 func testProbeExact() error {

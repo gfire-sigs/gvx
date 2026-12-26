@@ -22,9 +22,7 @@ Historically, `gvx` relied on upstream `iouringfs` (`NOP` and `READV` only), lef
 
 ### 1.1 Merge Status
 
-This document describes the full engine; the repository holds part of it. The syscall wiring registers the opcodes that `pkg/sentry/iouring` implements itself: `NOP`, `POLL_ADD`, `POLL_REMOVE`, `TIMEOUT`, `TIMEOUT_REMOVE`, `ASYNC_CANCEL`, and `LINK_TIMEOUT`. The opcode groups below add more. Every register opcode of Section 11.6 works.
-
-The opcode groups of `pkg/sentry/syscalls/linux` land in later changes. A change holds one group, or groups that share helpers. Until a group lands, `IORING_REGISTER_PROBE` reports its opcodes as unsupported, and an SQE that names one completes with `EINVAL`. The liburing conformance gate, the engine benchmarks, and the off-task matrix land with the opcode groups they exercise. Section 11.4 marks each opcode as registered or not yet registered.
+All planned opcode groups from `pkg/sentry/syscalls/linux` are merged alongside the engine opcodes that `pkg/sentry/iouring` implements itself (`NOP`, `POLL_ADD`, `POLL_REMOVE`, `TIMEOUT`, `TIMEOUT_REMOVE`, `ASYNC_CANCEL`, and `LINK_TIMEOUT`). Every register opcode in Section 11.6 is wired, and Section 11.4 lists each opcode's registration status (`URING_CMD`, `RECV_ZC`, and opcodes above 62 return `EINVAL`).
 
 | Merged Group | Opcodes |
 | :--- | :--- |
@@ -39,6 +37,7 @@ The opcode groups of `pkg/sentry/syscalls/linux` land in later changes. A change
 | `futex` | `FUTEX_WAIT`, `FUTEX_WAKE`, `FUTEX_WAITV` |
 | `waitid` | `WAITID` |
 | `msgring` | `MSG_RING` |
+| `net` | `SENDMSG`, `RECVMSG`, `ACCEPT`, `CONNECT`, `SEND`, `RECV`, `SHUTDOWN`, `SOCKET`, `SEND_ZC`, `SENDMSG_ZC`, `BIND`, `LISTEN` |
 
 ---
 
@@ -90,8 +89,9 @@ The table lists every file the plan creates or edits. "Cost" counts audit budget
 | `pkg/sentry/syscalls/linux/iouring_ops_futex_xplat.go` | 2 | `FUTEX_WAIT`, `FUTEX_WAKE`, `FUTEX_WAITV`. | M11 | 0 |
 | `pkg/sentry/syscalls/linux/iouring_ops_waitid_xplat.go` | 2 | `WAITID`. | M11 | 0 |
 | `pkg/sentry/syscalls/linux/iouring_ops_msgring_xplat.go` | 2 | `MSG_RING`. | M11 | 0 |
+| `pkg/sentry/syscalls/linux/iouring_ops_net_{,socket_,send_,recv_,recvmsg_}xplat.go` | 2 | Socket opcodes: shared helpers, connection setup, sends, `RECV`, and `RECVMSG`. | M9 | 0 |
+| `pkg/sentry/socket/netlink/socket.go` | 3 | Drop a netlink socket on a goroutine without a task. | M9 | 5 |
 | `pkg/sentry/kernel/pipe/fifo_open_wait_xplat.go` | 2 | Recognize the peer wait of a blocking FIFO open. | M13 | 0 |
-| Other opcode group files in `pkg/sentry/syscalls/linux` (not yet merged; Section 1.1) | 2 | The opcodes that Section 11.4 marks as not yet registered. | M6 to M11 | 0 |
 | `pkg/sentry/kernel/task_exit_hook_xplat.go` | 2 | `RegisterTaskExitHook` and `runTaskExitHooks`. | M4 | 0 |
 | `pkg/sentry/kernel/task_run.go` | 3 | Call `t.runTaskExitHooks()` when the run state becomes nil. | M4 | 0 (registered seam) |
 | `pkg/sentry/kernel/thread_group_events_xplat.go` | 2 | Child-event waiter registration for `WAITID`. | M11 | 0 |
@@ -288,7 +288,7 @@ The default-mode and `COOP_TASKRUN` interrupts give a blocked syscall the outcom
 
 ### 3.4 Issuer Identity and SUBMIT_STABLE
 
-`Prep` copies every user pointer at submit time: iovec arrays, paths, socket addresses, `msghdr` and control buffers, `timespec`, `open_how`, `futex_waitv`, and `epoll_event`. The copies live in savable per-opcode argument structs. Data buffers stay as address ranges and are accessed when the body runs. This satisfies `IORING_FEAT_SUBMIT_STABLE`.
+`Prep` copies every user pointer at submit time: iovec arrays, paths, socket addresses, `msghdr`, `timespec`, `open_how`, `futex_waitv`, and `epoll_event`. The copies live in savable per-opcode argument structs. Data buffers stay as address ranges and are accessed when the body runs. The control data of `SENDMSG` and `SENDMSG_ZC` is also read when the body runs, as in Linux. This satisfies `IORING_FEAT_SUBMIT_STABLE`.
 
 Each request captures an identity at submit time, which also satisfies `IORING_FEAT_CUR_PERSONALITY` and `IORING_FEAT_NATIVE_WORKERS`.
 
@@ -331,7 +331,9 @@ Exit and `execve` publish revocation facts before they sweep `Ring.inflight` (In
 | Owner `taskCtx` exited | Exit hook, before its sweep | Requests that may not survive a thread exit (`survivesTaskExitLocked`). |
 | `Ring.sqPollAdmissionClosed` | `closeSQPollAdmission`, when the creator thread group execs or has no task left that is not exiting | Requests whose chain pins the creator thread group (`chainPinsThreadGroupLocked`). |
 
-A descriptor-creating opcode (`OPENAT`, `OPENAT2`, `FIXED_FD_INSTALL`, `SOCKET`, `PIPE`) gets its table from `Request.InstallFDTable` (Invariant LC-10). On-task, the table is the current table of the task, so an install after `unshare(CLONE_FILES)` lands in the new table, as Linux task work does. Off-task, it is the current table of the live owner, or the table pinned at submission when no owner is live. `InstallFDTable` reads the table first and then calls `revokedLocked`. `execve` replaces the table under the task mutex after the pre-exec hook, so a read of the post-exec table always sees the new `execGen`. An install that races the exec lands in the pre-exec table, as any open that completes before `execve` does. `ACCEPT` and `RECVMSG` with `SCM_RIGHTS` install on-task without `InstallFDTable`. `checkTaskFDTable` and the memory manager check of `runQueuedTaskWork` refuse them after `execve`.
+A descriptor-creating opcode (`OPENAT`, `OPENAT2`, `FIXED_FD_INSTALL`, `SOCKET`, `PIPE`) gets its table from `Request.InstallFDTable` (Invariant LC-10). On-task, the table is the current table of the task, so an install after `unshare(CLONE_FILES)` lands in the new table, as Linux task work does. Off-task, it is the current table of the live owner, or the table pinned at submission when no owner is live. `InstallFDTable` reads the table first and then calls `revokedLocked`. `execve` replaces the table under the task mutex after the pre-exec hook, so a read of the post-exec table always sees the new `execGen`. An install that races the exec lands in the pre-exec table, as any open that completes before `execve` does. `ACCEPT` and `RECVMSG` with `SCM_RIGHTS` install on-task through the task, so they also use its current table. The memory manager check of `runQueuedTaskWork` refuses them after `execve`.
+
+`checkTaskFDTable` guards `SENDMSG` and `RECVMSG` requests with control data. It calls `InstallFDTable` for the revocation check. A Linux SQPOLL thread keeps the table of the ring creator. An SQPOLL request with control data therefore fails with `ECANCELED` once the executing task has left that table.
 
 An SQPOLL inline issue never joins `Ring.inflight`, so the poller runs `sqPollInlineRevoked` after classification instead. Once SQPOLL admission is closed, it refuses a request that would borrow the batch's creator memory manager or descriptor table. It also refuses one that holds a transient pin, such as the fixed-buffer memory manager (`bufMM`) that `Prep` takes.
 
@@ -465,7 +467,17 @@ While the registering memory manager stays live, `fork` sharers resolve fixed bu
 
 ### 5.3 Provided Buffers
 
-Legacy groups (`PROVIDE_BUFFERS`, `REMOVE_BUFFERS`) store `(addr, len, bid)` lists. Buffer rings (`REGISTER_PBUF_RING`) use guest memory at `ring_addr`, or engine-allocated memory mapped at the `IORING_OFF_PBUF_RING` offset when `IOU_PBUF_RING_MMAP` is set. The head index is private; the guest owns the tail. Selection happens when data is ready, not at arming, so a waiting request never holds a buffer. A selected buffer that the body does not consume returns to its group. A read that ends with 0 bytes at EOF still consumes its buffer and reports its ID, as Linux does.
+Legacy groups (`PROVIDE_BUFFERS`, `REMOVE_BUFFERS`) store `(addr, len, bid)` lists. Buffer rings (`REGISTER_PBUF_RING`) use guest memory at `ring_addr`, or engine-allocated memory mapped at the `IORING_OFF_PBUF_RING` offset when `IOU_PBUF_RING_MMAP` is set. The head index is private; the guest owns the tail. A selected buffer that the body does not consume returns to its group, so a waiting request holds a buffer only after partial progress with `MSG_WAITALL`. The opcodes differ in two points, as in Linux.
+
+| Opcode | Selection | Result of 0 Bytes |
+| :--- | :--- | :--- |
+| `READ`, `READV`, `READ_MULTISHOT` | When data is ready. | A read at EOF consumes its buffer and reports its ID. |
+| `RECV`, `RECVMSG` | Before each attempt, so an empty group fails with `ENOBUFS` at once. | The end of a stream or an empty datagram returns the buffer without `F_BUFFER`. |
+| Multishot `RECVMSG` | As `RECV`. | The buffer holds the header, so the final CQE has `F_BUFFER` and the size of the header. |
+
+After each message, a multishot receive follows Linux `io_recv_finish`. A TCP or `AF_UNIX` stream without unread data waits for the next readiness event. An empty group then fails with `ENOBUFS` only when more data arrives. Any other socket tries again at once, so an empty group fails directly after the last buffer.
+
+A multishot receive with `MSG_DONTWAIT` ends with `EAGAIN` where it would wait. With `IOSQE_ASYNC`, the request arms before its first issue and then keeps waiting, as in Linux. `O_NONBLOCK` on the socket does not end a multishot receive.
 
 A legacy group holds at most 65,535 buffers. `PROVIDE_BUFFERS` adds the buffers that fit and fails with `EOVERFLOW` when none fits, as Linux v6.18 does.
 
@@ -927,14 +939,14 @@ A feature bit is advertised only from the milestone that satisfies its obligatio
 | 6 | `POLL_ADD` | Implement | Wait | No | M6 | Yes |
 | 7 | `POLL_REMOVE` | Implement | Inline | No | M6 | Yes |
 | 8 | `SYNC_FILE_RANGE` | Implement | Worker | No | M10b | Yes |
-| 9 | `SENDMSG` | Implement | Poll | Yes | M9 | Not yet (`EINVAL`) |
-| 10 | `RECVMSG` | Implement (multishot) | Poll | Yes | M9 | Not yet (`EINVAL`) |
+| 9 | `SENDMSG` | Implement | Poll | Yes | M9 | Yes |
+| 10 | `RECVMSG` | Implement (multishot) | Poll | Yes | M9 | Yes |
 | 11 | `TIMEOUT` | Implement | Wait | No | M5 | Yes |
 | 12 | `TIMEOUT_REMOVE` | Implement | Inline | No | M5 | Yes |
-| 13 | `ACCEPT` | Implement (multishot, direct) | Poll | Yes | M9 | Not yet (`EINVAL`) |
+| 13 | `ACCEPT` | Implement (multishot, direct) | Poll | Yes | M9 | Yes |
 | 14 | `ASYNC_CANCEL` | Implement | Inline | No | M5 | Yes |
 | 15 | `LINK_TIMEOUT` | Implement | Wait | No | M5 | Yes |
-| 16 | `CONNECT` | Implement | Poll | Yes | M9 | Not yet (`EINVAL`) |
+| 16 | `CONNECT` | Implement | Poll | Yes | M9 | Yes |
 | 17 | `FALLOCATE` | Implement | Worker | No | M10b | Yes |
 | 18 | `OPENAT` | Implement (direct) | Worker | No | M10a | Yes |
 | 19 | `CLOSE` | Implement (direct) | Inline or worker | No | M7a | Yes |
@@ -944,15 +956,15 @@ A feature bit is advertised only from the milestone that satisfies its obligatio
 | 23 | `WRITE` | Implement | Worker or poll | No | M3 | Yes |
 | 24 | `FADVISE` | Implement | Inline | No | M10b | Yes |
 | 25 | `MADVISE` | Implement | Inline | No | M10b | Yes |
-| 26 | `SEND` | Implement | Poll | Yes | M9 | Not yet (`EINVAL`) |
-| 27 | `RECV` | Implement (multishot) | Poll | Yes | M9 | Not yet (`EINVAL`) |
+| 26 | `SEND` | Implement | Poll | Yes | M9 | Yes |
+| 27 | `RECV` | Implement (multishot) | Poll | Yes | M9 | Yes |
 | 28 | `OPENAT2` | Implement (direct) | Worker | No | M10a | Yes |
 | 29 | `EPOLL_CTL` | Implement | Inline | No | M6 | Yes |
 | 30 | `SPLICE` | Implement | Poll | Yes | M10b | Yes |
 | 31 | `PROVIDE_BUFFERS` | Implement | Inline | No | M8 | Yes |
 | 32 | `REMOVE_BUFFERS` | Implement | Inline | No | M8 | Yes |
 | 33 | `TEE` | Implement | Poll | Yes | M10b | Yes |
-| 34 | `SHUTDOWN` | Implement | Inline | Yes | M9 | Not yet (`EINVAL`) |
+| 34 | `SHUTDOWN` | Implement | Inline | Yes | M9 | Yes |
 | 35 | `RENAMEAT` | Implement | Worker | No | M10a | Yes |
 | 36 | `UNLINKAT` | Implement | Worker | No | M10a | Yes |
 | 37 | `MKDIRAT` | Implement | Worker | No | M10a | Yes |
@@ -963,10 +975,10 @@ A feature bit is advertised only from the milestone that satisfies its obligatio
 | 42 | `SETXATTR` | Implement | Worker | No | M10a | Yes |
 | 43 | `FGETXATTR` | Implement | Worker | No | M10a | Yes |
 | 44 | `GETXATTR` | Implement | Worker | No | M10a | Yes |
-| 45 | `SOCKET` | Implement (direct) | Inline | Yes | M9 | Not yet (`EINVAL`) |
+| 45 | `SOCKET` | Implement (direct) | Inline | Yes | M9 | Yes |
 | 46 | `URING_CMD` | Refuse (`EINVAL`) | None | None | None | No (refused) |
-| 47 | `SEND_ZC` | Implement as copy | Poll | Yes | M9 | Not yet (`EINVAL`) |
-| 48 | `SENDMSG_ZC` | Implement as copy | Poll | Yes | M9 | Not yet (`EINVAL`) |
+| 47 | `SEND_ZC` | Implement as copy | Poll | Yes | M9 | Yes |
+| 48 | `SENDMSG_ZC` | Implement as copy | Poll | Yes | M9 | Yes |
 | 49 | `READ_MULTISHOT` | Implement | Poll | No | M8 | Yes |
 | 50 | `WAITID` | Implement | Wait | Yes | M11 | Yes |
 | 51 | `FUTEX_WAIT` | Implement | Wait | No | M11 | Yes |
@@ -974,8 +986,8 @@ A feature bit is advertised only from the milestone that satisfies its obligatio
 | 53 | `FUTEX_WAITV` | Implement | Wait | No | M11 | Yes |
 | 54 | `FIXED_FD_INSTALL` | Implement | Inline | No | M7a | Yes |
 | 55 | `FTRUNCATE` | Implement | Worker | No | M10b | Yes |
-| 56 | `BIND` | Implement | Inline | Yes | M9 | Not yet (`EINVAL`) |
-| 57 | `LISTEN` | Implement | Inline | Yes | M9 | Not yet (`EINVAL`) |
+| 56 | `BIND` | Implement | Inline | Yes | M9 | Yes |
+| 57 | `LISTEN` | Implement | Inline | Yes | M9 | Yes |
 | 58 | `RECV_ZC` | Refuse (`EINVAL`) | None | None | None | No (refused) |
 | 59 | `EPOLL_WAIT` | Implement | Poll | No | M6 | Yes |
 | 60 | `READV_FIXED` | Implement | Worker or poll | No | M7b | Yes |
@@ -1065,8 +1077,19 @@ The tables below record each item moved between "implement" and "refuse", and ea
 | Pipe that a slow `SPLICE` holds | A `SPLICE` or a `TEE` with only pipes and storage files waits for the pipe lock on its worker. One with a socket, `eventfd`, character device, or file on `{tmpfs, proc, sysfs, cgroup2, devtmpfs}` runs on the task, so its submitter can wait for the lock. `poll(2)`, `epoll`, and `POLL_ADD` on that pipe also wait for the lock. A `fuse` daemon that polls the pipe while it serves the read therefore deadlocks, as with `splice(2)` in gVisor. | Every `SPLICE` and `TEE` waits on `io-wq`. `pipe_poll` takes no mutex. `READ` and `WRITE` on that pipe block their submitter in Linux too, because `anon_pipe_read` and `anon_pipe_write` take the pipe mutex. |
 | `SPLICE` between a pipe and a file that polls, with a race on the pipe | The transfer does not report which end refused it. If other users of the pipe change its state during each attempt of two issues in a row, the request can wait for the end that is ready. It then continues only after an event of that end or a cancel. | A blocking `splice` on `io-wq` waits for the end that refuses. |
 | `SPLICE` from an `inotify` file | Accepted, as in `splice(2)` in gVisor. If the events do not fit into the pipe, it can receive bytes that no CQE reports, and events can be lost. | `EINVAL`, because the file has no `splice_read`. |
+| Prep errors of `SEND_ZC` and `SENDMSG_ZC` | An error found before the first issue posts one CQE without `F_MORE`. | Posts the error with `F_MORE` and then an `F_NOTIF` CQE. |
+| Send flags and features outside the liburing 2.5 to 2.9 target | `MSG_OOB`, `MSG_PROBE`, `MSG_FASTOPEN`, and `BUFFER_SELECT` on a send fail with `EOPNOTSUPP`. `IORING_SEND_VECTORIZED`, `RECVSEND_FIXED_BUF` on `SENDMSG_ZC`, and a total length limit for multishot `RECV` fail with `EINVAL`. | Each is implemented. |
+| Descriptor limit for `ACCEPT` and `SOCKET` | The descriptor is allocated after the connection or socket exists. `ACCEPT` with `EMFILE` drops the connection. | Reserves the descriptor first, so `EMFILE` leaves the connection in the backlog. |
+| `CONNECT` on an `AF_UNIX` socket with a full backlog | Fails with `EAGAIN`. | Waits for room unless the socket is nonblocking. |
+| `RECV` with `MSG_PEEK` and `MSG_WAITALL` | Returns the data that the first attempt found. | Waits for the whole length. |
+| `MSG_OOB` on a receive | No socket keeps urgent data. Stream sockets fail with `EINVAL`, and other `AF_UNIX` sockets with `EOPNOTSUPP`. The `recv` syscalls ignore the flag. | Returns the urgent byte of a TCP or `AF_UNIX` stream. Without urgent data, the errnos are the same. |
+| `RECVMSG` with a changed `msg_namelen` | Reads `msg_namelen` once, before the first attempt. | Reads it again when the message arrives. |
+| `F_SOCK_NONEMPTY` after a TCP reset | A receive that returns 0 on a reset connection sets the flag, because netstack reports a reset and a completed close as `TCP_CLOSE`. | Sets the flag at the end of a stream only after a FIN. |
+| Multishot receive with `MSG_DONTWAIT` on a long queue | Ends with `EAGAIN` after 64 messages. | Ends with `EAGAIN` after its retry limit of 32. |
+| Multishot `ACCEPT` with `IORING_ACCEPT_DONTWAIT` and `IOSQE_ASYNC` on TCP | Ends with `EAGAIN` once the backlog is empty. | Waits for the next connection after it empties the backlog. |
 | Direct descriptor from `ACCEPT` | A transient descriptor appears in the owner's table. | No transient descriptor. |
 | SQPOLL task-bound opcodes and pollable socket I/O | `SPLICE`, `TEE`, `PIPE`, socket opcodes, `WAITID`, and pollable socket I/O (`READ`, `WRITE`, `READV`, `WRITEV`, `READ_MULTISHOT`) run as task work on the creator or a compatible sibling. They can interrupt that task and complete with `ECANCELED` when no task shares the creator's address space and descriptor table. | Run on the SQPOLL kernel thread. |
+| Socket requests under SQPOLL after the ring creator calls `unshare(CLONE_FILES)` | A parked `SENDMSG` or `RECVMSG` with control data fails with `ECANCELED`. A parked `ACCEPT` installs its descriptor into the new table of the creator. A new request fails with `ECANCELED`, or with `EBADF` once the old table is gone, unless another task still shares that table. | The SQPOLL thread keeps the old table and uses it for all of them. |
 | `execve` | Surviving requests cancel immediately via the exec hook after image replacement. | Cancelled during `execve`. |
 | Worker and SQPOLL CPU time | Not charged to guest `cpu.max`. | Charged to the `io-wq` and SQPOLL threads. |
 | Parked futex waits | Each parked `FUTEX_WAIT` or `FUTEX_WAITV` runs one watcher goroutine. A sandbox runs at most 4096 (`maxFutexWatchers`); a further wait completes with `ENOMEM`. | Bounded only by memory; a failed allocation returns `ENOMEM`. |
@@ -1096,8 +1119,8 @@ The tables below record each item moved between "implement" and "refuse", and ea
 | Zero copy on other socket providers | The zero-copy test reads the protocol from `Socket.Type`. The runsc `hostinet` and network plugin providers report the requested protocol, so they refuse TCP and UDP sockets created with protocol 0. gvx does not build them. | Linux also allows zero copy on UDP-Lite and on eligible `AF_VSOCK` connections, which gvx does not provide. |
 | Stalled `CheckpointStream(LeaveRunning=false)` writer during `Sandbox.Close` | `CheckpointStream` holds `ckptMu` across the writer and checks `streamAbort` between writes. If a `Write` call wedges, `Close` times out at `stopTimeout`. It keeps memory, mounts, and the platform until the `Write` returns and `Close` is retried. | Not applicable: this is a host SDK boundary with no Linux counterpart. |
 | `READ_MULTISHOT` on a blocking pollable file after its buffers run out | On a pollable file without `O_NONBLOCK` or `FMODE_NOWAIT`, the engine keeps multishot mode, inline or with `IOSQE_ASYNC`. Once the buffer group runs out, the issue loop can fail the request with a final `ENOBUFS` while the file is empty. | An issue that no multishot poll drives posts one `IORING_CQE_F_MORE` result and returns `-EAGAIN` (`io_uring/rw.c:992-1002`). With `IOSQE_ASYNC`, `io_wq_submit_work` also clears `REQ_F_APOLL_MULTISHOT` (`io_uring/io_uring.c:1834`), so the poll is one-shot (`io_uring/poll.c:733`). The request then waits for the next readiness event, so the guest can replenish or cancel first. |
-| Pollable request whose `EventRegister` fails twice | After one more issue that would block, the request completes with the registration error, such as `EPERM` on an unmounted `/dev/fuse`. | The `io-wq` retry blocks in the operation. |
-| Level-triggered `POLL_ADD` on an unmounted `/dev/fuse` | The upstream FUSE device refuses `EventRegister` with `EPERM`. An edge-triggered `POLL_ADD` completes with the sampled `POLLERR` in every mode, and socket opcodes fail with `ENOTSOCK`. A `POLL_ADD` with `IORING_POLL_ADD_LEVEL` that registers a waiter (multishot, or with `IOSQE_ASYNC`) completes with `EPERM`. | `fuse_dev_poll` reports `EPOLLERR` without a waiter. `__io_arm_poll_handler` completes an edge-triggered poll with that mask and fails a level-triggered one with `EINVAL`. |
+| Pollable request whose `EventRegister` fails twice | After one more issue that would block, the request completes with the registration error. | The `io-wq` retry blocks in the operation. |
+| Requests on an unmounted `/dev/fuse` | The FUSE device accepts `EventRegister` and reports `POLLERR`. Every `POLL_ADD` completes with `POLLERR`, also a level-triggered one. Every socket opcode fails with `ENOTSOCK`. | `fuse_dev_poll` reports `EPOLLERR` without a waiter. `__io_arm_poll_handler` fails a level-triggered poll with `EINVAL`. A multishot request that arms first fails with `ECANCELED`. |
 | Explicit cancel CQE ordering | When a cancellation claims its target, the target CQE posts before the `ASYNC_CANCEL`, `POLL_REMOVE`, or `LINK_TIMEOUT` CQE. Under futex bucket contention, both CQEs wait together (Section 6). | Target completions run through `task_work`, without a general target-before-cancel order. |
 | Task exit, `execve`, and ring close with a non-interruptible host call | Exit, `execve`, and `close` of a ring return at once, so `Kernel.Pause` never stalls. A worker, SQPOLL batch, or `laneDrop` job in a non-interruptible host call pins only its own operands. Quiesce then returns `ErrCheckpointIOUringBusy`. | `io_uring_cancel_generic` sleeps in the exiting task until its inflight count reaches zero. |
 | `SO_LINGER` on a request drop | A drop on a verified task goroutine blocks under that task; a signal or `Kernel.Pause` interrupts it. An off-task drop runs on `laneDrop` under `dropContext` and ends early on quiesce or `Shutdown`. | Runs in `__fput` through `task_work` or a delayed workqueue. Linger is skipped when `PF_EXITING` is set (not verified). |
@@ -1467,12 +1490,20 @@ M8 adds buffer groups, buffer rings, and multishot reads.
 M9 adds all socket opcodes, multishot receive and accept, and zero-copy emulation.
 
 - **Behavior**: opcodes 9, 10, 13, 16, 26, 27, 34, 45, 47, 48, 56, 57 with the flags of Section 11.5.
-- **Files**: create its opcode file, `iouringprobe/net.go`, and its e2e test. `Ring.DenySCMRights` makes `NewSCMRights` refuse a ring with `EINVAL`.
+- **Files**: create its opcode files, `iouringprobe/net*.go`, and its e2e test. `Ring.DenySCMRights` makes `NewSCMRights` refuse a ring with `EINVAL`.
 - **Estimate**: 1,300 lines.
 
 | Test | Proves |
 | :--- | :--- |
-| `TestE2EIOUringNet` | Subtests `send-recv`, `sendmsg-recvmsg-scm-rights`, `recv-multishot-pbuf`, `recvmsg-multishot-header`, `accept-multishot`, `accept-direct-alloc`, `connect-inprogress`, `shutdown`, `socket-direct`, `bind-listen`, `send-zc-notif`, `sendmsg-zc`, `poll-first`, `sock-nonempty` pass. |
+| `TestE2EIOUringNet` | Subtests `send-recv`, `sendmsg-recvmsg-scm-rights`, `recv-multishot-pbuf`, `recvmsg-multishot-header`, `accept-multishot`, `accept-direct-alloc`, `connect-inprogress`, `shutdown`, `socket-direct`, `bind-listen`, `send-zc-notif`, `sendmsg-zc`, `poll-first`, `sock-nonempty`, `link-accept-recv`, `short-waitall`, `sqpoll-net`, `exit-armed-recv` pass. |
+| `TestIOUringSendPrepFieldValidation`, `TestIOUringRecvPrepFieldValidation`, `TestIOUringSocketOpsReadLow32Bits` | Socket opcodes refuse or ignore each SQE and `msghdr` field as Linux v6.18 does. |
+| `TestIOUringRecvSelectsBufferBeforeAttempt`, `TestIOUringRecvWithoutDataReturnsBuffer` | `RECV` and `RECVMSG` select a provided buffer before the attempt and return an unused one (Section 5.3). |
+| `TestIOUringStreamEnd`, `TestIOUringSockNonemptyBeforeFIN`, `TestIOUringMultishotRecvWaitsOnDrainedStream` | The end of a stream, `F_SOCK_NONEMPTY`, and `ENOBUFS` follow Linux on TCP and `AF_UNIX` (Section 5.3). |
+| `TestIOUringMultishotRecvDontWait`, `TestIOUringRecvAfterUnixDatagramShutdown`, `TestIOUringRecvAfterDatagramShutdown` | `MSG_DONTWAIT` ends a multishot receive, and `shutdown(SHUT_RD)` on a datagram socket ends only a single-shot receive. |
+| `TestIOUringControlDataAfterUnshare`, `TestIOUringSQPollControlDataAfterUnshare` | Parked requests with control data use the new descriptor table after `unshare(CLONE_FILES)`, except under SQPOLL (Section 3.6). |
+| `TestIOUringSendRightsReferences`, `TestIOUringRecvRightsReferences`, `TestIOUringDirectAcceptReferences` | Passed files and direct connections keep no extra reference. |
+| `TestIOUringNetlinkLastRefDrops*` | A netlink socket closes on a worker, at task exit, with a fixed file table, and at SQPOLL ring close. |
+| `TestIOUringNetReadyBetweenQuiesceAndSave`, `TestE2EIOUringCheckpointNetArmedConcurrentSandboxes` | A parked `RECV` and a multishot `ACCEPT` complete after resume and after restore, also beside a second sandbox. |
 
 #### M10a: Path Opcodes
 
