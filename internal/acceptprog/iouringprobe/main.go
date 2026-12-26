@@ -36,14 +36,15 @@ type subtest struct {
 
 // subtestAreas maps an area argument to the subtests it runs, in order.
 var subtestAreas = map[string][]subtest{
-	"core":     coreSubtests,
-	"identity": identitySubtests,
-	"io":       slices.Concat(ioExitSubtests, ioSubtests),
-	"order":    orderSubtests,
-
+	"core":        coreSubtests,
+	"files":       filesSubtests,
+	"identity":    identitySubtests,
+	"io":          slices.Concat(ioExitSubtests, ioSubtests),
+	"order":       orderSubtests,
 	"buffers":     buffersSubtests,
 	"file":        fileSubtests,
 	"integration": integrationSubtests,
+	"path":        pathSubtests,
 	"pbuf":        pbufSubtests,
 	"poll":        pollSubtests,
 	"sqpoll":      sqpollSubtests,
@@ -71,6 +72,7 @@ var probeModes = map[string]probeMode{
 	"checkpoint-dead-sqpoll-holder":  {run: plainMode(runCheckpointDeadSQPollHolder)},
 	"checkpoint-two-rings":           {run: plainMode(runCheckpointTwoRings)},
 	"checkpoint-sqpoll-fresh":        {run: plainMode(runCheckpointSQPollFresh)},
+	"checkpoint-fifo-create-worker":  {run: plainMode(runCheckpointFIFOCreateWorker)},
 	"pause-linked-write":             {run: plainMode(runPauseLinkedWrite)},
 	"worker-inflight":                {argUsage: "<capped|ok>", run: reportedArgMode(runWorkerInflight)},
 	"exit-child":                     {run: runExitChild, quiet: true},
@@ -82,14 +84,15 @@ var probeModes = map[string]probeMode{
 	"max-sqpoll":                     {argUsage: "<eperm|ok>", run: reportedArgMode(runMaxSQPoll)},
 	"sqpoll-hold":                    {argUsage: "<idle|busy>", run: argMode(runSQPollHold), quiet: true},
 	"max-buf-bytes":                  {argUsage: "<enomem|ok>", run: reportedArgMode(runMaxBufBytes)},
-
-	"buffers-fork-child":         {argUsage: "<addr> <params>", run: runBuffersForkChild, quiet: true},
-	"buffers-memlock-child":      {run: plainMode(runBuffersMemlockChild), quiet: true},
-	"identity-personality-child": {run: plainMode(runIdentityPersonalityChild), quiet: true},
-	"sqpoll-exec-stage1":         {run: plainMode(runSQPollExecStage1), quiet: true},
-	"sqpoll-exec-stage2":         {argUsage: "<fd>", run: argMode(runSQPollExecStage2), quiet: true},
-	"sqpoll-exit-child":          {run: plainMode(runSQPollExitChild), quiet: true},
-	"sqpoll-exit-holder":         {run: plainMode(runSQPollExitHolder), quiet: true},
+	"buffers-fork-child":             {argUsage: "<addr> <params>", run: runBuffersForkChild, quiet: true},
+	"buffers-memlock-child":          {run: plainMode(runBuffersMemlockChild), quiet: true},
+	"identity-personality-child":     {run: plainMode(runIdentityPersonalityChild), quiet: true},
+	"path-personality-child":         {run: runPathPersonalityChild, quiet: true},
+	"path-sharer-child":              {run: runPathSharerChild, quiet: true},
+	"sqpoll-exec-stage1":             {run: plainMode(runSQPollExecStage1), quiet: true},
+	"sqpoll-exec-stage2":             {argUsage: "<fd>", run: argMode(runSQPollExecStage2), quiet: true},
+	"sqpoll-exit-child":              {run: plainMode(runSQPollExitChild), quiet: true},
+	"sqpoll-exit-holder":             {run: plainMode(runSQPollExitHolder), quiet: true},
 }
 
 // plainMode adapts a mode that takes no argument.

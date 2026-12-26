@@ -199,12 +199,17 @@ func TestIOUringSpliceErrors(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		fixedFDs := hostarch.Addr(r.arena.reserve(4))
-		if err := putInt32Slice(r.task, fixedFDs, []int32{pathFD}); err != nil {
+		if err := registerSparseFiles(r.task, r.ringFD, hostarch.Addr(r.arena.reserve(32)), 1); err != nil {
+			return fmt.Errorf("REGISTER_FILES2 sparse: %w", err)
+		}
+		pathAddr := r.arena.reserve(16)
+		if _, err := r.task.CopyOutBytes(hostarch.Addr(pathAddr), []byte("/in.dat\x00")); err != nil {
 			return err
 		}
-		if err := registerIOUringOp(r.task, r.ringFD, linux.IORING_REGISTER_FILES, fixedFDs, 1); err != nil {
-			return fmt.Errorf("REGISTER_FILES: %w", err)
+		openPath := directOpenatSQE(pathAddr, 1)
+		openPath.opFlags = linux.O_PATH
+		if err := r.expectCQE("direct OPENAT(O_PATH)", openPath, cqeWant{res: 0}); err != nil {
+			return err
 		}
 		rfd, wfd, err := r.pipe(0)
 		if err != nil {

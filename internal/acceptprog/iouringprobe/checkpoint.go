@@ -539,3 +539,123 @@ func runPauseLinkedWrite() error {
 	}
 	return nil
 }
+
+// runCheckpointFIFOCreateWorker covers the checkpoint veto fix: an OPENAT with
+// O_WRONLY|O_CREAT|O_TRUNC blocks on an existing FIFO without a reader. It must
+// not veto checkpoint, and it must truncate no other file. READY proves only
+// the submission. A worker inside the FIFO wait at a save completes with EINTR
+// before it. A worker that had not started is requeued, and after restore it
+// waits for a reader. The probe therefore opens a reader after restore and
+// accepts one CQE that is either EINTR or a descriptor.
+//
+// The guest cannot observe that the worker entered the FIFO wait: every reader
+// open releases the wait. The rename and name reuse case, which requires EINTR,
+// lives in pkg/gvx TestIOUringCheckpointFIFOCreateOpenCompletesEINTR, which
+// waits on InterruptibleWorkers.
+func runCheckpointFIFOCreateWorker() error {
+	fifoPath := fmt.Sprintf("/tmp/iouring-ckpt-fifo-create-%d", os.Getpid())
+	keepPath := fifoPath + ".keep"
+	const keep = "keep"
+	_ = os.Remove(fifoPath)
+	if err := unix.Mkfifo(fifoPath, 0o600); err != nil {
+		return fmt.Errorf("mkfifo: %w", err)
+	}
+	defer os.Remove(fifoPath)
+	if err := os.WriteFile(keepPath, []byte(keep), 0o644); err != nil {
+		return fmt.Errorf("write %s: %w", keepPath, err)
+	}
+	defer os.Remove(keepPath)
+
+	r, err := openRing(8, ioRingSetupNoSQArray, 16)
+	if err != nil {
+		return fmt.Errorf("open ring: %w", err)
+	}
+	defer r.Close()
+
+	fifoBytes := append([]byte(fifoPath), 0)
+	r.pushSQE(ioUringSQE{
+		Opcode:   ioRingOpOpenat,
+		FD:       -100, // AT_FDCWD
+		Addr:     uint64(uintptr(unsafe.Pointer(&fifoBytes[0]))),
+		Len:      0o644,
+		OpFlags:  unix.O_WRONLY | unix.O_CREAT | unix.O_TRUNC,
+		UserData: 701,
+	})
+	if n, errno := r.enter(1, 0, 0, nil, 0); errno != 0 || n != 1 {
+		return fmt.Errorf("submit fifo create open = (%d, %w)", n, errno)
+	}
+
+	fmt.Println("READY:fifo-create-worker")
+	if err := waitContinueLine(); err != nil {
+		return err
+	}
+
+	// A reader releases an open that still waits after restore.
+	rfd, err := unix.Open(fifoPath, unix.O_RDONLY|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return fmt.Errorf("open fifo O_RDONLY: %w", err)
+	}
+	defer unix.Close(rfd)
+
+	if err := awaitFIFOCreateOpen(r, 701); err != nil {
+		return err
+	}
+	if err := expectContent(keepPath, keep); err != nil {
+		return fmt.Errorf("another file changed: %w", err)
+	}
+	if err := expectFIFOWithoutWriter(fifoPath, rfd); err != nil {
+		return err
+	}
+
+	// A duplicate completion would arrive in the same window.
+	time.Sleep(100 * time.Millisecond)
+	if head, tail := r.cqHead(), r.cqTail(); head != tail {
+		return fmt.Errorf("extra CQE after the FIFO create open: %+v", r.readCQE(head))
+	}
+	_, err = fmt.Println("VERIFIED:fifo-create-worker")
+	return err
+}
+
+// awaitFIFOCreateOpen waits for one CQE with userData. It accepts EINTR, which
+// means that quiesce interrupted the FIFO wait before a save, or a descriptor,
+// which means that the worker was requeued and the reader released it.
+func awaitFIFOCreateOpen(r *probeRing, userData uint64) error {
+	cqes, err := readCQEsWithTimeout(r, 1, 10*time.Second)
+	if err != nil {
+		return fmt.Errorf("wait for the FIFO create open: %w", err)
+	}
+	if len(cqes) != 1 || cqes[0].UserData != userData {
+		return fmt.Errorf("FIFO create open CQEs = %+v, want one CQE ud=%d", cqes, userData)
+	}
+	res := cqes[0].Res
+	if res == -int32(unix.EINTR) {
+		return nil
+	}
+	if res < 0 {
+		return fmt.Errorf("FIFO create open res = %d, want -EINTR or a descriptor", res)
+	}
+	if err := unix.Close(int(res)); err != nil {
+		return fmt.Errorf("close opened fifo fd %d: %w", res, err)
+	}
+	return nil
+}
+
+// expectFIFOWithoutWriter verifies that path is still a FIFO and that its
+// nonblocking reader rfd sees end of file rather than EAGAIN.
+func expectFIFOWithoutWriter(path string, rfd int) error {
+	var st unix.Stat_t
+	if err := unix.Lstat(path, &st); err != nil {
+		return fmt.Errorf("lstat fifo: %w", err)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFIFO {
+		return fmt.Errorf("fifo mode = %#o, want S_IFIFO", st.Mode)
+	}
+	n, err := unix.Read(rfd, make([]byte, 4))
+	if err != nil {
+		return fmt.Errorf("read fifo, want end of file: %w", err)
+	}
+	if n != 0 {
+		return fmt.Errorf("read fifo = %d bytes, want end of file", n)
+	}
+	return nil
+}

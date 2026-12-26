@@ -47,6 +47,8 @@ type linkConfState struct {
 const (
 	// ConfDirIPv4 is the directory net/ipv4/conf.
 	ConfDirIPv4 = "ipv4/conf"
+	// ConfDirIPv6 is the directory net/ipv6/conf.
+	ConfDirIPv6 = "ipv6/conf"
 	// NeighDirIPv4 is the directory net/ipv4/neigh.
 	NeighDirIPv4 = "ipv4/neigh"
 	// NeighDirIPv6 is the directory net/ipv6/neigh.

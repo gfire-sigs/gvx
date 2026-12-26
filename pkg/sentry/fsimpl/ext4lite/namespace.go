@@ -282,14 +282,19 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 	if err != nil {
 		return err
 	}
+	// A trailing slash fails after the lookup and before the write permission test, as
+	// Linux does. It gives EISDIR for a directory and ENOTDIR for any other entry.
+	if rp.MustBeDir() {
+		if child.inode.isDir() {
+			return linuxerr.EISDIR
+		}
+		return linuxerr.ENOTDIR
+	}
 	if err := mayDelete(creds, parent.inode, child.inode); err != nil {
 		return err
 	}
 	if child.inode.isDir() {
 		return linuxerr.EISDIR
-	}
-	if rp.MustBeDir() {
-		return linuxerr.ENOTDIR
 	}
 	mnt := rp.Mount()
 	if err := fs.beginWrite(mnt); err != nil {

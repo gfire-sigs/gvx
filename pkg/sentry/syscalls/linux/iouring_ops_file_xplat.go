@@ -542,14 +542,6 @@ func prepIOUringTee(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.R
 	return nil
 }
 
-func dropIOUringFile(ic *iouring.IssueContext, req *iouring.Request, f *vfs.FileDescription) {
-	if ic.Task == nil {
-		req.DeferFileDrop(f)
-	} else {
-		f.DecRef(ic.Ctx)
-	}
-}
-
 func resolveSpliceInFile(ic *iouring.IssueContext, req *iouring.Request, args *spliceArgs) (*vfs.FileDescription, error) {
 	if args.inFile != nil {
 		return args.inFile, nil

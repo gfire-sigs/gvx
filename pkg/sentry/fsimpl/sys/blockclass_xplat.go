@@ -321,20 +321,35 @@ func (fs *filesystem) queueContents(ctx context.Context, creds *auth.Credentials
 // A restore needs no code here. A checkpoint is refused for a sandbox with
 // Android devices, and the loop devices that make the named disks are Android
 // devices.
+//
+// An extension may supply devices/virtual as a file, or supply its own block
+// entry. The mount does not fail then. The entry of the extension stays, and the
+// directory of the named disks is not added.
 func (fs *filesystem) addNamedBlockDir(ctx context.Context, creds *auth.Credentials, devicesSub map[string]kernfs.Inode) {
 	if len(byNamedDiskName.disksOf(blockDisks(ctx).Devices())) == 0 {
 		return
 	}
-	block := fs.newBlockListDir(ctx, creds, byNamedDiskName)
 	virtual, ok := devicesSub["virtual"]
 	if !ok {
+		block := fs.newBlockListDir(ctx, creds, byNamedDiskName)
 		devicesSub["virtual"] = fs.newDir(ctx, creds, defaultSysDirMode, map[string]kernfs.Inode{"block": block})
 		return
 	}
+	d, ok := virtual.(*dir)
+	if !ok {
+		return
+	}
+	exists := false
+	d.OrderedChildren.ForEachChild(func(name string, _ kernfs.Inode) {
+		exists = exists || name == "block"
+	})
+	if exists {
+		return
+	}
 	// The DMI code creates the virtual directory with only the dmi entry, so
-	// "block" is a new name. Populate takes the reference on block and adds the
-	// link count, as newDir does. Insert would keep the reference of the caller.
-	d := virtual.(*dir)
+	// "block" is a new name there. Populate takes the reference on block and adds
+	// the link count, as newDir does. Insert would keep the reference of the caller.
+	block := fs.newBlockListDir(ctx, creds, byNamedDiskName)
 	d.IncLinks(d.OrderedChildren.Populate(map[string]kernfs.Inode{"block": block}))
 }
 

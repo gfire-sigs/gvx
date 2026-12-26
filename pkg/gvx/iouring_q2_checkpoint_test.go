@@ -331,3 +331,97 @@ func TestIOUringQ2RPCFSApplyThenStallWriteNoDoubleApply(t *testing.T) {
 		t.Fatalf("log.txt = %q, want %q (duplicated write detected)", string(raw), payload)
 	}
 }
+
+// TestIOUringQ2RPCFSOpenatCreateExclNoSpuriousEEXIST verifies Q-2 for OPENAT /
+// OPENAT2: flags containing O_CREAT, O_TRUNC, or O_TMPFILE are excluded from
+// checkpoint interruption/requeue so an rpcfs apply-then-stall Create never
+// re-runs and fails with spurious EEXIST, while read-only OPENAT remains
+// checkpoint-restartable.
+func TestIOUringQ2RPCFSOpenatCreateExclNoSpuriousEEXIST(t *testing.T) {
+	hostDir := t.TempDir()
+	baseCli, _, _, err := openLocalRPCFSClient(hostDir, false)
+	if err != nil {
+		t.Fatalf("openLocalRPCFSClient: %v", err)
+	}
+
+	var createCalls atomic.Int32
+	createApplied := make(chan struct{}, 2)
+	releaseCreate := make(chan struct{})
+
+	cli := &hookRPCFSClient{
+		Client: baseCli,
+		onCreate: func(ctx context.Context, rel string, mode, flags uint32) (rpcfs.Entry, error) {
+			createCalls.Add(1)
+			ent, cErr := baseCli.Create(ctx, rel, mode, flags)
+			if cErr != nil {
+				return rpcfs.Entry{}, cErr
+			}
+			createApplied <- struct{}{}
+			select {
+			case <-releaseCreate:
+				return ent, nil
+			case <-ctx.Done():
+				return rpcfs.Entry{}, linuxerr.EINTR
+			}
+		},
+	}
+
+	h := bootCkptIOUringKernel(t, "iouring-q2-openat")
+	mountHookRPCFS(t, h, hostDir, cli)
+
+	var (
+		ringFD    int32
+		params    linux.IOUringParams
+		ringsAddr hostarch.Addr
+		sqesAddr  hostarch.Addr
+		sqTail    uint32
+		cqHead    uint32
+	)
+	h.run(t, func(task *kernel.Task) error {
+		var err error
+		ringFD, params, ringsAddr, sqesAddr, err = ckptSetupRing(task, h.scratch, 8, linux.IORING_SETUP_NO_SQARRAY)
+		if err != nil {
+			return err
+		}
+		pathAddr := h.scratch + 512
+		if _, err := task.CopyOutBytes(pathAddr, append([]byte("/rpc/excl.txt"), 0)); err != nil {
+			return err
+		}
+		sqe := linux.IOUringSqe{
+			Opcode:          linux.IORING_OP_OPENAT,
+			Fd:              linux.AT_FDCWD,
+			AddrOrSpliceOff: uint64(pathAddr),
+			Len:             0o644,
+			UserData:        0x7002,
+		}
+		return newQ2RawRing(ringFD, params, ringsAddr, sqesAddr, &sqTail).submit(task, sqe, linux.O_CREAT|linux.O_EXCL|linux.O_RDWR)
+	})
+
+	select {
+	case <-createApplied:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for rpcfs Create to apply")
+	}
+
+	// PreQuiesceForSave must NOT interrupt O_CREAT|O_EXCL OPENAT; must return ErrBusy.
+	if err := iouring.PreQuiesceForSave(context.Background(), h.k, 80*time.Millisecond); !errors.Is(err, iouring.ErrBusy) {
+		close(releaseCreate)
+		t.Fatalf("PreQuiesceForSave with stalled O_CREAT|O_EXCL OPENAT = %v, want ErrBusy", err)
+	}
+
+	close(releaseCreate)
+	h.run(t, func(task *kernel.Task) error {
+		cqe, err := q2ReapOne(task, ringFD, params, ringsAddr, &cqHead)
+		if err != nil {
+			return err
+		}
+		if cqe.UserData != 0x7002 || cqe.Res < 0 {
+			return fmt.Errorf("OPENAT(O_CREAT|O_EXCL) CQE = %+v, want fd >= 0 (no spurious EEXIST)", cqe)
+		}
+		return nil
+	})
+
+	if got := createCalls.Load(); got != 1 {
+		t.Fatalf("rpcfs Create called %d times, want 1", got)
+	}
+}

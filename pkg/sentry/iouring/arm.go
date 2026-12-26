@@ -51,7 +51,7 @@ func waitMaskWithUringWake(mask waiter.EventMask, efd *eventfd.EventFileDescript
 
 // pollCallback implements waiter.EventListener for an armed io_uring request.
 // It obeys Invariant I7: it never runs an opcode body, never unregisters its
-// waiter, and acquires only taskCtx.mu and Task.taskWorkMu.
+// waiter, and acquires only the locks that I7 lists.
 //
 // +stateify savable
 type pollCallback struct {

@@ -78,7 +78,12 @@ func (fd *renderFD) getCap(ctx context.Context, uio usermem.IO, arg []byte) erro
 
 	var err error
 	switch req.Capability {
-	case drmCapPrime, drmCapSyncobj, drmCapSyncobjTimeline:
+	case drmCapPrime:
+		// A renderer that shares resources serves both directions of PRIME.
+		if fd.dev.sharer != nil {
+			req.Value = drmPrimeCapImport | drmPrimeCapExport
+		}
+	case drmCapSyncobj, drmCapSyncobjTimeline:
 		req.Value = 0
 	case drmCapTimestampMonotonic:
 		req.Value = 1

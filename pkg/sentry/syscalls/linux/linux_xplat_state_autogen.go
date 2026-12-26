@@ -8,6 +8,93 @@ import (
 	"z.gfire.dev/gvx/pkg/state"
 )
 
+func (c *closeArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.closeArgs"
+}
+
+func (c *closeArgs) StateFields() []string {
+	return []string{
+		"FD",
+		"FileSlot",
+	}
+}
+
+func (c *closeArgs) beforeSave() {}
+
+// +checklocksignore
+func (c *closeArgs) StateSave(stateSinkObject state.Sink) {
+	c.beforeSave()
+	stateSinkObject.SaveInt32(0, &c.FD)
+	stateSinkObject.SaveUint32(1, &c.FileSlot)
+}
+
+func (c *closeArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (c *closeArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadInt32(0, &c.FD)
+	stateSourceObject.LoadUint32(1, &c.FileSlot)
+}
+
+func (f *filesUpdateArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.filesUpdateArgs"
+}
+
+func (f *filesUpdateArgs) StateFields() []string {
+	return []string{
+		"Addr",
+		"Offset",
+		"NrArgs",
+		"Alloc",
+	}
+}
+
+func (f *filesUpdateArgs) beforeSave() {}
+
+// +checklocksignore
+func (f *filesUpdateArgs) StateSave(stateSinkObject state.Sink) {
+	f.beforeSave()
+	stateSinkObject.Save(0, &f.Addr)
+	stateSinkObject.SaveUint32(1, &f.Offset)
+	stateSinkObject.SaveUint32(2, &f.NrArgs)
+	stateSinkObject.SaveBool(3, &f.Alloc)
+}
+
+func (f *filesUpdateArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (f *filesUpdateArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &f.Addr)
+	stateSourceObject.LoadUint32(1, &f.Offset)
+	stateSourceObject.LoadUint32(2, &f.NrArgs)
+	stateSourceObject.LoadBool(3, &f.Alloc)
+}
+
+func (f *fixedFDInstallArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.fixedFDInstallArgs"
+}
+
+func (f *fixedFDInstallArgs) StateFields() []string {
+	return []string{
+		"NoCloexec",
+	}
+}
+
+func (f *fixedFDInstallArgs) beforeSave() {}
+
+// +checklocksignore
+func (f *fixedFDInstallArgs) StateSave(stateSinkObject state.Sink) {
+	f.beforeSave()
+	stateSinkObject.SaveBool(0, &f.NoCloexec)
+}
+
+func (f *fixedFDInstallArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (f *fixedFDInstallArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadBool(0, &f.NoCloexec)
+}
+
 func (s *syncFileRangeArgs) StateTypeName() string {
 	return "pkg/sentry/syscalls/linux.syncFileRangeArgs"
 }
@@ -265,6 +352,253 @@ func (f *fixedRWArgs) StateLoad(ctx context.Context, stateSourceObject state.Sou
 	stateSourceObject.LoadUint32(3, &f.RWFlags)
 }
 
+func (o *openatArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.openatArgs"
+}
+
+func (o *openatArgs) StateFields() []string {
+	return []string{
+		"DirFD",
+		"Path",
+		"Flags",
+		"Mode",
+		"ResolveFlags",
+		"FileIndex",
+		"Openat2",
+	}
+}
+
+func (o *openatArgs) beforeSave() {}
+
+// +checklocksignore
+func (o *openatArgs) StateSave(stateSinkObject state.Sink) {
+	o.beforeSave()
+	stateSinkObject.SaveInt32(0, &o.DirFD)
+	stateSinkObject.SaveString(1, &o.Path)
+	stateSinkObject.SaveUint64(2, &o.Flags)
+	stateSinkObject.SaveUint64(3, &o.Mode)
+	stateSinkObject.SaveUint64(4, &o.ResolveFlags)
+	stateSinkObject.SaveUint32(5, &o.FileIndex)
+	stateSinkObject.SaveBool(6, &o.Openat2)
+}
+
+func (o *openatArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (o *openatArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadInt32(0, &o.DirFD)
+	stateSourceObject.LoadString(1, &o.Path)
+	stateSourceObject.LoadUint64(2, &o.Flags)
+	stateSourceObject.LoadUint64(3, &o.Mode)
+	stateSourceObject.LoadUint64(4, &o.ResolveFlags)
+	stateSourceObject.LoadUint32(5, &o.FileIndex)
+	stateSourceObject.LoadBool(6, &o.Openat2)
+}
+
+func (s *statxArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.statxArgs"
+}
+
+func (s *statxArgs) StateFields() []string {
+	return []string{
+		"DirFD",
+		"Path",
+		"StatxAddr",
+		"Flags",
+		"Mask",
+	}
+}
+
+func (s *statxArgs) beforeSave() {}
+
+// +checklocksignore
+func (s *statxArgs) StateSave(stateSinkObject state.Sink) {
+	s.beforeSave()
+	stateSinkObject.SaveInt32(0, &s.DirFD)
+	stateSinkObject.SaveString(1, &s.Path)
+	stateSinkObject.Save(2, &s.StatxAddr)
+	stateSinkObject.SaveInt32(3, &s.Flags)
+	stateSinkObject.SaveUint32(4, &s.Mask)
+}
+
+func (s *statxArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (s *statxArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadInt32(0, &s.DirFD)
+	stateSourceObject.LoadString(1, &s.Path)
+	stateSourceObject.Load(2, &s.StatxAddr)
+	stateSourceObject.LoadInt32(3, &s.Flags)
+	stateSourceObject.LoadUint32(4, &s.Mask)
+}
+
+func (r *renameatArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.renameatArgs"
+}
+
+func (r *renameatArgs) StateFields() []string {
+	return []string{
+		"OldDirFD",
+		"OldPath",
+		"NewDirFD",
+		"NewPath",
+		"Flags",
+	}
+}
+
+func (r *renameatArgs) beforeSave() {}
+
+// +checklocksignore
+func (r *renameatArgs) StateSave(stateSinkObject state.Sink) {
+	r.beforeSave()
+	stateSinkObject.SaveInt32(0, &r.OldDirFD)
+	stateSinkObject.SaveString(1, &r.OldPath)
+	stateSinkObject.SaveInt32(2, &r.NewDirFD)
+	stateSinkObject.SaveString(3, &r.NewPath)
+	stateSinkObject.SaveUint32(4, &r.Flags)
+}
+
+func (r *renameatArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (r *renameatArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadInt32(0, &r.OldDirFD)
+	stateSourceObject.LoadString(1, &r.OldPath)
+	stateSourceObject.LoadInt32(2, &r.NewDirFD)
+	stateSourceObject.LoadString(3, &r.NewPath)
+	stateSourceObject.LoadUint32(4, &r.Flags)
+}
+
+func (u *unlinkatArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.unlinkatArgs"
+}
+
+func (u *unlinkatArgs) StateFields() []string {
+	return []string{
+		"DirFD",
+		"Path",
+		"Flags",
+	}
+}
+
+func (u *unlinkatArgs) beforeSave() {}
+
+// +checklocksignore
+func (u *unlinkatArgs) StateSave(stateSinkObject state.Sink) {
+	u.beforeSave()
+	stateSinkObject.SaveInt32(0, &u.DirFD)
+	stateSinkObject.SaveString(1, &u.Path)
+	stateSinkObject.SaveInt32(2, &u.Flags)
+}
+
+func (u *unlinkatArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (u *unlinkatArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadInt32(0, &u.DirFD)
+	stateSourceObject.LoadString(1, &u.Path)
+	stateSourceObject.LoadInt32(2, &u.Flags)
+}
+
+func (m *mkdiratArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.mkdiratArgs"
+}
+
+func (m *mkdiratArgs) StateFields() []string {
+	return []string{
+		"DirFD",
+		"Path",
+		"Mode",
+	}
+}
+
+func (m *mkdiratArgs) beforeSave() {}
+
+// +checklocksignore
+func (m *mkdiratArgs) StateSave(stateSinkObject state.Sink) {
+	m.beforeSave()
+	stateSinkObject.SaveInt32(0, &m.DirFD)
+	stateSinkObject.SaveString(1, &m.Path)
+	stateSinkObject.SaveUint32(2, &m.Mode)
+}
+
+func (m *mkdiratArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (m *mkdiratArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadInt32(0, &m.DirFD)
+	stateSourceObject.LoadString(1, &m.Path)
+	stateSourceObject.LoadUint32(2, &m.Mode)
+}
+
+func (s *symlinkatArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.symlinkatArgs"
+}
+
+func (s *symlinkatArgs) StateFields() []string {
+	return []string{
+		"Target",
+		"NewDirFD",
+		"LinkPath",
+	}
+}
+
+func (s *symlinkatArgs) beforeSave() {}
+
+// +checklocksignore
+func (s *symlinkatArgs) StateSave(stateSinkObject state.Sink) {
+	s.beforeSave()
+	stateSinkObject.SaveString(0, &s.Target)
+	stateSinkObject.SaveInt32(1, &s.NewDirFD)
+	stateSinkObject.SaveString(2, &s.LinkPath)
+}
+
+func (s *symlinkatArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (s *symlinkatArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadString(0, &s.Target)
+	stateSourceObject.LoadInt32(1, &s.NewDirFD)
+	stateSourceObject.LoadString(2, &s.LinkPath)
+}
+
+func (l *linkatArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.linkatArgs"
+}
+
+func (l *linkatArgs) StateFields() []string {
+	return []string{
+		"OldDirFD",
+		"OldPath",
+		"NewDirFD",
+		"NewPath",
+		"Flags",
+	}
+}
+
+func (l *linkatArgs) beforeSave() {}
+
+// +checklocksignore
+func (l *linkatArgs) StateSave(stateSinkObject state.Sink) {
+	l.beforeSave()
+	stateSinkObject.SaveInt32(0, &l.OldDirFD)
+	stateSinkObject.SaveString(1, &l.OldPath)
+	stateSinkObject.SaveInt32(2, &l.NewDirFD)
+	stateSinkObject.SaveString(3, &l.NewPath)
+	stateSinkObject.SaveInt32(4, &l.Flags)
+}
+
+func (l *linkatArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (l *linkatArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadInt32(0, &l.OldDirFD)
+	stateSourceObject.LoadString(1, &l.OldPath)
+	stateSourceObject.LoadInt32(2, &l.NewDirFD)
+	stateSourceObject.LoadString(3, &l.NewPath)
+	stateSourceObject.LoadInt32(4, &l.Flags)
+}
+
 func (p *provideBuffersArgs) StateTypeName() string {
 	return "pkg/sentry/syscalls/linux.provideBuffersArgs"
 }
@@ -420,6 +754,74 @@ func (f *fsyncArgs) StateLoad(ctx context.Context, stateSourceObject state.Sourc
 	stateSourceObject.LoadBool(0, &f.DataOnly)
 }
 
+func (s *setxattrArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.setxattrArgs"
+}
+
+func (s *setxattrArgs) StateFields() []string {
+	return []string{
+		"Path",
+		"Name",
+		"Value",
+		"Flags",
+	}
+}
+
+func (s *setxattrArgs) beforeSave() {}
+
+// +checklocksignore
+func (s *setxattrArgs) StateSave(stateSinkObject state.Sink) {
+	s.beforeSave()
+	stateSinkObject.SaveString(0, &s.Path)
+	stateSinkObject.SaveString(1, &s.Name)
+	stateSinkObject.SaveString(2, &s.Value)
+	stateSinkObject.SaveUint32(3, &s.Flags)
+}
+
+func (s *setxattrArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (s *setxattrArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadString(0, &s.Path)
+	stateSourceObject.LoadString(1, &s.Name)
+	stateSourceObject.LoadString(2, &s.Value)
+	stateSourceObject.LoadUint32(3, &s.Flags)
+}
+
+func (g *getxattrArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.getxattrArgs"
+}
+
+func (g *getxattrArgs) StateFields() []string {
+	return []string{
+		"Path",
+		"Name",
+		"ValueAddr",
+		"Size",
+	}
+}
+
+func (g *getxattrArgs) beforeSave() {}
+
+// +checklocksignore
+func (g *getxattrArgs) StateSave(stateSinkObject state.Sink) {
+	g.beforeSave()
+	stateSinkObject.SaveString(0, &g.Path)
+	stateSinkObject.SaveString(1, &g.Name)
+	stateSinkObject.Save(2, &g.ValueAddr)
+	stateSinkObject.SaveUint32(3, &g.Size)
+}
+
+func (g *getxattrArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (g *getxattrArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadString(0, &g.Path)
+	stateSourceObject.LoadString(1, &g.Name)
+	stateSourceObject.Load(2, &g.ValueAddr)
+	stateSourceObject.LoadUint32(3, &g.Size)
+}
+
 func (f *futexWaitRestartBlockXplat) StateTypeName() string {
 	return "pkg/sentry/syscalls/linux.futexWaitRestartBlockXplat"
 }
@@ -458,6 +860,9 @@ func (f *futexWaitRestartBlockXplat) StateLoad(ctx context.Context, stateSourceO
 }
 
 func init() {
+	state.RegisterNoHooks((*closeArgs)(nil))
+	state.RegisterNoHooks((*filesUpdateArgs)(nil))
+	state.RegisterNoHooks((*fixedFDInstallArgs)(nil))
 	state.RegisterNoHooks((*syncFileRangeArgs)(nil))
 	state.RegisterNoHooks((*fallocateArgs)(nil))
 	state.RegisterNoHooks((*ftruncateArgs)(nil))
@@ -466,10 +871,19 @@ func init() {
 	state.RegisterNoHooks((*spliceArgs)(nil))
 	state.RegisterNoHooks((*pipeArgs)(nil))
 	state.RegisterNoHooks((*fixedRWArgs)(nil))
+	state.RegisterNoHooks((*openatArgs)(nil))
+	state.RegisterNoHooks((*statxArgs)(nil))
+	state.RegisterNoHooks((*renameatArgs)(nil))
+	state.RegisterNoHooks((*unlinkatArgs)(nil))
+	state.RegisterNoHooks((*mkdiratArgs)(nil))
+	state.RegisterNoHooks((*symlinkatArgs)(nil))
+	state.RegisterNoHooks((*linkatArgs)(nil))
 	state.RegisterNoHooks((*provideBuffersArgs)(nil))
 	state.RegisterNoHooks((*removeBuffersArgs)(nil))
 	state.RegisterNoHooks((*readMultishotArgs)(nil))
 	state.RegisterNoHooks((*rwArgs)(nil))
 	state.RegisterNoHooks((*fsyncArgs)(nil))
+	state.RegisterNoHooks((*setxattrArgs)(nil))
+	state.RegisterNoHooks((*getxattrArgs)(nil))
 	state.RegisterNoHooks((*futexWaitRestartBlockXplat)(nil))
 }
