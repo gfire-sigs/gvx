@@ -392,7 +392,7 @@ func (w *Workspace) validateRenameDestinationLocked(newRel, dstPath string, src,
 	if !dstExists {
 		return false, nil
 	}
-	if !src.virtual && !dst.virtual && src.info.id == dst.info.id && !src.isDir() {
+	if !src.virtual && !dst.virtual && sameHostFile(src.info, dst.info) && !src.isDir() {
 		return true, nil
 	}
 	switch {

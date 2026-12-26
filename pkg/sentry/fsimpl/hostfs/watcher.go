@@ -729,7 +729,7 @@ func (e *watchEntry) statSelf() (st nameStat, exists bool, err error) {
 	ent, err := e.ws.lookupIn(parent, name)
 	switch {
 	case err == nil:
-		if ent.virtual || ent.info.id != e.ino.id || ent.info.kind != e.ino.kind {
+		if ent.virtual || !e.ino.matches(ent) {
 			return nameStat{}, false, nil
 		}
 		return nameStatOf(ent.info), true, nil
@@ -1080,8 +1080,8 @@ func (e *watchEntry) review(fs *filesystem, res *scanResult, touched map[string]
 			cookie = cookies[ch.pair]
 		}
 		if ch.kind == changeModify || ch.kind == changeAttrib {
-			ino := fs.inodes[ch.cur.id]
-			if ino != nil && ino.kind != ch.cur.kind {
+			ino := fs.inodes[ch.cur.inodeKey()]
+			if ino != nil && (ino.kind != ch.cur.kind || ino.replacedBy(hostInfo{fid: ch.cur.fid, fidOK: ch.cur.fidOK})) {
 				ino = nil
 			}
 			host := ch.host

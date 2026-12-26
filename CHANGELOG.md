@@ -96,6 +96,10 @@ This release boots an unmodified Android 16 image to `sys.boot_completed=1` with
   - `sys.ValidateTopologyAdditions` refuses a topology that holds `/sys/devices/system`, or `block`, `input`, or `dmi` in `/sys/devices/virtual`. A sandbox with such a topology does not start.
   - No macOS run verified this change.
 
+### Sentry and Filesystems
+
+- **Attributes of another file after a host change (`pkg/sentry/fsimpl/hostfs`)**: On Linux, `stat` could give the size, times, and inode number of another file. This happened after a host process replaced several files, for example with `git checkout`. A file with a reused inode number now gets its own inode.
+
 ### Known limitations
 
 - **Android guest**: `docs/android-guest.md` lists the limits of the Android guest and its differences from Linux.
