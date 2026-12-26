@@ -86,72 +86,86 @@ func (c *confInt) StateLoad(ctx context.Context, stateSourceObject state.Source)
 	stateSourceObject.LoadInt32(1, &c.def)
 }
 
-func (f *linkConfFile) StateTypeName() string {
-	return "pkg/sentry/fsimpl/proc.linkConfFile"
+func (n *netLinkSysctlKind) StateTypeName() string {
+	return "pkg/sentry/fsimpl/proc.netLinkSysctlKind"
 }
 
-func (f *linkConfFile) StateFields() []string {
+func (n *netLinkSysctlKind) StateFields() []string {
+	return nil
+}
+
+func (f *netLinkSysctlFile) StateTypeName() string {
+	return "pkg/sentry/fsimpl/proc.netLinkSysctlFile"
+}
+
+func (f *netLinkSysctlFile) StateFields() []string {
 	return []string{
-		"DynamicBytesFile",
-		"stack",
-		"id",
+		"netnsSysctlFile",
+		"link",
+		"kind",
 		"dir",
 		"conf",
+		"minVal",
+		"maxVal",
 	}
 }
 
-func (f *linkConfFile) beforeSave() {}
+func (f *netLinkSysctlFile) beforeSave() {}
 
 // +checklocksignore
-func (f *linkConfFile) StateSave(stateSinkObject state.Sink) {
+func (f *netLinkSysctlFile) StateSave(stateSinkObject state.Sink) {
 	f.beforeSave()
-	stateSinkObject.Save(0, &f.DynamicBytesFile)
-	stateSinkObject.Save(1, &f.stack)
-	stateSinkObject.SaveInt32(2, &f.id)
+	stateSinkObject.Save(0, &f.netnsSysctlFile)
+	stateSinkObject.SaveString(1, &f.link)
+	stateSinkObject.SaveInt(2, (*int)(&f.kind))
 	stateSinkObject.SaveString(3, &f.dir)
 	stateSinkObject.Save(4, &f.conf)
+	stateSinkObject.SaveInt32(5, &f.minVal)
+	stateSinkObject.SaveInt32(6, &f.maxVal)
 }
 
-func (f *linkConfFile) afterLoad(context.Context) {}
+func (f *netLinkSysctlFile) afterLoad(context.Context) {}
 
 // +checklocksignore
-func (f *linkConfFile) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &f.DynamicBytesFile)
-	stateSourceObject.Load(1, &f.stack)
-	stateSourceObject.LoadInt32(2, &f.id)
+func (f *netLinkSysctlFile) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &f.netnsSysctlFile)
+	stateSourceObject.LoadString(1, &f.link)
+	stateSourceObject.LoadInt(2, (*int)(&f.kind))
 	stateSourceObject.LoadString(3, &f.dir)
 	stateSourceObject.Load(4, &f.conf)
+	stateSourceObject.LoadInt32(5, &f.minVal)
+	stateSourceObject.LoadInt32(6, &f.maxVal)
 }
 
-func (f *linkForwarding) StateTypeName() string {
-	return "pkg/sentry/fsimpl/proc.linkForwarding"
+func (d *netLinkSysctlData) StateTypeName() string {
+	return "pkg/sentry/fsimpl/proc.netLinkSysctlData"
 }
 
-func (f *linkForwarding) StateFields() []string {
+func (d *netLinkSysctlData) StateFields() []string {
 	return []string{
-		"DynamicBytesFile",
-		"stack",
-		"id",
+		"netns",
+		"nicID",
+		"file",
 	}
 }
 
-func (f *linkForwarding) beforeSave() {}
+func (d *netLinkSysctlData) beforeSave() {}
 
 // +checklocksignore
-func (f *linkForwarding) StateSave(stateSinkObject state.Sink) {
-	f.beforeSave()
-	stateSinkObject.Save(0, &f.DynamicBytesFile)
-	stateSinkObject.Save(1, &f.stack)
-	stateSinkObject.SaveInt32(2, &f.id)
+func (d *netLinkSysctlData) StateSave(stateSinkObject state.Sink) {
+	d.beforeSave()
+	stateSinkObject.Save(0, &d.netns)
+	stateSinkObject.SaveInt32(1, &d.nicID)
+	stateSinkObject.Save(2, &d.file)
 }
 
-func (f *linkForwarding) afterLoad(context.Context) {}
+func (d *netLinkSysctlData) afterLoad(context.Context) {}
 
 // +checklocksignore
-func (f *linkForwarding) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &f.DynamicBytesFile)
-	stateSourceObject.Load(1, &f.stack)
-	stateSourceObject.LoadInt32(2, &f.id)
+func (d *netLinkSysctlData) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &d.netns)
+	stateSourceObject.LoadInt32(1, &d.nicID)
+	stateSourceObject.Load(2, &d.file)
 }
 
 func (f *nsRPFilter) StateTypeName() string {
@@ -180,37 +194,6 @@ func (f *nsRPFilter) afterLoad(context.Context) {}
 func (f *nsRPFilter) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &f.stack)
 	stateSourceObject.LoadBool(1, &f.isDefault)
-}
-
-func (f *linkRPFilter) StateTypeName() string {
-	return "pkg/sentry/fsimpl/proc.linkRPFilter"
-}
-
-func (f *linkRPFilter) StateFields() []string {
-	return []string{
-		"DynamicBytesFile",
-		"stack",
-		"id",
-	}
-}
-
-func (f *linkRPFilter) beforeSave() {}
-
-// +checklocksignore
-func (f *linkRPFilter) StateSave(stateSinkObject state.Sink) {
-	f.beforeSave()
-	stateSinkObject.Save(0, &f.DynamicBytesFile)
-	stateSinkObject.Save(1, &f.stack)
-	stateSinkObject.SaveInt32(2, &f.id)
-}
-
-func (f *linkRPFilter) afterLoad(context.Context) {}
-
-// +checklocksignore
-func (f *linkRPFilter) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &f.DynamicBytesFile)
-	stateSourceObject.Load(1, &f.stack)
-	stateSourceObject.LoadInt32(2, &f.id)
 }
 
 func (s *startStackStatData) StateTypeName() string {
@@ -492,7 +475,7 @@ func (d *netConfDir) StateTypeName() string {
 func (d *netConfDir) StateFields() []string {
 	return []string{
 		"lazySysDir",
-		"stack",
+		"locks",
 	}
 }
 
@@ -502,7 +485,7 @@ func (d *netConfDir) beforeSave() {}
 func (d *netConfDir) StateSave(stateSinkObject state.Sink) {
 	d.beforeSave()
 	stateSinkObject.Save(0, &d.lazySysDir)
-	stateSinkObject.Save(1, &d.stack)
+	stateSinkObject.Save(1, &d.locks)
 }
 
 func (d *netConfDir) afterLoad(context.Context) {}
@@ -510,7 +493,35 @@ func (d *netConfDir) afterLoad(context.Context) {}
 // +checklocksignore
 func (d *netConfDir) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &d.lazySysDir)
-	stateSourceObject.Load(1, &d.stack)
+	stateSourceObject.Load(1, &d.locks)
+}
+
+func (fd *netConfDirFD) StateTypeName() string {
+	return "pkg/sentry/fsimpl/proc.netConfDirFD"
+}
+
+func (fd *netConfDirFD) StateFields() []string {
+	return []string{
+		"GenericDirectoryFD",
+		"netns",
+	}
+}
+
+func (fd *netConfDirFD) beforeSave() {}
+
+// +checklocksignore
+func (fd *netConfDirFD) StateSave(stateSinkObject state.Sink) {
+	fd.beforeSave()
+	stateSinkObject.Save(0, &fd.GenericDirectoryFD)
+	stateSinkObject.Save(1, &fd.netns)
+}
+
+func (fd *netConfDirFD) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (fd *netConfDirFD) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &fd.GenericDirectoryFD)
+	stateSourceObject.Load(1, &fd.netns)
 }
 
 func (d *netLinkDir) StateTypeName() string {
@@ -519,9 +530,8 @@ func (d *netLinkDir) StateTypeName() string {
 
 func (d *netLinkDir) StateFields() []string {
 	return []string{
-		"lazySysDir",
-		"stack",
-		"id",
+		"StaticDirectory",
+		"confPath",
 		"link",
 	}
 }
@@ -531,51 +541,18 @@ func (d *netLinkDir) beforeSave() {}
 // +checklocksignore
 func (d *netLinkDir) StateSave(stateSinkObject state.Sink) {
 	d.beforeSave()
-	stateSinkObject.Save(0, &d.lazySysDir)
-	stateSinkObject.Save(1, &d.stack)
-	stateSinkObject.SaveInt32(2, &d.id)
-	stateSinkObject.SaveString(3, &d.link)
+	stateSinkObject.Save(0, &d.StaticDirectory)
+	stateSinkObject.SaveString(1, &d.confPath)
+	stateSinkObject.SaveString(2, &d.link)
 }
 
 func (d *netLinkDir) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (d *netLinkDir) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &d.lazySysDir)
-	stateSourceObject.Load(1, &d.stack)
-	stateSourceObject.LoadInt32(2, &d.id)
-	stateSourceObject.LoadString(3, &d.link)
-}
-
-func (r *routeLocalnetLinkData) StateTypeName() string {
-	return "pkg/sentry/fsimpl/proc.routeLocalnetLinkData"
-}
-
-func (r *routeLocalnetLinkData) StateFields() []string {
-	return []string{
-		"DynamicBytesFile",
-		"stack",
-		"id",
-	}
-}
-
-func (r *routeLocalnetLinkData) beforeSave() {}
-
-// +checklocksignore
-func (r *routeLocalnetLinkData) StateSave(stateSinkObject state.Sink) {
-	r.beforeSave()
-	stateSinkObject.Save(0, &r.DynamicBytesFile)
-	stateSinkObject.Save(1, &r.stack)
-	stateSinkObject.SaveInt32(2, &r.id)
-}
-
-func (r *routeLocalnetLinkData) afterLoad(context.Context) {}
-
-// +checklocksignore
-func (r *routeLocalnetLinkData) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &r.DynamicBytesFile)
-	stateSourceObject.Load(1, &r.stack)
-	stateSourceObject.LoadInt32(2, &r.id)
+	stateSourceObject.Load(0, &d.StaticDirectory)
+	stateSourceObject.LoadString(1, &d.confPath)
+	stateSourceObject.LoadString(2, &d.link)
 }
 
 func (f *boolSysctlFile) StateTypeName() string {
@@ -638,10 +615,10 @@ func init() {
 	state.RegisterNoHooks((*diskstatsData)(nil))
 	state.RegisterNoHooks((*partitionsData)(nil))
 	state.RegisterNoHooks((*confInt)(nil))
-	state.RegisterNoHooks((*linkConfFile)(nil))
-	state.RegisterNoHooks((*linkForwarding)(nil))
+	state.Register((*netLinkSysctlKind)(nil))
+	state.RegisterNoHooks((*netLinkSysctlFile)(nil))
+	state.RegisterNoHooks((*netLinkSysctlData)(nil))
 	state.RegisterNoHooks((*nsRPFilter)(nil))
-	state.RegisterNoHooks((*linkRPFilter)(nil))
 	state.RegisterNoHooks((*startStackStatData)(nil))
 	state.RegisterNoHooks((*conntrackMaxFile)(nil))
 	state.RegisterNoHooks((*conntrackCountFile)(nil))
@@ -654,8 +631,8 @@ func init() {
 	state.RegisterNoHooks((*sysctlFile)(nil))
 	state.RegisterNoHooks((*nsForwarding)(nil))
 	state.RegisterNoHooks((*netConfDir)(nil))
+	state.RegisterNoHooks((*netConfDirFD)(nil))
 	state.RegisterNoHooks((*netLinkDir)(nil))
-	state.RegisterNoHooks((*routeLocalnetLinkData)(nil))
 	state.RegisterNoHooks((*boolSysctlFile)(nil))
 	state.RegisterNoHooks((*nsBridgeNetfilter)(nil))
 }

@@ -108,7 +108,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/fsimpl/proc/tasks_sys_kmsg_xplat.go` | The files kernel/dmesg_restrict, kernel/printk_devkmsg, and kernel/printk show and set values of the kernel log of the kernel. |
 | `pkg/sentry/fsimpl/proc/tasks_sys_neigh_xplat.go` | The directories /proc/sys/net/ipv4/neigh/default and /proc/sys/net/ipv6/neigh/default hold gc_thresh1, gc_thresh2, and gc_thresh3 of the ARP table and the ND table. |
 | `pkg/sentry/fsimpl/proc/tasks_sys_node_xplat.go` | The sysctl files of the node agent (kubelet, containerd, runc, and k3s) store their values. |
-| `pkg/sentry/fsimpl/proc/tasks_sys_xplat.go` | The directories /proc/sys/net/ipv4/conf and /proc/sys/net/ipv6/conf have one subdirectory for each network link, as on Linux. |
+| `pkg/sentry/fsimpl/proc/tasks_sys_xplat.go` | The directories /proc/sys/net/{ipv4,ipv6}/{conf,neigh} expose one subdirectory for each live network link in the caller's network namespace. |
 | `pkg/sentry/fsimpl/sys/blockclass_xplat.go` | /sys/block, /sys/class/block, and /sys/dev/block list the disks of the sandbox (package blockdev). |
 | `pkg/sentry/fsimpl/sys/bpffs_object_xplat.go` | A pinned BPF object is a regular file of bpffs. |
 | `pkg/sentry/fsimpl/sys/bpffs_xplat.go` | Linux creates the empty directory /sys/fs/bpf at boot. |
