@@ -355,6 +355,14 @@ func TestProcIPv6AcceptRAPersistsAcrossDentryEviction(t *testing.T) {
 	requireProcNetnsValue(t, e.childCtx, e.root, "/sys/net/ipv6/conf/lo/accept_ra", "1\n")
 }
 
+func mustSeekProcFD(t *testing.T, ctx context.Context, fd *vfs.FileDescription, off int64, whence int32, want int64) {
+	t.Helper()
+	got, err := fd.Seek(ctx, off, whence)
+	if err != nil || got != want {
+		t.Fatalf("Seek(%d, %d) = (%d, %v), want (%d, nil)", off, whence, got, err, want)
+	}
+}
+
 func TestProcNetConfDirReaddirAndSeek(t *testing.T) {
 	e := newProcPerLinkNetnsEnv(t, false, vfs.MountOptions{})
 	childInode := e.childNS.GetInode()
@@ -375,38 +383,28 @@ func TestProcNetConfDirReaddirAndSeek(t *testing.T) {
 	// pinned to the opener's namespace.
 	wantAll := readDirNames(t, e.rootCtx, fd)
 	assertConfDirEntries(t, "full readdir", wantAll, []string{"all", "default"}, []string{"lo", "child0", "eth0"})
-	// Second read at EOF returns empty.
 	if got := readDirNames(t, e.rootCtx, fd); len(got) != 0 {
 		t.Errorf("readdir at EOF = %v, want empty", got)
 	}
 
 	// Seek past EOF: must return 0 entries and keep the offset at 100.
-	off, err := fd.Seek(e.rootCtx, 100, linux.SEEK_SET)
-	if err != nil || off != 100 {
-		t.Fatalf("Seek(100, SEEK_SET) = (%d, %v), want (100, nil)", off, err)
-	}
+	mustSeekProcFD(t, e.rootCtx, fd, 100, linux.SEEK_SET, 100)
 	if got := readDirNames(t, e.rootCtx, fd); len(got) != 0 {
 		t.Errorf("readdir past EOF = %v, want empty", got)
 	}
-	if cur, err := fd.Seek(e.rootCtx, 0, linux.SEEK_CUR); err != nil || cur != 100 {
-		t.Errorf("Seek(0, SEEK_CUR) after readdir past EOF = (%d, %v), want (100, nil)", cur, err)
-	}
+	mustSeekProcFD(t, e.rootCtx, fd, 0, linux.SEEK_CUR, 100)
 
 	// Seek to middle of dynamic links (index 5 -> "child0", "eth0").
-	if off, err := fd.Seek(e.rootCtx, 5, linux.SEEK_SET); err != nil || off != 5 {
-		t.Fatalf("Seek(5, SEEK_SET) = (%d, %v), want (5, nil)", off, err)
-	}
+	mustSeekProcFD(t, e.rootCtx, fd, 5, linux.SEEK_SET, 5)
 	if got := readDirNames(t, e.rootCtx, fd); !slices.Equal(got, []string{"child0", "eth0"}) {
 		t.Errorf("readdir from offset 5 = %v, want [child0 eth0]", got)
 	}
 
 	// Seek back to 0 and simulate a partial buffer that stops mid-dynamic-links.
-	if off, err := fd.Seek(e.rootCtx, 0, linux.SEEK_SET); err != nil || off != 0 {
-		t.Fatalf("Seek(0, SEEK_SET) = (%d, %v), want (0, nil)", off, err)
-	}
+	mustSeekProcFD(t, e.rootCtx, fd, 0, linux.SEEK_SET, 0)
 	var firstBatch []string
 	stopErr := errors.New("buffer full")
-	err = fd.IterDirents(e.rootCtx, vfs.IterDirentsCallbackFunc(func(d vfs.Dirent) error {
+	err := fd.IterDirents(e.rootCtx, vfs.IterDirentsCallbackFunc(func(d vfs.Dirent) error {
 		if len(firstBatch) == 5 {
 			return stopErr
 		}
@@ -417,7 +415,7 @@ func TestProcNetConfDirReaddirAndSeek(t *testing.T) {
 		t.Fatalf("partial IterDirents err = %v, want %v", err, stopErr)
 	}
 	rest := readDirNames(t, e.rootCtx, fd)
-	if got := append(firstBatch, rest...); !slices.Equal(got, wantAll) {
+	if got := slices.Concat(firstBatch, rest); !slices.Equal(got, wantAll) {
 		t.Errorf("split readdir = %v, want %v", got, wantAll)
 	}
 

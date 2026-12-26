@@ -17,7 +17,6 @@ package proc
 import (
 	"bytes"
 	"fmt"
-	"math"
 	"slices"
 	"strings"
 
@@ -269,13 +268,20 @@ func (fs *filesystem) linkConfFiles(ctx context.Context, root *auth.Credentials,
 		// survive dentry eviction and stay isolated per network namespace and
 		// NIC.
 		files := map[string]kernfs.Inode{
-			"accept_ra": fs.newLinkConfValueInode(ctx, root, link, netstack.ConfDirIPv6, confInt{name: "accept_ra", def: 1}, 0, 2),
+			"accept_ra": fs.newInode(ctx, root, 0644, &netLinkSysctlFile{
+				link:   link,
+				kind:   linkSysctlConfValue,
+				dir:    netstack.ConfDirIPv6,
+				conf:   confInt{name: "accept_ra", def: 1},
+				minVal: 0,
+				maxVal: 2,
+			}),
 		}
 		// Only an Android guest keeps accept_ra_defrtr, use_tempaddr, and
 		// disable_ipv6. Other guests do not have these files.
 		if k := kernel.KernelFromContext(ctx); k != nil && k.AndroidGuest() {
 			for _, c := range ipv6ConfInts {
-				files[c.name] = fs.newLinkConfValueInode(ctx, root, link, netstack.ConfDirIPv6, c, math.MinInt32, math.MaxInt32)
+				files[c.name] = fs.newLinkConfValueInode(ctx, root, link, netstack.ConfDirIPv6, c)
 			}
 		}
 		return files

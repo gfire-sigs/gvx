@@ -152,14 +152,14 @@ func (fs *filesystem) newLinkSysctlInode(ctx context.Context, root *auth.Credent
 	})
 }
 
-func (fs *filesystem) newLinkConfValueInode(ctx context.Context, root *auth.Credentials, link, dir string, conf confInt, minVal, maxVal int32) kernfs.Inode {
+func (fs *filesystem) newLinkConfValueInode(ctx context.Context, root *auth.Credentials, link, dir string, conf confInt) kernfs.Inode {
 	return fs.newInode(ctx, root, 0644, &netLinkSysctlFile{
 		link:   link,
 		kind:   linkSysctlConfValue,
 		dir:    dir,
 		conf:   conf,
-		minVal: minVal,
-		maxVal: maxVal,
+		minVal: math.MinInt32,
+		maxVal: math.MaxInt32,
 	})
 }
 
@@ -387,7 +387,7 @@ func (f *linkForwarding) Write(ctx context.Context, _ *vfs.FileDescription, src 
 func (fs *filesystem) addLinkConfValueFiles(ctx context.Context, root *auth.Credentials, link string, files map[string]kernfs.Inode) {
 	files["forwarding"] = fs.newLinkSysctlInode(ctx, root, link, linkSysctlForwarding)
 	for _, c := range ipv4ConfInts {
-		files[c.name] = fs.newLinkConfValueInode(ctx, root, link, netstack.ConfDirIPv4, c, math.MinInt32, math.MaxInt32)
+		files[c.name] = fs.newLinkConfValueInode(ctx, root, link, netstack.ConfDirIPv4, c)
 	}
 }
 
@@ -395,7 +395,7 @@ func (fs *filesystem) addLinkConfValueFiles(ctx context.Context, root *auth.Cred
 func (fs *filesystem) linkNeighFiles(ctx context.Context, root *auth.Credentials, link string) map[string]kernfs.Inode {
 	files := make(map[string]kernfs.Inode, len(ipv4NeighInts))
 	for _, c := range ipv4NeighInts {
-		files[c.name] = fs.newLinkConfValueInode(ctx, root, link, netstack.NeighDirIPv4, c, math.MinInt32, math.MaxInt32)
+		files[c.name] = fs.newLinkConfValueInode(ctx, root, link, netstack.NeighDirIPv4, c)
 	}
 	return files
 }
@@ -408,7 +408,7 @@ func (fs *filesystem) linkIPv6NeighFiles(ctx context.Context, root *auth.Credent
 		return files
 	}
 	for _, c := range ipv6NeighInts {
-		files[c.name] = fs.newLinkConfValueInode(ctx, root, link, netstack.NeighDirIPv6, c, math.MinInt32, math.MaxInt32)
+		files[c.name] = fs.newLinkConfValueInode(ctx, root, link, netstack.NeighDirIPv6, c)
 	}
 	return files
 }

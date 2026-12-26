@@ -16,6 +16,7 @@ package proc
 
 import (
 	"bytes"
+	"slices"
 	"strings"
 	"testing"
 
@@ -346,14 +347,7 @@ func TestProcTier2NodesAndOpenFDsSaveLoadRoundTrip(t *testing.T) {
 		t.Fatalf("IterDirents on restored /sys/net/ipv4/conf FD: %v", err)
 	}
 	for _, want := range []string{".", "..", "all", "default", "lo"} {
-		found := false
-		for _, got := range confEntries {
-			if got == want {
-				found = true
-				break
-			}
-		}
-		if !found {
+		if !slices.Contains(confEntries, want) {
 			t.Errorf("restored /sys/net/ipv4/conf dirents = %v, missing %q", confEntries, want)
 		}
 	}
