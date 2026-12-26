@@ -233,7 +233,14 @@ func copyOutWaitidSigInfo(ctx context.Context, uio usermem.IO, args *waitidArgs,
 // the reason err. Like Linux v6.18 io_uring/waitid.c:io_waitid_finish, it writes
 // the siginfo in both cases, and a fault replaces err.
 func finishWaitid(ic *iouring.IssueContext, req *iouring.Request, args *waitidArgs, wr *kernel.WaitResult, err error) iouring.Result {
-	if copyErr := copyOutWaitidSigInfo(ic.Ctx, req.DataIO(), args, wr); copyErr != nil {
+	if args.InfoP == 0 {
+		return iouring.Result{Err: err}
+	}
+	uio, mmErr := req.ActiveMM()
+	if mmErr != nil {
+		return iouring.Result{Err: mmErr}
+	}
+	if copyErr := copyOutWaitidSigInfo(ic.Ctx, uio, args, wr); copyErr != nil {
 		err = copyErr
 	}
 	return iouring.Result{Err: err}

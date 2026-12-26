@@ -208,9 +208,9 @@ func issueIOUringEpollWait(ic *iouring.IssueContext, req *iouring.Request) iouri
 	if err != nil {
 		return iouring.Result{Err: err}
 	}
-	uio := req.DataIO()
-	if uio == nil {
-		return iouring.Result{Err: linuxerr.EFAULT}
+	uio, err := req.ActiveMM()
+	if err != nil {
+		return iouring.Result{Err: err}
 	}
 
 	var stackEvents [16]linux.EpollEvent

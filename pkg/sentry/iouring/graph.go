@@ -70,7 +70,7 @@ func (r *Ring) setFutexWatch(req *Request, ws *futexWatchState, paused bool) {
 func (r *Ring) pauseFutexIfQuiescing(req *Request) (paused, waited bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	paused = r.registry.isQuiescing()
+	paused = r.registry != nil && (r.registry.isQuiescing() || r.registry.pool.isAbortingDrops())
 	req.futexWS, req.futexPaused = nil, paused
 	if paused {
 		waited = req.tryWaitFromIssuing()

@@ -176,7 +176,9 @@ func prepIOUringFutexSingle(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *
 		Val:  uint32(sqe.OffOrAddrOrCmdOp),
 		Mask: uint32(sqe.Addr3()),
 	})
-	req.TrackInflight()
+	if sqe.Opcode == linux.IORING_OP_FUTEX_WAIT {
+		req.TrackInflight()
+	}
 	return nil
 }
 
@@ -273,18 +275,19 @@ func issueIOUringFutexWait(ic *iouring.IssueContext, req *iouring.Request) iouri
 		return iouring.Result{Err: linuxerr.EFAULT}
 	}
 
-	target := mmFutexTarget{Context: req.SupervisorContext(), m: m}
-	if err := args.Word.checkKey(target); err != nil {
+	prepTarget := mmFutexTarget{Context: ic.Ctx, m: m}
+	if err := args.Word.checkKey(prepTarget); err != nil {
 		return iouring.Result{Err: err}
 	}
 	w := futex.NewWaiter()
-	if err := fm.WaitPrepare(w, target, args.Word.Addr, args.Word.Private, args.Val, args.Mask); err != nil {
+	if err := fm.WaitPrepare(w, prepTarget, args.Word.Addr, args.Word.Private, args.Val, args.Mask); err != nil {
 		if ic.FutexResume && linuxerr.Equals(linuxerr.EAGAIN, err) {
 			return iouring.Result{}
 		}
 		return iouring.Result{Err: err}
 	}
-	return req.ParkFutexWait(ic.Ctx, ic.FromSQPoll, fm, target, []*futex.Waiter{w}, false)
+	waitTarget := mmFutexTarget{Context: req.SupervisorContext(), m: m}
+	return req.ParkFutexWait(ic.Ctx, ic.FromSQPoll, fm, waitTarget, []*futex.Waiter{w}, false)
 }
 
 // issueIOUringFutexWaitv follows Linux v6.18
@@ -304,16 +307,17 @@ func issueIOUringFutexWaitv(ic *iouring.IssueContext, req *iouring.Request) iour
 		return iouring.Result{Err: linuxerr.EFAULT}
 	}
 
-	target := mmFutexTarget{Context: req.SupervisorContext(), m: m}
+	prepTarget := mmFutexTarget{Context: ic.Ctx, m: m}
 	for _, entry := range args.Entries {
-		if err := entry.Word.checkKey(target); err != nil {
+		if err := entry.Word.checkKey(prepTarget); err != nil {
 			return iouring.Result{Err: err}
 		}
 	}
+	waitTarget := mmFutexTarget{Context: req.SupervisorContext(), m: m}
 	waiters := make([]*futex.Waiter, 0, len(args.Entries))
 	for idx, entry := range args.Entries {
 		w := futex.NewWaiter()
-		err := fm.WaitPrepare(w, target, entry.Word.Addr, entry.Word.Private, entry.Val, linux.FUTEX_BITSET_MATCH_ANY)
+		err := fm.WaitPrepare(w, prepTarget, entry.Word.Addr, entry.Word.Private, entry.Val, linux.FUTEX_BITSET_MATCH_ANY)
 		if err == nil {
 			waiters = append(waiters, w)
 			continue
@@ -330,7 +334,7 @@ func issueIOUringFutexWaitv(ic *iouring.IssueContext, req *iouring.Request) iour
 		}
 		// Unqueue the prepared waiters off the poller and laneCont,
 		// reporting an earlier woken index rather than fail.
-		return req.UnwindFutexWaitv(ic.Ctx, fm, target, waiters, fail)
+		return req.UnwindFutexWaitv(ic.Ctx, fm, waitTarget, waiters, fail)
 	}
-	return req.ParkFutexWait(ic.Ctx, ic.FromSQPoll, fm, target, waiters, true)
+	return req.ParkFutexWait(ic.Ctx, ic.FromSQPoll, fm, waitTarget, waiters, true)
 }

@@ -15,18 +15,26 @@
 package linux
 
 import (
+	goctx "context"
 	"fmt"
 	"math"
 	"runtime"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
+	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/memmap"
+	"z.gfire.dev/gvx/pkg/sentry/pgalloc"
+	"z.gfire.dev/gvx/pkg/sentry/usage"
 )
 
 const (
@@ -569,4 +577,303 @@ func wakeFutexWaiters(task *kernel.Task, word hostarch.Addr, want int) error {
 		}
 	}
 	return nil
+}
+
+// interruptibleFutexMappable backs one page and, while blocking is set, blocks
+// Translate using ctx.Block so SIGKILL or checkpoint drop-context aborts
+// interrupt the page fault.
+type interruptibleFutexMappable struct {
+	mf *pgalloc.MemoryFile
+	fr memmap.FileRange
+
+	blocking    atomic.Bool
+	startOnce   sync.Once
+	started     chan struct{}
+	releaseOnce sync.Once
+	released    chan struct{}
+
+	mu      sync.Mutex
+	ms      memmap.MappingSpace
+	ar      hostarch.AddrRange
+	lastErr error
+}
+
+func newInterruptibleFutexMappable(t *testing.T, k *kernel.Kernel, blocking bool) *interruptibleFutexMappable {
+	t.Helper()
+	mf := k.MemoryFile()
+	fr, err := mf.Allocate(uint64(hostarch.PageSize), pgalloc.AllocOpts{Kind: usage.Anonymous})
+	if err != nil {
+		t.Fatalf("MemoryFile.Allocate: %v", err)
+	}
+	m := &interruptibleFutexMappable{
+		mf:       mf,
+		fr:       fr,
+		started:  make(chan struct{}),
+		released: make(chan struct{}),
+	}
+	m.blocking.Store(blocking)
+	t.Cleanup(func() {
+		m.release()
+		mf.DecRef(fr)
+	})
+	return m
+}
+
+func (m *interruptibleFutexMappable) release() {
+	m.releaseOnce.Do(func() { close(m.released) })
+}
+
+func (m *interruptibleFutexMappable) mmap(task *kernel.Task) (hostarch.Addr, error) {
+	return task.MemoryManager().MMap(task, memmap.MMapOpts{
+		Length:   uint64(hostarch.PageSize),
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+		Private:  true,
+		Mappable: m,
+	})
+}
+
+func (m *interruptibleFutexMappable) invalidate() {
+	m.mu.Lock()
+	ms, ar := m.ms, m.ar
+	m.mu.Unlock()
+	if ms != nil {
+		ms.Invalidate(ar, memmap.InvalidateOpts{InvalidatePrivate: true})
+	}
+}
+
+func (m *interruptibleFutexMappable) translateErr() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.lastErr
+}
+
+func (m *interruptibleFutexMappable) AddMapping(_ context.Context, ms memmap.MappingSpace, ar hostarch.AddrRange, _ uint64, _ bool) error {
+	m.mu.Lock()
+	m.ms = ms
+	m.ar = ar
+	m.mu.Unlock()
+	return nil
+}
+
+func (*interruptibleFutexMappable) RemoveMapping(context.Context, memmap.MappingSpace, hostarch.AddrRange, uint64, bool) {
+}
+
+func (*interruptibleFutexMappable) CopyMapping(context.Context, memmap.MappingSpace, hostarch.AddrRange, hostarch.AddrRange, uint64, bool) error {
+	return nil
+}
+
+func (m *interruptibleFutexMappable) Translate(ctx context.Context, required, _ memmap.MappableRange, _ hostarch.AccessType) ([]memmap.Translation, error) {
+	if m.blocking.Load() {
+		m.startOnce.Do(func() { close(m.started) })
+		if err := ctx.Block(m.released); err != nil {
+			m.mu.Lock()
+			m.lastErr = err
+			m.mu.Unlock()
+			return nil, err
+		}
+	}
+	return []memmap.Translation{{
+		Source: required,
+		File:   m.mf,
+		Offset: m.fr.Start,
+		Perms:  hostarch.ReadWrite,
+	}}, nil
+}
+
+func (*interruptibleFutexMappable) MayUseHugepages() bool { return false }
+
+func (*interruptibleFutexMappable) InvalidateUnsavable(context.Context) error { return nil }
+
+// TestIOUringFutexWaitPrepareHonorsIssueContext verifies that FUTEX_WAIT and
+// FUTEX_WAITV pass ic.Ctx (not the non-interruptible SupervisorContext) into
+// WaitPrepare so SIGKILL and checkpoint quiesce rearm aborts interrupt a
+// blocking page fault cleanly.
+func TestIOUringFutexWaitPrepareHonorsIssueContext(t *testing.T) {
+	for _, waitv := range []bool{false, true} {
+		opName := "FUTEX_WAIT"
+		if waitv {
+			opName = "FUTEX_WAITV"
+		}
+		t.Run(opName+"/SIGKILL", func(t *testing.T) {
+			testFutexWaitPrepareSIGKILL(t, waitv)
+		})
+		t.Run(opName+"/RearmAbort", func(t *testing.T) {
+			testFutexWaitPrepareRearmAbort(t, waitv)
+		})
+	}
+}
+
+func buildFutexFaultSQE(task *kernel.Task, scratch, faultAddr hostarch.Addr, waitv bool, userData uint64) (rawIOUringSQE, error) {
+	if !waitv {
+		return futexWaitOp(faultAddr, 0, userData), nil
+	}
+	word0, arrAddr := scratch+512, scratch+640
+	if err := putUserU32(task, word0, 11); err != nil {
+		return rawIOUringSQE{}, err
+	}
+	entries := []linux.FutexWaitv{
+		{Val: 11, Uaddr: uint64(word0), Flags: futexPrivateU32},
+		{Val: 0, Uaddr: uint64(faultAddr), Flags: futexPrivateU32},
+	}
+	size := (*linux.FutexWaitv)(nil).SizeBytes()
+	buf := make([]byte, len(entries)*size)
+	for i := range entries {
+		entries[i].MarshalBytes(buf[i*size:])
+	}
+	if _, err := task.CopyOutBytes(arrAddr, buf); err != nil {
+		return rawIOUringSQE{}, err
+	}
+	return rawIOUringSQE{
+		opcode:   linux.IORING_OP_FUTEX_WAITV,
+		addr:     uint64(arrAddr),
+		length:   uint32(len(entries)),
+		userData: userData,
+	}, nil
+}
+
+func testFutexWaitPrepareSIGKILL(t *testing.T, waitv bool) {
+	h := bootIOUringTestTask(t, "iouring-futex-waitprepare-sigkill")
+	peer := spawnPeerTaskWithCreds(t, h, h.task.Credentials())
+	m := newInterruptibleFutexMappable(t, h.k, true)
+
+	var r *taskRingHelper
+	peer.run(t, func(task *kernel.Task) error {
+		var err error
+		if r, err = newTaskRingHelper(task, peer.scratch, 8, 0); err != nil {
+			return err
+		}
+		faultAddr, err := m.mmap(task)
+		if err != nil {
+			return err
+		}
+		sqe, err := buildFutexFaultSQE(task, peer.scratch, faultAddr, waitv, 1)
+		if err != nil {
+			return err
+		}
+		return queueWaitOps(r, sqe)
+	})
+
+	enterDone := make(chan error, 1)
+	peer.task.RegisterWork(ioUringTaskWork(func(task *kernel.Task) {
+		r.task = task
+		_, err := enterWaitOps(r, 1)
+		enterDone <- err
+	}))
+	peer.task.Interrupt()
+
+	select {
+	case <-m.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("WaitPrepare did not fault on the blocking mappable")
+	}
+
+	// Send SIGKILL without releasing m. WaitPrepare must abort on task ctx.
+	tg := peer.task.ThreadGroup()
+	if err := h.k.SendExternalSignalThreadGroup(tg, &linux.SignalInfo{Signo: int32(linux.SIGKILL)}); err != nil {
+		t.Fatalf("SIGKILL: %v", err)
+	}
+	exited := make(chan struct{})
+	go func() {
+		tg.WaitExited()
+		close(exited)
+	}()
+	select {
+	case <-exited:
+	case <-time.After(5 * time.Second):
+		m.release()
+		<-exited
+		t.Fatal("WaitPrepare ignored SIGKILL on the submitting task context")
+	}
+	select {
+	case <-enterDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("io_uring_enter task work did not return")
+	}
+	if err := m.translateErr(); !linuxerr.Equals(linuxerr.ErrInterrupted, err) {
+		t.Fatalf("Translate error = %v, want ErrInterrupted", err)
+	}
+}
+
+func testFutexWaitPrepareRearmAbort(t *testing.T, waitv bool) {
+	h := bootIOUringTestTask(t, "iouring-futex-waitprepare-rearm")
+	m := newInterruptibleFutexMappable(t, h.k, false)
+
+	var (
+		r         *taskRingHelper
+		faultAddr hostarch.Addr
+	)
+	h.run(t, func(task *kernel.Task) error {
+		var err error
+		if r, err = newTaskRingHelper(task, h.scratch, 8, 0); err != nil {
+			return err
+		}
+		if faultAddr, err = m.mmap(task); err != nil {
+			return err
+		}
+		sqe, err := buildFutexFaultSQE(task, h.scratch, faultAddr, waitv, 7)
+		if err != nil {
+			return err
+		}
+		return armWaitOp(r, sqe)
+	})
+
+	// Pause the futex wait with a first checkpoint quiesce.
+	h.k.Pause()
+	if err := iouring.PreQuiesceForSave(goctx.Background(), h.k, 2*time.Second); err != nil {
+		h.k.Unpause()
+		t.Fatalf("first PreQuiesceForSave: %v", err)
+	}
+	if err := iouring.QuiesceForSave(goctx.Background(), h.k, 2*time.Second); err != nil {
+		h.k.Unpause()
+		t.Fatalf("first QuiesceForSave: %v", err)
+	}
+
+	// Invalidate the cached PMA and make the next fault block on ctx.
+	m.blocking.Store(true)
+	m.invalidate()
+	iouring.ResumeAfterSave(h.k)
+
+	select {
+	case <-m.started:
+	case <-time.After(5 * time.Second):
+		h.k.Unpause()
+		t.Fatal("submitFutexRearm did not fault in WaitPrepare")
+	}
+
+	// A second checkpoint quiesce must abort dropContext and re-pause cleanly.
+	if err := iouring.PreQuiesceForSave(goctx.Background(), h.k, 2*time.Second); err != nil {
+		m.release()
+		h.k.Unpause()
+		t.Fatalf("second PreQuiesceForSave: %v", err)
+	}
+	if err := iouring.QuiesceForSave(goctx.Background(), h.k, 2*time.Second); err != nil {
+		m.release()
+		h.k.Unpause()
+		t.Fatalf("second QuiesceForSave: %v", err)
+	}
+	if err := m.translateErr(); !linuxerr.Equals(linuxerr.ErrInterrupted, err) {
+		h.k.Unpause()
+		t.Fatalf("Translate error = %v, want ErrInterrupted", err)
+	}
+
+	// Allow rearm to succeed, resume, and verify the wait completes on wake
+	// without a spurious -EFAULT CQE.
+	m.blocking.Store(false)
+	iouring.ResumeAfterSave(h.k)
+	h.k.Unpause()
+
+	wantRes := int32(0)
+	if waitv {
+		wantRes = 1
+	}
+	h.run(t, func(task *kernel.Task) error {
+		if err := expectNoWaitOpCQE(r); err != nil {
+			return fmt.Errorf("spurious CQE after rearm abort: %w", err)
+		}
+		if err := wakeFutexWaiters(task, faultAddr, 1); err != nil {
+			return err
+		}
+		return expectWaitOpCQEs(r, map[uint64]int32{7: wantRes})
+	})
 }
