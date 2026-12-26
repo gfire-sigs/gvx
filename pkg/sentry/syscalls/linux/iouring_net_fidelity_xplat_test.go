@@ -25,7 +25,6 @@ import (
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
-	"z.gfire.dev/gvx/pkg/marshal"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/sockfs"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/ktime"
@@ -573,12 +572,10 @@ func TestIOUringSendWaitAllResumes(t *testing.T) {
 // most chunk bytes per call and returns (n, nil) while remaining permanently
 // writable without firing waiter notifications.
 type partialSendSocket struct {
-	vfsfd vfs.FileDescription
-	vfs.FileDescriptionDefaultImpl
-	vfs.DentryMetadataFileDescriptionImpl
-	vfs.NoLockFD
-	socket.SendReceiveTimeout
+	socket.Socket
 
+	vfsfd vfs.FileDescription
+	base  *vfs.FileDescription
 	wq    waiter.Queue
 	chunk int
 	calls int
@@ -587,7 +584,12 @@ type partialSendSocket struct {
 
 var _ socket.Socket = (*partialSendSocket)(nil)
 
-func (*partialSendSocket) Release(context.Context) {}
+func (s *partialSendSocket) Release(ctx context.Context) {
+	if s.base != nil {
+		s.base.DecRef(ctx)
+		s.base = nil
+	}
+}
 
 func (*partialSendSocket) Epollable() bool { return true }
 
@@ -604,51 +606,7 @@ func (s *partialSendSocket) EventUnregister(e *waiter.Entry) {
 	s.wq.EventUnregister(e)
 }
 
-func (*partialSendSocket) Connect(*kernel.Task, []byte, bool) *syserr.Error {
-	return syserr.ErrNotSupported
-}
-
-func (*partialSendSocket) Accept(*kernel.Task, bool, int, bool) (int32, linux.SockAddr, uint32, *syserr.Error) {
-	return 0, nil, 0, syserr.ErrNotSupported
-}
-
-func (*partialSendSocket) Bind(*kernel.Task, []byte) *syserr.Error {
-	return syserr.ErrNotSupported
-}
-
-func (*partialSendSocket) Listen(*kernel.Task, int) *syserr.Error {
-	return syserr.ErrNotSupported
-}
-
-func (*partialSendSocket) Shutdown(*kernel.Task, int) *syserr.Error {
-	return syserr.ErrNotSupported
-}
-
-func (*partialSendSocket) GetSockOpt(*kernel.Task, int, int, hostarch.Addr, int) (marshal.Marshallable, *syserr.Error) {
-	return nil, syserr.ErrNotSupported
-}
-
-func (*partialSendSocket) SetSockOpt(*kernel.Task, int, int, []byte) *syserr.Error {
-	return syserr.ErrNotSupported
-}
-
-func (*partialSendSocket) GetSockName(*kernel.Task) (linux.SockAddr, uint32, *syserr.Error) {
-	return nil, 0, syserr.ErrNotSupported
-}
-
-func (*partialSendSocket) GetPeerName(*kernel.Task) (linux.SockAddr, uint32, *syserr.Error) {
-	return nil, 0, syserr.ErrNotSupported
-}
-
-func (*partialSendSocket) GetPeerCreds(*kernel.Task) (marshal.Marshallable, *syserr.Error) {
-	return nil, syserr.ErrNotSupported
-}
-
-func (*partialSendSocket) RecvMsg(*kernel.Task, usermem.IOSequence, int, bool, ktime.Time, bool, uint64) (int, int, linux.SockAddr, uint32, socket.ControlMessages, *syserr.Error) {
-	return 0, 0, nil, 0, socket.ControlMessages{}, syserr.ErrNotSupported
-}
-
-func (s *partialSendSocket) SendMsg(t *kernel.Task, src usermem.IOSequence, _ []byte, _ int, _ bool, _ ktime.Time, _ socket.ControlMessages) (int, *syserr.Error) {
+func (s *partialSendSocket) SendMsg(t *kernel.Task, src usermem.IOSequence, _ []byte, _ int, _ bool, _ ktime.Time, _ socket.ControlMessages) (int, *syserr.Error) { //nolint:complexity // socket.Socket.SendMsg interface requires 7 parameters.
 	s.calls++
 	want := min(int(src.NumBytes()), s.chunk)
 	buf := make([]byte, want)
@@ -667,7 +625,10 @@ func (*partialSendSocket) Type() (int, linux.SockType, int) {
 }
 
 func installPartialSendSocket(n *netTest, chunk int) (int32, *partialSendSocket) {
-	s := &partialSendSocket{chunk: chunk}
+	baseFD := n.syscall("socket", Socket, linux.AF_UNIX, uintptr(linux.SOCK_STREAM), 0)
+	baseFile := n.task.GetFile(baseFD)
+	n.closeFD(baseFD)
+	s := &partialSendSocket{Socket: baseFile.Impl().(socket.Socket), base: baseFile, chunk: chunk}
 	mnt := n.task.Kernel().SocketMount()
 	d := sockfs.NewDentry(n.task, mnt)
 	defer d.DecRef(n.task)

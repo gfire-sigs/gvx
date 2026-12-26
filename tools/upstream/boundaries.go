@@ -1450,7 +1450,6 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/socket/unix", "the AF_UNIX peer credential test registers the AF_UNIX socket providers"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/inet", "io_uring socket tests boot a kernel with a root network namespace"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/socket/netstack", "io_uring socket tests open TCP sockets on a loopback netstack"},
-	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/marshal", "io_uring send tests implement socket.Socket mock methods returning marshal.Marshallable"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/fsimpl/sockfs", "io_uring send tests wrap a mock socket in a sockfs dentry"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/socket/netlink", "io_uring release tests register AF_NETLINK sockets"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/socket/netlink/route", "io_uring release tests open NETLINK_ROUTE sockets"},
