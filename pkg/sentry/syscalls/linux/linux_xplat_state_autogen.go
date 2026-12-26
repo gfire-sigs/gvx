@@ -8,6 +8,74 @@ import (
 	"z.gfire.dev/gvx/pkg/state"
 )
 
+func (e *epollCtlArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.epollCtlArgs"
+}
+
+func (e *epollCtlArgs) StateFields() []string {
+	return []string{
+		"EpFD",
+		"Op",
+		"FD",
+		"Events",
+		"Data",
+	}
+}
+
+func (e *epollCtlArgs) beforeSave() {}
+
+// +checklocksignore
+func (e *epollCtlArgs) StateSave(stateSinkObject state.Sink) {
+	e.beforeSave()
+	stateSinkObject.SaveInt32(0, &e.EpFD)
+	stateSinkObject.SaveInt32(1, &e.Op)
+	stateSinkObject.SaveInt32(2, &e.FD)
+	stateSinkObject.SaveUint32(3, &e.Events)
+	stateSinkObject.Save(4, &e.Data)
+}
+
+func (e *epollCtlArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (e *epollCtlArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadInt32(0, &e.EpFD)
+	stateSourceObject.LoadInt32(1, &e.Op)
+	stateSourceObject.LoadInt32(2, &e.FD)
+	stateSourceObject.LoadUint32(3, &e.Events)
+	stateSourceObject.Load(4, &e.Data)
+}
+
+func (e *epollWaitArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.epollWaitArgs"
+}
+
+func (e *epollWaitArgs) StateFields() []string {
+	return []string{
+		"EventsAddr",
+		"MaxEvents",
+		"AccessOK",
+	}
+}
+
+func (e *epollWaitArgs) beforeSave() {}
+
+// +checklocksignore
+func (e *epollWaitArgs) StateSave(stateSinkObject state.Sink) {
+	e.beforeSave()
+	stateSinkObject.Save(0, &e.EventsAddr)
+	stateSinkObject.SaveUint32(1, &e.MaxEvents)
+	stateSinkObject.SaveBool(2, &e.AccessOK)
+}
+
+func (e *epollWaitArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (e *epollWaitArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &e.EventsAddr)
+	stateSourceObject.LoadUint32(1, &e.MaxEvents)
+	stateSourceObject.LoadBool(2, &e.AccessOK)
+}
+
 func (c *closeArgs) StateTypeName() string {
 	return "pkg/sentry/syscalls/linux.closeArgs"
 }
@@ -93,6 +161,741 @@ func (f *fixedFDInstallArgs) afterLoad(context.Context) {}
 // +checklocksignore
 func (f *fixedFDInstallArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.LoadBool(0, &f.NoCloexec)
+}
+
+func (s *syncFileRangeArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.syncFileRangeArgs"
+}
+
+func (s *syncFileRangeArgs) StateFields() []string {
+	return []string{
+		"Offset",
+		"NBytes",
+		"Flags",
+	}
+}
+
+func (s *syncFileRangeArgs) beforeSave() {}
+
+// +checklocksignore
+func (s *syncFileRangeArgs) StateSave(stateSinkObject state.Sink) {
+	s.beforeSave()
+	stateSinkObject.SaveInt64(0, &s.Offset)
+	stateSinkObject.SaveInt64(1, &s.NBytes)
+	stateSinkObject.SaveUint32(2, &s.Flags)
+}
+
+func (s *syncFileRangeArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (s *syncFileRangeArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadInt64(0, &s.Offset)
+	stateSourceObject.LoadInt64(1, &s.NBytes)
+	stateSourceObject.LoadUint32(2, &s.Flags)
+}
+
+func (f *fallocateArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.fallocateArgs"
+}
+
+func (f *fallocateArgs) StateFields() []string {
+	return []string{
+		"Mode",
+		"Offset",
+		"Length",
+	}
+}
+
+func (f *fallocateArgs) beforeSave() {}
+
+// +checklocksignore
+func (f *fallocateArgs) StateSave(stateSinkObject state.Sink) {
+	f.beforeSave()
+	stateSinkObject.SaveUint64(0, &f.Mode)
+	stateSinkObject.SaveInt64(1, &f.Offset)
+	stateSinkObject.SaveInt64(2, &f.Length)
+}
+
+func (f *fallocateArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (f *fallocateArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadUint64(0, &f.Mode)
+	stateSourceObject.LoadInt64(1, &f.Offset)
+	stateSourceObject.LoadInt64(2, &f.Length)
+}
+
+func (f *ftruncateArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.ftruncateArgs"
+}
+
+func (f *ftruncateArgs) StateFields() []string {
+	return []string{
+		"Length",
+	}
+}
+
+func (f *ftruncateArgs) beforeSave() {}
+
+// +checklocksignore
+func (f *ftruncateArgs) StateSave(stateSinkObject state.Sink) {
+	f.beforeSave()
+	stateSinkObject.SaveInt64(0, &f.Length)
+}
+
+func (f *ftruncateArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (f *ftruncateArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadInt64(0, &f.Length)
+}
+
+func (f *fadviseArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.fadviseArgs"
+}
+
+func (f *fadviseArgs) StateFields() []string {
+	return []string{
+		"Offset",
+		"Length",
+		"Advice",
+	}
+}
+
+func (f *fadviseArgs) beforeSave() {}
+
+// +checklocksignore
+func (f *fadviseArgs) StateSave(stateSinkObject state.Sink) {
+	f.beforeSave()
+	stateSinkObject.SaveInt64(0, &f.Offset)
+	stateSinkObject.SaveInt64(1, &f.Length)
+	stateSinkObject.SaveInt32(2, &f.Advice)
+}
+
+func (f *fadviseArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (f *fadviseArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadInt64(0, &f.Offset)
+	stateSourceObject.LoadInt64(1, &f.Length)
+	stateSourceObject.LoadInt32(2, &f.Advice)
+}
+
+func (m *madviseArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.madviseArgs"
+}
+
+func (m *madviseArgs) StateFields() []string {
+	return []string{
+		"Addr",
+		"Length",
+		"Advice",
+	}
+}
+
+func (m *madviseArgs) beforeSave() {}
+
+// +checklocksignore
+func (m *madviseArgs) StateSave(stateSinkObject state.Sink) {
+	m.beforeSave()
+	stateSinkObject.Save(0, &m.Addr)
+	stateSinkObject.SaveUint64(1, &m.Length)
+	stateSinkObject.SaveInt32(2, &m.Advice)
+}
+
+func (m *madviseArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (m *madviseArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &m.Addr)
+	stateSourceObject.LoadUint64(1, &m.Length)
+	stateSourceObject.LoadInt32(2, &m.Advice)
+}
+
+func (a *spliceArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.spliceArgs"
+}
+
+func (a *spliceArgs) StateFields() []string {
+	return []string{
+		"InFD",
+		"OffIn",
+		"OffOut",
+		"Count",
+		"Flags",
+		"inFile",
+		"inFileOwned",
+	}
+}
+
+func (a *spliceArgs) beforeSave() {}
+
+// +checklocksignore
+func (a *spliceArgs) StateSave(stateSinkObject state.Sink) {
+	a.beforeSave()
+	stateSinkObject.SaveInt32(0, &a.InFD)
+	stateSinkObject.SaveInt64(1, &a.OffIn)
+	stateSinkObject.SaveInt64(2, &a.OffOut)
+	stateSinkObject.SaveInt64(3, &a.Count)
+	stateSinkObject.SaveUint32(4, &a.Flags)
+	stateSinkObject.Save(5, &a.inFile)
+	stateSinkObject.SaveBool(6, &a.inFileOwned)
+}
+
+func (a *spliceArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (a *spliceArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadInt32(0, &a.InFD)
+	stateSourceObject.LoadInt64(1, &a.OffIn)
+	stateSourceObject.LoadInt64(2, &a.OffOut)
+	stateSourceObject.LoadInt64(3, &a.Count)
+	stateSourceObject.LoadUint32(4, &a.Flags)
+	stateSourceObject.Load(5, &a.inFile)
+	stateSourceObject.LoadBool(6, &a.inFileOwned)
+}
+
+func (p *pipeArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.pipeArgs"
+}
+
+func (p *pipeArgs) StateFields() []string {
+	return []string{
+		"Addr",
+		"Flags",
+		"FileIndex",
+	}
+}
+
+func (p *pipeArgs) beforeSave() {}
+
+// +checklocksignore
+func (p *pipeArgs) StateSave(stateSinkObject state.Sink) {
+	p.beforeSave()
+	stateSinkObject.Save(0, &p.Addr)
+	stateSinkObject.SaveInt32(1, &p.Flags)
+	stateSinkObject.SaveUint32(2, &p.FileIndex)
+}
+
+func (p *pipeArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (p *pipeArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &p.Addr)
+	stateSourceObject.LoadInt32(1, &p.Flags)
+	stateSourceObject.LoadUint32(2, &p.FileIndex)
+}
+
+func (f *fixedRWArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.fixedRWArgs"
+}
+
+func (f *fixedRWArgs) StateFields() []string {
+	return []string{
+		"Iovecs",
+		"IsVectored",
+		"Offset",
+		"RWFlags",
+	}
+}
+
+func (f *fixedRWArgs) beforeSave() {}
+
+// +checklocksignore
+func (f *fixedRWArgs) StateSave(stateSinkObject state.Sink) {
+	f.beforeSave()
+	stateSinkObject.Save(0, &f.Iovecs)
+	stateSinkObject.SaveBool(1, &f.IsVectored)
+	stateSinkObject.SaveInt64(2, &f.Offset)
+	stateSinkObject.SaveUint32(3, &f.RWFlags)
+}
+
+func (f *fixedRWArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (f *fixedRWArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &f.Iovecs)
+	stateSourceObject.LoadBool(1, &f.IsVectored)
+	stateSourceObject.LoadInt64(2, &f.Offset)
+	stateSourceObject.LoadUint32(3, &f.RWFlags)
+}
+
+func (w *futexWord) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.futexWord"
+}
+
+func (w *futexWord) StateFields() []string {
+	return []string{
+		"Addr",
+		"Private",
+		"AccessOK",
+	}
+}
+
+func (w *futexWord) beforeSave() {}
+
+// +checklocksignore
+func (w *futexWord) StateSave(stateSinkObject state.Sink) {
+	w.beforeSave()
+	stateSinkObject.Save(0, &w.Addr)
+	stateSinkObject.SaveBool(1, &w.Private)
+	stateSinkObject.SaveBool(2, &w.AccessOK)
+}
+
+func (w *futexWord) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (w *futexWord) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &w.Addr)
+	stateSourceObject.LoadBool(1, &w.Private)
+	stateSourceObject.LoadBool(2, &w.AccessOK)
+}
+
+func (f *futexSingleArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.futexSingleArgs"
+}
+
+func (f *futexSingleArgs) StateFields() []string {
+	return []string{
+		"Word",
+		"Val",
+		"Mask",
+	}
+}
+
+func (f *futexSingleArgs) beforeSave() {}
+
+// +checklocksignore
+func (f *futexSingleArgs) StateSave(stateSinkObject state.Sink) {
+	f.beforeSave()
+	stateSinkObject.Save(0, &f.Word)
+	stateSinkObject.SaveUint32(1, &f.Val)
+	stateSinkObject.SaveUint32(2, &f.Mask)
+}
+
+func (f *futexSingleArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (f *futexSingleArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &f.Word)
+	stateSourceObject.LoadUint32(1, &f.Val)
+	stateSourceObject.LoadUint32(2, &f.Mask)
+}
+
+func (f *futexWaitvEntry) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.futexWaitvEntry"
+}
+
+func (f *futexWaitvEntry) StateFields() []string {
+	return []string{
+		"Word",
+		"Val",
+	}
+}
+
+func (f *futexWaitvEntry) beforeSave() {}
+
+// +checklocksignore
+func (f *futexWaitvEntry) StateSave(stateSinkObject state.Sink) {
+	f.beforeSave()
+	stateSinkObject.Save(0, &f.Word)
+	stateSinkObject.SaveUint32(1, &f.Val)
+}
+
+func (f *futexWaitvEntry) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (f *futexWaitvEntry) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &f.Word)
+	stateSourceObject.LoadUint32(1, &f.Val)
+}
+
+func (f *futexWaitvArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.futexWaitvArgs"
+}
+
+func (f *futexWaitvArgs) StateFields() []string {
+	return []string{
+		"Entries",
+	}
+}
+
+func (f *futexWaitvArgs) beforeSave() {}
+
+// +checklocksignore
+func (f *futexWaitvArgs) StateSave(stateSinkObject state.Sink) {
+	f.beforeSave()
+	stateSinkObject.Save(0, &f.Entries)
+}
+
+func (f *futexWaitvArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (f *futexWaitvArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &f.Entries)
+}
+
+func (m *msgRingArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.msgRingArgs"
+}
+
+func (m *msgRingArgs) StateFields() []string {
+	return []string{
+		"UserData",
+		"Cmd",
+		"Len",
+		"Flags",
+		"SrcFD",
+		"FileIndex",
+	}
+}
+
+func (m *msgRingArgs) beforeSave() {}
+
+// +checklocksignore
+func (m *msgRingArgs) StateSave(stateSinkObject state.Sink) {
+	m.beforeSave()
+	stateSinkObject.SaveUint64(0, &m.UserData)
+	stateSinkObject.SaveUint32(1, &m.Cmd)
+	stateSinkObject.SaveUint32(2, &m.Len)
+	stateSinkObject.SaveUint32(3, &m.Flags)
+	stateSinkObject.SaveUint32(4, &m.SrcFD)
+	stateSinkObject.SaveUint32(5, &m.FileIndex)
+}
+
+func (m *msgRingArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (m *msgRingArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadUint64(0, &m.UserData)
+	stateSourceObject.LoadUint32(1, &m.Cmd)
+	stateSourceObject.LoadUint32(2, &m.Len)
+	stateSourceObject.LoadUint32(3, &m.Flags)
+	stateSourceObject.LoadUint32(4, &m.SrcFD)
+	stateSourceObject.LoadUint32(5, &m.FileIndex)
+}
+
+func (a *recvArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.recvArgs"
+}
+
+func (a *recvArgs) StateFields() []string {
+	return []string{
+		"Ranges",
+		"MsgFlags",
+		"Requested",
+		"Done",
+		"BufferSelect",
+		"Multishot",
+		"MaxLen",
+		"SelectedBufFlags",
+		"BufCommitted",
+		"PollFirst",
+		"Polled",
+	}
+}
+
+func (a *recvArgs) beforeSave() {}
+
+// +checklocksignore
+func (a *recvArgs) StateSave(stateSinkObject state.Sink) {
+	a.beforeSave()
+	stateSinkObject.Save(0, &a.Ranges)
+	stateSinkObject.SaveInt32(1, &a.MsgFlags)
+	stateSinkObject.SaveInt64(2, &a.Requested)
+	stateSinkObject.SaveInt64(3, &a.Done)
+	stateSinkObject.SaveBool(4, &a.BufferSelect)
+	stateSinkObject.SaveBool(5, &a.Multishot)
+	stateSinkObject.SaveUint32(6, &a.MaxLen)
+	stateSinkObject.SaveUint32(7, &a.SelectedBufFlags)
+	stateSinkObject.SaveBool(8, &a.BufCommitted)
+	stateSinkObject.SaveBool(9, &a.PollFirst)
+	stateSinkObject.SaveBool(10, &a.Polled)
+}
+
+func (a *recvArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (a *recvArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &a.Ranges)
+	stateSourceObject.LoadInt32(1, &a.MsgFlags)
+	stateSourceObject.LoadInt64(2, &a.Requested)
+	stateSourceObject.LoadInt64(3, &a.Done)
+	stateSourceObject.LoadBool(4, &a.BufferSelect)
+	stateSourceObject.LoadBool(5, &a.Multishot)
+	stateSourceObject.LoadUint32(6, &a.MaxLen)
+	stateSourceObject.LoadUint32(7, &a.SelectedBufFlags)
+	stateSourceObject.LoadBool(8, &a.BufCommitted)
+	stateSourceObject.LoadBool(9, &a.PollFirst)
+	stateSourceObject.LoadBool(10, &a.Polled)
+}
+
+func (a *recvMsgArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.recvMsgArgs"
+}
+
+func (a *recvMsgArgs) StateFields() []string {
+	return []string{
+		"Recv",
+		"MsgAddr",
+		"NameAddr",
+		"NameLen",
+		"ControlAddr",
+		"ControlLen",
+	}
+}
+
+func (a *recvMsgArgs) beforeSave() {}
+
+// +checklocksignore
+func (a *recvMsgArgs) StateSave(stateSinkObject state.Sink) {
+	a.beforeSave()
+	stateSinkObject.Save(0, &a.Recv)
+	stateSinkObject.Save(1, &a.MsgAddr)
+	stateSinkObject.Save(2, &a.NameAddr)
+	stateSinkObject.SaveUint32(3, &a.NameLen)
+	stateSinkObject.Save(4, &a.ControlAddr)
+	stateSinkObject.SaveUint64(5, &a.ControlLen)
+}
+
+func (a *recvMsgArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (a *recvMsgArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &a.Recv)
+	stateSourceObject.Load(1, &a.MsgAddr)
+	stateSourceObject.Load(2, &a.NameAddr)
+	stateSourceObject.LoadUint32(3, &a.NameLen)
+	stateSourceObject.Load(4, &a.ControlAddr)
+	stateSourceObject.LoadUint64(5, &a.ControlLen)
+}
+
+func (a *sendArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.sendArgs"
+}
+
+func (a *sendArgs) StateFields() []string {
+	return []string{
+		"Ranges",
+		"To",
+		"ControlAddr",
+		"ControlLen",
+		"MsgFlags",
+		"Requested",
+		"Done",
+		"ZeroCopy",
+		"FixedBuf",
+		"Imported",
+		"BufIndex",
+		"FixedAddr",
+		"FixedLen",
+		"ReportUsage",
+		"PollFirst",
+		"Polled",
+	}
+}
+
+func (a *sendArgs) beforeSave() {}
+
+// +checklocksignore
+func (a *sendArgs) StateSave(stateSinkObject state.Sink) {
+	a.beforeSave()
+	stateSinkObject.Save(0, &a.Ranges)
+	stateSinkObject.Save(1, &a.To)
+	stateSinkObject.Save(2, &a.ControlAddr)
+	stateSinkObject.SaveUint64(3, &a.ControlLen)
+	stateSinkObject.SaveInt32(4, &a.MsgFlags)
+	stateSinkObject.SaveInt64(5, &a.Requested)
+	stateSinkObject.SaveInt64(6, &a.Done)
+	stateSinkObject.SaveBool(7, &a.ZeroCopy)
+	stateSinkObject.SaveBool(8, &a.FixedBuf)
+	stateSinkObject.SaveBool(9, &a.Imported)
+	stateSinkObject.SaveUint16(10, &a.BufIndex)
+	stateSinkObject.Save(11, &a.FixedAddr)
+	stateSinkObject.SaveUint32(12, &a.FixedLen)
+	stateSinkObject.SaveBool(13, &a.ReportUsage)
+	stateSinkObject.SaveBool(14, &a.PollFirst)
+	stateSinkObject.SaveBool(15, &a.Polled)
+}
+
+func (a *sendArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (a *sendArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &a.Ranges)
+	stateSourceObject.Load(1, &a.To)
+	stateSourceObject.Load(2, &a.ControlAddr)
+	stateSourceObject.LoadUint64(3, &a.ControlLen)
+	stateSourceObject.LoadInt32(4, &a.MsgFlags)
+	stateSourceObject.LoadInt64(5, &a.Requested)
+	stateSourceObject.LoadInt64(6, &a.Done)
+	stateSourceObject.LoadBool(7, &a.ZeroCopy)
+	stateSourceObject.LoadBool(8, &a.FixedBuf)
+	stateSourceObject.LoadBool(9, &a.Imported)
+	stateSourceObject.LoadUint16(10, &a.BufIndex)
+	stateSourceObject.Load(11, &a.FixedAddr)
+	stateSourceObject.LoadUint32(12, &a.FixedLen)
+	stateSourceObject.LoadBool(13, &a.ReportUsage)
+	stateSourceObject.LoadBool(14, &a.PollFirst)
+	stateSourceObject.LoadBool(15, &a.Polled)
+}
+
+func (s *socketArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.socketArgs"
+}
+
+func (s *socketArgs) StateFields() []string {
+	return []string{
+		"Domain",
+		"Type",
+		"Protocol",
+		"FileIndex",
+	}
+}
+
+func (s *socketArgs) beforeSave() {}
+
+// +checklocksignore
+func (s *socketArgs) StateSave(stateSinkObject state.Sink) {
+	s.beforeSave()
+	stateSinkObject.SaveInt32(0, &s.Domain)
+	stateSinkObject.SaveInt32(1, &s.Type)
+	stateSinkObject.SaveInt32(2, &s.Protocol)
+	stateSinkObject.SaveUint32(3, &s.FileIndex)
+}
+
+func (s *socketArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (s *socketArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadInt32(0, &s.Domain)
+	stateSourceObject.LoadInt32(1, &s.Type)
+	stateSourceObject.LoadInt32(2, &s.Protocol)
+	stateSourceObject.LoadUint32(3, &s.FileIndex)
+}
+
+func (s *sockAddrArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.sockAddrArgs"
+}
+
+func (s *sockAddrArgs) StateFields() []string {
+	return []string{
+		"Addr",
+		"InProgress",
+	}
+}
+
+func (s *sockAddrArgs) beforeSave() {}
+
+// +checklocksignore
+func (s *sockAddrArgs) StateSave(stateSinkObject state.Sink) {
+	s.beforeSave()
+	stateSinkObject.Save(0, &s.Addr)
+	stateSinkObject.SaveBool(1, &s.InProgress)
+}
+
+func (s *sockAddrArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (s *sockAddrArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &s.Addr)
+	stateSourceObject.LoadBool(1, &s.InProgress)
+}
+
+func (l *listenArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.listenArgs"
+}
+
+func (l *listenArgs) StateFields() []string {
+	return []string{
+		"Backlog",
+	}
+}
+
+func (l *listenArgs) beforeSave() {}
+
+// +checklocksignore
+func (l *listenArgs) StateSave(stateSinkObject state.Sink) {
+	l.beforeSave()
+	stateSinkObject.SaveUint32(0, &l.Backlog)
+}
+
+func (l *listenArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (l *listenArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadUint32(0, &l.Backlog)
+}
+
+func (s *shutdownArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.shutdownArgs"
+}
+
+func (s *shutdownArgs) StateFields() []string {
+	return []string{
+		"How",
+	}
+}
+
+func (s *shutdownArgs) beforeSave() {}
+
+// +checklocksignore
+func (s *shutdownArgs) StateSave(stateSinkObject state.Sink) {
+	s.beforeSave()
+	stateSinkObject.SaveInt32(0, &s.How)
+}
+
+func (s *shutdownArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (s *shutdownArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadInt32(0, &s.How)
+}
+
+func (a *acceptArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.acceptArgs"
+}
+
+func (a *acceptArgs) StateFields() []string {
+	return []string{
+		"Addr",
+		"AddrLen",
+		"AcceptFlags",
+		"FileIndex",
+		"Multishot",
+		"DontWait",
+		"PollFirst",
+		"Polled",
+	}
+}
+
+func (a *acceptArgs) beforeSave() {}
+
+// +checklocksignore
+func (a *acceptArgs) StateSave(stateSinkObject state.Sink) {
+	a.beforeSave()
+	stateSinkObject.Save(0, &a.Addr)
+	stateSinkObject.Save(1, &a.AddrLen)
+	stateSinkObject.SaveUint32(2, &a.AcceptFlags)
+	stateSinkObject.SaveUint32(3, &a.FileIndex)
+	stateSinkObject.SaveBool(4, &a.Multishot)
+	stateSinkObject.SaveBool(5, &a.DontWait)
+	stateSinkObject.SaveBool(6, &a.PollFirst)
+	stateSinkObject.SaveBool(7, &a.Polled)
+}
+
+func (a *acceptArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (a *acceptArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &a.Addr)
+	stateSourceObject.Load(1, &a.AddrLen)
+	stateSourceObject.LoadUint32(2, &a.AcceptFlags)
+	stateSourceObject.LoadUint32(3, &a.FileIndex)
+	stateSourceObject.LoadBool(4, &a.Multishot)
+	stateSourceObject.LoadBool(5, &a.DontWait)
+	stateSourceObject.LoadBool(6, &a.PollFirst)
+	stateSourceObject.LoadBool(7, &a.Polled)
 }
 
 func (o *openatArgs) StateTypeName() string {
@@ -342,6 +1145,99 @@ func (l *linkatArgs) StateLoad(ctx context.Context, stateSourceObject state.Sour
 	stateSourceObject.LoadInt32(4, &l.Flags)
 }
 
+func (p *provideBuffersArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.provideBuffersArgs"
+}
+
+func (p *provideBuffersArgs) StateFields() []string {
+	return []string{
+		"Addr",
+		"Length",
+		"NBufs",
+		"Bgid",
+		"StartBid",
+	}
+}
+
+func (p *provideBuffersArgs) beforeSave() {}
+
+// +checklocksignore
+func (p *provideBuffersArgs) StateSave(stateSinkObject state.Sink) {
+	p.beforeSave()
+	stateSinkObject.SaveUint64(0, &p.Addr)
+	stateSinkObject.SaveUint32(1, &p.Length)
+	stateSinkObject.SaveUint32(2, &p.NBufs)
+	stateSinkObject.SaveUint16(3, &p.Bgid)
+	stateSinkObject.SaveUint16(4, &p.StartBid)
+}
+
+func (p *provideBuffersArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (p *provideBuffersArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadUint64(0, &p.Addr)
+	stateSourceObject.LoadUint32(1, &p.Length)
+	stateSourceObject.LoadUint32(2, &p.NBufs)
+	stateSourceObject.LoadUint16(3, &p.Bgid)
+	stateSourceObject.LoadUint16(4, &p.StartBid)
+}
+
+func (r *removeBuffersArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.removeBuffersArgs"
+}
+
+func (r *removeBuffersArgs) StateFields() []string {
+	return []string{
+		"NBufs",
+		"Bgid",
+	}
+}
+
+func (r *removeBuffersArgs) beforeSave() {}
+
+// +checklocksignore
+func (r *removeBuffersArgs) StateSave(stateSinkObject state.Sink) {
+	r.beforeSave()
+	stateSinkObject.SaveUint32(0, &r.NBufs)
+	stateSinkObject.SaveUint16(1, &r.Bgid)
+}
+
+func (r *removeBuffersArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (r *removeBuffersArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadUint32(0, &r.NBufs)
+	stateSourceObject.LoadUint16(1, &r.Bgid)
+}
+
+func (r *readMultishotArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.readMultishotArgs"
+}
+
+func (r *readMultishotArgs) StateFields() []string {
+	return []string{
+		"Offset",
+		"RWFlags",
+	}
+}
+
+func (r *readMultishotArgs) beforeSave() {}
+
+// +checklocksignore
+func (r *readMultishotArgs) StateSave(stateSinkObject state.Sink) {
+	r.beforeSave()
+	stateSinkObject.SaveInt64(0, &r.Offset)
+	stateSinkObject.SaveUint32(1, &r.RWFlags)
+}
+
+func (r *readMultishotArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (r *readMultishotArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadInt64(0, &r.Offset)
+	stateSourceObject.LoadUint32(1, &r.RWFlags)
+}
+
 func (r *rwArgs) StateTypeName() string {
 	return "pkg/sentry/syscalls/linux.rwArgs"
 }
@@ -402,6 +1298,55 @@ func (f *fsyncArgs) afterLoad(context.Context) {}
 // +checklocksignore
 func (f *fsyncArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.LoadBool(0, &f.DataOnly)
+}
+
+func (a *waitidArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.waitidArgs"
+}
+
+func (a *waitidArgs) StateFields() []string {
+	return []string{
+		"IDType",
+		"ID",
+		"Options",
+		"InfoP",
+		"InfoAccessOK",
+		"TargetTG",
+		"PIDFDNonBlock",
+		"ResolvedPGID",
+		"Initialized",
+	}
+}
+
+func (a *waitidArgs) beforeSave() {}
+
+// +checklocksignore
+func (a *waitidArgs) StateSave(stateSinkObject state.Sink) {
+	a.beforeSave()
+	stateSinkObject.SaveInt32(0, &a.IDType)
+	stateSinkObject.SaveInt32(1, &a.ID)
+	stateSinkObject.SaveUint32(2, &a.Options)
+	stateSinkObject.Save(3, &a.InfoP)
+	stateSinkObject.SaveBool(4, &a.InfoAccessOK)
+	stateSinkObject.Save(5, &a.TargetTG)
+	stateSinkObject.SaveBool(6, &a.PIDFDNonBlock)
+	stateSinkObject.Save(7, &a.ResolvedPGID)
+	stateSinkObject.SaveBool(8, &a.Initialized)
+}
+
+func (a *waitidArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (a *waitidArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadInt32(0, &a.IDType)
+	stateSourceObject.LoadInt32(1, &a.ID)
+	stateSourceObject.LoadUint32(2, &a.Options)
+	stateSourceObject.Load(3, &a.InfoP)
+	stateSourceObject.LoadBool(4, &a.InfoAccessOK)
+	stateSourceObject.Load(5, &a.TargetTG)
+	stateSourceObject.LoadBool(6, &a.PIDFDNonBlock)
+	stateSourceObject.Load(7, &a.ResolvedPGID)
+	stateSourceObject.LoadBool(8, &a.Initialized)
 }
 
 func (s *setxattrArgs) StateTypeName() string {
@@ -510,9 +1455,32 @@ func (f *futexWaitRestartBlockXplat) StateLoad(ctx context.Context, stateSourceO
 }
 
 func init() {
+	state.RegisterNoHooks((*epollCtlArgs)(nil))
+	state.RegisterNoHooks((*epollWaitArgs)(nil))
 	state.RegisterNoHooks((*closeArgs)(nil))
 	state.RegisterNoHooks((*filesUpdateArgs)(nil))
 	state.RegisterNoHooks((*fixedFDInstallArgs)(nil))
+	state.RegisterNoHooks((*syncFileRangeArgs)(nil))
+	state.RegisterNoHooks((*fallocateArgs)(nil))
+	state.RegisterNoHooks((*ftruncateArgs)(nil))
+	state.RegisterNoHooks((*fadviseArgs)(nil))
+	state.RegisterNoHooks((*madviseArgs)(nil))
+	state.RegisterNoHooks((*spliceArgs)(nil))
+	state.RegisterNoHooks((*pipeArgs)(nil))
+	state.RegisterNoHooks((*fixedRWArgs)(nil))
+	state.RegisterNoHooks((*futexWord)(nil))
+	state.RegisterNoHooks((*futexSingleArgs)(nil))
+	state.RegisterNoHooks((*futexWaitvEntry)(nil))
+	state.RegisterNoHooks((*futexWaitvArgs)(nil))
+	state.RegisterNoHooks((*msgRingArgs)(nil))
+	state.RegisterNoHooks((*recvArgs)(nil))
+	state.RegisterNoHooks((*recvMsgArgs)(nil))
+	state.RegisterNoHooks((*sendArgs)(nil))
+	state.RegisterNoHooks((*socketArgs)(nil))
+	state.RegisterNoHooks((*sockAddrArgs)(nil))
+	state.RegisterNoHooks((*listenArgs)(nil))
+	state.RegisterNoHooks((*shutdownArgs)(nil))
+	state.RegisterNoHooks((*acceptArgs)(nil))
 	state.RegisterNoHooks((*openatArgs)(nil))
 	state.RegisterNoHooks((*statxArgs)(nil))
 	state.RegisterNoHooks((*renameatArgs)(nil))
@@ -520,8 +1488,12 @@ func init() {
 	state.RegisterNoHooks((*mkdiratArgs)(nil))
 	state.RegisterNoHooks((*symlinkatArgs)(nil))
 	state.RegisterNoHooks((*linkatArgs)(nil))
+	state.RegisterNoHooks((*provideBuffersArgs)(nil))
+	state.RegisterNoHooks((*removeBuffersArgs)(nil))
+	state.RegisterNoHooks((*readMultishotArgs)(nil))
 	state.RegisterNoHooks((*rwArgs)(nil))
 	state.RegisterNoHooks((*fsyncArgs)(nil))
+	state.RegisterNoHooks((*waitidArgs)(nil))
 	state.RegisterNoHooks((*setxattrArgs)(nil))
 	state.RegisterNoHooks((*getxattrArgs)(nil))
 	state.RegisterNoHooks((*futexWaitRestartBlockXplat)(nil))

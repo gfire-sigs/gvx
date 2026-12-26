@@ -70,6 +70,10 @@ const (
 	// quiesce to interrupt and requeue the request instead of failing with
 	// ErrBusy (C-1, Q-2).
 	OpCapCheckpointRestartable
+	// OpCapFixedBuffer instructs the engine to pin the registered buffer that
+	// sqe.BufIndexOrGroup names after it resolves the file. As in Linux v6.18
+	// io_import_reg_buf, an empty slot fails the request with EFAULT at issue.
+	OpCapFixedBuffer
 )
 
 // PrepContext provides submit-time user memory copies and credentials to Prep.
@@ -104,6 +108,13 @@ type Result struct {
 	// queued asynchronous state (such as POLL_ADD) and relinquished reqIssuing
 	// ownership; callers must not re-inspect req.state or finalize req (M-2).
 	Parked bool
+	// Offload reports that a ClassPoll body did nothing and must run on a
+	// worker, because its next step can wait for storage or a guest daemon.
+	// Only an Issue with a non-nil IssueContext.Task may set it. A worker
+	// body must not wait for a file that can poll. It returns ErrWouldBlock
+	// with PollFile set, and the engine arms poll and frees the worker
+	// (Request.returnToPoll).
+	Offload bool
 	// partner is set with Parked by an inline opcode whose CQE must follow
 	// the CQEs of targets that publish from their futex watchers. The
 	// issuer passes the result to Request.releaseParked (Section 2.4).
@@ -124,6 +135,7 @@ type Result struct {
 	AuxCQE    linux.IOUringCqe
 	// PollFile and PollMask optionally override the wait target when Err is
 	// linuxerr.ErrWouldBlock. Zero values default to req.File() and desc.PollMask.
+	// On a worker, only a result with PollFile arms poll.
 	PollFile *vfs.FileDescription
 	PollMask waiter.EventMask
 	// postFinish completes a secondary request (such as a cancelled timeout

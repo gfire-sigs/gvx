@@ -15,6 +15,7 @@
 package iouring
 
 import (
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -584,4 +585,52 @@ func TestPbufConcurrentSelectRecycleAndMutation(t *testing.T) {
 	}
 	close(done)
 	wg.Wait()
+}
+
+func TestPbufLegacyProvideOverflowAfterRecycle(t *testing.T) {
+	ctx, k, _, _ := newTestEnv(t, "iouring-pbuf-overflow")
+	// Raise MaxPbufLegacyBuffers above math.MaxUint16 so the group cap
+	// (EOVERFLOW) is tested directly rather than masked by ENOMEM.
+	if err := SetLimits(k, Limits{MaxPbufLegacyBuffers: math.MaxUint16 + 16}); err != nil {
+		t.Fatalf("SetLimits: %v", err)
+	}
+
+	var params linux.IOUringParams
+	fd, err := New(ctx, 4, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	r, _ := FromFile(fd)
+
+	const bgid = 3
+	if err := r.ProvideBuffers(bgid, 0x10000, 64, math.MaxUint16, 0); err != nil {
+		t.Fatalf("ProvideBuffers(MaxUint16): %v", err)
+	}
+	req := &Request{SQE: linux.IOUringSqe{BufIndexOrGroup: bgid}, ring: r}
+	if _, err := r.SelectBuffer(&IssueContext{Ctx: ctx, Ring: r}, req, 0); err != nil {
+		t.Fatalf("SelectBuffer: %v", err)
+	}
+	if err := r.ProvideBuffers(bgid, 0x2000000, 64, 1, 0); err != nil {
+		t.Fatalf("ProvideBuffers(+1 while selected): %v", err)
+	}
+	r.RecycleBuffer(req)
+
+	r.tableMu.RLock()
+	gotLen := r.pbufs.groups[bgid].legacyLen()
+	r.tableMu.RUnlock()
+	if gotLen != math.MaxUint16+1 {
+		t.Fatalf("legacyLen after RecycleBuffer = %d, want %d", gotLen, math.MaxUint16+1)
+	}
+
+	if err := r.ProvideBuffers(bgid, 0x3000000, 64, 1, 0); !linuxerr.Equals(linuxerr.EOVERFLOW, err) {
+		t.Fatalf("ProvideBuffers(when legacyLen > MaxUint16) err = %v, want EOVERFLOW", err)
+	}
+
+	r.tableMu.RLock()
+	gotLen = r.pbufs.groups[bgid].legacyLen()
+	r.tableMu.RUnlock()
+	if gotLen != math.MaxUint16+1 {
+		t.Fatalf("legacyLen after rejected ProvideBuffers = %d, want %d", gotLen, math.MaxUint16+1)
+	}
 }

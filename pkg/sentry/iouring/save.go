@@ -493,13 +493,26 @@ func (r *Ring) submitFutexRearm(req *Request) {
 		if !res.Parked {
 			// If another checkpoint quiesce aborted dropContext while
 			// WaitPrepare was faulting in the guest futex word, mm.LoadUint32
-			// translates ErrInterrupted into EFAULT. Re-pause instead of
-			// failing the guest wait with a spurious -EFAULT CQE.
+			// translates ErrInterrupted into EFAULT. Re-pause while quiesce
+			// or drop abort is active, or retry on a fresh dropContext if a
+			// rollback already ended it, instead of failing the guest wait
+			// with a spurious -EFAULT CQE.
 			if linuxerr.Equals(linuxerr.EFAULT, res.Err) && (dctx.Interrupted() || r.registry.isQuiescing()) {
 				if paused, waited := r.pauseFutexIfQuiescing(req); paused {
 					if waited && req.cancelled.Load() != 0 {
 						req.cancel(dctx)
 					}
+					return
+				}
+				if dctx.Interrupted() {
+					r.mu.Lock()
+					closed := r.closed
+					r.mu.Unlock()
+					if closed || req.cancelled.Load() != 0 {
+						req.finishFromIssuing(dctx, req.canceledResult(dctx, false), true)
+						return
+					}
+					r.submitFutexRearm(req)
 					return
 				}
 			}
@@ -783,6 +796,7 @@ func reopenWorkers(k *kernel.Kernel, reg *Registry) {
 	reg.workers.openGate()
 	rings := reg.snapshotRings()
 	for _, r := range rings {
+		resumeRingPausedFutexes(r)
 		r.workerCap.drainReady(reg.workers)
 		r.vfsfd.DecRef(sctx)
 	}
@@ -1079,6 +1093,38 @@ func resumeRingTimers(r *Ring) {
 	}
 }
 
+// resumeRingPausedFutexes re-arms any futex waits on r that were paused during
+// PreQuiesceForSave or QuiesceForSave.
+func resumeRingPausedFutexes(r *Ring) {
+	var futexReqs []*Request
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	for _, req := range r.inflight {
+		if req != nil && req.futexPaused {
+			futexReqs = append(futexReqs, req)
+		}
+	}
+	r.mu.Unlock()
+	rearmPausedFutexes(r, futexReqs)
+}
+
+func rearmPausedFutexes(r *Ring, futexReqs []*Request) {
+	for _, req := range futexReqs {
+		if !req.tryEnterIssuingFromWaiting() {
+			continue
+		}
+		if !req.futexPaused {
+			req.tryWaitFromIssuing()
+			continue
+		}
+		r.setFutexWatch(req, nil, false)
+		r.submitFutexRearm(req)
+	}
+}
+
 // resumeRingNonTimers re-arms paused futex requests (M-3) and enqueues every
 // reqArmed request for one readiness pass (M-1, M-2).
 func resumeRingNonTimers(r *Ring) {
@@ -1104,17 +1150,7 @@ func resumeRingNonTimers(r *Ring) {
 	}
 	r.mu.Unlock()
 
-	for _, req := range futexReqs {
-		if !req.tryEnterIssuingFromWaiting() {
-			continue
-		}
-		if !req.futexPaused {
-			req.tryWaitFromIssuing()
-			continue
-		}
-		r.setFutexWatch(req, nil, false)
-		r.submitFutexRearm(req)
-	}
+	rearmPausedFutexes(r, futexReqs)
 
 	// M-1 / M-2: Enqueue every armed request unconditionally for one readiness
 	// pass. pollCallback.NotifyEvent's quiesce gate (arm.go) drops late wakes

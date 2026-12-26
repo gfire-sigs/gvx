@@ -429,6 +429,13 @@ func (req *Request) MarkRetryPending() {
 	req.retryPending.Store(1)
 }
 
+// TrackInflight makes the exit of the submitter cancel req on every kind of
+// ring, as Linux v6.18 io_uring/io_uring.c:io_req_track_inflight does. Prep
+// calls it, before req is published.
+func (req *Request) TrackInflight() {
+	req.trackInflight = true
+}
+
 // --- Atomic state transition helpers (all callers governed by Invariant I5) ---
 
 func (req *Request) tryEnterIssuingFromPrepared() bool {
@@ -483,9 +490,20 @@ func (req *Request) tryRequeueFromRunning() bool {
 	return req.state.CompareAndSwap(reqRunning, reqQueued)
 }
 
+func (req *Request) tryEnterIssuingFromRunning() bool {
+	return req.state.CompareAndSwap(reqRunning, reqIssuing)
+}
+
 // tryWinCompletionFromIssuing transitions reqIssuing to reqCompleting.
 func (req *Request) tryWinCompletionFromIssuing() bool {
 	return req.state.CompareAndSwap(reqIssuing, reqCompleting)
+}
+
+// tryWinCompletionFromWaiting transitions reqWaiting to reqCompleting for a
+// futex watcher that received a wake. A cancel never sees the request in
+// reqIssuing, which it would report as running (-EALREADY).
+func (req *Request) tryWinCompletionFromWaiting() bool {
+	return req.state.CompareAndSwap(reqWaiting, reqCompleting)
 }
 
 // tryWinCompletionFromRunning transitions reqRunning to reqCompleting.
@@ -665,14 +683,52 @@ func (req *Request) cancelOffload(ctx context.Context) bool {
 // interrupted a live worker context. When the cancel loses the claim after
 // interrupting, the worker may complete req with -EINTR before the caller
 // reads its state; the target was still running when the cancel found it.
+//
+// If req publishes from its futex watcher and ctx is a task that may wait
+// (IORING_REGISTER_SYNC_CANCEL), tryCancel waits for that watcher, so won is
+// false if a FUTEX_WAKE had already taken req (W-2). A signal ends the wait
+// with won set. With any other ctx, won reports only the claim.
 func (req *Request) tryCancel(ctx context.Context, offload bool) (won, interrupted bool) {
-	return req.tryCancelFor(ctx, offload, nil, nil)
+	if won, interrupted = req.claimCancel(); !won {
+		return false, interrupted
+	}
+	ws := req.futexWS
+	t, _ := ctx.(*kernel.Task)
+	wait := ws != nil && t != nil && !offload
+	if wait {
+		ws.published = make(chan struct{})
+	}
+	req.finalizeCollect(ctx, req.canceledResult(ctx, offload), true, offload, nil)
+	if wait && t.Block(ws.published) == nil {
+		won = !ws.lostCancel
+	}
+	return won, interrupted
 }
 
-// tryCancelFor is tryCancel for an ASYNC_CANCEL self. If self wins req and
-// req publishes from its futex watcher, self becomes req's partner through
-// *pp, which tryCancelFor allocates on first use.
+// tryCancelFor is tryCancel for an ASYNC_CANCEL self, or for an issuer that
+// passes a nil self because it must not wait. If self wins req and req
+// publishes from its futex watcher, self becomes req's partner through *pp,
+// which tryCancelFor allocates on first use. won is then provisional: the
+// watcher corrects the result of self if a FUTEX_WAKE had taken req (W-2).
 func (req *Request) tryCancelFor(ctx context.Context, offload bool, self *Request, pp **partner) (won, interrupted bool) {
+	if won, interrupted = req.claimCancel(); !won {
+		return false, interrupted
+	}
+	// claimCancel ordered this read after ParkFutexWait stored futexWS, and
+	// only req's owner clears it.
+	if self != nil && req.futexWS != nil {
+		if *pp == nil {
+			*pp = &partner{req: self, pending: 1}
+		}
+		req.ring.attachPartner(req, *pp)
+	}
+	req.finalizeCollect(ctx, req.canceledResult(ctx, offload), true, offload, nil)
+	return true, interrupted
+}
+
+// claimCancel marks req cancelled, interrupts a running worker, and tries to
+// move req to reqCompleting. If won, the caller must finalize req.
+func (req *Request) claimCancel() (won, interrupted bool) {
 	// A completed request is not found, as Linux io-wq clears cur_work
 	// before it completes the work. Neither mark it nor interrupt its
 	// stale context.
@@ -684,19 +740,7 @@ func (req *Request) tryCancelFor(ctx context.Context, offload bool, self *Reques
 		wctx.Interrupt()
 		interrupted = true
 	}
-	if !req.tryWinCancel() {
-		return false, interrupted
-	}
-	// tryWinCancel ordered this read after ParkFutexWait stored futexWS, and
-	// only req's owner clears it.
-	if self != nil && req.futexWS != nil {
-		if *pp == nil {
-			*pp = &partner{req: self, pending: 1}
-		}
-		req.ring.attachPartner(req, *pp)
-	}
-	req.finalizeCollect(ctx, req.canceledResult(ctx, offload), true, offload, nil)
-	return true, interrupted
+	return req.tryWinCancel(), interrupted
 }
 
 // DeferFileDrop attaches f to req so its DecRef runs after Ring.inflightWG.Done
@@ -925,7 +969,7 @@ func (req *Request) releaseOwnedRefs(ctx context.Context) bool {
 //     finalizeCollect detaches the watcher and settles it with a
 //     continuation; the watcher unqueues every waiter via fm.WaitComplete
 //     and then runs that continuation, which finalizes req. When a wake wins
-//     tryEnterIssuingFromWaiting, finishFromIssuing enters finalizeCollect,
+//     tryWinCompletionFromWaiting, the watcher calls finalizeCollect,
 //     which acquires TryIncRef before inflightWG.Done and drops it after
 //     follow-ups and external refs finish.
 //   - Child-event callback (ThreadGroup.EventRegisterChildren for WAITID): uses
@@ -965,10 +1009,19 @@ func (req *Request) finalizeCollect(ctx context.Context, res Result, async bool,
 	req.workerCtx.Store(nil)
 	// Phase 3 (settle): a request parked on a futex publishes from its
 	// watcher after fm.WaitComplete, so the caller never waits for a
-	// contended futex bucket (W-1).
+	// contended futex bucket (W-1). Only a cancel claims such a request, and
+	// it loses to a wake that took a waiter first (W-2).
 	if ws := r.takeFutexWatch(req); ws != nil {
-		ws.settle(func(wctx context.Context, _ bool, _ int) {
+		ws.settle(func(wctx context.Context, woken bool, idx int) {
+			if woken {
+				res = futexWokenResult(ws.waitv, idx)
+				r.loseCancel(req)
+			}
 			req.finalizeCollect(wctx, res, async, false, nil)
+			if ws.published != nil {
+				ws.lostCancel = woken
+				close(ws.published)
+			}
 		})
 		return false
 	}
@@ -1204,6 +1257,14 @@ func resultToCQE(userData uint64, res Result) linux.IOUringCqe {
 	}
 }
 
+// setDispatchedSite records a new site of an in-flight request.
+func (req *Request) setDispatchedSite(site execSite) {
+	r := req.ring
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	req.dispatchedSite = site
+}
+
 // dispatchWorker moves req from reqIssuing to reqQueued and submits it to the
 // per-sandbox workerPool.
 func (req *Request) dispatchWorker(ctx context.Context) {
@@ -1224,9 +1285,45 @@ func (req *Request) dispatchWorker(ctx context.Context) {
 	req.ring.submitWorker(req)
 }
 
+// pollReturn names the file that a worker body found not ready.
+type pollReturn struct {
+	ctx  context.Context
+	file *vfs.FileDescription
+	mask waiter.EventMask
+}
+
+// returnToPoll arms poll for a request whose worker body returned
+// ErrWouldBlock with a PollFile, as Linux v6.18 io_wq_submit_work arms poll
+// from io-wq. The next event sends req to task work, which offloads it again.
+//
+// Invariant N1 extends to workers: req.waitEntry stays registered while req
+// is queued or runs on a worker, and runOnWorker clears req.woken before the
+// body starts. rearmPollTarget then parks req unless an event arrived since.
+// It does not test readiness, so a pipe that reports room but refuses an
+// atomic write gets one attempt per event.
+//
+// An owner that exits during the body needs no test here. The exit sweep of
+// its last thread (cancelTaskRequests) cancels each request that pins the
+// thread group, and Request.cancelled then keeps req from parking. The sweep
+// sees every pin, because an opcode that sets Result.Offload pins the
+// descriptor table at submission (OpCapNeedFDTable). A body that takes its
+// first pin of an MM or FDTable on a worker must not set Result.PollFile.
+//
+// Precondition: req is in reqRunning, its body returned, and
+// workerPool.runLoop, the only caller, removed it from runningReqs. Another
+// worker can run req before returnToPoll returns.
+func (req *Request) returnToPoll(p *pollReturn) {
+	if !req.tryEnterIssuingFromRunning() {
+		return
+	}
+	req.setDispatchedSite(sitePoll)
+	req.rearmPollTarget(p.ctx, p.file, p.mask)
+}
+
 // runOnWorker executes req on a sandbox workerPool goroutine and releases its
-// per-ring worker cap slot upon completion.
-func (req *Request) runOnWorker() {
+// per-ring worker cap slot when the body ends. A non-nil result means that req
+// did not complete, and that the caller must pass it to returnToPoll.
+func (req *Request) runOnWorker() *pollReturn {
 	r := req.ring
 	requeued := false
 	if r != nil && r.registry != nil {
@@ -1238,7 +1335,7 @@ func (req *Request) runOnWorker() {
 	}
 
 	if !req.tryStartWorkerFromQueued() {
-		return
+		return nil
 	}
 	wctx := req.workerCtx.Load()
 	if wctx == nil {
@@ -1262,7 +1359,7 @@ func (req *Request) runOnWorker() {
 			wctx.Interrupt()
 			req.workerCtx.Store(nil)
 			req.finishFromRunning(wctx, Result{Err: linuxerr.ECANCELED})
-			return
+			return nil
 		}
 		defer r.vfsfd.DecRef(wctx)
 	}
@@ -1274,7 +1371,7 @@ func (req *Request) runOnWorker() {
 			req.workerCtx.Store(nil)
 			req.finishFromRunning(wctx, Result{Err: linuxerr.ECANCELED})
 		}
-		return
+		return nil
 	}
 	tryRequeue := func() bool {
 		// Recycle any uncommitted provided buffer before requeuing so the
@@ -1308,9 +1405,10 @@ func (req *Request) runOnWorker() {
 		(r.registry.workers.isGateClosed() || wctx.quiesceRequeue.Load() != 0) &&
 		req.cancelled.Load() == 0 {
 		if tryRequeue() {
-			return
+			return nil
 		}
 	}
+	req.woken.Store(0)
 	ic := &IssueContext{
 		Ctx:       wctx,
 		Task:      nil,
@@ -1321,13 +1419,17 @@ func (req *Request) runOnWorker() {
 	if r == nil {
 		req.workerCtx.Store(nil)
 		req.state.Store(reqDone)
-		return
+		return nil
+	}
+	if res.PollFile != nil && linuxerr.Equals(linuxerr.ErrWouldBlock, res.Err) {
+		req.workerCtx.Store(nil)
+		return &pollReturn{ctx: wctx, file: res.PollFile, mask: res.PollMask}
 	}
 	if res.partner != nil {
 		req.workerCtx.Store(nil)
 		var owned bool
 		if res, owned = req.releaseParked(nil, res); !owned {
-			return
+			return nil
 		}
 	}
 	// Checkpoint quiesce soft-interrupted this body (Section 9.2). A body that
@@ -1349,7 +1451,7 @@ func (req *Request) runOnWorker() {
 	if wctx.quiesceRequeue.Load() != 0 && req.cancelled.Load() == 0 && isQuiesceInterrupt {
 		if class&quiesceClassRestartable != 0 || (class&quiesceClassTracked != 0 && !wctx.HasSideEffect()) {
 			if tryRequeue() {
-				return
+				return nil
 			}
 		} else {
 			res = Result{Err: linuxerr.EINTR}
@@ -1376,4 +1478,5 @@ func (req *Request) runOnWorker() {
 	// before the request leaves reqRunning.
 	req.workerCtx.Store(nil)
 	req.finishFromRunning(wctx, res)
+	return nil
 }
