@@ -72,8 +72,20 @@ type TaskConfig struct {
 	// NoNewPrivs determines if the task can gain new privileges.
 	NoNewPrivs bool
 
+	// Scheduler is the scheduling policy of the new task.
+	Scheduler uint
+
 	// Niceness is the niceness of the new task.
 	Niceness int
+
+	// IOPrio is the I/O priority of the new task.
+	IOPrio int
+
+	// NumaPolicy is the NUMA memory policy of the new task.
+	NumaPolicy linux.NumaPolicy
+
+	// NumaNodeMask is the NUMA node mask associated with NumaPolicy.
+	NumaNodeMask uint64
 
 	// NetworkNamespace is the network namespace to be used for the new task.
 	NetworkNamespace *inet.Namespace
@@ -270,7 +282,11 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 		ptraceTracees:   make(map[*Task]struct{}),
 		allowedCPUMask:  cfg.AllowedCPUMask.Copy(),
 		ioUsage:         &usage.IO{},
+		scheduler:       cfg.Scheduler,
 		niceness:        cfg.Niceness,
+		ioprio:          cfg.IOPrio,
+		numaPolicy:      cfg.NumaPolicy,
+		numaNodeMask:    cfg.NumaNodeMask,
 		utsns:           cfg.UTSNamespace,
 		ipcns:           cfg.IPCNamespace,
 		cgroupns:        cfg.CgroupNamespace,
