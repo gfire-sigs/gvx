@@ -486,14 +486,25 @@ func registerSyncCancel(t *kernel.Task, r *Ring, arg hostarch.Addr, nrArgs uint3
 	return sc.run()
 }
 
-// syncCancelTimeout converts ts as Linux ktime_set does, without a check of
-// its fields: a negative ts.Sec still adds ts.Nsec.
+// syncCancelTimeout converts ts as Linux ktime_set does, without rejecting
+// out-of-range fields: ts.Sec*1e9 + ts.Nsec is computed without signed int64
+// overflow, clamping non-positive durations to 0 and huge durations to
+// math.MaxInt64.
 func syncCancelTimeout(ts linux.Timespec) time.Duration {
-	const minSec = math.MinInt64 / int64(time.Second)
-	if ts.Sec >= 0 || ts.Sec <= minSec {
-		return SafeTimespecDuration(ts)
+	const nsecPerSec = int64(time.Second)
+	q := ts.Nsec / nsecPerSec
+	r := ts.Nsec % nsecPerSec
+	if r < 0 {
+		r += nsecPerSec
+		q--
 	}
-	return max(0, time.Duration(ts.Sec)*time.Second+time.Duration(ts.Nsec))
+	if q > 0 && ts.Sec > math.MaxInt64-q {
+		return time.Duration(math.MaxInt64)
+	}
+	if q < 0 && ts.Sec < math.MinInt64-q {
+		return 0
+	}
+	return SafeTimespecDuration(linux.Timespec{Sec: ts.Sec + q, Nsec: r})
 }
 
 // syncCancel is one IORING_REGISTER_SYNC_CANCEL call.
@@ -568,17 +579,18 @@ func (sc *syncCancel) run() (int, error) {
 // +checklocksexclude:sc.r.tableMu
 // +checklocksexclude:sc.r.mu
 func (sc *syncCancel) search() (syncCancelPass, error) {
+	crit := sc.crit
 	if sc.fixed {
-		file, node, err := resolveCancelFile(sc.r, sc.t, nil, sc.crit.flags, sc.fd)
+		file, node, err := resolveCancelFile(sc.r, sc.t, nil, crit.flags, sc.fd)
 		if err != nil {
 			return syncCancelPass{}, err
 		}
 		if node != nil {
 			defer sc.releaseNode(node)
 		}
-		sc.crit.file = file
+		crit.file = file
 	}
-	return sc.cancelMatches(), nil
+	return sc.cancelMatches(&crit), nil
 }
 
 // releaseNode drops a node reference that search took.
@@ -599,10 +611,10 @@ func (sc *syncCancel) releaseNode(node *rsrcNode) {
 // cancelMatches implements Linux __io_async_cancel for the caller.
 //
 // +checklocksexclude:sc.r.mu
-func (sc *syncCancel) cancelMatches() syncCancelPass {
-	cands := sc.r.cancelCandidates(nil, &sc.crit)
-	if sc.crit.flags&(linux.IORING_ASYNC_CANCEL_ALL|linux.IORING_ASYNC_CANCEL_ANY) != 0 {
-		return sc.cancelAll(cands)
+func (sc *syncCancel) cancelMatches(crit *cancelCriteria) syncCancelPass {
+	cands := sc.r.cancelCandidates(nil, crit)
+	if crit.flags&(linux.IORING_ASYNC_CANCEL_ALL|linux.IORING_ASYNC_CANCEL_ANY) != 0 {
+		return sc.cancelAll(cands, crit)
 	}
 	return sc.cancelOne(cands)
 }
@@ -610,7 +622,7 @@ func (sc *syncCancel) cancelMatches() syncCancelPass {
 // cancelAll cancels every candidate and counts them.
 //
 // +checklocksexclude:sc.r.mu
-func (sc *syncCancel) cancelAll(cands []*Request) syncCancelPass {
+func (sc *syncCancel) cancelAll(cands []*Request, crit *cancelCriteria) syncCancelPass {
 	var pass syncCancelPass
 	for _, cand := range cands {
 		won, interrupted := cand.tryCancel(sc.t, false)
@@ -619,7 +631,7 @@ func (sc *syncCancel) cancelAll(cands []*Request) syncCancelPass {
 			pass.addPublishing(cand)
 			continue
 		}
-		if cancelFoundRunning(cand, interrupted) && runningCountsForAll(cand, &sc.crit) {
+		if cancelFoundRunning(cand, interrupted) && runningCountsForAll(cand, crit) {
 			pass.ret++
 		}
 	}
@@ -654,10 +666,28 @@ func (p *syncCancelPass) addPublishing(req *Request) {
 	}
 }
 
+// checkWaitBounds returns an error when the waiting task was interrupted or
+// the sync-cancel deadline has already passed.
+func (sc *syncCancel) checkWaitBounds(hasDeadline bool) error {
+	if sc.t.Interrupted() {
+		return linuxerr.ErrInterrupted
+	}
+	if hasDeadline && !sc.t.Kernel().MonotonicClock().Now().Before(sc.deadline) {
+		return linuxerr.ETIMEDOUT
+	}
+	return nil
+}
+
 // waitGone blocks until every target has left Ring.inflight.
 //
 // +checklocksexclude:sc.r.mu
 func (sc *syncCancel) waitGone(targets []*Request, hasDeadline bool) error {
+	if len(targets) == 0 {
+		return nil
+	}
+	if err := sc.checkWaitBounds(hasDeadline); err != nil {
+		return err
+	}
 	for {
 		sc.r.mu.Lock()
 		present := false
@@ -670,6 +700,9 @@ func (sc *syncCancel) waitGone(targets []*Request, hasDeadline bool) error {
 		sc.r.mu.Unlock()
 		if !present {
 			return nil
+		}
+		if err := sc.checkWaitBounds(hasDeadline); err != nil {
+			return err
 		}
 		if err := sc.t.BlockWithDeadline(sc.ch, hasDeadline, sc.deadline); err != nil {
 			return err

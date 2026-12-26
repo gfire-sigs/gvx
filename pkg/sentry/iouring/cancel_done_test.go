@@ -15,6 +15,7 @@
 package iouring
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -141,4 +142,38 @@ func TestTryCancelOnCompletedWorkerRequest(t *testing.T) {
 			t.Fatalf("tryCancel on a running body = (won %v, interrupted %v), verdict %v, want EALREADY", won, interrupted, err)
 		}
 	})
+}
+
+func TestSyncCancelTimeout(t *testing.T) {
+	const maxDur = time.Duration(math.MaxInt64)
+	tests := []struct {
+		name string
+		ts   linux.Timespec
+		want time.Duration
+	}{
+		{name: "neg1_minInt64", ts: linux.Timespec{Sec: -1, Nsec: math.MinInt64}, want: 0},
+		{name: "neg2_minInt64", ts: linux.Timespec{Sec: -2, Nsec: math.MinInt64}, want: 0},
+		{name: "pos1_maxInt64", ts: linux.Timespec{Sec: 1, Nsec: math.MaxInt64}, want: maxDur},
+		{name: "negMaxSec_maxInt64", ts: linux.Timespec{Sec: -9223372036, Nsec: math.MaxInt64}, want: 854_775_807 * time.Nanosecond},
+		{name: "negMaxSecMinus1_maxInt64", ts: linux.Timespec{Sec: -9223372037, Nsec: math.MaxInt64}, want: 0},
+		{name: "pos1_neg2e9", ts: linux.Timespec{Sec: 1, Nsec: -2_000_000_000}, want: 0},
+		{name: "neg1_pos2e9", ts: linux.Timespec{Sec: -1, Nsec: 2_000_000_000}, want: time.Second},
+		{name: "zero_zero", ts: linux.Timespec{Sec: 0, Nsec: 0}, want: 0},
+		{name: "zero_neg1", ts: linux.Timespec{Sec: 0, Nsec: -1}, want: 0},
+		{name: "minInt64_maxInt64", ts: linux.Timespec{Sec: math.MinInt64, Nsec: math.MaxInt64}, want: 0},
+		{name: "maxInt64_minInt64", ts: linux.Timespec{Sec: math.MaxInt64, Nsec: math.MinInt64}, want: maxDur},
+		{name: "maxInt64_maxInt64", ts: linux.Timespec{Sec: math.MaxInt64, Nsec: math.MaxInt64}, want: maxDur},
+		{name: "minInt64_minInt64", ts: linux.Timespec{Sec: math.MinInt64, Nsec: math.MinInt64}, want: 0},
+		{name: "zero_maxInt64", ts: linux.Timespec{Sec: 0, Nsec: math.MaxInt64}, want: maxDur},
+		{name: "nearMax_minus1", ts: linux.Timespec{Sec: 9223372037, Nsec: -145_224_194}, want: maxDur - 1},
+		{name: "nearMax_exact", ts: linux.Timespec{Sec: 9223372037, Nsec: -145_224_193}, want: maxDur},
+		{name: "nearMax_plus1", ts: linux.Timespec{Sec: 9223372037, Nsec: -145_224_192}, want: maxDur},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := syncCancelTimeout(tc.ts); got != tc.want {
+				t.Fatalf("syncCancelTimeout(%+v) = %d (%v), want %d (%v)", tc.ts, got, got, tc.want, tc.want)
+			}
+		})
+	}
 }

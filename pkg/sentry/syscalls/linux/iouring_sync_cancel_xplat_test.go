@@ -16,6 +16,7 @@ package linux
 
 import (
 	"fmt"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -161,7 +162,10 @@ func TestIOUringSyncCancelRunningTarget(t *testing.T) {
 	}{
 		{name: "Single", reg: linux.IOUringSyncCancelReg{Addr: userData, Timeout: syncCancelNoTimeout}, waits: true},
 		{name: "SingleTimeout", reg: linux.IOUringSyncCancelReg{Addr: userData, Timeout: linux.Timespec{Nsec: 20_000_000}}, wantErr: linuxerr.ETIME},
+		{name: "SingleZeroTimeout", reg: linux.IOUringSyncCancelReg{Addr: userData, Timeout: linux.Timespec{}}, wantErr: linuxerr.ETIME},
 		{name: "SingleNegativeTimeout", reg: linux.IOUringSyncCancelReg{Addr: userData, Timeout: linux.Timespec{Sec: -5}}, wantErr: linuxerr.ETIME},
+		{name: "SingleMinInt64NsecTimeout", reg: linux.IOUringSyncCancelReg{Addr: userData, Timeout: linux.Timespec{Sec: -1, Nsec: math.MinInt64}}, wantErr: linuxerr.ETIME},
+		{name: "SingleMaxInt64NsecTimeout", reg: linux.IOUringSyncCancelReg{Addr: userData, Timeout: linux.Timespec{Sec: 1, Nsec: math.MaxInt64}}, waits: true},
 		// Linux ktime_set adds a positive tv_nsec to a negative tv_sec, so this
 		// timeout is 9 seconds.
 		{name: "SingleMixedTimeout", reg: linux.IOUringSyncCancelReg{Addr: userData, Timeout: linux.Timespec{Sec: -1, Nsec: 10_000_000_000}}, waits: true},
@@ -356,6 +360,95 @@ func TestIOUringSyncCancelInterrupted(t *testing.T) {
 		}
 		got, gotErr := registerSyncCancelXplat(task, h, r, linux.IOUringSyncCancelReg{Addr: userData, Timeout: syncCancelNoTimeout})
 		return requireSyncCancel(got, gotErr, 0, linuxerr.EINTR)
+	})
+}
+
+// TestIOUringSyncCancelWaitGoneBounds verifies that waitGone observes an
+// expired deadline or pending signal even when the interrupted running target
+// leaves inflight before waitGone blocks, while an expired deadline does not
+// fail an immediate cancel that completes without waiting on a running target.
+func TestIOUringSyncCancelWaitGoneBounds(t *testing.T) {
+	const userData = 0x5510
+
+	t.Run("ExpiredTimeoutFastExit", func(t *testing.T) {
+		h := bootIOUringTestTask(t, "iouring-sync-cancel-fast-etime")
+		h.run(t, func(task *kernel.Task) error {
+			r, err := newSyncCancelRing(task, h)
+			if err != nil {
+				return err
+			}
+			held, fd, err := newHeldReadFD(t, task)
+			if err != nil {
+				return err
+			}
+			held.interruptible = true
+			if err := submitHeldRead(task, r, held, linux.IOUringSqe{Fd: fd, AddrOrSpliceOff: uint64(h.scratch + 0x600), UserData: userData}); err != nil {
+				return err
+			}
+			got, gotErr := registerSyncCancelXplat(task, h, r, linux.IOUringSyncCancelReg{
+				Addr:    userData,
+				Timeout: linux.Timespec{Sec: 0, Nsec: 0},
+			})
+			return requireSyncCancel(got, gotErr, 0, linuxerr.ETIME)
+		})
+	})
+
+	t.Run("PendingSignalFastExit", func(t *testing.T) {
+		h := bootIOUringTestTask(t, "iouring-sync-cancel-fast-eintr")
+		h.run(t, func(task *kernel.Task) error {
+			r, err := newSyncCancelRing(task, h)
+			if err != nil {
+				return err
+			}
+			held, fd, err := newHeldReadFD(t, task)
+			if err != nil {
+				return err
+			}
+			held.interruptible = true
+			if err := submitHeldRead(task, r, held, linux.IOUringSqe{Fd: fd, AddrOrSpliceOff: uint64(h.scratch + 0x600), UserData: userData}); err != nil {
+				return err
+			}
+			act := linux.SigAction{Handler: 0x1000}
+			actAddr := h.scratch + 0x640
+			if _, err := act.CopyOut(task, actAddr); err != nil {
+				return err
+			}
+			if _, _, err := RtSigaction(task, 0, arch.SyscallArguments{
+				{Value: uintptr(linux.SIGURG)}, {Value: uintptr(actAddr)}, {Value: 0}, {Value: linux.SignalSetSize},
+			}); err != nil {
+				return err
+			}
+			if err := task.SendSignal(kernel.SignalInfoNoInfo(linux.SIGURG, task, task)); err != nil {
+				return err
+			}
+			got, gotErr := registerSyncCancelXplat(task, h, r, linux.IOUringSyncCancelReg{
+				Addr:    userData,
+				Timeout: syncCancelNoTimeout,
+			})
+			return requireSyncCancel(got, gotErr, 0, linuxerr.EINTR)
+		})
+	})
+
+	t.Run("ImmediateCancelIgnoresExpiredTimeout", func(t *testing.T) {
+		h := bootIOUringTestTask(t, "iouring-sync-cancel-pub-timeout")
+		h.run(t, func(task *kernel.Task) error {
+			r, err := newSyncCancelRing(task, h)
+			if err != nil {
+				return err
+			}
+			rFD, _, err := createTaskPipeFDs(task, h.scratch+0x600)
+			if err != nil {
+				return err
+			}
+			if _, err := queueAndEnter(task, r, linux.IOUringSqe{Opcode: linux.IORING_OP_POLL_ADD, Fd: rFD, UserData: userData}, linux.POLLIN); err != nil {
+				return err
+			}
+			got, gotErr := registerSyncCancelXplat(task, h, r, linux.IOUringSyncCancelReg{
+				Addr:    userData,
+				Timeout: linux.Timespec{Sec: 0, Nsec: 0},
+			})
+			return requireSyncCancel(got, gotErr, 0, nil)
+		})
 	})
 }
 
