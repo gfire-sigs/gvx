@@ -102,6 +102,13 @@ jobs:
             GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 go -C ext vet -tags ext_nvproxy,nvproxy ./...
             echo "::endgroup::"
           done
+      - name: Build and vet the GPU renderer worker for Windows
+        # The worker is its own module outside ext/go.work; test-windows runs its WARP test suite on windows-latest.
+        run: |
+          for arch in amd64 arm64; do
+            GOWORK=off GOOS=windows GOARCH=$arch CGO_ENABLED=0 go -C ext/workers/gpu-renderer-windows build -trimpath -buildvcs=false -ldflags="-buildid=" ./...
+            GOWORK=off GOOS=windows GOARCH=$arch CGO_ENABLED=0 go -C ext/workers/gpu-renderer-windows vet ./...
+          done
       - name: Verify deterministic ext repro build and nginx-style version output
         run: |
           GVX_BUILD_TAGS=ext_gpu ./scripts/repro-build.sh /tmp/rungvx-ext-1 ./ext/cmd/rungvx
@@ -282,3 +289,10 @@ jobs:
         env:
           CGO_ENABLED: "0"
         run: go -C ext test -count=1 -tags ext_all ./...
+      - name: Test Windows GPU renderer worker on Direct3D 11 WARP
+        shell: bash
+        env:
+          GOWORK: "off"
+          GGFX_DIRECTX: "warp"
+          CGO_ENABLED: "0"
+        run: go -C ext/workers/gpu-renderer-windows test -count=1 ./...

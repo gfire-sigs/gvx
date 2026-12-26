@@ -17,265 +17,275 @@
 package main
 
 import (
+	"errors"
 	"fmt"
-	"time"
 
 	"golang.org/x/sys/unix"
 )
 
 // Independent Linux uapi constants from include/uapi/linux/io_uring.h,
-// include/uapi/asm-generic/poll.h, and include/uapi/linux/eventpoll.h.
+// include/uapi/asm-generic/poll.h, and include/uapi/linux/eventpoll.h (v6.12).
 const (
 	ioRingOpPollAdd    = 6
 	ioRingOpPollRemove = 7
 
 	ioRingFeatPoll32Bits = 1 << 6
 
-	ioRingPollAddMulti       = 1 << 0
-	ioRingPollUpdateEvents   = 1 << 1
-	ioRingPollUpdateUserData = 1 << 2
-	ioRingPollAddLevel       = 1 << 3
+	pollAddMulti       = 1 << 0
+	pollUpdateEvents   = 1 << 1
+	pollUpdateUserData = 1 << 2
+	pollAddLevel       = 1 << 3
 
-	pollIn    = 0x0001
-	pollHup   = 0x0010
-	pollRdHup = 0x2000
-
-	pollExclusive = 1 << 28
-	pollOneshot   = 1 << 30
+	pollIn         = 0x0001
+	pollHup        = 0x0010
+	pollRdHup      = 0x2000
+	epollExclusive = 1 << 28
+	epollOneshot   = 1 << 30
 )
 
 var pollSubtests = []subtest{
-	{"poll-oneshot", withRing(0, testPollOneshot)},
-	{"poll-multishot", testPollMultishot},
-	{"poll-level", withRing(0, testPollLevel)},
-	{"poll-update", withRing(0, testPollUpdate)},
-	{"poll-remove", withRing(0, testPollRemove)},
-	{"poll-32bits", withRing(0, testPoll32Bits)},
-	{"poll-ring-fd-close", withRing(0, testPollRingFDClose)},
+	{"poll-oneshot", withOpRig(ioUringParams{}, testPollOneshot)},
+	{"poll-multishot", withOpRig(ioUringParams{Flags: ioRingSetupCQSize, CQEntries: 16}, testPollMultishot)},
+	{"poll-level", withOpRig(ioUringParams{}, testPollLevel)},
+	{"poll-update", withOpRig(ioUringParams{}, testPollUpdate)},
+	{"poll-remove", withOpRig(ioUringParams{}, testPollRemove)},
+	{"poll-32bits", withOpRig(ioUringParams{}, testPoll32Bits)},
+	{"poll-ring-fd-close", withOpRig(ioUringParams{}, testPollRingFDClose)},
 }
 
-func pollAddSQE(fd int, events, flags uint32, userData uint64) ioUringSQE {
+func pollOp(fd int, events, flags uint32, userData uint64) ioUringSQE {
 	return ioUringSQE{Opcode: ioRingOpPollAdd, FD: int32(fd), Len: flags, OpFlags: events, UserData: userData}
 }
 
-func pollRemoveSQE(target, userData uint64) ioUringSQE {
+func pollRemoveOp(target, userData uint64) ioUringSQE {
 	return ioUringSQE{Opcode: ioRingOpPollRemove, FD: -1, Addr: target, UserData: userData}
 }
 
-// expectNoOps verifies that no CQE arrives for a short time.
-func expectNoOps(r *probeRing, step string) error {
-	if errno := waitCQETimeout(r, 1, 30*time.Millisecond); errno != unix.ETIME {
-		return fmt.Errorf("%s: wait = %w, want ETIME", step, errno)
+// event waits for a poll CQE that has the bits of events and the given flags.
+func (g *opRig) event(step string, userData uint64, events, flags uint32) error {
+	cqes, err := probeWaitCQE(g.probeRing, 1)
+	if err != nil {
+		return fmt.Errorf("%s: %w", step, err)
+	}
+	if c := cqes[0]; c.UserData != userData || c.Res < 0 || uint32(c.Res)&events != events || c.Flags != flags {
+		return fmt.Errorf("%s: CQE = %+v, want user data %d, events %#x, and flags %#x", step, c, userData, events, flags)
 	}
 	return nil
 }
 
-func testPollOneshot(r *probeRing) error {
-	return withPipe(func(rfd, wfd int, closeW func()) error {
-		if err := submitOps(r, pollAddSQE(rfd, pollIn, 0, 101)); err != nil {
-			return err
-		}
-		if r.cqTail() != 0 {
-			return fmt.Errorf("cq.tail before the write = %d, want 0", r.cqTail())
-		}
-		if err := writeString(wfd, "ok"); err != nil {
-			return err
-		}
-		if err := expectOps(r, "write", ioUringCQE{UserData: 101, Res: pollIn}); err != nil {
-			return err
-		}
-		if err := runOp(r, "ready pipe", pollAddSQE(rfd, pollIn, 0, 102), pollIn); err != nil {
-			return err
-		}
-		var buf [8]byte
-		if _, err := unix.Read(rfd, buf[:]); err != nil {
-			return fmt.Errorf("drain the pipe: %w", err)
-		}
-		// POLLHUP needs no event bit.
-		if err := submitOps(r, pollAddSQE(rfd, 0, 0, 103)); err != nil {
-			return err
-		}
-		closeW()
-		return expectOps(r, "close of the write end", ioUringCQE{UserData: 103, Res: pollHup})
-	})
-}
-
-func testPollMultishot() error {
-	r, err := openRing(4, ioRingSetupCQSize|ioRingSetupNoSQArray, 4)
+func testPollOneshot(g *opRig) error {
+	rfd, wfd, err := g.pipe()
 	if err != nil {
 		return err
 	}
-	defer r.Close()
-	return withPipe(func(rfd, wfd int, _ func()) error {
-		if err := submitOps(r, pollAddSQE(rfd, pollIn, ioRingPollAddMulti, 201)); err != nil {
-			return err
-		}
-		event := ioUringCQE{UserData: 201, Res: pollIn, Flags: ioRingCQEFMore}
-		for range 3 {
-			if err := writeString(wfd, "m"); err != nil {
-				return err
-			}
-			if err := expectOps(r, "write", event); err != nil {
-				return err
-			}
-		}
-		return testPollOverflowEndsMultishot(r, wfd)
-	})
-}
-
-// testPollOverflowEndsMultishot fills the CQ of r with NOPs, so the next event
-// of the multishot poll with user data 201 overflows and ends it.
-func testPollOverflowEndsMultishot(r *probeRing, wfd int) error {
-	var nops []ioUringSQE
-	var want []ioUringCQE
-	for i := range uint64(4) {
-		nops = append(nops, ioUringSQE{Opcode: ioRingOpNOP, UserData: 300 + i})
-		want = append(want, ioUringCQE{UserData: 300 + i})
-	}
-	if err := submitOps(r, nops...); err != nil {
+	if err := g.submit(pollOp(rfd, pollIn, 0, 1)); err != nil {
 		return err
 	}
-	if err := writeString(wfd, "o"); err != nil {
+	if err := g.quiet("empty pipe"); err != nil {
 		return err
 	}
-	if err := expectOps(r, "NOPs", want...); err != nil {
+	if err := writeAll(wfd, "ok"); err != nil {
 		return err
 	}
-	if err := expectOps(r, "overflow", ioUringCQE{UserData: 201, Res: pollIn}); err != nil {
+	if err := g.event("write", 1, pollIn, 0); err != nil {
 		return err
 	}
-	if err := writeString(wfd, "x"); err != nil {
+	if err := g.submit(pollOp(rfd, pollIn, 0, 2)); err != nil {
 		return err
 	}
-	return expectNoOps(r, "after the last CQE")
+	if err := errors.Join(g.event("readable pipe", 2, pollIn, 0), expectRead("pipe", rfd, "ok")); err != nil {
+		return err
+	}
+	if err := g.submit(pollOp(rfd, 0, 0, 3)); err != nil {
+		return err
+	}
+	if err := g.closeFD(wfd); err != nil {
+		return err
+	}
+	return g.event("close of the write end without requested events", 3, pollHup, 0)
 }
 
-func testPollLevel(r *probeRing) error {
-	return withPipe(func(rfd, wfd int, _ func()) error {
-		if err := writeString(wfd, "12345678"); err != nil {
+func testPollMultishot(g *opRig) error {
+	rfd, wfd, err := g.pipe()
+	if err != nil {
+		return err
+	}
+	if err := g.submit(pollOp(rfd, pollIn, pollAddMulti, 1)); err != nil {
+		return err
+	}
+	for i := range 3 {
+		if err := writeAll(wfd, "m"); err != nil {
 			return err
 		}
-		if err := submitOps(r, pollAddSQE(rfd, pollIn, ioRingPollAddMulti|ioRingPollAddLevel, 301)); err != nil {
+		if err := g.event(fmt.Sprintf("write %d", i), 1, pollIn, ioRingCQEFMore); err != nil {
 			return err
 		}
-		event := ioUringCQE{UserData: 301, Res: pollIn, Flags: ioRingCQEFMore}
-		if err := expectOps(r, "ready pipe", event); err != nil {
+	}
+	nops := make([]ioUringSQE, g.params.CQEntries)
+	for i := range nops {
+		nops[i] = ioUringSQE{Opcode: ioRingOpNOP, UserData: uint64(100 + i)}
+	}
+	if err := g.submit(nops...); err != nil {
+		return err
+	}
+	if err := writeAll(wfd, "o"); err != nil {
+		return err
+	}
+	for i := range nops {
+		if err := g.next("NOP", ioUringCQE{UserData: uint64(100 + i)}); err != nil {
 			return err
 		}
-		// Unread data alone posts no further CQE.
-		var part [4]byte
-		if _, err := unix.Read(rfd, part[:]); err != nil {
-			return err
-		}
-		if err := expectNoOps(r, "partial read"); err != nil {
-			return err
-		}
-		if err := writeString(wfd, "abcd"); err != nil {
-			return err
-		}
-		return expectOps(r, "write", event)
-	})
+	}
+	if err := g.event("event for a full CQ", 1, pollIn, 0); err != nil {
+		return err
+	}
+	if err := writeAll(wfd, "x"); err != nil {
+		return err
+	}
+	return g.silence("event after the end")
 }
 
-func testPollUpdate(r *probeRing) error {
-	return withPipe(func(rfd, wfd int, _ func()) error {
-		update := pollRemoveSQE(401, 403)
-		update.Off, update.Len = 402, ioRingPollUpdateUserData
-		if err := submitOps(r, pollAddSQE(rfd, pollIn, ioRingPollAddMulti, 401), update); err != nil {
-			return err
-		}
-		if err := expectOps(r, "update of user_data", ioUringCQE{UserData: 403}); err != nil {
-			return err
-		}
-		if err := writeString(wfd, "u"); err != nil {
-			return err
-		}
-		if err := expectOps(r, "write", ioUringCQE{UserData: 402, Res: pollIn, Flags: ioRingCQEFMore}); err != nil {
-			return err
-		}
-		// Linux io_poll_remove replaces the low 16 event bits and keeps the
-		// multishot state, so the event of the readable pipe has F_MORE.
-		update = pollRemoveSQE(402, 405)
-		update.Off, update.Len, update.OpFlags = 404, ioRingPollUpdateEvents|ioRingPollUpdateUserData, pollIn
-		if err := submitOps(r, update); err != nil {
-			return err
-		}
-		return expectOps(r, "update of events and user_data",
-			ioUringCQE{UserData: 404, Res: pollIn, Flags: ioRingCQEFMore}, ioUringCQE{UserData: 405})
-	})
+func testPollLevel(g *opRig) error {
+	rfd, wfd, err := g.pipe()
+	if err != nil {
+		return err
+	}
+	if err := writeAll(wfd, "12345678"); err != nil {
+		return err
+	}
+	if err := g.submit(pollOp(rfd, pollIn, pollAddMulti|pollAddLevel, 1)); err != nil {
+		return err
+	}
+	if err := g.event("readable pipe", 1, pollIn, ioRingCQEFMore); err != nil {
+		return err
+	}
+	var part [4]byte
+	if _, err := unix.Read(rfd, part[:]); err != nil {
+		return err
+	}
+	if err := g.silence("data that stays in the pipe"); err != nil {
+		return err
+	}
+	if err := writeAll(wfd, "abcd"); err != nil {
+		return err
+	}
+	if err := g.event("second write", 1, pollIn, ioRingCQEFMore); err != nil {
+		return err
+	}
+	return g.batch("POLL_REMOVE", []ioUringSQE{pollRemoveOp(1, 2)}, map[uint64]int32{1: -int32(unix.ECANCELED), 2: 0})
 }
 
-func testPollRemove(r *probeRing) error {
-	return withPipe(func(rfd, _ int, _ func()) error {
-		if err := submitOps(r, pollAddSQE(rfd, pollIn, 0, 501), pollRemoveSQE(501, 502)); err != nil {
-			return err
-		}
-		if err := expectOps(r, "remove",
-			ioUringCQE{UserData: 501, Res: probeErrno(unix.ECANCELED)}, ioUringCQE{UserData: 502}); err != nil {
-			return err
-		}
-		return runOp(r, "second remove", pollRemoveSQE(501, 503), probeErrno(unix.ENOENT))
-	})
+func testPollUpdate(g *opRig) error {
+	rfd, wfd, err := g.pipe()
+	if err != nil {
+		return err
+	}
+	userData := pollRemoveOp(1, 10)
+	userData.Off, userData.Len = 2, pollUpdateUserData
+	if err := g.batch("new user data", []ioUringSQE{pollOp(rfd, pollIn, pollAddMulti, 1), userData},
+		map[uint64]int32{10: 0}); err != nil {
+		return err
+	}
+	if err := writeAll(wfd, "u"); err != nil {
+		return err
+	}
+	if err := g.event("write after the update", 2, pollIn, ioRingCQEFMore); err != nil {
+		return err
+	}
+
+	// Linux v6.18 io_poll_remove keeps the multishot state when it replaces the
+	// events, so the CQE of the readable pipe has IORING_CQE_F_MORE.
+	events := pollRemoveOp(2, 11)
+	events.Off, events.Len, events.OpFlags = 3, pollUpdateEvents|pollUpdateUserData, pollIn
+	if err := g.submit(events); err != nil {
+		return err
+	}
+	cqes, err := probeWaitCQE(g.probeRing, 2)
+	if err != nil {
+		return err
+	}
+	target, update := cqes[0], cqes[1]
+	if target.UserData == 11 {
+		target, update = update, target
+	}
+	if update != (ioUringCQE{UserData: 11}) {
+		return fmt.Errorf("update of the events: CQE = %+v", update)
+	}
+	if target.UserData != 3 || target.Res&pollIn == 0 || target.Flags != ioRingCQEFMore {
+		return fmt.Errorf("updated request: CQE = %+v, want user data 3, POLLIN, and IORING_CQE_F_MORE", target)
+	}
+	return nil
 }
 
-func testPoll32Bits(r *probeRing) error {
-	if r.params.Features&ioRingFeatPoll32Bits == 0 {
-		return fmt.Errorf("features = %#x, want IORING_FEAT_POLL_32BITS", r.params.Features)
+func testPollRemove(g *opRig) error {
+	rfd, _, err := g.pipe()
+	if err != nil {
+		return err
+	}
+	if err := g.batch("armed request", []ioUringSQE{pollOp(rfd, pollIn, 0, 1), pollRemoveOp(1, 2)},
+		map[uint64]int32{1: -int32(unix.ECANCELED), 2: 0}); err != nil {
+		return err
+	}
+	return g.step("removed request", pollRemoveOp(1, 3), -int32(unix.ENOENT))
+}
+
+func testPoll32Bits(g *opRig) error {
+	if g.params.Features&ioRingFeatPoll32Bits == 0 {
+		return fmt.Errorf("features = %#x, want IORING_FEAT_POLL_32BITS", g.params.Features)
 	}
 	sv, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return fmt.Errorf("socketpair: %w", err)
 	}
-	defer unix.Close(sv[0])
-	defer unix.Close(sv[1])
-	if err := submitOps(r, pollAddSQE(sv[0], pollRdHup|pollExclusive, 0, 601)); err != nil {
+	g.fds = append(g.fds, sv[0], sv[1])
+	if err := g.submit(pollOp(sv[0], pollRdHup|epollExclusive, 0, 1)); err != nil {
 		return err
 	}
 	if err := unix.Shutdown(sv[1], unix.SHUT_WR); err != nil {
 		return fmt.Errorf("shutdown: %w", err)
 	}
-	// The result holds events only, not EPOLLEXCLUSIVE.
-	if err := expectOps(r, "shutdown of the peer", ioUringCQE{UserData: 601, Res: pollRdHup}); err != nil {
+	cqes, err := probeWaitCQE(g.probeRing, 1)
+	if err != nil {
 		return err
 	}
-	return withPipe(func(rfd, wfd int, _ func()) error {
-		if err := writeString(wfd, "1"); err != nil {
-			return err
-		}
-		// EPOLLONESHOT overrides IORING_POLL_ADD_MULTI, so F_MORE is clear.
-		return runOp(r, "EPOLLONESHOT", pollAddSQE(rfd, pollIn|pollOneshot, ioRingPollAddMulti, 602), pollIn)
-	})
+	if res := uint32(cqes[0].Res); res&pollRdHup == 0 || res&epollExclusive != 0 {
+		return fmt.Errorf("events = %#x, want POLLRDHUP without EPOLLEXCLUSIVE", res)
+	}
+
+	rfd, wfd, err := g.pipe()
+	if err != nil {
+		return err
+	}
+	if err := writeAll(wfd, "1"); err != nil {
+		return err
+	}
+	if err := g.submit(pollOp(rfd, pollIn|epollOneshot, pollAddMulti, 2)); err != nil {
+		return err
+	}
+	return g.event("EPOLLONESHOT with IORING_POLL_ADD_MULTI", 2, pollIn, 0)
 }
 
-// testPollRingFDClose polls another ring. The poll holds a weak reference, so
-// a close of the target ends it with POLLHUP.
-func testPollRingFDClose(a *probeRing) error {
-	if err := withRing(0, func(b *probeRing) error {
-		if err := submitOps(a, pollAddSQE(b.fd, pollIn, ioRingPollAddMulti, 701)); err != nil {
-			return err
-		}
-		if err := submitOps(b, ioUringSQE{Opcode: ioRingOpNOP, UserData: 1}); err != nil {
-			return err
-		}
-		// The poll reads the state of the target from task work. That can run
-		// late on another thread, so keep the CQE of the NOP until then.
-		if err := expectOps(a, "CQE on the target", ioUringCQE{UserData: 701, Res: pollIn, Flags: ioRingCQEFMore}); err != nil {
-			return err
-		}
-		return expectOps(b, "NOP on the target", ioUringCQE{UserData: 1})
-	})(); err != nil {
+func testPollRingFDClose(g *opRig) error {
+	target, err := newOpRig(ioUringParams{})
+	if err != nil {
 		return err
 	}
-	if err := expectOps(a, "close of the target", ioUringCQE{UserData: 701, Res: pollHup}); err != nil {
+	err = g.submit(pollOp(target.fd, pollIn, pollAddMulti, 1))
+	if err == nil {
+		err = errors.Join(
+			target.step("NOP", ioUringSQE{Opcode: ioRingOpNOP}, 0),
+			g.event("CQE of the target ring", 1, pollIn, ioRingCQEFMore),
+		)
+	}
+	target.close()
+	if err := errors.Join(err, g.event("close of the target ring", 1, pollHup, 0)); err != nil {
 		return err
 	}
-	// Two rings that poll each other close without a leak or a hang.
-	return withRing(0, func(c *probeRing) error {
-		return withRing(0, func(d *probeRing) error {
-			if err := submitOps(c, pollAddSQE(d.fd, pollIn, 0, 710)); err != nil {
-				return err
-			}
-			return submitOps(d, pollAddSQE(c.fd, pollIn, 0, 711))
+
+	// Two rings that poll each other hold no reference to each other.
+	return withOpRig(ioUringParams{}, func(first *opRig) error {
+		return withOpRig(ioUringParams{}, func(second *opRig) error {
+			return errors.Join(first.submit(pollOp(second.fd, pollIn, 0, 1)), second.submit(pollOp(first.fd, pollIn, 0, 1)))
 		})()
 	})()
 }

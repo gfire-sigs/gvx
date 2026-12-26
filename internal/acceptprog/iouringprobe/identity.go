@@ -37,6 +37,7 @@ const (
 	ioRingEnterRegisteredRing = 1 << 4
 
 	ioRingRegisterPersonality        = 9
+	ioRingUnregisterPersonality      = 10
 	ioRingRegisterRestrictions       = 11
 	ioRingRegisterIOWQAff            = 17
 	ioRingUnregisterIOWQAff          = 18
@@ -68,6 +69,7 @@ type ioUringRsrcUpdate struct {
 }
 
 var identitySubtests = []subtest{
+	{"personality", testIdentityPersonality},
 	{"cur-personality-after-setuid", testIdentityCurPersonalityAfterSetuid},
 	{"restrictions", testIdentityRestrictions},
 	{"restrictions-once", testIdentityRestrictionsOnce},

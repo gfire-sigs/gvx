@@ -51,7 +51,7 @@ func waitMaskWithUringWake(mask waiter.EventMask, efd *eventfd.EventFileDescript
 
 // pollCallback implements waiter.EventListener for an armed io_uring request.
 // It obeys Invariant I7: it never runs an opcode body, never unregisters its
-// waiter, and acquires only taskCtx.mu and Task.taskWorkMu.
+// waiter, and acquires only the locks that I7 lists.
 //
 // +stateify savable
 type pollCallback struct {
@@ -237,9 +237,14 @@ func (req *Request) PollArmed() bool {
 // not re-tested on retry, so a level-writable pipe that returns ErrWouldBlock
 // parks in reqArmed with zero spinning and zero worker-pool slots held.
 //
+// The invariant also covers a request that task work offloads to a worker; see
+// Request.returnToPoll.
+//
 // Callers of retry/re-arm helpers:
 //   - Request.armPoll: Ring.dispatchSQE, Request.rearmPoll (fallback if unregistered)
-//   - Request.rearmPoll: runQueuedTaskWork
+//   - Request.rearmPoll: tests only
+//   - Request.rearmPollTarget: Request.rearmPoll, runQueuedTaskWork,
+//     Request.returnToPoll (on a worker, with its context)
 //   - pollCallback.NotifyEvent: target file waiter.Queue.Notify
 //   - Request.unregisterWaiterOnce: Request.finalize, Request.armPoll (failed CAS)
 //

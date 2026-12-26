@@ -210,16 +210,6 @@ func waitNoRings(k *kernel.Kernel) error {
 	}
 }
 
-// killPeer sends SIGKILL to the process of peer and waits for its exit.
-func killPeer(t *testing.T, peer *ioUringTaskHarness) {
-	t.Helper()
-	tg := peer.task.ThreadGroup()
-	if err := peer.k.SendExternalSignalThreadGroup(tg, &linux.SignalInfo{Signo: int32(linux.SIGKILL)}); err != nil {
-		t.Fatalf("SIGKILL: %v", err)
-	}
-	tg.WaitExited()
-}
-
 // registerFixedTable registers fds as the fixed file table of r. The value -1
 // leaves a slot empty. It writes the array at fdsAddr.
 func registerFixedTable(r *taskRingHelper, fdsAddr hostarch.Addr, fds []int32) error {

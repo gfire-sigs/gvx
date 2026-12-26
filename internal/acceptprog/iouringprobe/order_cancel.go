@@ -440,9 +440,14 @@ func testSyncCancel() error {
 		return fmt.Errorf("sync-cancel cqes = %+v", cqes)
 	}
 
-	// Repeating returns ENOENT.
+	// Repeating matches nothing. ALL then returns a count of 0, and a
+	// single-target cancel returns ENOENT.
+	if ret, errno := r.register(ioRingRegisterSyncCancel, unsafe.Pointer(&reg), 1); errno != 0 || ret != 0 {
+		return fmt.Errorf("second SYNC_CANCEL = (%d, %w), want (0, 0)", ret, errno)
+	}
+	reg.Flags = ioRingAsyncCancelFD
 	if _, errno := r.register(ioRingRegisterSyncCancel, unsafe.Pointer(&reg), 1); errno != unix.ENOENT {
-		return fmt.Errorf("second SYNC_CANCEL errno = %w, want ENOENT", errno)
+		return fmt.Errorf("single SYNC_CANCEL errno = %w, want ENOENT", errno)
 	}
 	return nil
 }

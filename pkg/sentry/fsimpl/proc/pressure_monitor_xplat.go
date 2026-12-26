@@ -50,7 +50,10 @@ type pressureState struct {
 	// newTicker returns the ticks of the monitor and the function that stops
 	// them. Tests replace it before the first trigger of a sandbox.
 	newTicker func() (<-chan time.Time, func())
-	// fill returns the committed memory and the total memory of the sandbox.
+	// scan finds the committed pages of the sandbox and then returns its fill.
+	// Tests replace it to count the scans.
+	scan func(*kernel.Kernel) (used, total uint64)
+	// fill returns the known use and the total memory of the sandbox.
 	// Tests replace it to hold a sample in progress.
 	fill func(*kernel.Kernel) (used, total uint64)
 	// runners counts the monitor goroutines that have not exited. Add runs under
@@ -74,11 +77,13 @@ type pressureState struct {
 // first call for k.
 func pressureStateOf(k *kernel.Kernel) *pressureState {
 	s, _ := pressureStates.LoadOrStore(k, func() *pressureState {
-		return &pressureState{
+		s := &pressureState{
 			kernel:    weak.Make(k),
 			newTicker: newPressureTicker,
-			fill:      memoryFill,
+			scan:      memoryFill,
 		}
+		s.fill = s.monitorFill
+		return s
 	})
 	return s
 }
@@ -119,15 +124,37 @@ func newPressureTicker() (<-chan time.Time, func()) {
 // memoryFill returns the committed memory and the total memory of k. It reads
 // the same values as /proc/meminfo does.
 func memoryFill(k *kernel.Kernel) (used, total uint64) {
+	if mf := k.MemoryFile(); mf != nil {
+		_ = mf.UpdateUsage(nil) // Best effort, as /proc/meminfo does.
+	}
+	return knownFill(k)
+}
+
+// knownFill returns the known use and the total memory of k. The known use is
+// the committed memory that the accounting contains now. knownFill makes no
+// scan.
+func knownFill(k *kernel.Kernel) (used, total uint64) {
 	mf := k.MemoryFile()
 	if mf == nil {
 		return 0, 0
 	}
-	_ = mf.UpdateUsage(nil) // Best effort, as /proc/meminfo does.
 	_, used = mf.Accounting().Copy()
 	total = usage.TotalMemory(mf.TotalSize(), used)
 	if reported, ok := k.ReportedMemory(); ok {
 		total = reported
+	}
+	return used, total
+}
+
+// monitorFill returns the fill of k for one sample of the monitor. A scan adds
+// only pages of the memory file to the known use. The known use plus the file
+// size is thus an upper bound of the use after a scan. When no stall grows at
+// this bound, monitorFill makes no scan and returns the known use. The stall
+// rates are then 0, as after a scan.
+func (s *pressureState) monitorFill(k *kernel.Kernel) (used, total uint64) {
+	used, total = knownFill(k)
+	if mf := k.MemoryFile(); mf != nil && someStallRate(used+mf.TotalSize(), total) > 0 {
+		return s.scan(k)
 	}
 	return used, total
 }

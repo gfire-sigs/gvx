@@ -18,6 +18,7 @@ import (
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/eventfd"
+	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/limits"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
@@ -46,6 +47,28 @@ func isMemoryBackedFS(fsName string) bool {
 	default:
 		return false
 	}
+}
+
+// FileMayBlock reports whether a read or write of file can wait for storage or
+// a guest daemon without a way to poll for it. It never calls Stat, which can
+// itself wait for the daemon.
+func FileMayBlock(file *vfs.FileDescription) bool {
+	if file == nil || file.Epollable() {
+		return false
+	}
+	mnt := file.Mount()
+	if mnt == nil {
+		return false
+	}
+	fs := mnt.Filesystem()
+	if fs == nil {
+		return false
+	}
+	fst := fs.FilesystemType()
+	if fst == nil {
+		return false
+	}
+	return !isMemoryBackedFS(fst.Name())
 }
 
 // isNowaitInlineFS reports whether fsName can execute RWF_NOWAIT regular-file
@@ -221,6 +244,52 @@ func classifyWithModeAndFS(ctx context.Context, file *vfs.FileDescription, desc 
 	mode, fsName = fileTypeAndFS(ctx, file)
 	ft := mode & linux.S_IFMT
 	return classifyTarget(mode, fsName, desc, asyncFlag), ft == linux.S_IFREG, ft == linux.S_IFSOCK, fsName
+}
+
+// inlineMayBlock evaluates OpDesc.InlineMayBlock of req with the descriptor
+// table that its Issue uses: the captured table, or the table of t or sub.
+func (req *Request) inlineMayBlock(t *kernel.Task, sub *sqPollBatch) bool {
+	if req.desc.InlineMayBlock == nil {
+		return false
+	}
+	fdt := req.id.fdTable
+	switch {
+	case fdt != nil:
+	case t != nil:
+		fdt = t.FDTable()
+	case sub != nil:
+		fdt = sub.fdTable
+	}
+	return fdt != nil && req.desc.InlineMayBlock(t, fdt, req)
+}
+
+// FileHasFlush reports whether close(2) of file can wait in its flush
+// operation. In Linux, fuse_file_operations and ovl_file_operations define
+// flush; the overlay flush calls the flush of the lower file. The result is
+// also true for a directory of these filesystems, which Linux closes inline.
+// Its type is unknown without a Stat, which can itself wait for the daemon.
+func FileHasFlush(file *vfs.FileDescription) bool {
+	if file == nil {
+		return false
+	}
+	mnt := file.Mount()
+	if mnt == nil {
+		return false
+	}
+	fs := mnt.Filesystem()
+	if fs == nil {
+		return false
+	}
+	fst := fs.FilesystemType()
+	if fst == nil {
+		return false
+	}
+	switch fst.Name() {
+	case "fuse", "overlay":
+		return true
+	default:
+		return false
+	}
 }
 
 // isAsyncMultishot reports whether sqe is an IOSQE_ASYNC request that Linux

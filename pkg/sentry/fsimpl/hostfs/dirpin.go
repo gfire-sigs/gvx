@@ -43,8 +43,9 @@ const (
 //
 // All fields except h, id, key, and root are protected by Workspace.pinMu.
 type dirPin struct {
-	h  hostDirHandle
-	id hostID
+	h      hostDirHandle
+	id     hostID
+	inoKey inodeKey
 	// key is the identity of the directory in the form that .gvx_meta stores.
 	// It is zero on a volume without trustworthy identities.
 	key fileKey
@@ -148,11 +149,15 @@ func (w *Workspace) acquirePinLocked(rel string, fresh bool) (*dirPin, error) {
 		return nil, errNotDir
 	}
 	w.evictPinsLocked()
-	p = &dirPin{h: h, id: info.id, key: w.pinKey(info), refs: 1, lastUse: now, checkedAt: now, rel: rel}
+	p = &dirPin{h: h, id: info.id, inoKey: inodeKeyFor(info), key: w.pinKey(info), refs: 1, lastUse: now, checkedAt: now, rel: rel}
 	w.pins[rel] = p
 	w.pushPinFrontLocked(p)
 	w.armSweepLocked()
 	return p, nil
+}
+
+func (p *dirPin) matchesInfo(info hostInfo) bool {
+	return info.kind == hostKindDir && p.id == info.id && !(p.inoKey.fidOK && info.fidOK && p.inoKey.fid != info.fid)
 }
 
 // pinStillNamedLocked reports whether the directory name below the pinned
@@ -163,7 +168,7 @@ func (w *Workspace) pinStillNamedLocked(parentRel string, parent *dirPin, name s
 	probe, err := w.locateIn(parentRel, name, parent, func(leaf string) (hostInfo, error) {
 		return w.host.lstatAt(parent.h, leaf)
 	})
-	return err == nil && probe.found && !probe.hidden && probe.info.kind == hostKindDir && probe.info.id == p.id
+	return err == nil && probe.found && !probe.hidden && p.matchesInfo(probe.info)
 }
 
 // openDirNamed opens the directory name of the guest directory parentRel
@@ -309,15 +314,14 @@ func (w *Workspace) retireSubtreeLocked(rel string) {
 
 // checkPin retires the pins of the path rel and of its descendants when the
 // host no longer names the pinned directory at rel. A lookup of rel calls it
-// with the identity of the directory that it found, or with isDir false when
-// rel is missing or names another kind of entry.
-func (w *Workspace) checkPin(rel string, id hostID, isDir bool) {
+// with the entry info that it found, or with present false when rel is missing.
+func (w *Workspace) checkPin(rel string, info hostInfo, present bool) {
 	w.pinMu.Lock()
 	defer w.pinMu.Unlock()
 	p := w.pins[rel]
 	switch {
 	case p == nil:
-	case !isDir || p.id != id:
+	case !present || !p.matchesInfo(info):
 		w.retireSubtreeLocked(rel)
 	default:
 		// The lookup went through a confirmed parent pin and found the same
@@ -431,11 +435,11 @@ func (w *Workspace) lookupInStat(parentRel, name string, cached bool) (entry, er
 		return entry{}, err
 	}
 	if !p.found || p.hidden {
-		w.checkPin(rel, hostID{}, false)
+		w.checkPin(rel, hostInfo{}, false)
 		return entry{}, p.missingError(rel)
 	}
 	if !cached {
-		w.checkPin(rel, p.info.id, p.info.kind == hostKindDir)
+		w.checkPin(rel, p.info, true)
 	}
 	return w.entryFromInfoAt(rel, p.leaf, pin, p.info)
 }

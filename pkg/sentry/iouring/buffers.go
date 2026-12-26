@@ -103,18 +103,28 @@ func (fb FixedBuffer) SliceRange(addr hostarch.Addr, length uint64) (hostarch.Ad
 	return hostarch.AddrRange{Start: addr, End: end}, nil
 }
 
-// ContainsRanges reports whether every non-empty range in ranges lies within
-// fb.Range, matching Linux io_uring/rsrc.c:io_import_reg_vec.
-func (fb FixedBuffer) ContainsRanges(ranges []hostarch.AddrRange) bool {
-	for _, ar := range ranges {
-		if ar.Length() == 0 {
-			continue
+// SliceIovecs validates every iovec against fb.Range and returns the ranges. As
+// in Linux v6.18 io_vec_fill_bvec, an empty iovec fails with EFAULT, and a
+// total above MAX_RW_COUNT fails with EINVAL instead of being truncated.
+func (fb FixedBuffer) SliceIovecs(iovs []hostarch.AddrRange) ([]hostarch.AddrRange, error) {
+	out := make([]hostarch.AddrRange, 0, len(iovs))
+	var total uint64
+	for _, iov := range iovs {
+		length := uint64(iov.End - iov.Start)
+		ar, err := fb.SliceRange(iov.Start, length)
+		if err != nil {
+			return nil, err
 		}
-		if ar.Start < fb.Range.Start || ar.End > fb.Range.End {
-			return false
+		if length == 0 {
+			return nil, linuxerr.EFAULT
 		}
+		total += length
+		out = append(out, ar)
 	}
-	return true
+	if total > uint64(linux.MAX_RW_COUNT) {
+		return nil, linuxerr.EINVAL
+	}
+	return out, nil
 }
 
 func init() {

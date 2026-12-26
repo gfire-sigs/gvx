@@ -832,3 +832,15 @@ func waitRingsAndMMReleased(t *testing.T, k *kernel.Kernel, m *mm.MemoryManager)
 		time.Sleep(5 * time.Millisecond)
 	}
 }
+
+// ckptPutSQEOpt is ckptPutSQE with bytes 44 to 47 (splice_fd_in, file_index,
+// or optlen) set to spliceOrOpt.
+func ckptPutSQEOpt(task *kernel.Task, sqesAddr hostarch.Addr, idx uint32, sqe linux.IOUringSqe, specialFlags, spliceOrOpt uint32) error {
+	if err := ckptPutSQE(task, sqesAddr, idx, sqe, specialFlags); err != nil {
+		return err
+	}
+	var b [4]byte
+	hostarch.ByteOrder.PutUint32(b[:], spliceOrOpt)
+	_, err := task.CopyOutBytes(sqesAddr+hostarch.Addr(idx)*64+44, b[:])
+	return err
+}

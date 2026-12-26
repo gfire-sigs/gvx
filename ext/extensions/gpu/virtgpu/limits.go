@@ -19,6 +19,7 @@ import (
 	"math/bits"
 	"time"
 
+	"z.gfire.dev/gvx/ext/extensions/gpu/gpuproto"
 	"z.gfire.dev/gvx/pkg/atomicbitops"
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
@@ -52,6 +53,10 @@ const (
 	maxLiveBlobs        = 65536
 	maxHandlesPerFile   = 65536
 	maxPendingFences    = 4096
+
+	// maxSyncFileFences bounds the fences of one sync file. A merge keeps at
+	// most one committed fence for each context and ring.
+	maxSyncFileFences = maxContexts * gpuproto.MaxRings
 )
 
 func (l Limits) withDefaults() Limits {
