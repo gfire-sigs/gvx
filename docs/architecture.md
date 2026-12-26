@@ -33,6 +33,7 @@ This document defines the supported targets, package import boundaries, cross-cu
   - [3.14 Android Host Runtime and Packaging](#314-android-host-runtime-and-packaging)
   - [3.15 Sandbox Lifecycle](#315-sandbox-lifecycle)
   - [3.16 Android Guest Devices: `binder`, `binderfs`, and `ashmem`](#316-android-guest-devices-binder-binderfs-and-ashmem)
+  - [3.17 Guest Screen Viewer (`cmd/gvx-viewer`)](#317-guest-screen-viewer-cmdgvx-viewer)
 - [4. Verification and Tooling](#4-verification-and-tooling)
   - [4.1 Test Architecture and Native-First Verification](#41-test-architecture-and-native-first-verification)
   - [4.2 Continuous Integration Matrix](#42-continuous-integration-matrix)
@@ -145,6 +146,7 @@ gvx/ (Tracks google/gvisor@go)
  ├── android/                               # Android AAR library (dev.gfire.gvx.Gvx) and sample service
  ├── cmd/
  │   ├── rungvx/                            # Pure-Go CLI entrypoint (imports only pkg/rungvx)
+ │   ├── gvx-viewer/                        # Isolated RFB viewer for guest screens (own go.mod)
  │   └── containerd-shim-gvx-v2/            # Optional containerd v3 control shim
  ├── ext/                                   # Nested Go submodule (z.gfire.dev/gvx/ext)
  │   ├── cmd/rungvx/                        # Extended CLI selected via -tags ext_gpu or ext_all
@@ -183,6 +185,7 @@ Strict top-down import directionality keeps host OS bindings out of the pure-Go 
 | Package | Single Responsibility | Permitted Internal Imports | Forbidden Imports |
 | :--- | :--- | :--- | :--- |
 | `cmd/containerd-shim-gvx-v2` | Entrypoint for the optional containerd shim. | `internal/gvxshim` | `pkg/*`, `runsc/*`, `shim/*` |
+| `cmd/gvx-viewer` | RFB viewer for guest screens in an isolated Go module. | None | Root runtime, `cmd/*`, `internal/*` |
 | `internal/gvxshim` | Shim bootstrap, ttRPC serving, leases, and teardown. | Containerd types, ttRPC, protobuf, OS APIs | `pkg/*`, `runsc/*`, `shim/*`, `cmd/*` |
 | `tools/shiminterop` | Isolated containerd `2.1.5` SDK interoperability tests. | None | Root runtime, `cmd/*`, `internal/*` |
 | `tools/gostateify` | Reflection-free `pkg/state` generator and drift checker. | `golang.org/x/tools/*` | Production `pkg/*`, `cmd/*`, `internal/*` |
@@ -225,7 +228,7 @@ Repository files fall into three isolation tiers so upstream synchronization rem
 
 | Isolation Tier | File Paths | Upstream Overlap | Maintenance Rule |
 | :--- | :--- | ---: | :--- |
-| **Tier 1: Additive Packages** | `cmd/{rungvx,containerd-shim-gvx-v2}/`, `pkg/rungvx/`, `pkg/gvx/`, `pkg/oci/`, `pkg/netbackend/`, `pkg/ipset/`, `pkg/tcpip/link/{vxlan,wgtun}/`, `pkg/hostlockdown/`, `pkg/sentry/iouring/`, `pkg/sentry/devices/{binder,ashmem,dmaheap,input,loopdev}/`, `pkg/sentry/bpfmap/`, `pkg/sentry/fsimpl/binderfs/`, `pkg/sentry/socket/netlink/genetlink/`, `pkg/sentry/platform/{whpx,hvf,hvcommon}/`, `pkg/sentry/blockdev/`, `pkg/sentry/fsimpl/{chunkcache,ext4ro,fsutilx,hostfs,ext4lite,rpcfs}/`, `ext/`, `e2e/`, `internal/`, `scripts/`, `.github/`, `tools/`, `android/`, `docs/` | `0.0%` | Owned wholly by `gvx`; protected by `tools/upstream/file_mask.txt`. |
+| **Tier 1: Additive Packages** | `cmd/{rungvx,containerd-shim-gvx-v2,gvx-viewer}/`, `pkg/rungvx/`, `pkg/gvx/`, `pkg/oci/`, `pkg/netbackend/`, `pkg/ipset/`, `pkg/tcpip/link/{vxlan,wgtun}/`, `pkg/hostlockdown/`, `pkg/sentry/iouring/`, `pkg/sentry/devices/{binder,ashmem,dmaheap,input,loopdev}/`, `pkg/sentry/bpfmap/`, `pkg/sentry/fsimpl/binderfs/`, `pkg/sentry/socket/netlink/genetlink/`, `pkg/sentry/platform/{whpx,hvf,hvcommon}/`, `pkg/sentry/blockdev/`, `pkg/sentry/fsimpl/{chunkcache,ext4ro,fsutilx,hostfs,ext4lite,rpcfs}/`, `ext/`, `e2e/`, `internal/`, `scripts/`, `.github/`, `tools/`, `android/`, `docs/` | `0.0%` | Owned wholly by `gvx`; protected by `tools/upstream/file_mask.txt`. |
 | **Tier 2: Sibling Files** | `*_windows*`, `*_darwin*`, and `*_xplat*` files placed inside upstream packages | `0.0%` | Selected by Go build tags beside unmodified `*_linux.go` files; zero diff budget. |
 | **Tier 3: Build-Tag and Seam Patches** | Allowlisted pure-Go upstream files (`tools/upstream/buildtag_allowlist.txt`) | `< 5.0%` | Re-applied by `tools/upstream -mode=retag`; `runsc`/`shim`/`gofer` fences stay separate. |
 
@@ -661,6 +664,19 @@ An Android sandbox (`Config.AndroidDevices`) refuses checkpoint and restore. The
 #### Fork Difference
 
 Linux does not copy the buffer map on `fork`. The Sentry copies the map. Only the first address space that maps the buffer keeps a user address for it. The other differences from Linux are listed in [`android-guest.md`](android-guest.md).
+
+### 3.17 Guest Screen Viewer (`cmd/gvx-viewer`)
+
+`gvx-viewer` is an optional host program that shows the screen of a guest VNC server. It reads the screen from a published port, and it needs no access to the Sentry. With `-control PATH`, it also connects to the control socket of the sandbox, and it sends the touches of the window through the request `input.touch`. The module has its own `go.mod`, and it imports no root package.
+
+| Package | Responsibility |
+| :--- | :--- |
+| `cmd/gvx-viewer/rfb` | Implements the client side of RFB with the standard library only. It validates every size and rectangle that the server sends. |
+| `cmd/gvx-viewer/screen` | Holds the frame, the damaged regions, the geometry, and the key map. It opens no window. |
+| `cmd/gvx-viewer/ctrl` | Holds its own copy of the `gvx-ctrl/2` frames, for `input.touch` only. It reads the token file, sends `HELLO`, and fails when the server does not list `input.touch`. Each frame has a payload limit of 64 KiB. The handshake and each request with its reply have a deadline of 10 s. |
+| `cmd/gvx-viewer` | Owns the window, the connection, the input queue, and the snapshot. It draws with `ggfx` in a `ggwd` window. The package `ggui/wdfx` connects the two. |
+
+The viewer accepts only a loopback address, unless the user sets `-allow-remote`. It shares the clipboard only with `-clipboard`, because the guest is not trusted. It removes control and format characters from the desktop name before the name becomes a window title. Run `cmd/gvx-viewer/gate/run.sh` after a change; [its README](../cmd/gvx-viewer/gate/README.md) lists the requirements.
 
 ---
 

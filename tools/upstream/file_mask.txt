@@ -29,6 +29,7 @@ PROTECT tools/difflint/**
 PROTECT internal/xsys/**
 PROTECT scripts/**
 PROTECT cmd/rungvx/**
+PROTECT cmd/gvx-viewer/**
 PROTECT cmd/containerd-shim-gvx-v2/**
 PROTECT ext/**
 PROTECT pkg/gvx/**
