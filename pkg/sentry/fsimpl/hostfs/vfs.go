@@ -546,6 +546,17 @@ func (i *inode) inoNum() uint64 {
 	return i.ino
 }
 
+// replacedBy reports whether info describes a newer host file that reuses the
+// inode number of the file that i stands for. ext4 gives the number of a deleted
+// file to the next new file. Only fid tells the two apart, because it holds the
+// birth time on Linux. Without a usable fid on both sides, the number decides.
+func (i *inode) replacedBy(info hostInfo) bool {
+	i.attrMu.Lock()
+	defer i.attrMu.Unlock()
+	cur := i.cur.info
+	return cur.fidOK && info.fidOK && cur.fid != info.fid
+}
+
 func (i *inode) matches(e entry) bool {
 	if i.fs.ws.single != "" {
 		// The only inode is the root, which stands for the name of the bound
@@ -556,7 +567,7 @@ func (i *inode) matches(e entry) bool {
 	if virtual != e.virtual {
 		return false
 	}
-	return virtual || (id == e.info.id && i.kind == e.info.kind)
+	return virtual || (id == e.info.id && i.kind == e.info.kind && !i.replacedBy(e.info))
 }
 
 // demoteToVirtualLocked converts a live host-symlink inode into a virtual
@@ -666,7 +677,9 @@ func (fs *filesystem) inodeForLocked(e entry, rel string, updateExisting bool) *
 	if !e.virtual && e.info.kind != hostKindSymlink {
 		// An unlinked inode never names a file of the host again. The host
 		// can reuse its inode number once nothing holds the file open.
-		if ino, ok := fs.inodes[e.info.id]; ok && ino.kind == e.info.kind && !ino.unlinked.Load() {
+		// A host process can also delete the file while a dentry or an open FD
+		// still names its inode. The new file then gets an inode of its own.
+		if ino, ok := fs.inodes[e.info.id]; ok && ino.kind == e.info.kind && !ino.unlinked.Load() && !ino.replacedBy(e.info) {
 			if updateExisting {
 				ino.update(e)
 			}
