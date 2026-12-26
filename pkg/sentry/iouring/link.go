@@ -1182,6 +1182,9 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 
 		asyncFlag := cur.SQE.Flags&linux.IOSQE_ASYNC != 0
 		site, isRegular, isSocket := classifyRequest(ctx, cur.file, cur.desc, &cur.SQE)
+		if site == siteInline && cur.inlineMayBlock(t, sub) {
+			site = siteWorker
+		}
 		cur.isRegular = isRegular
 		cur.dispatchedSite = site
 		if site == sitePoll {
@@ -1888,6 +1891,9 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 
 	asyncFlag := req.SQE.Flags&linux.IOSQE_ASYNC != 0
 	site, isRegular, isSocket := classifyRequest(issueCtx, req.file, req.desc, &req.SQE)
+	if site == siteInline && req.inlineMayBlock(ownerTask, nil) {
+		site = siteWorker
+	}
 	var start multishotStart
 	if site == sitePoll {
 		start = asyncMultishotStart(issueCtx, &req.SQE, req.file)

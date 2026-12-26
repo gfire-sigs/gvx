@@ -37,9 +37,11 @@ type subtest struct {
 // subtestAreas maps an area argument to the subtests it runs, in order.
 var subtestAreas = map[string][]subtest{
 	"core":     coreSubtests,
+	"files":    filesSubtests,
 	"identity": identitySubtests,
 	"io":       slices.Concat(ioExitSubtests, ioSubtests),
 	"order":    orderSubtests,
+	"path":     pathSubtests,
 }
 
 // errReported marks a probe mode failure that the mode already printed.
@@ -64,6 +66,7 @@ var probeModes = map[string]probeMode{
 	"checkpoint-dead-sqpoll-holder":  {run: plainMode(runCheckpointDeadSQPollHolder)},
 	"checkpoint-two-rings":           {run: plainMode(runCheckpointTwoRings)},
 	"checkpoint-sqpoll-fresh":        {run: plainMode(runCheckpointSQPollFresh)},
+	"checkpoint-fifo-create-worker":  {run: plainMode(runCheckpointFIFOCreateWorker)},
 	"pause-linked-write":             {run: plainMode(runPauseLinkedWrite)},
 	"worker-inflight":                {argUsage: "<capped|ok>", run: reportedArgMode(runWorkerInflight)},
 	"exit-child":                     {run: runExitChild, quiet: true},
@@ -75,6 +78,8 @@ var probeModes = map[string]probeMode{
 	"max-sqpoll":                     {argUsage: "<eperm|ok>", run: reportedArgMode(runMaxSQPoll)},
 	"sqpoll-hold":                    {argUsage: "<idle|busy>", run: argMode(runSQPollHold), quiet: true},
 	"max-buf-bytes":                  {argUsage: "<enomem|ok>", run: reportedArgMode(runMaxBufBytes)},
+	"path-personality-child":         {run: runPathPersonalityChild, quiet: true},
+	"path-sharer-child":              {run: runPathSharerChild, quiet: true},
 }
 
 // plainMode adapts a mode that takes no argument.

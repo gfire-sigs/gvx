@@ -15,6 +15,7 @@
 package iouring
 
 import (
+	"bytes"
 	"errors"
 	"testing"
 	"time"
@@ -1662,9 +1663,9 @@ func TestLinuxParityFilesUpdateIgnoresPendingSignal(t *testing.T) {
 	defer r.clearFiles(ctx)
 
 	// Two entries of -1 clear both slots without any file lookup.
-	fds := []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
-	uio := &usermem.BytesIO{Bytes: fds}
-	got, err := r.UpdateFilesFromOp(interruptedContext{ctx}, nil, uio, 0, false, 0, 2)
+	const fdsAddr = 8
+	uio := &usermem.BytesIO{Bytes: bytes.Repeat([]byte{0xff}, fdsAddr+8)}
+	got, err := r.UpdateFilesFromOp(interruptedContext{ctx}, nil, uio, 0, false, fdsAddr, 2)
 	if err != nil || got != 2 {
 		t.Fatalf("UpdateFilesFromOp with a pending signal = (%d, %v), want (2, nil)", got, err)
 	}
