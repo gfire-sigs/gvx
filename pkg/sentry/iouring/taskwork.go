@@ -396,8 +396,8 @@ func (tc *taskCtx) markExitedAndDrain() []*Request {
 // complete req or allow Ring.Release to unmap ring memory until enqueue
 // publishes reqQueued via req.finishEnqueue.
 //
-// Lock invariant I7: acquires only tc.mu, leaf Ring.taskrunMu, and
-// Task.taskWorkMu.
+// Lock invariant I7: acquires only tc.mu, Task.taskWorkMu, and leaf locks of
+// the engine. It never acquires the TaskSet mutex.
 //
 // +checklocksexclude:tc.mu
 func (tc *taskCtx) enqueue(req *Request, fromSelf bool) {
@@ -420,13 +420,14 @@ func (tc *taskCtx) enqueueWithWakeSource(req *Request, fromSelf bool, fromRingEv
 		req.finishEnqueue()
 		tc.mu.Unlock()
 		if !req.trackInflight && req.cancelled.Load() == 0 && r.deferTaskrun {
-			tgAlive := tc.task != nil && tc.task.ThreadGroup() != nil && tc.task.ThreadGroup().HasNonExitingTasks()
-			if tgAlive || !req.chainPinsProcess {
-				// Leave non-tracked DEFER_TASKRUN requests parked in reqQueued
-				// with no CQE posted while the owner thread group still has live
-				// tasks or no chain member pins its MM or FDTable.
-				return
-			}
+			// Leave the request parked in reqQueued with no CQE. The exit
+			// sweep of the last task in the thread group (cancelTaskRequests)
+			// cancels each request that pins the group's MM or FDTable.
+			//
+			// Invariant I7: do not read the state of the thread group here.
+			// That read takes the TaskSet mutex, and a task exit notifies
+			// pidfd and wait queues with that mutex held for writing.
+			return
 		}
 		// Post-exit wakes for surviving POLL_ADD requests complete with
 		// -ECANCELED, matching Linux v6.12 io_uring/poll.c:268-269

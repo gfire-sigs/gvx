@@ -89,10 +89,9 @@ type Request struct {
 	// submitExecGen is ownerTaskCtx.execGen when ownerTaskCtx was bound.
 	// A mismatch means the owner called execve since then (LC-6). It is
 	// zero after restore, as is taskCtx.execGen.
-	submitExecGen    uint64 `state:"nosave"`
-	trackInflight    bool
-	chainPinsProcess bool
-	dispatchedSite   execSite
+	submitExecGen  uint64 `state:"nosave"`
+	trackInflight  bool
+	dispatchedSite execSite
 
 	state          atomicbitops.Uint32
 	woken          atomicbitops.Uint32
@@ -527,7 +526,6 @@ func (r *Ring) admitLocked(req *Request) bool {
 //
 // +checklocks:r.mu
 func (r *Ring) insertInflightLocked(req *Request) {
-	req.chainPinsProcess = chainHasProcessPin(req)
 	r.inflight = append(r.inflight, req)
 	req.inflightSlot = len(r.inflight)
 	r.inflightWG.Add(1)

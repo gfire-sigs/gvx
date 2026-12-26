@@ -534,7 +534,7 @@ func (r *Ring) notifyCompletions(ctx context.Context)
 | I4 | A request sits on exactly one of: in-flight list, a `taskCtx` pending list, the worker queue, the drain queue, or a predecessor's successor slot. |
 | I5 | Only the CAS into `Completing` leads to CQE posting; wake and cancel race on it and exactly one wins. |
 | I6 | No user-memory access happens while `Ring.mu` is held. |
-| I7 | A readiness callback acquires only `taskCtx.mu` and `Task.taskWorkMu`. |
+| I7 | A readiness callback acquires only `taskCtx.mu`, `Task.taskWorkMu`, `Ring.taskrunMu`, and leaf locks of the `Registry` and its goroutine pools. It never acquires the `TaskSet` mutex, which a task exit holds while it notifies. |
 | I8 | No goroutine holds locks of two rings. |
 
 The lifecycle invariants below bound every wait that a guest task, callback, poller, or pool worker can reach.
@@ -1478,6 +1478,8 @@ func Shutdown(ctx context.Context, k *kernel.Kernel)
 | `TestIOUringCheckpointRequeueVariants` | A requeued idempotent worker keeps its linked timeout, its `IOSQE_IO_DRAIN` hold, and its `SQPOLL` origin across save and restore. |
 | `TestIOUringCheckpointFIFOCreateOpenCompletesEINTR`, `TestIOUringRPCFSMultiChunkWriteStopsAtChunkBoundary`, `TestE2EIOUringCheckpointFIFOCreateWorker` | A guest `OPENAT(O_WRONLY|O_CREAT|O_TRUNC)` on a FIFO without a reader no longer vetoes checkpoint. In `pkg/gvx` it completes once with `-EINTR`, also when the guest renames the FIFO and reuses its name for a regular file. The file keeps its data, and the FIFO keeps no writer. The e2e probe cannot observe the FIFO wait, so it accepts `-EINTR` or a descriptor after restore. A soft-interrupted multi-chunk `rpcfs` `WRITE` completes with the confirmed count and sends no further chunk. |
 | `TestIOUringReadyBetweenQuiesceAndSaveAllArmedClasses`, `TestIOUringCheckpointRestoreReferenceAuditAndExitLeak` | Ready-between-quiesce-and-save for all 5 armed classes (`LeaveRunning` and restore) and pre/post reference audit + L-1 exit cleanup. |
+| `TestIOUringChildExitWakesPollOfExitedSubmitter` | A child exit notifies a `POLL_ADD` on its pidfd while the exit path holds the `TaskSet` mutex. The submitter of the `DEFER_TASKRUN` ring has exited. The notification takes no `TaskSet` lock, and the request stays parked. |
+| `TestIOUringWakeAfterSubmitterExitParksUntilGroupExit` | A `READ` that pins its address space stays parked when a wake follows the exit of its submitter. The exit of the last thread cancels it and releases the ring. |
 | `TestCheckpointManifestIOUringValidation`, `TestCheckpointIOUringRollbackAndSecondCheckpointSucceeds`, `TestRestoreV1BundleIOUringDisabled`, `TestRejectPreM13RegistryWireFixture` | Manifest v4 validation, `SaveTo` and post-save rollback + retry, v1 `io_uring`-off restore on this build, and explicit schema-fingerprint rejection of pre-M13 `7ffda0ee` bundles. |
 | `TestE2EIOUringCheckpointRestoreArmedAllClasses`, `TestE2EIOUringCheckpointDeferTaskrunPendingLocalWork`, `TestE2EIOUringCheckpointFreshProcessSQPoll`, `TestE2EIOUringCheckpointDeadSQPoll`, `TestE2EIOUringCheckpointFIFOWorkerRequeue`, `TestE2EIOUringCheckpointTighterRestoreLimits`, `TestE2EIOUringCheckpointConcurrentSandboxes` | Full end-to-end checkpoint and restore across all armed classes, `DEFER_TASKRUN`, fresh-process `SQPOLL`, dead `SQPOLL`, FIFO worker requeue, tighter restore limits, and concurrent sandboxes. |
 
