@@ -459,111 +459,104 @@ func (io *interruptingIO) CopyOut(ctx context.Context, addr hostarch.Addr, src [
 	return n, err
 }
 
-func TestUpdateFilesAllocBoundedAndInterruptible(t *testing.T) {
+func makeAllocTestFDArray(fd int32, n int) (hostarch.Addr, *usermem.BytesIO) {
+	const base = 8
+	buf := make([]byte, base+n*4)
+	for i := range n {
+		binary.LittleEndian.PutUint32(buf[base+i*4:], uint32(fd))
+	}
+	return hostarch.Addr(base), &usermem.BytesIO{Bytes: buf}
+}
+
+func setupAllocBoundRing(t *testing.T, numSlots int) (*testContext, *Ring, *kernel.FDTable, *vfs.FileDescription, int32) {
+	t.Helper()
 	ctx, k, _, _ := newTestEnv(t, "iouring-alloc-bound")
 	var params linux.IOUringParams
 	rfd, err := New(ctx, 8, &params)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	defer rfd.DecRef(ctx)
+	t.Cleanup(func() { rfd.DecRef(ctx) })
 	r, _ := FromFile(rfd)
-
-	const numSlots = 4
 	if err := r.registry.tryReserveFixedFiles(numSlots); err != nil {
 		t.Fatalf("tryReserveFixedFiles: %v", err)
 	}
 	r.tableMu.Lock()
-	r.files = fileTable{
-		registered: true,
-		slots:      make([]*rsrcNode, numSlots),
-		allocStart: 0,
-		allocEnd:   numSlots,
-	}
+	r.files = fileTable{registered: true, slots: make([]*rsrcNode, numSlots), allocStart: 0, allocEnd: uint32(numSlots)}
 	r.tableMu.Unlock()
-	defer r.clearFiles(ctx)
-
+	t.Cleanup(func() { r.clearFiles(ctx) })
 	if k.MaxFDLimit.Load() == 0 {
 		k.MaxFDLimit.Store(1024)
 	}
 	fdt := k.NewFDTable()
-	defer fdt.DecRef(ctx)
+	t.Cleanup(func() { fdt.DecRef(ctx) })
 	evf := newTestEventFD(t, ctx, k.VFS())
 	fd, err := fdt.NewFD(ctx, 0, evf, kernel.FDFlags{})
 	if err != nil {
 		t.Fatalf("NewFD: %v", err)
 	}
+	return ctx, r, fdt, evf, fd
+}
 
-	makeFDArray := func(n int) (hostarch.Addr, *usermem.BytesIO) {
-		const base = 8
-		buf := make([]byte, base+n*4)
-		for i := range n {
-			binary.LittleEndian.PutUint32(buf[base+i*4:], uint32(fd))
-		}
-		return hostarch.Addr(base), &usermem.BytesIO{Bytes: buf}
-	}
+func TestUpdateFilesAllocBoundedAndInterruptible(t *testing.T) {
+	const numSlots = 4
+	ctx, r, fdt, evf, fd := setupAllocBoundRing(t, numSlots)
 
-	// 1. Huge nr (0xffffffff) with a concurrent slot-0 closer must still
-	// stop after at most tableLen iterations instead of spinning 4.29B times.
-	var stopCloser atomic.Bool
-	var wg sync.WaitGroup
-	wg.Go(func() {
-		for !stopCloser.Load() {
-			_ = r.CloseDirectFile(ctx, 0)
+	t.Run("HugeNRBoundedByTableLen", func(t *testing.T) {
+		var stopCloser atomic.Bool
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			for !stopCloser.Load() {
+				_ = r.CloseDirectFile(ctx, 0)
+			}
+		})
+		baseAddr, uio := makeAllocTestFDArray(fd, numSlots+4)
+		got, err := r.UpdateFilesFromOp(ctx, fdt, uio, linux.IORING_FILE_INDEX_ALLOC, true, baseAddr, ^uint32(0))
+		stopCloser.Store(true)
+		wg.Wait()
+		if err != nil || got < 1 || got > numSlots {
+			t.Fatalf("UpdateFilesFromOp(nr=0xffffffff) = (%d, %v), want (1..%d, nil)", got, err, numSlots)
 		}
 	})
-	baseAddr, uio := makeFDArray(numSlots + 4)
-	got, err := r.UpdateFilesFromOp(ctx, fdt, uio, linux.IORING_FILE_INDEX_ALLOC, true, baseAddr, ^uint32(0))
-	stopCloser.Store(true)
-	wg.Wait()
-	if err != nil || got < 1 || got > numSlots {
-		t.Fatalf("UpdateFilesFromOp(nr=0xffffffff) = (%d, %v), want (1..%d, nil)", got, err, numSlots)
-	}
 
-	// 2. Full table with nr > tableLen returns ENFILE.
-	for slot := range uint32(numSlots) {
-		if _, err := r.InstallDirectFile(ctx, evf, slot+1); err != nil {
-			t.Fatalf("InstallDirectFile(slot %d): %v", slot, err)
+	t.Run("FullTableENFILE", func(t *testing.T) {
+		for slot := range uint32(numSlots) {
+			if _, err := r.InstallDirectFile(ctx, evf, slot+1); err != nil {
+				t.Fatalf("InstallDirectFile(slot %d): %v", slot, err)
+			}
 		}
-	}
-	baseAddr, uio = makeFDArray(numSlots + 2)
-	if got, err := r.UpdateFilesFromOp(ctx, fdt, uio, linux.IORING_FILE_INDEX_ALLOC, true, baseAddr, uint32(numSlots+2)); got != 0 || !linuxerr.Equals(linuxerr.ENFILE, err) {
-		t.Fatalf("UpdateFilesFromOp(full table, nr>tableLen) = (%d, %v), want (0, ENFILE)", got, err)
-	}
-
-	// Clear all slots for interruption tests.
-	for slot := range uint32(numSlots) {
-		if err := r.CloseDirectFile(ctx, slot); err != nil {
-			t.Fatalf("CloseDirectFile(slot %d): %v", slot, err)
+		baseAddr, uio := makeAllocTestFDArray(fd, numSlots+2)
+		if got, err := r.UpdateFilesFromOp(ctx, fdt, uio, linux.IORING_FILE_INDEX_ALLOC, true, baseAddr, uint32(numSlots+2)); got != 0 || !linuxerr.Equals(linuxerr.ENFILE, err) {
+			t.Fatalf("UpdateFilesFromOp(full table, nr>tableLen) = (%d, %v), want (0, ENFILE)", got, err)
 		}
-	}
+		for slot := range uint32(numSlots) {
+			if err := r.CloseDirectFile(ctx, slot); err != nil {
+				t.Fatalf("CloseDirectFile(slot %d): %v", slot, err)
+			}
+		}
+	})
 
-	// 3. Interrupted context before first iteration returns EINTR immediately.
-	ictx := &toggleInterruptCtx{Context: ctx}
-	ictx.interrupted.Store(true)
-	baseAddr, uio = makeFDArray(numSlots)
-	if got, err := r.UpdateFilesFromOp(ictx, fdt, uio, linux.IORING_FILE_INDEX_ALLOC, true, baseAddr, numSlots); got != 0 || !linuxerr.Equals(linuxerr.EINTR, err) {
-		t.Fatalf("UpdateFilesFromOp(pre-interrupted) = (%d, %v), want (0, EINTR)", got, err)
-	}
+	t.Run("InterruptedAndQuiescing", func(t *testing.T) {
+		ictx := &toggleInterruptCtx{Context: ctx}
+		ictx.interrupted.Store(true)
+		baseAddr, uio := makeAllocTestFDArray(fd, numSlots)
+		if got, err := r.UpdateFilesFromOp(ictx, fdt, uio, linux.IORING_FILE_INDEX_ALLOC, true, baseAddr, numSlots); got != 0 || !linuxerr.Equals(linuxerr.EINTR, err) {
+			t.Fatalf("UpdateFilesFromOp(pre-interrupted) = (%d, %v), want (0, EINTR)", got, err)
+		}
 
-	// 4. Interruption mid-loop stops promptly and returns partial progress.
-	ictx.interrupted.Store(false)
-	baseAddr, uio = makeFDArray(numSlots)
-	midIO := &interruptingIO{
-		IO:            uio,
-		afterCopyOuts: 2,
-		onTrigger:     func() { ictx.interrupted.Store(true) },
-	}
-	if got, err := r.UpdateFilesFromOp(ictx, fdt, midIO, linux.IORING_FILE_INDEX_ALLOC, true, baseAddr, numSlots); got != 2 || err != nil {
-		t.Fatalf("UpdateFilesFromOp(mid-loop interrupt) = (%d, %v), want (2, nil)", got, err)
-	}
+		ictx.interrupted.Store(false)
+		baseAddr, uio = makeAllocTestFDArray(fd, numSlots)
+		midIO := &interruptingIO{IO: uio, afterCopyOuts: 2, onTrigger: func() { ictx.interrupted.Store(true) }}
+		if got, err := r.UpdateFilesFromOp(ictx, fdt, midIO, linux.IORING_FILE_INDEX_ALLOC, true, baseAddr, numSlots); got != 2 || err != nil {
+			t.Fatalf("UpdateFilesFromOp(mid-loop interrupt) = (%d, %v), want (2, nil)", got, err)
+		}
 
-	// 5. Quiescing registry stops updateFilesAlloc immediately with EINTR.
-	r.registry.cbState.Store(cbQuiescingBit)
-	baseAddr, uio = makeFDArray(numSlots)
-	got, err = r.UpdateFilesFromOp(ctx, fdt, uio, linux.IORING_FILE_INDEX_ALLOC, true, baseAddr, numSlots)
-	r.registry.cbState.Store(0)
-	if got != 0 || !linuxerr.Equals(linuxerr.EINTR, err) {
-		t.Fatalf("UpdateFilesFromOp(quiescing) = (%d, %v), want (0, EINTR)", got, err)
-	}
+		r.registry.cbState.Store(cbQuiescingBit)
+		baseAddr, uio = makeAllocTestFDArray(fd, numSlots)
+		got, err := r.UpdateFilesFromOp(ctx, fdt, uio, linux.IORING_FILE_INDEX_ALLOC, true, baseAddr, numSlots)
+		r.registry.cbState.Store(0)
+		if got != 0 || !linuxerr.Equals(linuxerr.EINTR, err) {
+			t.Fatalf("UpdateFilesFromOp(quiescing) = (%d, %v), want (0, EINTR)", got, err)
+		}
+	})
 }
