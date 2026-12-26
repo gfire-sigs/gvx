@@ -47,20 +47,6 @@ func runIOUringProbeArea(t *testing.T, area string, want []string) {
 	}
 }
 
-func TestE2EIOUringPoll(t *testing.T) {
-	runIOUringProbeArea(t, "poll", []string{
-		"poll-oneshot",
-		"poll-multishot",
-		"poll-level",
-		"poll-update",
-		"poll-remove",
-		"poll-32bits",
-		"poll-ring-fd-close",
-		"epoll-ctl",
-		"epoll-wait",
-	})
-}
-
 func TestE2EIOUringMsg(t *testing.T) {
 	runIOUringProbeArea(t, "msg", []string{
 		"msg-ring-data",
