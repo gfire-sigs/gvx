@@ -565,6 +565,22 @@ func (up filesUpdateRange) entry(ctx context.Context, uio usermem.IO, i uint32) 
 	return int32(hostarch.ByteOrder.Uint32(buf[:4])), tag, nil
 }
 
+// allocInterrupted stops updateFilesAlloc on checkpoint quiesce, fatal task
+// kill (SIGKILL), or worker cancellation. Ordinary pending signals such as
+// Go runtime SIGURG must not abort a non-blocking FILES_UPDATE with EINTR.
+func allocInterrupted(ctx context.Context, reg *Registry) bool {
+	if reg.isQuiescing() {
+		return true
+	}
+	if ctx == nil {
+		return false
+	}
+	if t := kernel.TaskFromContext(ctx); t != nil {
+		return t.Killed()
+	}
+	return ctx.Interrupted()
+}
+
 // +checklocksexclude:r.submitMu
 // +checklocksexclude:r.tableMu
 // +checklocksexclude:r.mu
@@ -588,7 +604,7 @@ func (r *Ring) updateFilesAlloc(ctx context.Context, fdt *kernel.FDTable, uio us
 		fdBuf   [4]byte
 	)
 	for i := range limit {
-		if (ctx != nil && ctx.Interrupted()) || r.registry.isQuiescing() {
+		if allocInterrupted(ctx, r.registry) {
 			loopErr = linuxerr.EINTR
 			break
 		}
