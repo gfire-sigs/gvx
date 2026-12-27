@@ -207,6 +207,8 @@ type ioUringTaskHarness struct {
 	task    *kernel.Task
 	pctx    *ioUringTestPlatformContext
 	scratch hostarch.Addr
+	// stuck records that the task did not finish a run in time.
+	stuck bool
 
 	// afterRelease runs in reverse order after the kernel and every mount
 	// are released. Host resources that a mount borrows, and the host
@@ -223,7 +225,7 @@ func (h *ioUringTaskHarness) onRelease(fn func() error) {
 
 // runAfterRelease runs the functions that onRelease registered and reports
 // their errors.
-func (h *ioUringTaskHarness) runAfterRelease(t *testing.T) {
+func (h *ioUringTaskHarness) runAfterRelease(t testing.TB) {
 	for _, release := range slices.Backward(h.afterRelease) {
 		if err := release(); err != nil {
 			t.Errorf("harness teardown: %v", err)
@@ -232,8 +234,18 @@ func (h *ioUringTaskHarness) runAfterRelease(t *testing.T) {
 	h.afterRelease = nil
 }
 
-func (h *ioUringTaskHarness) run(t *testing.T, fn func(*kernel.Task) error) {
+func (h *ioUringTaskHarness) run(t testing.TB, fn func(*kernel.Task) error) {
 	t.Helper()
+	h.runWithin(t, 30*time.Second, fn)
+}
+
+// runWithin runs fn as task work and fails t when fn takes longer than limit.
+// The task cannot run other work after that, so later calls fail at once.
+func (h *ioUringTaskHarness) runWithin(t testing.TB, limit time.Duration, fn func(*kernel.Task) error) {
+	t.Helper()
+	if h.stuck {
+		t.Fatal("the task still runs the work of an earlier call that timed out")
+	}
 	var (
 		runErr   error
 		panicVal any
@@ -251,8 +263,9 @@ func (h *ioUringTaskHarness) run(t *testing.T, fn func(*kernel.Task) error) {
 	h.pctx.Interrupt()
 	select {
 	case <-done:
-	case <-time.After(30 * time.Second):
-		t.Fatal("ioUringTaskHarness.run timed out after 30s waiting for task work")
+	case <-time.After(limit):
+		h.stuck = true
+		t.Fatalf("ioUringTaskHarness.run timed out after %v waiting for task work", limit)
 	}
 	if panicVal != nil {
 		t.Fatalf("task goroutine panicked: %v", panicVal)
@@ -330,7 +343,7 @@ type ioUringBootOptions struct {
 // ioUringBootOption sets one field of ioUringBootOptions.
 type ioUringBootOption func(*ioUringBootOptions)
 
-func bootIOUringTestTask(t *testing.T, name string, opts ...ioUringBootOption) *ioUringTaskHarness {
+func bootIOUringTestTask(t testing.TB, name string, opts ...ioUringBootOption) *ioUringTaskHarness {
 	t.Helper()
 	ensureIOUringTestEnv()
 	var bootOpts ioUringBootOptions
