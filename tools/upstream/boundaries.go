@@ -632,6 +632,13 @@ var boundaryRules = []importRule{
 		forbidden: []string{"pkg/*", "cmd/*", "internal/*", "e2e/*", "tools/*", "scripts/*", "runsc/*", "shim/*"},
 	},
 	{
+		// Tests of pkg/sentry/syscalls/linux and pkg/gvx compare registrations with its list.
+		pkg:       "internal/offtaskreg",
+		tier:      Tier1Additive,
+		allowed:   []string{"pkg/sentry/socket", "pkg/sentry/socket/netlink", "pkg/sentry/vfs"},
+		forbidden: append([]string{"pkg/gvx/*", "pkg/oci/*", "pkg/netbackend/*", "pkg/hostlockdown/*", "pkg/sentry/platform/*"}, runtimeOuterBans...),
+	},
+	{
 		pkg:       "internal/testdns",
 		tier:      Tier1Additive,
 		forbidden: []string{"pkg/*", "cmd/*", "internal/*", "e2e/*", "tools/*", "scripts/*", "runsc/*", "shim/*"},
