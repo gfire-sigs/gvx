@@ -359,6 +359,10 @@ seam pkg/tcpip/stack/neighbor_cache.go
 # pkg/memutil: upstream files build on Linux only; darwin has its own siblings.
 expr pkg/memutil/memutil_unsafe.go linux || darwin
 expr pkg/memutil/mmap.go linux || darwin
+# Content seam: CreateMemFD always sets MFD_CLOEXEC on Linux so exec'ed children
+# never inherit a backing memfd. The darwin sibling uses F_DUPFD_CLOEXEC and the
+# Windows sibling creates a non-inheritable handle, so Linux matches both.
+seam pkg/memutil/memfd_linux_unsafe.go
 
 # Host primitives that the _windows and _darwin siblings replace.
 linux-only pkg/sentry/hostcpu/hostcpu.go
@@ -566,6 +570,8 @@ expr pkg/sentry/devices/nvproxy/nvconf/hostdriver_unsafe.go linux && nvproxy
 # Content seam: gates nvproxyFilters via nvproxy_filters_xplat.go, and adds
 # Options.OmitInstrumentation so pkg/gvx omits runsc's wide -race/-msan/-asan rules.
 seam runsc/boot/filter/config/config.go
+# Match the required close-on-exec flag for Sentry backing memfds.
+seam runsc/boot/filter/config/config_main.go
 # The ext nvproxy extension opens host devices relative to a pinned /dev
 # descriptor and asks devtmpfs for guest device files of the host GPUs only
 # (HostDevDirFD and DeviceFileMinors).

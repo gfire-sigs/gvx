@@ -211,9 +211,12 @@ var allowedSyscalls = seccomp.MakeSyscallRules(map[uintptr]seccomp.SyscallRule{
 		seccomp.EqualTo(linux.MEMBARRIER_CMD_GLOBAL),
 		seccomp.EqualTo(0),
 	},
+	// CreateMemFD always sets MFD_CLOEXEC. Sentry backing memory files created
+	// after lockdown pass flags zero and reach this exact kernel flag value.
+	// usage.Init requests MFD_ALLOW_SEALING before lockdown only.
 	unix.SYS_MEMFD_CREATE: seccomp.PerArg{
-		seccomp.AnyValue{}, /* name */
-		seccomp.EqualTo(0), /* flags */
+		seccomp.AnyValue{},                /* name */
+		seccomp.EqualTo(unix.MFD_CLOEXEC), /* flags */
 	},
 	unix.SYS_MINCORE: seccomp.MatchAll{},
 	unix.SYS_MLOCK:   seccomp.MatchAll{},
