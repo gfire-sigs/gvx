@@ -164,6 +164,52 @@ func (r *ringRig) unregisterBuffers() error {
 	return nil
 }
 
+// TestIOUringCloneBuffersSourceErrors verifies the errors before the range
+// checks: the flags, the table of the destination, the padding, and the source
+// descriptor, in this order.
+func TestIOUringCloneBuffersSourceErrors(t *testing.T) {
+	type args = linux.IOUringCloneBuffers
+	const (
+		noFD       = math.MaxUint32
+		registered = linux.IORING_REGISTER_SRC_REGISTERED
+	)
+	pad := [3]uint32{0, 0, 1}
+	runCloneTest(t, "iouring-clone-source", 1, func(c *cloneRig) error {
+		pathFD, err := openTmpfsFileFD(c.task, "/clone.dat", linux.O_PATH)
+		if err != nil {
+			return err
+		}
+		issuer, err := newTaskRingHelper(c.task, c.h.scratch+2*hostarch.Addr(hostarch.PageSize), 8, linux.IORING_SETUP_SINGLE_ISSUER)
+		if err != nil {
+			return err
+		}
+		// The slot after the registered ring stays empty.
+		ringFDs := linux.IOUringFilesUpdate{Offset: math.MaxUint32, Fds: uint64(c.ringFD)}
+		buf := make([]byte, ringFDs.SizeBytes())
+		ringFDs.MarshalBytes(buf)
+		if n, err := registerIOUringOpN(c.task, c.ringFD, linux.IORING_REGISTER_RING_FDS, hostarch.Addr(c.arena.put(buf)), 1); err != nil || n != 1 {
+			return fmt.Errorf("REGISTER_RING_FDS = (%d, %w), want 1", n, err)
+		}
+		return c.expectClones(
+			c.dst,
+			cloneStep{"unknown flag", args{Flags: 1 << 2}, linuxerr.EINVAL},
+			cloneStep{"padding before the source", args{SrcFD: noFD, Pad: pad}, linuxerr.EINVAL},
+			cloneStep{"bad descriptor", args{SrcFD: noFD, SrcOff: 1}, linuxerr.EBADF},
+			cloneStep{"file that is no ring", args{SrcFD: uint32(c.sink)}, linuxerr.EOPNOTSUPP},
+			cloneStep{"O_PATH file", args{SrcFD: uint32(pathFD)}, linuxerr.EBADF},
+			cloneStep{"registered index out of range", args{SrcFD: 16, Flags: registered}, linuxerr.EINVAL},
+			cloneStep{"negative registered index", args{SrcFD: noFD, Flags: registered}, linuxerr.EINVAL},
+			cloneStep{"empty registered slot", args{SrcFD: 1, Flags: registered}, linuxerr.EBADF},
+			cloneStep{"SINGLE_ISSUER source of the same task", args{SrcFD: uint32(issuer.ringFD)}, linuxerr.ENXIO},
+			cloneStep{"valid", args{}, nil},
+			cloneStep{"flag before the table", args{Flags: 1 << 2}, linuxerr.EINVAL},
+			cloneStep{"table before the padding", args{SrcFD: noFD, Pad: pad}, linuxerr.EBUSY},
+			cloneStep{"table before the source", args{SrcFD: noFD}, linuxerr.EBUSY},
+			cloneStep{"DST_REPLACE before the source", args{SrcFD: noFD, Flags: cloneReplace}, linuxerr.EBADF},
+		)
+	})
+}
+
 // TestIOUringCloneBuffersRangeErrors verifies the errors of a bad range and
 // their order, as io_clone_buffers in Linux v6.18.14 reports them. A failed
 // clone leaves the destination without a table.

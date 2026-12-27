@@ -284,9 +284,11 @@ func testBuffersCloneOffsets(g *opRig) error {
 		arg  cloneBuffers
 		want unix.Errno
 	}{
+		{"source that is no ring", cloneBuffers{SrcFD: uint32(fd)}, unix.EOPNOTSUPP},
 		{"source range past the end", cloneBuffers{SrcFD: src, SrcOff: 1, Nr: 2}, unix.EOVERFLOW},
 		{"count above the source table", cloneBuffers{SrcFD: src, Nr: 3}, unix.EINVAL},
 		{"new table with an empty slot", cloneBuffers{SrcFD: src, DstOff: 1, Nr: 1}, 0},
+		{"table before the source", cloneBuffers{SrcFD: uint32(fd)}, unix.EBUSY},
 		{"growth", cloneBuffers{SrcFD: src, Flags: ioRingRegisterDstReplace, DstOff: 2, Nr: 2}, 0},
 	} {
 		if _, errno := dst.register(ioRingRegisterCloneBuffers, unsafe.Pointer(&c.arg), 1); errno != c.want {

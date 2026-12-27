@@ -762,17 +762,52 @@ func (r *Ring) finishClone(t *kernel.Task, cloned []*fixedBuf, replaced []*rsrcN
 	return nil
 }
 
+// hasBuffers reports whether r has a fixed buffer table.
+//
+// +checklocksexclude:r.tableMu
+func (r *Ring) hasBuffers() bool {
+	r.tableMu.RLock()
+	defer r.tableMu.RUnlock()
+	return r.bufs.registered
+}
+
+// cloneSource returns the source file of cb and its ring. The caller drops the
+// file. The errors are those of io_uring_register_get_file in Linux v6.18,
+// except that a registered index of a task that has no io_uring state gives
+// EBADF instead of EINVAL.
+func cloneSource(t *kernel.Task, cb *linux.IOUringCloneBuffers) (*vfs.FileDescription, *Ring, error) {
+	var file *vfs.FileDescription
+	if cb.Flags&linux.IORING_REGISTER_SRC_REGISTERED != 0 {
+		if cb.SrcFD > math.MaxInt32 {
+			return nil, nil, linuxerr.EINVAL
+		}
+		var err error
+		if file, err = LookupRegisteredRing(t, int32(cb.SrcFD)); err != nil {
+			return nil, nil, err
+		}
+	} else if file = t.GetFile(int32(cb.SrcFD)); file == nil {
+		return nil, nil, linuxerr.EBADF
+	}
+	if ring, ok := FromFile(file); ok {
+		return file, ring, nil
+	}
+	defer file.DecRef(t)
+	// Linux looks the descriptor up with fget, which refuses an O_PATH file.
+	if file.StatusFlags()&linux.O_PATH != 0 {
+		return nil, nil, linuxerr.EBADF
+	}
+	return nil, nil, linuxerr.EOPNOTSUPP
+}
+
 // registerCloneBuffers implements IORING_REGISTER_CLONE_BUFFERS (Linux
-// io_uring/rsrc.c:io_register_clone_buffers and io_clone_buffers).
+// io_uring/rsrc.c:io_register_clone_buffers and io_clone_buffers). A table
+// without DST_REPLACE fails before the padding and the source descriptor.
 //
 // +checklocksexclude:r.submitMu
 // +checklocksexclude:r.tableMu
 // +checklocksexclude:r.mu
 func (r *Ring) registerCloneBuffers(t *kernel.Task, arg hostarch.Addr, nrArgs uint32) (int, error) {
-	if t == nil || nrArgs != 1 {
-		return 0, linuxerr.EINVAL
-	}
-	if arg == 0 {
+	if t == nil || nrArgs != 1 || arg == 0 {
 		return 0, linuxerr.EINVAL
 	}
 	var cb linux.IOUringCloneBuffers
@@ -781,43 +816,28 @@ func (r *Ring) registerCloneBuffers(t *kernel.Task, arg hostarch.Addr, nrArgs ui
 		return 0, linuxerr.EFAULT
 	}
 	cb.UnmarshalBytes(raw[:])
-	if cb.Pad[0] != 0 || cb.Pad[1] != 0 || cb.Pad[2] != 0 {
-		return 0, linuxerr.EINVAL
-	}
 	const validCloneFlags = linux.IORING_REGISTER_SRC_REGISTERED | linux.IORING_REGISTER_DST_REPLACE
 	if cb.Flags&^uint32(validCloneFlags) != 0 {
 		return 0, linuxerr.EINVAL
 	}
-
-	var (
-		srcFile *vfs.FileDescription
-		err     error
-	)
-	if cb.Flags&linux.IORING_REGISTER_SRC_REGISTERED != 0 {
-		if cb.SrcFD > math.MaxInt32 {
-			return 0, linuxerr.EINVAL
-		}
-		srcFile, err = LookupRegisteredRing(t, int32(cb.SrcFD))
-		if err != nil {
-			return 0, err
-		}
-	} else {
-		if cb.SrcFD > math.MaxInt32 {
-			return 0, linuxerr.EBADF
-		}
-		srcFile = t.GetFile(int32(cb.SrcFD))
-		if srcFile == nil {
-			return 0, linuxerr.EBADF
-		}
+	replace := cb.Flags&linux.IORING_REGISTER_DST_REPLACE != 0
+	if !replace && r.hasBuffers() {
+		return 0, linuxerr.EBUSY
 	}
-	defer srcFile.DecRef(t)
-
-	srcRing, ok := FromFile(srcFile)
-	if !ok || srcRing.k != r.k {
+	if cb.Pad != [3]uint32{} {
 		return 0, linuxerr.EINVAL
 	}
+
+	srcFile, srcRing, err := cloneSource(t, &cb)
+	if err != nil {
+		return 0, err
+	}
+	defer srcFile.DecRef(t)
 	if srcRing == r {
 		return 0, r.cloneOwnBuffers(t, &cb)
+	}
+	if srcRing.k != r.k {
+		return 0, linuxerr.EINVAL
 	}
 	if err := srcRing.CheckSingleIssuer(t); err != nil {
 		return 0, err
@@ -826,5 +846,5 @@ func (r *Ring) registerCloneBuffers(t *kernel.Task, arg hostarch.Addr, nrArgs ui
 	if err != nil {
 		return 0, err
 	}
-	return 0, r.installClonedBuffers(t, cloned, cb.DstOff, cb.Flags&linux.IORING_REGISTER_DST_REPLACE != 0)
+	return 0, r.installClonedBuffers(t, cloned, cb.DstOff, replace)
 }
