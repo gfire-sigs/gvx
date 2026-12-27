@@ -465,6 +465,31 @@ Linux pins registered buffer pages. The engine instead records `(memory manager,
 
 While the registering memory manager stays live, `fork` sharers resolve fixed buffers through it, matching Linux pinned pages. After `munmap`, or after exit or `execve` drops that memory manager to zero users, later fixed I/O returns `EFAULT`. `REGISTER_CLONE_BUFFERS` shares buffer entries across rings without duplicating byte accounting.
 
+A clone follows `io_clone_buffers` in Linux v6.18.14. A destination offset on a ring without buffers creates a table with empty leading slots. `DST_REPLACE` past the end grows the table. All slots, the empty ones included, count against `Limits.MaxFixedBuffers`. An error changes neither the table nor the count.
+
+`DST_REPLACE` releases only the nodes inside the cloned range, and their tags post from the highest slot to the lowest one. A request in flight keeps its node, so that tag follows the completion. Slots outside the range keep their nodes and tags. Linux v6.18.0 to v6.18.2 drop the nodes above the range, which v6.18.3 fixes. Releases before v6.18.14 check rows 12 and 13 for the destination before row 10 and the source range.
+
+| Order | Condition | Error |
+| ---: | :--- | :--- |
+| 1 | Unknown flag | `EINVAL` |
+| 2 | The destination has buffers, without `DST_REPLACE` | `EBUSY` |
+| 3 | Nonzero padding | `EINVAL` |
+| 4 | Registered index out of range | `EINVAL` |
+| 5 | No open file at the descriptor or index | `EBADF` |
+| 6 | The source is not a ring | `EOPNOTSUPP` |
+| 7 | Another task owns the `SINGLE_ISSUER` source | `EEXIST` |
+| 8 | A task with another user or address space created the source | `EINVAL` |
+| 9 | An offset without a count | `EINVAL` |
+| 10 | The source has no buffers | `ENXIO` |
+| 11 | The count exceeds the source table | `EINVAL` |
+| 12 | The source range passes the end, or the destination range wraps around | `EOVERFLOW` |
+| 13 | The destination range exceeds 16,384 slots | `EINVAL` |
+| 14 | The sandbox has too few free slots | `ENOMEM` |
+
+`Ring.account` records the creator for row 8: the address space, and the real user unless the creator had `CAP_IPC_LOCK`. It never changes. A ring from before an `execve` is therefore refused after it, and processes that share an address space can clone. The engine still charges each buffer to the task that registers it.
+
+A clone between two rings copies the source under one `Ring.tableMu` and changes the destination under the other (Invariant I8). A clone from a ring to itself does both under one lock, so `UNREGISTER_BUFFERS` runs before or after it.
+
 ### 5.3 Provided Buffers
 
 Legacy groups (`PROVIDE_BUFFERS`, `REMOVE_BUFFERS`) store `(addr, len, bid)` lists. Buffer rings (`REGISTER_PBUF_RING`) use guest memory at `ring_addr`, or engine-allocated memory mapped at the `IORING_OFF_PBUF_RING` offset when `IOU_PBUF_RING_MMAP` is set. The head index is private; the guest owns the tail. A selected buffer that the body does not consume returns to its group, so a waiting request holds a buffer only after partial progress with `MSG_WAITALL`. The opcodes differ in two points, as in Linux.
@@ -1458,8 +1483,15 @@ M7b adds registered buffers by memory manager and range (Section 5.2).
 
 | Test | Proves |
 | :--- | :--- |
-| `TestE2EIOUringBuffers` | Subtests `fixed-rw`, `fixed-rw-errors`, `readv-fixed`, `clone-buffers`, `fixed-after-munmap-efault`, `memlock-enomem`, `rsrc-tags-buffers`, `fixed-fork-sharer`, `fixed-sqpoll`, `fixed-exit-inflight` pass. |
+| `TestE2EIOUringBuffers` | Subtests `fixed-rw`, `fixed-rw-errors`, `readv-fixed`, `clone-buffers`, `clone-buffers-offsets`, `fixed-after-munmap-efault`, `memlock-enomem`, `rsrc-tags-buffers`, `fixed-fork-sharer`, `fixed-sqpoll`, `fixed-exit-inflight` pass. |
 | `TestE2EIOUringBufferBytesArePerSandbox` | A sandbox at its `MaxRegisteredBufferBytes` cap does not reduce the cap of a concurrent sandbox. |
+| `TestIOUringCloneBuffersSourceErrors`, `TestIOUringCloneBuffersRangeErrors` | A clone reports the errors of Section 5.2 in order. |
+| `TestIOUringCloneBuffersOffsets`, `TestIOUringCloneBuffersEmptySlots`, `TestIOUringCloneBuffersSelf` | A clone creates, grows, and changes a table at any offset, also from a ring to itself. |
+| `TestIOUringCloneBuffersTags`, `TestIOUringCloneBuffersInflight` | Only replaced buffers post tags, from the highest slot down, and after requests in flight. |
+| `TestIOUringCloneBuffersSlotLimit` | New slots count against the limit of one sandbox. A failed clone charges none, and a second sandbox keeps its own limit. |
+| `TestIOUringCloneBuffersOtherUser`, `TestIOUringCloneBuffersOtherProcess` | Rings of two users or two processes share no buffers. |
+| `TestCloneOwnBuffersRacesUnregister` | A clone from a ring to itself leaves no table behind a concurrent `UNREGISTER_BUFFERS`. |
+| `TestIOUringCheckpointRestoresClonedBuffers`, `TestIOUringCheckpointKeepsExitedRingCreator` | A cloned table and the creators of the rings survive a checkpoint, also after a creator exits. |
 
 #### M7c: Personalities, Restrictions, and Ring Descriptors
 
