@@ -16,6 +16,7 @@ package linux
 
 import (
 	"fmt"
+	"slices"
 	"testing"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
@@ -54,6 +55,69 @@ func TestIOUringQuiesceTrackedRejectsLocalFiles(t *testing.T) {
 		}
 		return nil
 	})
+}
+
+// ioUringQuiesceTrackedOps lists the opcodes allowed to declare
+// OpDesc.QuiesceTracked: reads and writes, whose bodies report every side
+// effect before an interruption (Section 9.2.1).
+var ioUringQuiesceTrackedOps = map[uint8]bool{
+	linux.IORING_OP_READ:         true,
+	linux.IORING_OP_READV:        true,
+	linux.IORING_OP_READ_FIXED:   true,
+	linux.IORING_OP_READV_FIXED:  true,
+	linux.IORING_OP_WRITE:        true,
+	linux.IORING_OP_WRITEV:       true,
+	linux.IORING_OP_WRITE_FIXED:  true,
+	linux.IORING_OP_WRITEV_FIXED: true,
+}
+
+// ioUringRestartableOps lists every opcode that declares
+// OpCapCheckpointRestartable. Checkpoint quiesce may interrupt and requeue it
+// after its body starts. The value reports whether the opcode also declares a
+// CheckpointRestartable predicate, because only some of its requests are
+// idempotent. A new entry needs an audit of its body (Section 9.2.1).
+var ioUringRestartableOps = map[uint8]bool{
+	linux.IORING_OP_READ:            true, // Not at the file position.
+	linux.IORING_OP_READV:           true,
+	linux.IORING_OP_READ_FIXED:      true,
+	linux.IORING_OP_READV_FIXED:     true,
+	linux.IORING_OP_OPENAT:          true, // Without O_CREAT, O_TRUNC, and O_TMPFILE.
+	linux.IORING_OP_OPENAT2:         true,
+	linux.IORING_OP_SPLICE:          true, // From a file at a fixed offset.
+	linux.IORING_OP_FSYNC:           false,
+	linux.IORING_OP_SYNC_FILE_RANGE: false,
+	linux.IORING_OP_STATX:           false,
+	linux.IORING_OP_FGETXATTR:       false,
+	linux.IORING_OP_GETXATTR:        false,
+}
+
+// ioUringUnregisteredOps lists the opcodes that the engine refuses.
+var ioUringUnregisteredOps = []uint8{linux.IORING_OP_URING_CMD, linux.IORING_OP_RECV_ZC}
+
+// TestIOUringQuiesceAllowlistAudit verifies for every opcode whether checkpoint
+// quiesce may interrupt it after its body starts. An opcode that changes a file,
+// a directory, a socket, or a descriptor table must stay out, because its
+// interruption error does not prove that it had no side effects.
+func TestIOUringQuiesceAllowlistAudit(t *testing.T) {
+	for op := range uint8(linux.IORING_OP_LAST) {
+		desc, ok := iouring.LookupOp(op)
+		if want := !slices.Contains(ioUringUnregisteredOps, op); ok != want {
+			t.Errorf("opcode %d (%s): registered = %v, want %v", op, desc.Name, ok, want)
+		}
+		if !ok {
+			continue
+		}
+		if got, want := desc.QuiesceTracked != nil, ioUringQuiesceTrackedOps[op]; got != want {
+			t.Errorf("opcode %d (%s): QuiesceTracked set = %v, want %v", op, desc.Name, got, want)
+		}
+		predicate, want := ioUringRestartableOps[op]
+		if got := desc.Caps&iouring.OpCapCheckpointRestartable != 0; got != want {
+			t.Errorf("opcode %d (%s): OpCapCheckpointRestartable = %v, want %v", op, desc.Name, got, want)
+		}
+		if got := desc.CheckpointRestartable != nil; got != predicate {
+			t.Errorf("opcode %d (%s): CheckpointRestartable set = %v, want %v", op, desc.Name, got, predicate)
+		}
+	}
 }
 
 // ioUringPathRequeueOps lists the path-based opcodes that checkpoint quiesce

@@ -201,30 +201,35 @@ func (n *netTest) asyncMultishotRecv() []netPollFirstCase {
 // runPollFirst submits each case with POLL_FIRST in turn and checks its CQE.
 func (n *netTest) runPollFirst(dispatch string, async bool, cases []netPollFirstCase) {
 	for _, c := range cases {
-		step := fmt.Sprintf("%s (IOSQE_ASYNC %t)", c.name, async)
-		sqe := netPollFirst(c.sqe)
-		sqe.userData = 100
+		c.name = fmt.Sprintf("%s (IOSQE_ASYNC %t)", c.name, async)
+		c.sqe = netPollFirst(c.sqe)
 		if async {
-			sqe.flags |= linux.IOSQE_ASYNC
+			c.sqe.flags |= linux.IOSQE_ASYNC
 		}
-		n.submitAfterHead(sqe, dispatch == "linked")
-		if c.trigger != nil {
-			n.wantNone(step)
-			c.trigger()
-		}
-		if c.notif {
-			n.want(step, netCQE{100, c.want, linux.IORING_CQE_F_MORE}, netCQE{100, 0, netNotifFlag()})
-			continue
-		}
-		cqe, err := n.waitOne()
-		n.check(step, err)
-		switch {
-		case cqe.UserData == 100 && cqe.Res == c.want:
-		case cqe.UserData == 100 && cqe.Res >= 0 && c.want == netAnyFD:
-			n.closeFD(cqe.Res)
-		default:
-			n.failf("%s: CQE = %+v, want user_data 100 and res %d", step, cqe, c.want)
-		}
+		n.runPollCase(dispatch, c)
+	}
+}
+
+// runPollCase submits the request of c and checks its CQE.
+func (n *netTest) runPollCase(dispatch string, c netPollFirstCase) {
+	c.sqe.userData = 100
+	n.submitAfterHead(c.sqe, dispatch == "linked")
+	if c.trigger != nil {
+		n.wantNone(c.name)
+		c.trigger()
+	}
+	if c.notif {
+		n.want(c.name, netCQE{100, c.want, linux.IORING_CQE_F_MORE}, netCQE{100, 0, netNotifFlag()})
+		return
+	}
+	cqe, err := n.waitOne()
+	n.check(c.name, err)
+	switch {
+	case cqe.UserData == 100 && cqe.Res == c.want:
+	case cqe.UserData == 100 && cqe.Res >= 0 && c.want == netAnyFD:
+		n.closeFD(cqe.Res)
+	default:
+		n.failf("%s: CQE = %+v, want user_data 100 and res %d", c.name, cqe, c.want)
 	}
 }
 

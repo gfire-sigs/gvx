@@ -379,6 +379,7 @@ func checkFutexWaitvEntries(r *futexWaitvRig) error {
 		{name: "value above 32 bits", edit: func(e []linux.FutexWaitv) { e[1].Val |= 1 << 32 }, want: einval, failsPrep: true},
 		{name: "U8", edit: func(e []linux.FutexWaitv) { e[1].Flags = linux.FUTEX2_SIZE_U8 }, want: einval, failsPrep: true},
 		{name: "unknown flag", edit: func(e []linux.FutexWaitv) { e[1].Flags |= 0x40 }, want: einval, failsPrep: true},
+		{name: "changed first value", edit: func(e []linux.FutexWaitv) { e[0].Val = 999 }, want: cqeErrno(linuxerr.EAGAIN)},
 		{name: "misaligned word", edit: func(e []linux.FutexWaitv) { e[1].Uaddr++ }, want: einval},
 		{name: "word outside of the user range", edit: func(e []linux.FutexWaitv) { e[1].Uaddr = kernelRangeAddr }, want: efault},
 		{name: "every key before the first value", edit: func(e []linux.FutexWaitv) { e[0].Val, e[3].Uaddr = 999, e[3].Uaddr+2 }, want: einval},
