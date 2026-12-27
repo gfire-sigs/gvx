@@ -186,9 +186,9 @@ func TestLauncherHelperInheritsOnlyIntendedDescriptors(t *testing.T) {
 
 	exe, baseEnv := testHelperBinary(t, launcherFDSpawnEnv+"=1")
 	ext := &launcherFDInheritanceExtension{
-		conformanceExtension: conformanceExtension{name: "launcher-fd-inheritance"},
-		exe:                  exe,
-		baseEnv:              baseEnv,
+		name:    "launcher-fd-inheritance",
+		exe:     exe,
+		baseEnv: baseEnv,
 	}
 	t.Cleanup(func() {
 		if ext.peer != nil {
