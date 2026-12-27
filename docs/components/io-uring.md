@@ -101,6 +101,8 @@ The table lists every file the plan creates or edits. "Cost" counts audit budget
 | `pkg/rungvx/run_flags.go`, `docs/cli.md` | 1 | `-io-uring` flag and its CLI row. | M2 | 0 |
 | `internal/acceptprog/iouringprobe/*`, `internal/acceptprog/acceptprog.go` | 1 | Guest probe and `BuildIOUringProbe`. | M2, then one file per milestone | 0 |
 | `e2e/iouring_*_e2e_test.go` | 1 | Backend-matrix tests and the conformance gate. | M2 to M14 | 0 |
+| `pkg/sentry/syscalls/linux/iouring_bench_*_test.go` | 2 | Engine benchmarks. | M14 | 0 |
+| `internal/acceptprog/microbench/{iouring,window}.go`, `scripts/bench/iouring-compare.sh` | 1 | Guest benchmarks and their report. | M14 | 0 |
 | `tools/upstream/{boundaries.go,file_mask.txt}`, `tools/gostateify/{packages.txt,stateify/tier.go}`, `.github/workflows/ci.yml` | 1 | Rules, prefixes, and CI package list. | M1, M3 | 0 |
 
 ### 2.3 Syscall Table Binding
@@ -1130,7 +1132,7 @@ The tables below record each item moved between "implement" and "refuse", and ea
 
 ## 12. Test Strategy
 
-Tests obey the AGENTS.md rule "Real producers in tests". Cross-boundary data comes from a guest program or from liburing, never from fixtures built with the engine's own layout. This section lists the test layers and the guest probe. The liburing gate, the engine benchmarks, and the off-task matrix land with the opcode groups (Section 1.1).
+Tests obey the AGENTS.md rule "Real producers in tests". Cross-boundary data comes from a guest program or from liburing, never from fixtures built with the engine's own layout. This section lists the test layers and the guest probe. Section 12.5 describes the benchmarks. The liburing gate and the off-task matrix land with the opcode groups (Section 1.1).
 
 ### 12.1 Test Layers
 
@@ -1140,12 +1142,87 @@ Tests obey the AGENTS.md rule "Real producers in tests". Cross-boundary data com
 | Engine owner types | `pkg/sentry/iouring/*_test.go` | Real `pgalloc.MemoryFile` and pure functions | Index arithmetic, overflow order, cancel matching, link state, worker queueing (`testing/synctest`), limits per `Kernel`. |
 | Syscall table | `pkg/sentry/syscalls/linux/table_xplat_test.go` | Real `AMD64` and `ARM64` tables | Entries 425 to 427 bind the `gvx` functions. |
 | Guest probe | `internal/acceptprog/iouringprobe`, `e2e/iouring_*_e2e_test.go` | Static `GOOS=linux` Go program with its own uapi transcription | Every feature on every backend (`fixedAddressBackends`). |
+| Benchmarks | `pkg/sentry/syscalls/linux/iouring_bench_xplat_test.go`, `internal/acceptprog/microbench`, `e2e/microbench_e2e_test.go` | Real rings in a test kernel, and a static guest program | The cost of a request against the plain system call that does the same work. |
 
 The probe transcribes layouts independently from `pkg/abi/linux` on purpose. A shared definition would let producer and consumer agree on a wrong offset. The AGENTS.md rule "One contract per shared format" governs layouts shared between `gvx` packages; the probe is a guest producer, like liburing.
 
 ### 12.2 Guest Probe
 
 `iouringprobe` uses raw `syscall.Syscall6`, maps the three regions from the returned `io_uring_params`, and accesses ring words with `sync/atomic` on the mapped memory. Each area file registers named subtests from `init`. The program prints `PASS <name>`, `FAIL <name>: <detail>`, and a final `DONE`. Every wait in the probe carries a timeout, so a hang becomes a `FAIL` line. `acceptprog.BuildIOUringProbe(tb, goarch)` builds it, and a helper `runIOUringProbe` in `e2e/iouring_core_e2e_test.go` runs it with `Config.IOUring.Enabled` set.
+
+### 12.5 Performance Measurement
+
+Two harnesses compare `io_uring` with plain system calls. The engine benchmarks run inside one test process and count Sentry work only. The guest benchmarks run in a sandbox and also count guest traps.
+
+An `io_uring` request saves guest traps: one `io_uring_enter` call submits and reaps 32 SQEs, where `pread64` traps 32 times. It adds host work: request bookkeeping, a worker or SQPOLL goroutine, and Go heap allocations. Worker and SQPOLL goroutines run outside the `cpu.max` enforcement of guest tasks (Section 7).
+
+| Metric | Harness | Meaning |
+| :--- | :--- | :--- |
+| `ns/op` | Engine | Wall time of one SQE or one system call, without a guest trap. |
+| `B/op`, `allocs/op` | Engine | Go heap allocations for each op, from all goroutines. |
+| `ns_per_op` | Guest | Guest wall time of one op, traps included. In a batch case, one op is one SQE. |
+| `host_user_ms`, `host_sys_ms`, `cpu_pct` | Guest | Host CPU time of the whole test process, and its ratio to wall time. Worker and SQPOLL goroutines raise it. |
+| `host_new`, `host_run_exit`, `host_close` | Guest | Cold start of a guest that exits at once. |
+
+#### Engine Benchmarks
+
+`iouring_bench_xplat_test.go` boots a test kernel with a tmpfs root and one task. The task writes SQEs and reads CQEs through pinned host mappings of the ring pages, as a guest does with plain loads and stores. `TestIOUringBenchFixturesRelease` runs every kind of benchmark body and verifies that each one releases its descriptors and mappings.
+
+| Benchmark | Sub-benchmarks | Baseline |
+| :--- | :--- | :--- |
+| `BenchmarkIOUringNop` | `issue={inline,sqpoll}`, `batch={1,8,32}` | None: a direct call has no trap to save. |
+| `BenchmarkIOUringFile4K` | `op={read,write}`, `qd={1,32}`, `issue={inline,async,sqpoll}`, `res={fd,regfile,fixedbuf}`; SQPOLL for reads only | `BenchmarkSyscallFile4K` |
+| `BenchmarkIOUringRoundTrip` | `file={pipe,eventfd}`, `order={read_first,write_first}`; one op is one write and one read | `BenchmarkSyscallRoundTrip` |
+
+Op `i` of a file case uses block and buffer `i mod 32` at every queue depth, as the baseline does. With `order=read_first`, the READ arms a readiness wait, and task work completes it after the WRITE. With `order=write_first`, both complete inline.
+
+#### Guest Benchmarks
+
+`TestE2EMicroBench` runs `internal/acceptprog/microbench` on every backend. By default it runs with `io_uring` off and only with the cases that the benchmark history records. `GVX_E2E_BENCH_IOURING=on` or `both` adds the backends with `io_uring`, named `<backend>+uring`, and the cases below.
+
+With `both`, the two settings take turns. Each round runs every case once with each setting, and every second round swaps their order. One cold start of each setting runs first and does not count. The default setting runs all repetitions of one case before the next, as the history expects. `GVX_E2E_BENCH_ONLY` adds the baseline of each `io_uring` case that it names.
+
+| Case | Work of one op | Baseline |
+| :--- | :--- | :--- |
+| `uring_nop_b1`, `uring_nop_b32` | One NOP, submitted alone or in a batch of 32. | `getpid` |
+| `uring_pread4k_qd1`, `uring_pread4k_qd32` | One 4 KiB `READ` of a tmpfs file, alone or in a batch of 32. | `pread4k` |
+| `uring_pwrite4k_qd1` | One 4 KiB `WRITE` of a tmpfs file. | `pwrite4k` |
+| `uring_sqpoll_pread4k_qd32` | As `uring_pread4k_qd32`, on an SQPOLL ring. | `pread4k` |
+| `uring_fixed_pread4k_qd32` | As `uring_pread4k_qd32`, with a registered file and `READ_FIXED`. | `pread4k` |
+| `uring_pipe_echo` | One verified round trip of 64 bytes between two threads. Each thread links two SQEs in one `io_uring_enter` call. | `pipe_echo` |
+
+These cases and the baselines `pread4k`, `pwrite4k`, and `pipe_echo` create their fixtures first and calibrate the operation count. The guest then prints `MICROBENCH_WINDOW_START` and runs one measured pass, and the host CPU columns cover only that pass. For `getpid` and the other history cases except `shm_sparse_idle`, they start with the guest and include calibration. Do not compare the CPU columns of `getpid` with those of a `uring_nop` case.
+
+`pipe_echo` is not `pipe_pingpong`: the latter creates its pipes inside the measured time and does not verify the data.
+
+The `benchmark` workflow runs with `io_uring` off after a push and every week. A manual run can select another value with its `iouring` input. Such a run records `<backend>+uring` as separate backends in the history.
+
+#### Reading the Results
+
+The filesystem of the target file decides the issue site of a `READ` or `WRITE` without `IOSQE_ASYNC` (`classifyTarget` in `classify.go`). The benchmarks use tmpfs, which the engine serves inline. On `overlay`, `ext4lite`, and `hostfs`, each request goes to a worker goroutine, so a tmpfs result does not predict them.
+
+A batch that reaches an SQPOLL poller in its polling phase waits for the next 1 ms timer tick (Section 7). `uring_sqpoll_pread4k_qd32` includes that wait whenever the guest reaps more slowly than the active phase lasts. The SQPOLL engine benchmarks with one SQE in flight also react to the code layout of the test binary. Compare them only between binaries built from the same test files.
+
+#### Measurement Procedure
+
+> [!IMPORTANT]
+> Run measurements on an idle host. Other VMs, builds, and test runs share CPUs with the worker goroutines and can hide the effect.
+
+1. Run the engine benchmarks 10 times on each revision and save the output.
+2. Compare the two outputs with `benchstat`.
+3. Run the guest benchmarks with `scripts/bench/iouring-compare.sh`.
+4. Read Table 1 of its report for `io_uring` against plain system calls. Ignore a ratio with `~`: the ranges of both sides overlap.
+5. Read Table 2 for the cost that an unused engine adds to the other cases.
+
+```bash
+# 1-2. Engine benchmarks (no hypervisor)
+go test -count=10 -run '^$' -bench 'IOUring|Syscall' \
+  -exec "$PWD/scripts/codesign-exec.sh" ./pkg/sentry/syscalls/linux/ | tee new.txt
+benchstat old.txt new.txt
+
+# 3-5. Guest benchmarks on every backend, 5 runs of each case
+GVX_E2E_BENCH_REPEAT=5 scripts/bench/iouring-compare.sh -o iouring-bench.log
+```
 
 ---
 
@@ -1605,7 +1682,7 @@ func Shutdown(ctx context.Context, k *kernel.Kernel)
 
 #### M14: Conformance Gate and Documentation
 
-M14 adds the opt-in liburing conformance gate and makes the documentation edits of Section 14. The gate needs the opcode groups, so it lands with them (Section 1.1). This change already makes the `README.md`, `docs/compatibility.md`, and `docs/architecture.md` edits.
+M14 adds the opt-in liburing conformance gate and the benchmarks of Section 12.5, and makes the documentation edits of Section 14. The gate needs the opcode groups, so it lands with them (Section 1.1). This change already makes the `README.md`, `docs/compatibility.md`, and `docs/architecture.md` edits.
 
 ### 13.3 Acceptance Procedure
 
