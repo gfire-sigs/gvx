@@ -30,7 +30,9 @@ import (
 	"testing"
 	"time"
 
+	"z.gfire.dev/gvx/internal/systraptest"
 	"z.gfire.dev/gvx/internal/xsys/unix"
+	"z.gfire.dev/gvx/pkg/memutil"
 )
 
 const (
@@ -135,18 +137,31 @@ func TestLauncherFDInheritanceChild(t *testing.T) {
 	if os.Getenv(launcherFDSpawnEnv) == "" {
 		t.Skip("helper child mode only")
 	}
+	rawParentIDs := os.Getenv(launcherFDParentEnv)
+	if rawParentIDs == "" {
+		t.Fatalf("%s is empty", launcherFDParentEnv)
+	}
 	records, err := scanLauncherMemFDs()
 	if err != nil {
 		t.Fatalf("scan helper memfds: %v", err)
 	}
-	parentIDs := strings.Split(os.Getenv(launcherFDParentEnv), ",")
+	parentIDs := strings.Split(rawParentIDs, ",")
 	for _, record := range records {
 		if slices.Contains(parentIDs, record.id) {
 			t.Errorf("helper inherited launcher memfd at fd %d (%s)", record.fd, record.link)
 		}
 	}
-	if _, err := unix.Write(3, []byte{launcherFDMarker}); err != nil {
-		t.Errorf("write on intended descriptor 3: %v", err)
+	for {
+		n, err := unix.Write(3, []byte{launcherFDMarker})
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			t.Errorf("write on intended descriptor 3: %v", err)
+		} else if n != 1 {
+			t.Errorf("write on intended descriptor 3 wrote %d bytes, want 1", n)
+		}
+		break
 	}
 }
 
@@ -154,11 +169,26 @@ func TestLauncherHelperInheritsOnlyIntendedDescriptors(t *testing.T) {
 	if _, err := os.Stat("/proc/self/fd"); err != nil {
 		t.Skipf("host has no /proc/self/fd: %v", err)
 	}
+	systraptest.Require(t)
+
+	// Open a test-owned memfd so parent-side survival does not depend on
+	// unrelated memfds owned by concurrent tests or finalizers.
+	probeFD, err := memutil.CreateMemFD("launcher-fd-inheritance-probe", 0)
+	if err != nil {
+		t.Fatalf("CreateMemFD probe: %v", err)
+	}
+	t.Cleanup(func() { _ = unix.Close(probeFD) })
+	var probeStat unix.Stat_t
+	if err := unix.Fstat(probeFD, &probeStat); err != nil {
+		t.Fatalf("Fstat probe fd %d: %v", probeFD, err)
+	}
+	probeID := fmt.Sprintf("%d:%d", uint64(probeStat.Dev), uint64(probeStat.Ino))
+
 	exe, baseEnv := testHelperBinary(t, launcherFDSpawnEnv+"=1")
 	ext := &launcherFDInheritanceExtension{
-		name:    "launcher-fd-inheritance",
-		exe:     exe,
-		baseEnv: baseEnv,
+		conformanceExtension: conformanceExtension{name: "launcher-fd-inheritance"},
+		exe:                  exe,
+		baseEnv:              baseEnv,
 	}
 	t.Cleanup(func() {
 		if ext.peer != nil {
@@ -169,7 +199,6 @@ func TestLauncherHelperInheritsOnlyIntendedDescriptors(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	sb, err := New(ctx, Config{
-		Entrypoint:          []string{"/bin/true"},
 		NetworkMode:         NetModeNone,
 		DisableHostLockdown: true,
 		Platform:            PlatformAuto,
@@ -185,6 +214,9 @@ func TestLauncherHelperInheritsOnlyIntendedDescriptors(t *testing.T) {
 	if ext.helper == nil {
 		t.Fatal("extension did not spawn a helper")
 	}
+	if !slices.Contains(ext.parentIDs, probeID) {
+		t.Fatalf("launcher memfd scan missed probe %s (got %v)", probeID, ext.parentIDs)
+	}
 
 	select {
 	case <-ext.helper.Done():
@@ -192,14 +224,10 @@ func TestLauncherHelperInheritsOnlyIntendedDescriptors(t *testing.T) {
 			t.Fatalf("helper failed: %v\n%s", err, &ext.output)
 		}
 	case <-ctx.Done():
-		_ = ext.helper.Kill()
-		t.Fatalf("waiting for helper: %v", ctx.Err())
+		_ = ext.helper.Close()
+		t.Fatalf("waiting for helper: %v\n%s", ctx.Err(), &ext.output)
 	}
 
-	deadline, _ := ctx.Deadline()
-	if err := ext.peer.SetReadDeadline(deadline); err != nil {
-		t.Fatalf("set intended descriptor deadline: %v", err)
-	}
 	var marker [1]byte
 	if _, err := io.ReadFull(ext.peer, marker[:]); err != nil {
 		t.Fatalf("read intended descriptor: %v", err)
@@ -208,17 +236,11 @@ func TestLauncherHelperInheritsOnlyIntendedDescriptors(t *testing.T) {
 		t.Fatalf("intended descriptor received %q, want %q", marker[0], launcherFDMarker)
 	}
 
-	records, err := scanLauncherMemFDs()
-	if err != nil {
-		t.Fatalf("scan launcher memfds after New: %v", err)
+	var afterStat unix.Stat_t
+	if err := unix.Fstat(probeFD, &afterStat); err != nil {
+		t.Fatalf("probe memfd %d closed during helper spawn: %v", probeFD, err)
 	}
-	openIDs := make(map[string]bool, len(records))
-	for _, record := range records {
-		openIDs[record.id] = true
-	}
-	for _, id := range ext.parentIDs {
-		if !openIDs[id] {
-			t.Errorf("launcher memfd %s closed during helper spawn", id)
-		}
+	if gotID := fmt.Sprintf("%d:%d", uint64(afterStat.Dev), uint64(afterStat.Ino)); gotID != probeID {
+		t.Fatalf("probe memfd identity changed from %s to %s", probeID, gotID)
 	}
 }
