@@ -1,0 +1,172 @@
+// Copyright 2026 The gVisor Authors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//go:build darwin || windows || linux
+
+package e2e
+
+import (
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+)
+
+type liburingOutcome uint8
+
+const (
+	liburingPass liburingOutcome = iota
+	liburingSkip
+	liburingExpectedFail
+	liburingUnexpected
+)
+
+// liburingEnd names how a test program ended.
+type liburingEnd string
+
+const (
+	liburingEndPass liburingEnd = "pass"
+	liburingEndFail liburingEnd = "failure"
+	liburingEndHang liburingEnd = "hang"
+	liburingEndSkip liburingEnd = "skip"
+)
+
+// liburingRun is the raw outcome of one test program in its own sandbox.
+type liburingRun struct {
+	name     string
+	exitCode int
+	timedOut bool  // The program was still running at its timeout.
+	err      error // Sandbox failure; a nonzero guest exit is not an error.
+	stdout   string
+	stderr   string
+	duration time.Duration
+}
+
+// end returns how the program ended.
+func (r liburingRun) end() liburingEnd {
+	switch {
+	case r.timedOut:
+		return liburingEndHang
+	case r.exitCode == liburingExitSkip:
+		return liburingEndSkip
+	case r.exitCode != 0:
+		return liburingEndFail
+	}
+	return liburingEndPass
+}
+
+// outputLines returns the nonempty lines of stdout and stderr.
+func (r liburingRun) outputLines() []string {
+	var lines []string
+	for line := range strings.SplitSeq(r.stdout+"\n"+r.stderr, "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+// liburingResult is a run classified against the release profile.
+type liburingResult struct {
+	liburingRun
+	outcome liburingOutcome
+	reason  string // Why the outcome is not a pass.
+}
+
+// classify compares one run with the profile. Every outcome that the profile
+// does not list is unexpected, including a listed one that no longer occurs.
+func (p liburingProfile) classify(run liburingRun) liburingResult {
+	outcome, reason := p.judge(run)
+	return liburingResult{liburingRun: run, outcome: outcome, reason: reason}
+}
+
+func (p liburingProfile) judge(run liburingRun) (liburingOutcome, string) {
+	if run.err != nil {
+		return liburingUnexpected, fmt.Sprintf("the sandbox failed, so the exit code proves nothing: %v", run.err)
+	}
+	observed := run.end()
+	exp, listed := p.expect[run.name]
+	switch {
+	case !listed && observed == liburingEndPass:
+		return p.judgePass(run)
+	case !listed:
+		return liburingUnexpected, fmt.Sprintf("unlisted %s", observed)
+	case observed != exp.end:
+		return liburingUnexpected, fmt.Sprintf("stale expectation: want a %s, but the program ends with a %s", exp.end, observed)
+	case observed == liburingEndSkip:
+		return liburingSkip, exp.reason
+	case observed == liburingEndFail && !exp.matchesFailure(run):
+		return liburingUnexpected, fmt.Sprintf("different failure: the expectation is exit %d with %q", exp.exitCode, exp.output)
+	}
+	return liburingExpectedFail, exp.reason
+}
+
+// matchesFailure reports whether run shows the pinned exit code and output.
+func (e liburingExpectation) matchesFailure(run liburingRun) bool {
+	return run.exitCode == e.exitCode && strings.Contains(run.stdout+run.stderr, e.output)
+}
+
+// judgePass checks the output of a program that exits 0. A program can exit
+// 0 although it left something out, so each output line needs a note in the
+// profile or a marker in the patch of the program. Each note and each marker
+// must also occur, so a stale one is unexpected.
+func (p liburingProfile) judgePass(run liburingRun) (liburingOutcome, string) {
+	var markers []string
+	if pa, ok := p.patch(run.name); ok {
+		markers = pa.markers()
+	}
+	notes := p.notes[run.name]
+	lines := run.outputLines()
+	for _, line := range lines {
+		noted := slices.ContainsFunc(notes, func(note string) bool { return strings.Contains(line, note) })
+		if !noted && !slices.Contains(markers, line) {
+			return liburingUnexpected, fmt.Sprintf("the program passes, but no note lists its output %q", line)
+		}
+	}
+	for _, marker := range markers {
+		if !slices.Contains(lines, marker) {
+			return liburingUnexpected, fmt.Sprintf("stale patch: the program does not print %q", marker)
+		}
+	}
+	for _, note := range notes {
+		if !slices.ContainsFunc(lines, func(line string) bool { return strings.Contains(line, note) }) {
+			return liburingUnexpected, fmt.Sprintf("stale note: the program does not print %q", note)
+		}
+	}
+	return liburingPass, ""
+}
+
+// parseLiburingTestFilter parses a comma-separated GVX_E2E_LIBURING_TESTS
+// value. It accepts "nop" and "nop.t".
+func parseLiburingTestFilter(raw string) []string {
+	var names []string
+	for part := range strings.SplitSeq(raw, ",") {
+		if name := strings.TrimSuffix(strings.TrimSpace(part), ".t"); name != "" {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// selectLiburingTests returns the built tests that filter names, or every
+// built test for an empty filter.
+func selectLiburingTests(built, filter []string) ([]string, error) {
+	if len(filter) == 0 {
+		return built, nil
+	}
+	if unknown := missingLiburingTests(built, filter); len(unknown) > 0 {
+		return nil, fmt.Errorf("GVX_E2E_LIBURING_TESTS names tests that this release does not build: %v", unknown)
+	}
+	return slices.DeleteFunc(slices.Clone(built), func(name string) bool { return !slices.Contains(filter, name) }), nil
+}
