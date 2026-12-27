@@ -22,6 +22,7 @@ import (
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
+	"z.gfire.dev/gvx/pkg/sentry/fsimpl/eventfd"
 )
 
 // The tests in this file arm a multishot POLL_ADD on a file that is ready. Linux
@@ -116,9 +117,7 @@ func (r *readyPollRig) runSteps(steps []readyPollStep) error {
 			return fmt.Errorf("%s: %w", s.name, err)
 		}
 		// Run all task work before the comparison.
-		if _, _, err := ioUringEnterXplat(r.task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(r.ringFD)}, {Value: 0}, {Value: 0}, {Value: linux.IORING_ENTER_GETEVENTS},
-		}); err != nil {
+		if err := r.getEvents(); err != nil {
 			return fmt.Errorf("%s: GETEVENTS: %w", s.name, err)
 		}
 		tail, err := r.cqTail()
@@ -256,4 +255,133 @@ func TestIOUringPollReadyMultishotCancel(t *testing.T) {
 			}), []pollCQE{canceled, {readyPollOther, cqeWant{}}}},
 		})
 	})
+}
+
+// TestIOUringPollRemoveQueuedRequest verifies POLL_REMOVE of a multishot
+// POLL_ADD whose task work waits for GETEVENTS. It fails, and the task work then
+// reports the events of the file at that time, as in Linux io_poll_check_events.
+func TestIOUringPollRemoveQueuedRequest(t *testing.T) {
+	already := pollCQE{readyPollOther, cqeWant{res: errRes(linuxerr.EALREADY)}}
+	runReadyPollTest(t, "iouring-poll-remove-queued", deferTaskrun, func(r *readyPollRig) error {
+		remove := func() error { return r.enter(pollRemoveSQE(0, 0)) }
+		removed := readyPollStep{"POLL_REMOVE of the armed request", remove, []pollCQE{
+			{readyPollData, cqeWant{res: errRes(linuxerr.ECANCELED)}},
+			{readyPollOther, cqeWant{}},
+		}}
+		return r.runSteps([]readyPollStep{
+			{"arm", func() error { return r.enter(r.poll(linux.POLLIN)) }, nil},
+			{"POLL_REMOVE after a wake", func() error {
+				if err := r.add(); err != nil {
+					return err
+				}
+				return remove()
+			}, []pollCQE{already, readyCQE(linux.POLLIN)}},
+			removed,
+			{"POLL_REMOVE after the event of the arming is consumed", func() error {
+				if err := r.enter(r.poll(linux.POLLIN)); err != nil {
+					return err
+				}
+				return r.consumeAnd(remove)()
+			}, []pollCQE{already}},
+			{"next event", r.add, []pollCQE{readyCQE(linux.POLLIN)}},
+			removed,
+		})
+	})
+}
+
+// TestIOUringPollReadyMultishotRacesWake arms a ready multishot POLL_ADD while
+// another goroutine signals the eventfd. The signal can come before the
+// readiness test, before the request enters the task-work queue, or after it
+// arms again. Its event must reach a CQE in each case (Invariant P-1).
+func TestIOUringPollReadyMultishotRacesWake(t *testing.T) {
+	for _, mode := range []struct {
+		name  string
+		flags uint32
+	}{{"default", 0}, {"defer-taskrun", deferTaskrun}} {
+		t.Run(mode.name, func(t *testing.T) {
+			runReadyPollTest(t, "iouring-poll-ready-race-"+mode.name, mode.flags, func(r *readyPollRig) error {
+				file := r.task.GetFile(r.efd)
+				if file == nil {
+					return linuxerr.EBADF
+				}
+				defer file.DecRef(r.task)
+				efd := file.Impl().(*eventfd.EventFileDescription)
+				for range 200 {
+					if err := r.raceWake(efd); err != nil {
+						return err
+					}
+				}
+				return nil
+			})
+		})
+	}
+}
+
+// raceWake runs one round of TestIOUringPollReadyMultishotRacesWake. It leaves
+// no request and no count behind.
+func (r *readyPollRig) raceWake(efd *eventfd.EventFileDescription) error {
+	start, signaled := make(chan struct{}), make(chan error, 1)
+	go func() {
+		<-start
+		signaled <- efd.Signal(1)
+	}()
+	close(start)
+	if err := r.enter(r.poll(readyPollEvents)); err != nil {
+		return err
+	}
+	if err := <-signaled; err != nil {
+		return err
+	}
+	events, err := r.takeEvents()
+	if err != nil {
+		return err
+	}
+	if events != readyPollEvents {
+		return fmt.Errorf("the CQEs report the events %#x, want %#x", events, readyPollEvents)
+	}
+	// The read wakes the request for POLLOUT. POLL_REMOVE needs that task work
+	// to run first.
+	if err := r.consume(); err != nil {
+		return err
+	}
+	if _, err := r.takeEvents(); err != nil {
+		return err
+	}
+	return r.runSteps([]readyPollStep{{
+		name: "POLL_REMOVE",
+		run:  func() error { return r.enter(pollRemoveSQE(0, 0)) },
+		want: []pollCQE{{readyPollData, cqeWant{res: errRes(linuxerr.ECANCELED)}}, {readyPollOther, cqeWant{}}},
+	}})
+}
+
+// takeEvents runs all task work and returns the union of the events in the
+// CQEs. It reports a CQE that ends the request.
+func (r *readyPollRig) takeEvents() (int32, error) {
+	if err := r.getEvents(); err != nil {
+		return 0, err
+	}
+	tail, err := r.cqTail()
+	if err != nil {
+		return 0, err
+	}
+	cqes, err := r.waitN(int(tail - r.cqHead))
+	if err != nil {
+		return 0, err
+	}
+	var events int32
+	for _, cqe := range cqes {
+		if cqe.Res < 0 || cqe.Flags&linux.IORING_CQE_F_MORE == 0 {
+			return 0, fmt.Errorf("CQE = %+v, want events of an armed request", cqe)
+		}
+		events |= cqe.Res
+	}
+	return events, nil
+}
+
+// getEvents runs all task work without a wait.
+func (r *readyPollRig) getEvents() error {
+	_, _, err := ioUringEnterXplat(r.task, ioUringEnterNo, arch.SyscallArguments{
+		{Value: uintptr(r.ringFD)}, {Value: 0}, {Value: 0}, {Value: linux.IORING_ENTER_GETEVENTS},
+	})
+	return err
 }
