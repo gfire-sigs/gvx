@@ -1362,6 +1362,7 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/fsimpl/devpts", "pkg/sentry/syscalls/linux"}, "pkg/sentry/fsimpl/cgroup2fs", "VFS and syscall unit tests pass cgroup2fs.NewFilesystem to Kernel.Init"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/fsimpl/eventfd", "io_uring syscall tests register eventfd files for completion notification"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/fsimpl/proc", "io_uring syscall tests write namespace sysctls through procfs"},
+	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/fsimpl/devpts", "io_uring syscall tests open, read, and write a terminal"},
 	{[]string{"pkg/sentry/loader"}, "pkg/sentry/vfs", "loader tests map synthetic ELF segments from an anonymous VFS file"},
 	{[]string{"pkg/sentry/socket/netfilter", "pkg/sentry/socket/netstack", "pkg/sentry/socket/netstack/packetmmap", "pkg/tcpip/network/arp", "pkg/tcpip/network/ipv4", "pkg/tcpip/network/ipv6", "pkg/tcpip/stack"}, "pkg/buffer", "packet unit tests construct payloads with pkg/buffer"},
 	{[]string{"pkg/sentry/socket/netstack", "pkg/tcpip/network/ipv4", "pkg/tcpip/network/ipv6", "pkg/tcpip/stack"}, "pkg/waiter", "socket and stack tests register readiness waiters"},
