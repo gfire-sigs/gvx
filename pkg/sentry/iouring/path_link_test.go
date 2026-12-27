@@ -228,3 +228,43 @@ func requireRequestState(t *testing.T, req *Request, want uint32) {
 		t.Fatalf("request %d state = %d, want %d", req.SQE.UserData, got, want)
 	}
 }
+
+// TestInstallDirectFileForRequestRefusesRevokedRequest verifies that a request
+// whose owner has called execve installs nothing, also into another ring, as
+// IORING_OP_MSG_RING does.
+func TestInstallDirectFileForRequestRefusesRevokedRequest(t *testing.T) {
+	ctx, k, _, _ := newTestEnv(t, "iouring-install-direct-revoked")
+	var rings [2]*Ring
+	for i := range rings {
+		var params linux.IOUringParams
+		fd, err := New(ctx, 4, &params)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+		t.Cleanup(func() { fd.DecRef(ctx) })
+		rings[i], _ = FromFile(fd)
+		rings[i].tableMu.Lock()
+		rings[i].files.slots = make([]*rsrcNode, 2)
+		rings[i].files.registered = true
+		rings[i].files.allocEnd = 2
+		rings[i].tableMu.Unlock()
+	}
+	f := newTestEventFD(t, ctx, k.VFS())
+	tc := &taskCtx{}
+	req := &Request{ring: rings[0], ownerTaskCtx: tc}
+	tc.execGen.Add(1)
+	for i, target := range rings {
+		for _, index := range []uint32{1, linux.IORING_FILE_INDEX_ALLOC} {
+			if _, err := target.InstallDirectFileForRequest(ctx, req, f, index); !linuxerr.Equals(linuxerr.ECANCELED, err) {
+				t.Errorf("ring %d, index %#x: err = %v, want ECANCELED", i, index, err)
+			}
+		}
+		target.tableMu.Lock()
+		for slot, node := range target.files.slots {
+			if node != nil {
+				t.Errorf("ring %d: slot %d holds a file", i, slot)
+			}
+		}
+		target.tableMu.Unlock()
+	}
+}

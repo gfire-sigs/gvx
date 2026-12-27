@@ -156,8 +156,9 @@ func (t *Task) runTaskPreExecHooks() {
 
 // executeRunState advances t by one taskRunState step. Pre-exec hooks run
 // before runExecveAfterSiblingExitStop.execute unshares the file table, even if
-// t is killed before committing. Exec and exit hooks run only after their
-// transitions finish.
+// t is killed before committing. The step before them ends every ThreadIdentity
+// of the thread group, so none matches the new image. Exec and exit hooks run
+// only after their transitions finish.
 //
 // runExecveAfterSiblingExitStop.execute returns (*runSyscallExit)(nil) on a
 // committed image switch and (*runInterrupt)(nil) when t was killed first.
@@ -166,6 +167,7 @@ func (t *Task) executeRunState() {
 	prev := t.runState
 	_, isExec := prev.(*runExecveAfterSiblingExitStop)
 	if isExec {
+		t.tg.execGen.Add(1)
 		t.runTaskPreExecHooks()
 	}
 	t.runState = prev.execute(t)

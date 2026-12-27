@@ -116,8 +116,8 @@ func setStatField(line []byte, n int, v uint64) ([]byte, bool) {
 // statStartStack returns the value of field 28 (startstack) of /proc/[pid]/stat
 // for t. The value is the start of the argument strings. It is an address inside
 // the main stack, not the initial stack pointer that Linux reports. It returns 0
-// when the context has no task, which is the kernel context, when the reader
-// cannot trace t, or when t has no memory manager.
+// when the context has no task, which is the kernel context or an io_uring
+// worker, when the reader cannot trace t, or when t has no memory manager.
 func statStartStack(ctx context.Context, t *kernel.Task) hostarch.Addr {
 	reader := kernel.TaskFromContext(ctx)
 	if reader == nil {

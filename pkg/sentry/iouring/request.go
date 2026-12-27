@@ -260,15 +260,28 @@ func (req *Request) InstallFDTable(t *kernel.Task) (*kernel.FDTable, error) {
 	if fdt == nil {
 		return nil, linuxerr.EBADF
 	}
-	if r := req.ring; r != nil {
-		r.mu.Lock()
-		revoked := r.revokedLocked(req)
-		r.mu.Unlock()
-		if revoked {
-			return nil, linuxerr.ECANCELED
-		}
+	if err := req.CheckRevoked(); err != nil {
+		return nil, err
 	}
 	return fdt, nil
+}
+
+// CheckRevoked fails with ECANCELED once revokedLocked refuses req. An opcode
+// calls it after it obtains the file or the table, and before it installs into
+// a table.
+//
+// +checklocksexclude:req.ring.mu
+func (req *Request) CheckRevoked() error {
+	if req == nil || req.ring == nil {
+		return nil
+	}
+	r := req.ring
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.revokedLocked(req) {
+		return linuxerr.ECANCELED
+	}
+	return nil
 }
 
 // File returns the resolved target file description for req, or nil when the
