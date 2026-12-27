@@ -133,14 +133,42 @@ func testSQPollSQWait(g *opRig) error {
 		_, errno := g.enter(0, 0, ioRingEnterSQWakeup, nil, 0)
 		wakeup <- errno
 	}()
-	_, waitErrno := g.enter(0, 0, ioRingEnterSQWait, nil, 0)
-	if wakeErrno := <-wakeup; waitErrno != 0 || wakeErrno != 0 {
-		return fmt.Errorf("SQ_WAIT: errno = %d, SQ_WAKEUP: errno = %d, want 0", int(waitErrno), int(wakeErrno))
+	waitErr := g.waitSQSpace()
+	if errno := <-wakeup; errno != 0 {
+		return fmt.Errorf("SQ_WAKEUP: errno = %d, want 0", int(errno))
 	}
-	if pending := g.sqTail() - g.sqHead(); pending >= g.params.SQEntries {
-		return fmt.Errorf("SQ_WAIT returned with %d SQEs in a full SQ", pending)
+	if waitErr != nil {
+		return fmt.Errorf("SQ_WAIT: %w", waitErr)
 	}
 	return waitSQPollCQTail(g.probeRing, g.params.SQEntries, sqPollWait)
+}
+
+// waitSQSpace calls io_uring_enter with IORING_ENTER_SQ_WAIT once and requires
+// a free SQ entry. Linux io_sqpoll_wait_sq also returns success with a full SQ
+// when a signal is pending, such as SIGURG of the Go runtime. The thread
+// therefore blocks every signal during the call.
+func (g *opRig) waitSQSpace() error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	var all, old unix.Sigset_t
+	for i := range all.Val {
+		all.Val[i] = ^all.Val[i]
+	}
+	if err := unix.PthreadSigmask(unix.SIG_SETMASK, &all, &old); err != nil {
+		return fmt.Errorf("block signals: %w", err)
+	}
+	_, errno := g.enter(0, 0, ioRingEnterSQWait, nil, 0)
+	pending := g.sqTail() - g.sqHead()
+	if err := unix.PthreadSigmask(unix.SIG_SETMASK, &old, nil); err != nil {
+		return fmt.Errorf("restore the signal mask: %w", err)
+	}
+	if errno != 0 {
+		return errno
+	}
+	if pending >= g.params.SQEntries {
+		return fmt.Errorf("returned with %d SQEs in a full SQ", pending)
+	}
+	return nil
 }
 
 func testSQPollNonFixedFile(g *opRig) error {
