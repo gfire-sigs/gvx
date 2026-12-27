@@ -114,6 +114,9 @@ These gates run in `ext/e2e/` and pull images of roughly 1 GB. Consult [`compone
 | `GVX_PROBE_LAYOUT` | Enables the stub layout measurement. The value is the stub count. | Skip | `pkg/sentry/platform/systrap/probe_layout_windows_test.go` |
 | `GVX_PROBE_BRINGUP` | Enables the stub bring-up measurement. The value is the number of requests. | Skip | `pkg/sentry/platform/systrap/probe_bringup_windows_test.go` |
 | `GVX_SLOT_STRESS_SECONDS` | Duration for the Windows `systrap` fast-path slot stress test. A positive value overrides the default. | `3` seconds | `pkg/sentry/platform/systrap/fastisland_reclaim_windows_test.go` |
+| `GVX_IOURING_MATRIX_DUMP` | Directory for one `<mode>.tsv` result table per mode of the `io_uring` off-task matrix. | No dump | `pkg/sentry/syscalls/linux/iouring_offtask_matrix_xplat_test.go` |
+| `GVX_IOURING_MATRIX_KINDS` | Regular expression that selects the file kinds of the off-task matrix. | All kinds | `pkg/sentry/syscalls/linux/iouring_offtask_matrix_xplat_test.go` |
+| `GVX_UPDATE_OFFTASK_FIXTURE` | `1` rewrites the EROFS image of the off-task matrix instead of comparing it. | Compare | `pkg/oci/offtask_fixture_test.go` |
 | `GVX_IOURING_PATH_ROOT` | Parent directory for the temporary directories of the `iouringprobe` path tests. | `os.TempDir()` | `internal/acceptprog/iouringprobe/path.go` |
 | `GVX_GATE_PORT` | Host port forwarded to the guest VNC server during viewer tests. | `5901` | `cmd/gvx-viewer/gate/run.sh`, `cmd/gvx-viewer/gate/android.sh` |
 | `GVX_CACHE_DIR` | Image cache passed to `rungvx -cache-dir` by the viewer tests. | Default `rungvx` cache | `cmd/gvx-viewer/gate/run.sh`, `cmd/gvx-viewer/gate/android.sh` |

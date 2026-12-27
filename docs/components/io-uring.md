@@ -1157,6 +1157,8 @@ The tables below record each item moved between "implement" and "refuse", and ea
 | Direct descriptor from `ACCEPT` | A transient descriptor appears in the owner's table. | No transient descriptor. |
 | SQPOLL task-bound opcodes and pollable socket I/O | `SPLICE`, `TEE`, `PIPE`, socket opcodes, `WAITID`, and pollable socket I/O (`READ`, `WRITE`, `READV`, `WRITEV`, `READ_MULTISHOT`) run as task work on the creator or a compatible sibling. They can interrupt that task and complete with `ECANCELED` when no task shares the creator's address space and descriptor table. | Run on the SQPOLL kernel thread. |
 | Socket requests under SQPOLL after the ring creator calls `unshare(CLONE_FILES)` | A parked `SENDMSG` or `RECVMSG` with control data fails with `ECANCELED`. A parked `ACCEPT` installs its descriptor into the new table of the creator. A new request fails with `ECANCELED`, or with `EBADF` once the old table is gone, unless another task still shares that table. | The SQPOLL thread keeps the old table and uses it for all of them. |
+| Linked `CLOSE`, `READ`, or `FILES_UPDATE` that starts after `unshare(CLONE_FILES)` | Uses the descriptor table from the submission. If the task closed the descriptor in its new table, the request still succeeds. | `io_close`, `io_file_get_normal`, and `io_files_update` use the current table of the task, so the request fails with `EBADF`. |
+| `io_uring` file as the target of a file or socket opcode | An opcode without `OpCapAllowRingFD` fails with `EINVAL` before it reads the file type. | The opcode reports its own result. `SHUTDOWN` fails with `ENOTSOCK`, and `FADVISE` succeeds with 0, because `generic_fadvise` ignores the advice for a file without a backing device. |
 | `execve` | Surviving requests cancel immediately via the exec hook after image replacement. | Cancelled during `execve`. |
 | Worker and SQPOLL CPU time | Not charged to guest `cpu.max`. | Charged to the `io-wq` and SQPOLL threads. |
 | Parked futex waits | Each parked `FUTEX_WAIT` or `FUTEX_WAITV` runs one watcher goroutine. A sandbox runs at most 4096 (`maxFutexWatchers`); a further wait completes with `ENOMEM`. | Bounded only by memory; a failed allocation returns `ENOMEM`. |
@@ -1189,6 +1191,7 @@ The tables below record each item moved between "implement" and "refuse", and ea
 | `WAITID` that is cancelled | The request completes with `ECANCELED` and leaves the `siginfo_t` buffer unchanged. | `io_waitid_complete` calls `io_waitid_finish`, which writes zero fields to the buffer. |
 | `WAITID` on a thread `pidfd` | Fails with `EINVAL`, as the `waitid(2)` of the Sentry does. | Accepts the `pidfd` and waits for the task that it names. |
 | `FUTEX2_NUMA` and `FUTEX2_MPOL` flags | A futex opcode with either flag fails with `EINVAL`. | Selects a hash table on the NUMA node of the futex word or of its memory policy. |
+| `FUTEX_WAKE` directly after a checkpoint or a restore | The engine queues each `FUTEX_WAIT` and `FUTEX_WAITV` again after the guest resumes. A wake before that returns 0. If the word has changed, the wait still completes as woken. If the word has not changed, the wake is lost and the request keeps waiting. | A waiter stays queued until a wake, so this window does not exist. |
 | `REGISTER_SYNC_CANCEL` of a futex wait, interrupted by a signal, a host pause, or a checkpoint | The call stops waiting for the futex watcher and returns the count of claimed targets. That count can include a wait that a `FUTEX_WAKE` took first and that completes as woken. | Decides under the hash bucket lock, so the count and the wait agree. |
 | `LINK_TIMEOUT` that fires while its `FUTEX_WAIT` or `FUTEX_WAITV` still issues | The timeout posts `ETIME`. The wait completes with `ECANCELED`, or as woken if a `FUTEX_WAKE` came first. | `__io_issue_sqe` starts the timer after the issue, so it cannot fire earlier. |
 | `MSG_RING` with `IORING_MSG_SEND_FD` to a `DEFER_TASKRUN` ring | Installs the file at once. Only the target CQE waits for the submitter of the target ring. After that submitter exits, the request fails with `EOWNERDEAD`, as in Linux. | Installs the file from task work of the target submitter. |
@@ -1207,7 +1210,7 @@ The tables below record each item moved between "implement" and "refuse", and ea
 
 ## 12. Test Strategy
 
-A guest program or liburing produces the data that crosses the syscall boundary. Building fixtures from the engine's own layout would let a matching mistake on both sides pass unnoticed.
+A guest program or liburing produces the data that crosses the syscall boundary. Building fixtures from the engine's own layout would let a matching mistake on both sides pass unnoticed. This section lists the test layers, the guest probe, the benchmarks, and the off-task matrix (Section 12.6). Sections 12.4 and 12.5 are reserved for the liburing gate, which lands in a separate change.
 
 ### 12.1 Test Layers
 
@@ -1216,6 +1219,7 @@ A guest program or liburing produces the data that crosses the syscall boundary.
 | ABI conformance | `pkg/abi/linux/iouring_xplat_test.go` | `testdata/iouring_uapi.json`, transcribed from `include/uapi/linux/io_uring.h` with its kernel release recorded | Sizes, field offsets, and constant values match the uapi header. |
 | Engine owner types | `pkg/sentry/iouring/*_test.go` | Real `pgalloc.MemoryFile` and pure functions | Index arithmetic, overflow order, cancel matching, link state, worker queueing (`testing/synctest`), limits per `Kernel`. |
 | Syscall table | `pkg/sentry/syscalls/linux/table_xplat_test.go` | Real `AMD64` and `ARM64` tables | Entries 425 to 427 bind the `gvx` functions. |
+| Off-task matrix | `pkg/sentry/syscalls/linux/iouring_offtask_*_xplat_test.go` | A test kernel with the filesystems, devices, and sockets of `pkg/gvx` | Every opcode completes on every file kind without a calling task (Section 12.6). |
 | Guest probe | `internal/acceptprog/iouringprobe`, `e2e/iouring_*_e2e_test.go` | Static `GOOS=linux` Go program with its own uapi transcription | Every feature on every backend (`fixedAddressBackends`). |
 | Benchmarks | `pkg/sentry/syscalls/linux/iouring_bench_xplat_test.go`, `internal/acceptprog/microbench`, `e2e/microbench_e2e_test.go` | Real rings in a test kernel, and a static guest program | The cost of a request against the plain system call that does the same work. |
 
@@ -1298,6 +1302,84 @@ benchstat old.txt new.txt
 # 3-5. Guest benchmarks on every backend, 5 runs of each case
 GVX_E2E_BENCH_REPEAT=5 scripts/bench/iouring-compare.sh -o iouring-bench.log
 ```
+
+### 12.6 Off-Task Matrix
+
+`TestIOUringOffTaskMatrix` runs every registered opcode against every file kind that the test kernel can produce, in every execution mode. Off-task paths include SQPOLL, workers, task work, linked successors, and personalities. The matrix proves that each path tolerates a nil task and a fail-closed `workerContext`.
+
+| Axis | Source | Size on `darwin/arm64` |
+| :--- | :--- | ---: |
+| Opcode | `IORING_REGISTER_PROBE` on a live ring. `TestIOUringOffTaskMatrixBuilderCoverage` fails when an opcode has no entry in `offTaskBuilders`. | 61 opcodes |
+| File kind | `socket(2)` probes over every family, type, and candidate protocol. Directory walks of `/proc`, `/proc/[pid]`, `/sys`, `/dev`, cgroup2, `bpf`, and `binder`. The list in `offTaskStaticKinds`, and the host-backed kinds in `iouring_offtask_hostfs_xplat_test.go`. | 518 kinds |
+| Mode | `offTaskModes`: inline, `IOSQE_ASYNC`, SQPOLL, SQPOLL with `IOSQE_ASYNC`, a linked chain with `IOSQE_ASYNC`, a linked chain under SQPOLL, and a registered personality with `IOSQE_ASYNC`. | 7 modes |
+
+One run executes 31,562 cells per mode. Each mode boots its own kernel and runs as a parallel subtest. An opcode in `offTaskFilelessOps` uses no file and no path, so it runs on the first kind only.
+
+The race detector multiplies the cost of a run. With `-race`, each file of a directory walk therefore runs in one of the modes `sqpoll-async`, `link-async`, and `personality-async`, in rotation. These modes combine properties that the other four modes cover alone. Each of the three then executes 13,262 cells. Every other kind, and every run without `-race`, uses all seven modes.
+
+#### Cell Contract
+
+Each cell opens a fresh instance of its kind, submits its SQE chain, and obeys the rules below.
+
+| Rule | Failure Condition |
+| :--- | :--- |
+| One terminal CQE per SQE | A missing, duplicated, or unexpected `user_data`. `user_data` carries the batch, so a CQE of an earlier batch fails. |
+| Correct setup | A setup step fails, or a CQE that setup did not submit arrives. Each batch clears the fixed-file slots, so no cell reads a file from an earlier batch. |
+| Independent inputs | Each cell owns its buffer groups and its xattr name, so its result does not depend on the order of other cells. |
+| Linux-plausible result | A negative result below `-133`, the largest Linux errno. |
+| Same result as inline | A result that differs from the inline mode without an entry in `offTaskModeDifferences`. |
+| Same result as the system call | An inline result of a path or file opcode that differs from the direct system call on the task, without an entry in `offTaskDirectDifferences`. |
+| Required result | A cell that names its result gets another. `FIXED_FD_INSTALL` requires `EBADF` for an `io_uring` file and `EPERM` under a personality. |
+| No Sentry panic | Any panic in the engine, an opcode, or a filesystem. |
+| Bounded completion | A request that ignores `ASYNC_CANCEL` with `CANCEL_ANY` and `CANCEL_ALL` for 5 seconds. |
+| No wait for deterministic opcodes | An opcode in `offTaskDeterministicOps` (`NOP`, `CLOSE`, `FILES_UPDATE`, and others that never wait) has no CQE after 10 seconds, although its predecessors completed. |
+
+A batch is idle when the kernel has consumed every SQE, no worker runs, every deterministic opcode completed, and two reaps of 5 ms return no CQE. One cell opens a FIFO without a writer; its worker must wait in the open instead. The test then cancels the requests that still wait, and `ECANCELED` is a valid result for them. `FUTEX_WAIT`, `FUTEX_WAITV`, and `WAITID` always end this way, as do reads, receives, and polls on kinds that never become ready.
+
+The `LINK_TIMEOUT` cell races a 1 ms timer against a `POLL_ADD`. `checkLinkTimeouts` accepts only the pairs of results that Linux can post. A kind that is not ready must post `ECANCELED` and `ETIME`.
+
+The harness releases the host resources of a test kernel when the test ends. `TestIOUringHarnessReleasesHostResources` verifies that no TCP processor, workspace loop, or host directory survives.
+
+#### Result Comparison
+
+`compareOffTaskModes` runs after every mode has ended. It compares each result with the same cell of the inline mode. Path opcodes run on a worker in the inline mode too, so this comparison cannot show a fault that every worker has. The inline mode therefore also calls the equivalent system call on the task for these opcodes and compares the results.
+
+On the host-backed kinds, `offTaskDirectTransferOps` adds the read and write opcodes to this comparison. These kinds are the slot files and directories of `hostfs`, `ext4lite`, `rpcfs`, `erofs`, and the overlay on `erofs`. `SPLICE` and `TEE` have no system call reference. A fault that every path of these two opcodes shares stays invisible here.
+
+The comparison ignores the number of a new descriptor. For a read from an existing path that several cells open, it compares only whether the read returned data.
+
+Each allowed difference names its opcodes and its reason. It names modes, kinds, and results where they limit the difference. The comparison needs the inline mode, so a run without this mode skips it. A full run fails when an entry matches no cell, so the lists cannot keep a stale entry.
+
+#### Registry Guards
+
+`internal/offtaskreg/registry.txt` lists every covered filesystem type, device, socket provider, and netlink protocol. The guards below fail when a registration is missing from the list or a fixture drifts. They read `vfs.FilesystemTypes`, `socket.ProviderTypes`, and `netlink.Protocols`.
+
+| Guard | Location | Failure Condition |
+| :--- | :--- | :--- |
+| `TestIOUringOffTaskMatrixSocketGuard` | `iouring_offtask_sockets_xplat_test.go` | A protocol below 256, or its byte-swapped form, finds a socket implementation that the candidate protocols miss. A family at or above `offTaskAFMax` that succeeds also fails it. |
+| `TestIOUringOffTaskMatrixRegistries` | `iouring_offtask_registry_xplat_test.go` | The registrations of the matrix kernel differ from the list. |
+| `TestOffTaskMatrixCoversKernelVFS` | `pkg/gvx/offtask_matrix_coverage_test.go` | `pkg/gvx` registers an entry that the list lacks, with or without `Config.AndroidDevices`. `TestOffTaskMatrixGapsDetectsUnlistedRegistration` proves that an unlisted filesystem type, device, provider, or protocol fails it. |
+| `TestOffTaskMatrixEROFSFixture` | `pkg/oci/offtask_fixture_test.go` | `testdata/offtask_slots.erofs.gz` differs from the output of `oci.CompileTarToEROFS`. |
+
+A line with the prefix `inert` names a registration that never creates a file in a `gvx` kernel. The matrix does not build it.
+
+#### Exclusions
+
+The matrix skips directory entries that it cannot open and `/proc` entries of other processes. It also skips entries below the walk depth: 4 for `/proc`, 3 for `/sys`, 2 for `/dev`, `binder`, and `/proc/[pid]`, and 1 for cgroup2 and `bpf`. `/dev/net/tun` is present only when the netstack supports it. The matrix does not cover `/dev/console` and the devices behind descriptors 0 to 2. `pkg/gvx` registers them for each sandbox, after the registrations that the guard reads. `IORING_REGISTER_PROBE` does not report refused opcodes (Section 11.7), so the matrix omits them.
+
+#### Extending the Matrix
+
+Follow these steps to extend the matrix or to diagnose a divergence.
+
+1. Add a builder to `offTaskBuilders` for each new opcode. The coverage test names any opcode that lacks one.
+2. Add a kind to `offTaskStaticKinds` for each new anonymous file type.
+3. Register a new filesystem type or device in `registerOffTaskFilesystems`, or in `registerOffTaskAndroid` for an Android device.
+4. Add the entry that a failed guard prints to `internal/offtaskreg/registry.txt`.
+5. Add protocols to `offTaskCandidateProtocols` when the socket guard reports a missing implementation.
+6. Set `GVX_IOURING_MATRIX_DUMP` to a directory to write one `<mode>.tsv` result table per mode.
+7. Read the cells that a failed comparison prints. Fix the engine, or add an entry with the Linux reason to `offTaskModeDifferences` or `offTaskDirectDifferences`.
+8. Set `GVX_IOURING_MATRIX_KINDS` to a regular expression to run only the matching kinds.
+9. Run `GVX_UPDATE_OFFTASK_FIXTURE=1 go test ./pkg/oci -run TestOffTaskMatrixEROFSFixture` after a change to the EROFS compiler.
 
 ---
 
@@ -1754,7 +1836,7 @@ func Shutdown(ctx context.Context, k *kernel.Kernel)
 | `TestQuiesceWaitsForRunningWorkers`, `TestQuiesceTimesOutWithErrBusyAndRollbacks`, `TestQuiescePhase2WaitsRespectDeadlineAndRollback` | Worker gate waits, bounded phase-2 deadlines, and `ErrBusy` / context-cancel rollbacks (`synctest` and live waits). |
 | `TestQuiesceInterruptsAndRequeuesRestartableWorker`, `TestQuiesceRapidResumeAndReQuiesceRestartableWorker`, `TestQuiescePreservesDeliveredFutexWake` | Restart-safe worker requeue, rapid resume/re-quiesce synchronization, and delivered `FUTEX_WAKE` preservation under `-race`. |
 | `TestQuiescePausesTimerArmedByInflightAsyncHelper`, `TestQuiesceReturnsErrBusyWhenConvergenceExhausted`, `TestQuiesceStressConcurrentTimersPollsFutexesWorkers` | Verified quiesce convergence (`assertQuiescedLocked`), pausing timers armed during quiesce, pass-exhaustion rollback, and `liveEngineGoroutines() == 0` under stress. |
-| `TestIOUringQ2RPCFSApplyThenStallWriteNoDoubleApply`, `TestIOUringQ2RPCFSOpenatCreateExclNoSpuriousEEXIST`, `TestIOUringQ2FPosReadRequeuedAndFixedOffsetBufSelectRecycled` | A real `rpcfs` mount keeps checkpoint busy for an applied-then-stalled `WRITE` and `O_CREAT|O_EXCL`, then sends exactly one remote call. It requeues a soft-interrupted `f_pos` `READ` and recycles an `IOSQE_BUFFER_SELECT` buffer across repeated quiesce cycles. |
+| `TestIOUringQ2RPCFSApplyThenStallWriteNoDoubleApply`, `TestIOUringQ2RPCFSOpenatCreateExclNoSpuriousEEXIST`, `TestIOUringCheckpointRequeuesStalledReads` | A real `rpcfs` mount keeps checkpoint busy for an applied-then-stalled `WRITE` and `O_CREAT|O_EXCL`, then sends exactly one remote call. It requeues a soft-interrupted `f_pos` `READ` and recycles an `IOSQE_BUFFER_SELECT` buffer across repeated quiesce cycles. |
 | `TestWorkerReturnsToPoll`, `TestWorkerReturnsToPollCancelled`, `TestIOUringNearlyFullPipe`, `TestIOUringSpliceLosersFreeWorker`, `TestIOUringSpliceFileRefuses`, `TestIOUringSpliceNoDuplicate`, `TestIOUringSpliceMessageRace`, `TestIOUringSpliceOwnerExit`, `TestIOUringSpliceBusyPipe`, `TestIOUringSpliceWaitSurvivesQuiesce` | A worker body that finds its pipe not ready returns to poll (Section 3.2). It makes one attempt for each event and holds no worker while it waits. A `SPLICE` from a file delivers each byte once. After the exit of its owner it does not park again. A `SPLICE` or a `TEE` does not block its submitter on a busy pipe. Quiesce does not end the wait. |
 | `TestQuiesceSoftInterruptRequeuesUnmarkedTrackedWorker`, `TestQuiesceSoftInterruptCompletesEINTRAfterSideEffect`, `TestQuiesceSoftInterruptCompletesEINTRForAbortableWorker`, `TestQuiesceSoftInterruptLeavesAbandonedOpenUntilCancel`, `TestQuiesceDoesNotSoftInterruptInlineOpOnWorker`, `TestQuiesceDoesNotSoftInterruptUntrackedNonIdempotentWorker` | Soft interruption rules (Section 9.2). A tracked body without a mark is requeued, and a marked body completes with `-EINTR`. An abortable body that becomes interruptible after it starts completes with `-EINTR` and no requeue. Cancellation closes `Abandoned`, and a marked body then posts `-EINTR`. An inline or untracked non-idempotent body is never soft-interrupted. |
 | `TestIOUringQuiesceTrackedRejectsLocalFiles` | Real `tmpfs` and pipe files do not report side effects. |
@@ -1764,11 +1846,13 @@ func Shutdown(ctx context.Context, k *kernel.Kernel)
 | `TestIOUringCancelStalledRPCFSWorker`, `TestAppendWriteErrorKeepsFileOffset` | `ASYNC_CANCEL` of a real-ring worker that waits for a stalled `rpcfs` peer posts `-ECANCELED` for a `READ` and `-EINTR` for a marked `WRITE`. A failed `O_APPEND` write keeps the file offset. |
 | `TestIOUringCheckpointRequeueVariants` | A requeued idempotent worker keeps its linked timeout, its `IOSQE_IO_DRAIN` hold, and its `SQPOLL` origin across save and restore. |
 | `TestIOUringCheckpointFIFOCreateOpenCompletesEINTR`, `TestIOUringRPCFSMultiChunkWriteStopsAtChunkBoundary`, `TestE2EIOUringCheckpointFIFOCreateWorker` | A guest `OPENAT(O_WRONLY|O_CREAT|O_TRUNC)` on a FIFO without a reader no longer vetoes checkpoint. In `pkg/gvx` it completes once with `-EINTR`, also when the guest renames the FIFO and reuses its name for a regular file. The file keeps its data, and the FIFO keeps no writer. The e2e probe cannot observe the FIFO wait, so it accepts `-EINTR` or a descriptor after restore. A soft-interrupted multi-chunk `rpcfs` `WRITE` completes with the confirmed count and sends no further chunk. |
-| `TestIOUringReadyBetweenQuiesceAndSaveAllArmedClasses`, `TestIOUringCheckpointRestoreReferenceAuditAndExitLeak` | Ready-between-quiesce-and-save for all 5 armed classes (`LeaveRunning` and restore) and pre/post reference audit + L-1 exit cleanup. |
+| `TestIOUringAllArmedClassesReadyBetweenQuiesceAndSave`, `TestIOUringCheckpointRestoreReferenceAuditAndExitLeak` | Socket, pipe, poll, epoll, futex, and child waits that become ready between quiesce and save complete in the resumed and the restored kernel. A reference audit runs before and after the restore, and the exit of the task releases every reference. |
+| `TestIOUringPreQuiesceBusyDuringRingTeardown` | A closed ring whose `FUTEX_WAIT` cannot finish its cancellation keeps the checkpoint busy, although no worker runs. |
+| `TestIOUringHardLinkedInstallsAfterExec` | A `SOCKET` and a `FIXED_FD_INSTALL` that are hard-linked behind an `OPENAT` add no descriptor to the table of the new program after `execve`. |
 | `TestIOUringChildExitWakesPollOfExitedSubmitter` | A child exit notifies a `POLL_ADD` on its pidfd while the exit path holds the `TaskSet` mutex. The submitter of the `DEFER_TASKRUN` ring has exited. The notification takes no `TaskSet` lock, and the request stays parked. |
 | `TestIOUringWakeAfterSubmitterExitParksUntilGroupExit` | A `READ` that pins its address space stays parked when a wake follows the exit of its submitter. The exit of the last thread cancels it and releases the ring. |
-| `TestCheckpointManifestIOUringValidation`, `TestCheckpointIOUringRollbackAndSecondCheckpointSucceeds`, `TestRestoreV1BundleIOUringDisabled`, `TestRejectPreM13RegistryWireFixture` | Manifest v4 validation, `SaveTo` and post-save rollback + retry, v1 `io_uring`-off restore on this build, and explicit schema-fingerprint rejection of pre-M13 `7ffda0ee` bundles. |
-| `TestE2EIOUringCheckpointRestoreArmedAllClasses`, `TestE2EIOUringCheckpointDeferTaskrunPendingLocalWork`, `TestE2EIOUringCheckpointFreshProcessSQPoll`, `TestE2EIOUringCheckpointDeadSQPoll`, `TestE2EIOUringCheckpointFIFOWorkerRequeue`, `TestE2EIOUringCheckpointTighterRestoreLimits`, `TestE2EIOUringCheckpointConcurrentSandboxes` | Full end-to-end checkpoint and restore across all armed classes, `DEFER_TASKRUN`, fresh-process `SQPOLL`, dead `SQPOLL`, FIFO worker requeue, tighter restore limits, and concurrent sandboxes. |
+| `TestCheckpointManifestIOUringValidation`, `TestCheckpointIOUringRollbackAndSecondCheckpointSucceeds`, `TestRestoreV1BundleIOUringDisabled`, `TestRestoreRejectsBundleBeforeIOUring`, `TestRejectPreM13RegistryWireFixture` | Manifest v4 validation, `SaveTo` and post-save rollback + retry, v1 `io_uring`-off restore on this build, and explicit schema-fingerprint rejection of a `v0.40` bundle and of the pre-M13 `7ffda0ee` registry image. |
+| `TestE2EIOUringCheckpointNetArmedConcurrentSandboxes`, `TestE2EIOUringCheckpointWaitOps`, `TestE2EIOUringCheckpointDeferTaskrunPendingLocalWork`, `TestE2EIOUringCheckpointFreshProcessSQPoll`, `TestE2EIOUringCheckpointDeadSQPoll`, `TestE2EIOUringCheckpointFIFOWorkerRequeue`, `TestE2EIOUringCheckpointTighterRestoreLimits`, `TestE2EIOUringCheckpointConcurrentSandboxes` | Full end-to-end checkpoint and restore across all armed classes, `DEFER_TASKRUN`, fresh-process `SQPOLL`, dead `SQPOLL`, FIFO worker requeue, tighter restore limits, and concurrent sandboxes. |
 
 #### M14: Conformance Gate and Documentation
 
