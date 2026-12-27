@@ -155,6 +155,7 @@ func buildCConstants() []cConst {
 		cConst{"GVX_GPU_EXIT_PROTOCOL", fmt.Sprintf("%d", ExitProtocol)},
 		cConst{"GVX_GPU_EXIT_SELFTEST", fmt.Sprintf("%d", ExitSelftest)},
 		cConst{"GVX_GPU_EXIT_MEMORY_LIMIT", fmt.Sprintf("%d", ExitMemoryLimit)},
+		cConst{"GVX_GPU_EXIT_DEVICE_LOST", fmt.Sprintf("%d", ExitDeviceLost)},
 	)
 
 	addGroup(

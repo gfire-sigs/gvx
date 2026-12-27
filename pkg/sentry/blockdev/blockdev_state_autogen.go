@@ -81,14 +81,16 @@ func (r *Registry) StateSave(stateSinkObject state.Sink) {
 	r.beforeSave()
 	vfsValue := r.saveVfs()
 	_ = (*vfs.VirtualFilesystem)(vfsValue)
-	stateSinkObject.Save(1, &r.devices)
+	devicesValue := r.saveDevices()
+	_ = ([]*Device)(devicesValue)
 	stateSinkObject.SaveValue(0, vfsValue)
+	stateSinkObject.SaveValue(1, devicesValue)
 }
 
 // +checklocksignore
 func (r *Registry) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(1, &r.devices)
 	stateSourceObject.LoadValueTo(0, (**vfs.VirtualFilesystem)(nil), r)
+	stateSourceObject.LoadValueTo(1, (*[]*Device)(nil), r)
 	stateSourceObject.AfterLoadTo(r)
 }
 
@@ -97,6 +99,8 @@ func (r *Registry) StateLoadValue(ctx context.Context, stateSlot int, stateValue
 	switch stateSlot {
 	case 0:
 		r.loadVfs(ctx, stateValue.(*vfs.VirtualFilesystem))
+	case 1:
+		r.loadDevices(ctx, stateValue.([]*Device))
 	}
 }
 

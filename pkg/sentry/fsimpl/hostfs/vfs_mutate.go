@@ -232,9 +232,11 @@ func validateRenameRequest(rp *vfs.ResolvingPath, oldParentVD vfs.VirtualDentry,
 
 func (fs *filesystem) resolveRenameTargetsLocked(rp *vfs.ResolvingPath, oldParent *dentry, oldName string, newParent *dentry, newName string, opts vfs.RenameOptions) (renamed, replaced *dentry, noop bool, err error) {
 	creds := rp.Credentials()
-	if err := oldParent.inode.checkPermissions(creds, vfs.MayWrite|vfs.MayExec); err != nil {
+	if err := oldParent.inode.checkPermissions(creds, vfs.MayExec); err != nil {
 		return nil, nil, false, err
 	}
+	// The lookup comes before mayDelete, which tests write permission on
+	// oldParent. A missing source name gives ENOENT, as Linux does.
 	renamed, err = fs.lookupChildLocked(oldParent, oldName)
 	if err != nil {
 		return nil, nil, false, err
@@ -386,7 +388,7 @@ func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 		return err
 	}
 	creds := rp.Credentials()
-	if err := parent.inode.checkPermissions(creds, vfs.MayWrite|vfs.MayExec); err != nil {
+	if err := parent.inode.checkPermissions(creds, vfs.MayExec); err != nil {
 		return err
 	}
 	name := rp.Component()
@@ -396,6 +398,15 @@ func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 	if name == ".." {
 		return linuxerr.ENOTEMPTY
 	}
+	// The read-only test comes before the lookup, as Linux gives EROFS before
+	// ENOENT.
+	mnt := rp.Mount()
+	if err := mnt.CheckBeginWrite(); err != nil {
+		return err
+	}
+	defer mnt.EndWrite()
+	// The lookup comes before mayDelete, which tests write permission on
+	// parent. A missing name gives ENOENT, as Linux does.
 	child, err := fs.lookupChildLocked(parent, name)
 	if err != nil {
 		return err
@@ -406,11 +417,6 @@ func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 	if !child.inode.isDir() {
 		return linuxerr.ENOTDIR
 	}
-	mnt := rp.Mount()
-	if err := mnt.CheckBeginWrite(); err != nil {
-		return err
-	}
-	defer mnt.EndWrite()
 	vfsObj := rp.VirtualFilesystem()
 	mntns := vfs.MountNamespaceFromContext(ctx)
 	defer mntns.DecRef(ctx)
@@ -452,13 +458,20 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 		now = fs.ws.nowNano()
 	}
 	creds := rp.Credentials()
-	if err := parent.inode.checkPermissions(creds, vfs.MayWrite|vfs.MayExec); err != nil {
+	if err := parent.inode.checkPermissions(creds, vfs.MayExec); err != nil {
 		return err
 	}
 	name := rp.Component()
 	if name == "." || name == ".." {
 		return linuxerr.EISDIR
 	}
+	// The read-only test comes before the lookup, as Linux gives EROFS before
+	// ENOENT.
+	mnt := rp.Mount()
+	if err := mnt.CheckBeginWrite(); err != nil {
+		return err
+	}
+	defer mnt.EndWrite()
 	// With PermHost on a fresh non-sticky directory, the entry only feeds the
 	// type check and removal when no open FD or hard link keeps the inode alive
 	// past unlink, so a host lookup may use the client attribute cache (saving
@@ -473,9 +486,19 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 			useCached = false
 		}
 	}
+	// The lookup comes before mayDelete, which tests write permission on
+	// parent. A missing name gives ENOENT, as Linux does.
 	child, hostEntry, err := fs.lookupChildStatLocked(parent, name, useCached)
 	if err != nil {
 		return err
+	}
+	// A trailing slash fails after the lookup and before the write permission
+	// test, as Linux does.
+	if rp.MustBeDir() {
+		if child.inode.isDir() {
+			return linuxerr.EISDIR
+		}
+		return linuxerr.ENOTDIR
 	}
 	if err := mayDelete(creds, parent.inode, child.inode); err != nil {
 		return err
@@ -483,14 +506,6 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 	if child.inode.isDir() {
 		return linuxerr.EISDIR
 	}
-	if rp.MustBeDir() {
-		return linuxerr.ENOTDIR
-	}
-	mnt := rp.Mount()
-	if err := mnt.CheckBeginWrite(); err != nil {
-		return err
-	}
-	defer mnt.EndWrite()
 	vfsObj := rp.VirtualFilesystem()
 	mntns := vfs.MountNamespaceFromContext(ctx)
 	defer mntns.DecRef(ctx)

@@ -15,6 +15,7 @@
 package iouring
 
 import (
+	"bytes"
 	"errors"
 	"testing"
 	"time"
@@ -330,8 +331,9 @@ func TestLinuxParitySQEValidationAndLinks(t *testing.T) {
 	}
 }
 
-// TestLinuxParityCancelFlagValidation verifies Linux 6.18 ASYNC_CANCEL and
-// SYNC_CANCEL flag compatibility rules and LINK_TIMEOUT exclusion.
+// TestLinuxParityCancelFlagValidation verifies the flag check that Linux 6.18
+// ASYNC_CANCEL and SYNC_CANCEL share, and the LINK_TIMEOUT exclusion. Only a
+// flag outside CANCEL_FLAGS fails.
 func TestLinuxParityCancelFlagValidation(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -345,10 +347,10 @@ func TestLinuxParityCancelFlagValidation(t *testing.T) {
 		{"any_and_all", linux.IORING_ASYNC_CANCEL_ANY | linux.IORING_ASYNC_CANCEL_ALL, nil},
 		{"op_and_all", linux.IORING_ASYNC_CANCEL_OP | linux.IORING_ASYNC_CANCEL_ALL, nil},
 		{"unknown_flag", 1 << 20, linuxerr.EINVAL},
-		{"fd_fixed_without_fd", linux.IORING_ASYNC_CANCEL_FD_FIXED, linuxerr.EINVAL},
-		{"any_with_fd", linux.IORING_ASYNC_CANCEL_ANY | linux.IORING_ASYNC_CANCEL_FD, linuxerr.EINVAL},
-		{"any_with_userdata", linux.IORING_ASYNC_CANCEL_ANY | linux.IORING_ASYNC_CANCEL_USERDATA, linuxerr.EINVAL},
-		{"any_with_op", linux.IORING_ASYNC_CANCEL_ANY | linux.IORING_ASYNC_CANCEL_OP, linuxerr.EINVAL},
+		{"fd_fixed_without_fd", linux.IORING_ASYNC_CANCEL_FD_FIXED, nil},
+		{"any_with_fd", linux.IORING_ASYNC_CANCEL_ANY | linux.IORING_ASYNC_CANCEL_FD, nil},
+		{"any_with_userdata", linux.IORING_ASYNC_CANCEL_ANY | linux.IORING_ASYNC_CANCEL_USERDATA, nil},
+		{"any_with_op", linux.IORING_ASYNC_CANCEL_ANY | linux.IORING_ASYNC_CANCEL_OP, nil},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1661,9 +1663,9 @@ func TestLinuxParityFilesUpdateIgnoresPendingSignal(t *testing.T) {
 	defer r.clearFiles(ctx)
 
 	// Two entries of -1 clear both slots without any file lookup.
-	fds := []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}
-	uio := &usermem.BytesIO{Bytes: fds}
-	got, err := r.UpdateFilesFromOp(interruptedContext{ctx}, nil, uio, 0, false, 0, 2)
+	const fdsAddr = 8
+	uio := &usermem.BytesIO{Bytes: bytes.Repeat([]byte{0xff}, fdsAddr+8)}
+	got, err := r.UpdateFilesFromOp(interruptedContext{ctx}, nil, uio, 0, false, fdsAddr, 2)
 	if err != nil || got != 2 {
 		t.Fatalf("UpdateFilesFromOp with a pending signal = (%d, %v), want (2, nil)", got, err)
 	}
@@ -1794,6 +1796,39 @@ func TestLinuxParityCancelAllCountsRunningAndEmpty(t *testing.T) {
 	running.state.Store(reqWaiting)
 	running.cancelled.Store(0)
 	requireCancel(t, ctx, r, &cancelCriteria{userData: 9501}, nil, 0)
+}
+
+// TestLinuxParitySingleCancelTouchesOneTarget verifies that a single-target
+// cancel stops at the first request that it finds outside io-wq, as Linux
+// v6.18 io_uring/poll.c:__io_poll_cancel does. The second match stays armed.
+func TestLinuxParitySingleCancelTouchesOneTarget(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "linux-parity-single-cancel")
+	var params linux.IOUringParams
+	fd, err := New(ctx, 8, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	r, _ := FromFile(fd)
+
+	newRequest := func(state uint32) *Request {
+		req := &Request{SQE: linux.IOUringSqe{Opcode: linux.IORING_OP_NOP, UserData: 9601}, ring: r}
+		registerTestRequest(t, r, req, state)
+		return req
+	}
+	issuing, armed := newRequest(reqIssuing), newRequest(reqWaiting)
+	requireCancel(t, ctx, r, &cancelCriteria{userData: 9601}, linuxerr.EALREADY, 0)
+	requireRequestState(t, armed, reqWaiting)
+	if armed.cancelled.Load() != 0 {
+		t.Fatal("the cancel marked the second match")
+	}
+
+	// Finish the issuing request as its issue path would.
+	issuing.state.Store(reqWaiting)
+	issuing.cancelled.Store(0)
+	requireCancel(t, ctx, r, &cancelCriteria{userData: 9601}, nil, 0)
+	requireCancel(t, ctx, r, &cancelCriteria{userData: 9601}, nil, 0)
+	requireCancel(t, ctx, r, &cancelCriteria{userData: 9601}, linuxerr.ENOENT, 0)
 }
 
 // TestLinuxParityTimeoutIgnoresRegisteredClock verifies that Linux v6.18

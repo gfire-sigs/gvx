@@ -85,7 +85,7 @@ func TestIOUringFIFOOpenTruncAccessMatchesTaskPath(t *testing.T) {
 			{Value: 0},
 		})
 		if !linuxerr.Equals(linuxerr.EACCES, taskErr) {
-			return fmt.Errorf("task openat(O_RDONLY|O_TRUNC) on a FIFO without write permission = %v, want EACCES", taskErr)
+			return fmt.Errorf("task openat(O_RDONLY|O_TRUNC) on a FIFO without write permission = %w, want EACCES", taskErr)
 		}
 
 		cqe, err := fifoEquivSubmitOne(task, h.scratch, linux.IOUringSqe{

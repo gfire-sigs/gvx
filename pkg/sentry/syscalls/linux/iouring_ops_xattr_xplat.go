@@ -84,6 +84,9 @@ func init() {
 	})
 }
 
+// Linux v6.18 io_uring/xattr.c ignores buf_index and splice_fd_in, and accepts
+// IOSQE_FIXED_FILE for FSETXATTR and FGETXATTR. It copies the path last.
+
 func copyInIOUringXattrName(pc iouring.PrepContext, req *iouring.Request, addr hostarch.Addr) (string, error) {
 	if addr == 0 {
 		return "", linuxerr.EFAULT
@@ -149,13 +152,6 @@ func copyOutIOUringXattrValue(ic *iouring.IssueContext, req *iouring.Request, ad
 }
 
 func prepIOUringFsetxattr(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
-	// Linux v6.12 io_uring/xattr.c:io_fsetxattr_prep rejects IOSQE_FIXED_FILE with -EBADF.
-	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
-		return linuxerr.EBADF
-	}
-	if sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 {
-		return linuxerr.EINVAL
-	}
 	flags := sqe.OpFlags()
 	if flags&^(linux.XATTR_CREATE|linux.XATTR_REPLACE) != 0 {
 		return linuxerr.EINVAL
@@ -196,26 +192,23 @@ func issueIOUringFsetxattr(ic *iouring.IssueContext, req *iouring.Request) iouri
 }
 
 func prepIOUringSetxattr(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
-	// Linux v6.12 io_uring/xattr.c:io_setxattr_prep rejects IOSQE_FIXED_FILE with -EBADF.
+	// Linux v6.18 io_uring/xattr.c:io_setxattr_prep rejects IOSQE_FIXED_FILE with -EBADF.
 	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
 		return linuxerr.EBADF
-	}
-	if sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 {
-		return linuxerr.EINVAL
 	}
 	flags := sqe.OpFlags()
 	if flags&^(linux.XATTR_CREATE|linux.XATTR_REPLACE) != 0 {
 		return linuxerr.EINVAL
-	}
-	path, err := copyInIOUringPath(pc, req, hostarch.Addr(sqe.Addr3()))
-	if err != nil {
-		return err
 	}
 	name, err := copyInIOUringXattrName(pc, req, hostarch.Addr(sqe.AddrOrSpliceOff))
 	if err != nil {
 		return err
 	}
 	value, err := copyInIOUringXattrValue(pc, req, hostarch.Addr(sqe.OffOrAddrOrCmdOp), sqe.Len)
+	if err != nil {
+		return err
+	}
+	path, err := copyInIOUringPath(pc, req, hostarch.Addr(sqe.Addr3()))
 	if err != nil {
 		return err
 	}
@@ -238,7 +231,11 @@ func issueIOUringSetxattr(ic *iouring.IssueContext, req *iouring.Request) iourin
 	if k == nil || creds == nil {
 		return iouring.Result{Err: linuxerr.EINVAL}
 	}
-	pop, err := getIOUringPathOperation(ic, req, linux.AT_FDCWD, fspath.Parse(args.Path), disallowEmptyPath, followFinalSymlink, 0)
+	pop, err := getIOUringPathOperation(ic, req, ioUringPathLookup{
+		dirFD:       linux.AT_FDCWD,
+		path:        fspath.Parse(args.Path),
+		followFinal: followFinalSymlink,
+	})
 	if err != nil {
 		return iouring.Result{Err: err}
 	}
@@ -255,11 +252,7 @@ func issueIOUringSetxattr(ic *iouring.IssueContext, req *iouring.Request) iourin
 }
 
 func prepIOUringFgetxattr(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
-	// Linux v6.12 io_uring/xattr.c:io_fgetxattr_prep rejects IOSQE_FIXED_FILE with -EBADF.
-	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
-		return linuxerr.EBADF
-	}
-	if sqe.OpFlags() != 0 || sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 {
+	if sqe.OpFlags() != 0 {
 		return linuxerr.EINVAL
 	}
 	name, err := copyInIOUringXattrName(pc, req, hostarch.Addr(sqe.AddrOrSpliceOff))
@@ -294,18 +287,18 @@ func issueIOUringFgetxattr(ic *iouring.IssueContext, req *iouring.Request) iouri
 }
 
 func prepIOUringGetxattr(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
-	// Linux v6.12 io_uring/xattr.c:io_getxattr_prep rejects IOSQE_FIXED_FILE with -EBADF.
+	// Linux v6.18 io_uring/xattr.c:io_getxattr_prep rejects IOSQE_FIXED_FILE with -EBADF.
 	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
 		return linuxerr.EBADF
 	}
-	if sqe.OpFlags() != 0 || sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 {
+	if sqe.OpFlags() != 0 {
 		return linuxerr.EINVAL
 	}
-	path, err := copyInIOUringPath(pc, req, hostarch.Addr(sqe.Addr3()))
+	name, err := copyInIOUringXattrName(pc, req, hostarch.Addr(sqe.AddrOrSpliceOff))
 	if err != nil {
 		return err
 	}
-	name, err := copyInIOUringXattrName(pc, req, hostarch.Addr(sqe.AddrOrSpliceOff))
+	path, err := copyInIOUringPath(pc, req, hostarch.Addr(sqe.Addr3()))
 	if err != nil {
 		return err
 	}
@@ -328,7 +321,11 @@ func issueIOUringGetxattr(ic *iouring.IssueContext, req *iouring.Request) iourin
 	if k == nil || creds == nil {
 		return iouring.Result{Err: linuxerr.EINVAL}
 	}
-	pop, err := getIOUringPathOperation(ic, req, linux.AT_FDCWD, fspath.Parse(args.Path), disallowEmptyPath, followFinalSymlink, 0)
+	pop, err := getIOUringPathOperation(ic, req, ioUringPathLookup{
+		dirFD:       linux.AT_FDCWD,
+		path:        fspath.Parse(args.Path),
+		followFinal: followFinalSymlink,
+	})
 	if err != nil {
 		return iouring.Result{Err: err}
 	}

@@ -20,7 +20,6 @@ import (
 
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
-	"z.gfire.dev/gvx/pkg/sentry/fsimpl/kernfs"
 	"z.gfire.dev/gvx/pkg/sentry/inet"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/usermem"
@@ -103,11 +102,7 @@ func (f *nsRPFilter) Write(ctx context.Context, _ *vfs.FileDescription, src user
 }
 
 // linkRPFilter is conf/<link>/rp_filter.
-//
-// +stateify savable
 type linkRPFilter struct {
-	kernfs.DynamicBytesFile
-
 	stack inet.Stack
 	// id is the index of the link. Immutable.
 	id int32

@@ -163,6 +163,12 @@ func (s *Sandbox) mountImageVolumes(sctx gvcontext.Context, vfsObj *vfs.VirtualF
 
 	budget := s.newImageVolumeCopyBudget()
 	buf := make([]byte, imageVolumeCopyBufSize)
+	shared := imageVolumeCopy{
+		tmpfsOpts:   s.guestMemoryTmpfsOptions(),
+		childMounts: childMounts,
+		budget:      &budget,
+		buf:         buf,
+	}
 
 	// Phase 2: prepare and populate all tmpfs mounts while the lower root is
 	// still unshadowed, avoiding quadratic duplication across nested volumes.
@@ -173,7 +179,7 @@ func (s *Sandbox) mountImageVolumes(sctx gvcontext.Context, vfsObj *vfs.VirtualF
 		}
 	}()
 	for _, target := range planned {
-		dstVD, err := prepareImageVolumeTmpfs(sctx, vfsObj, creds, root, target, childMounts, &budget, buf)
+		dstVD, err := prepareImageVolumeTmpfs(sctx, vfsObj, creds, root, target, shared)
 		if err != nil {
 			return fmt.Errorf("gvx: prepare image volume %s: %w", target.canonical, err)
 		}
@@ -332,11 +338,29 @@ func (s *Sandbox) resolveImageVolumeTarget(sctx gvcontext.Context, vfsObj *vfs.V
 	}, true, nil
 }
 
-func prepareImageVolumeTmpfs(sctx gvcontext.Context, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, root vfs.VirtualDentry, target plannedImageVolume, childMounts map[string]struct{}, budget *imageVolumeCopyBudget, buf []byte) (vfs.VirtualDentry, error) {
-	dstFS, dstRoot, err := tmpfs.FilesystemType{}.GetFilesystem(sctx, vfsObj, creds, "", vfs.GetFilesystemOptions{
-		InternalMount: true,
-		InternalData:  tmpfs.FilesystemOpts{DisableDefaultSizeLimit: true},
-	})
+// imageVolumeCopy holds what the copies of all image volumes of one mount
+// request share.
+type imageVolumeCopy struct {
+	// tmpfsOpts holds the options of each tmpfs. The tmpfs keeps the writes of
+	// the guest in memory, so the options come from guestMemoryTmpfsOptions.
+	tmpfsOpts vfs.GetFilesystemOptions
+
+	// childMounts holds the mountpoints that a copy skips.
+	childMounts map[string]struct{}
+
+	// budget limits the entries and the bytes of all copies together.
+	budget *imageVolumeCopyBudget
+
+	// buf is the buffer of the file copies.
+	buf []byte
+}
+
+// prepareImageVolumeTmpfs creates the tmpfs of one image volume with the options
+// of shared, and copies the directory of the volume from root into it.
+func prepareImageVolumeTmpfs(sctx gvcontext.Context, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, root vfs.VirtualDentry, target plannedImageVolume, shared imageVolumeCopy) (vfs.VirtualDentry, error) {
+	tmpfsOpts, childMounts, budget, buf := shared.tmpfsOpts, shared.childMounts, shared.budget, shared.buf
+	tmpfsOpts.InternalMount = true
+	dstFS, dstRoot, err := tmpfs.FilesystemType{}.GetFilesystem(sctx, vfsObj, creds, "", tmpfsOpts)
 	if err != nil {
 		return vfs.VirtualDentry{}, fmt.Errorf("create tmpfs: %w", err)
 	}

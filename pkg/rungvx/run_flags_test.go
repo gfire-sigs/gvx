@@ -701,6 +701,29 @@ func TestRunFlagsHostCACertsIsOptIn(t *testing.T) {
 	}
 }
 
+func TestAndroidDevicesFlag(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want bool
+	}{
+		{"default", []string{"-image=x"}, false},
+		{"single dash", []string{"-android-devices", "-image=x"}, true},
+		{"double dash", []string{"--android-devices", "-image=x"}, true},
+		{"explicit false", []string{"--android-devices=false", "-image=x"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rc, _, done, stderr := parse(t, tc.args...)
+			if done {
+				t.Fatalf("parseRunArgs ended the command: %s", stderr)
+			}
+			if rc.cfg.AndroidDevices != tc.want {
+				t.Errorf("AndroidDevices = %v, want %v", rc.cfg.AndroidDevices, tc.want)
+			}
+		})
+	}
+}
+
 func TestRunFlagsAllowUnconfinedSystrapIsOptIn(t *testing.T) {
 	for _, tc := range []struct {
 		name string

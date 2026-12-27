@@ -16,6 +16,7 @@ package proc
 
 import (
 	"bytes"
+	"slices"
 	"strings"
 	"testing"
 
@@ -132,8 +133,8 @@ func buildPopulatedTier2SysDir(ctx context.Context, procfs *filesystem, creds *a
 	}
 	dir.OrderedChildren.Populate(children)
 	dir.populated.Store(true)
-	if st != nil && (path == netIPv4ConfPath || path == netIPv6ConfPath || path == netIPv4NeighPath) {
-		return &netConfDir{lazySysDir: dir, stack: st}
+	if st != nil && (path == netIPv4ConfPath || path == netIPv6ConfPath || path == netIPv4NeighPath || path == netIPv6NeighPath) {
+		return &netConfDir{lazySysDir: dir}
 	}
 	return dir
 }
@@ -162,6 +163,7 @@ func openProcCheckpointFiles(t *testing.T, ctx context.Context, root vfs.Virtual
 func TestProcTier2NodesAndOpenFDsSaveLoadRoundTrip(t *testing.T) {
 	creds := auth.NewRootCredentials(auth.NewRootUserNamespace())
 	kOrig := &kernel.Kernel{}
+	kOrig.SetAndroidGuest() // The round trip writes files that only an Android guest keeps.
 	stOrig := newProcTestStack(t)
 	baseCtx := newProcStateCtx(kOrig, creds, stOrig)
 
@@ -191,6 +193,8 @@ func TestProcTier2NodesAndOpenFDsSaveLoadRoundTrip(t *testing.T) {
 	// Exercise Tier 2 sysctl and dynamic node families before checkpointing.
 	writeProcPath(t, ctx, vfsObj, creds, root, "/sys/vm/overcommit_memory", "1\n")
 	writeProcPath(t, ctx, vfsObj, creds, root, "/sys/kernel/keys/root_maxkeys", "65536\n")
+	writeProcPath(t, ctx, vfsObj, creds, root, "/sys/kernel/kptr_restrict", "2\n")
+	writeProcPath(t, ctx, vfsObj, creds, root, "/sys/vm/mmap_rnd_bits", "30\n")
 	writeProcPath(t, ctx, vfsObj, creds, root, "/sys/kernel/printk_devkmsg", "on\n")
 	writeProcPath(t, ctx, vfsObj, creds, root, "/sys/kernel/dmesg_restrict", "1\n")
 	writeProcPath(t, ctx, vfsObj, creds, root, "/sys/net/ipv4/tcp_keepalive_time", "120\n")
@@ -217,6 +221,10 @@ func TestProcTier2NodesAndOpenFDsSaveLoadRoundTrip(t *testing.T) {
 		"/sys/net/bridge/bridge-nf-call-iptables",
 		"/diskstats",
 		"/partitions",
+		"/sys/kernel/kptr_restrict",
+		"/sys/vm/mmap_rnd_bits",
+		"/sys/net/ipv6/conf/lo/accept_ra",
+		"/sys/net/ipv4/conf",
 	}
 	openFDs := openProcCheckpointFiles(t, ctx, root, openPaths)
 
@@ -231,6 +239,7 @@ func TestProcTier2NodesAndOpenFDsSaveLoadRoundTrip(t *testing.T) {
 	}
 
 	kRestored := &kernel.Kernel{}
+	kRestored.SetAndroidGuest()
 	stRestoredNet := newProcTestStack(t)
 	loadCtx := newProcStateCtx(kRestored, creds, stRestoredNet)
 	var loaded []any
@@ -297,12 +306,50 @@ func TestProcTier2NodesAndOpenFDsSaveLoadRoundTrip(t *testing.T) {
 		t.Error("/sys/net/netfilter/nf_conntrack_buckets returned empty output after restore")
 	}
 
+	// Verify kptr_restrict and mmap_rnd_bits through restored open FDs and fresh reads.
+	if got := readProcFD(t, loadCtx, restoredFDs[11]); got != "2\n" {
+		t.Errorf("restored open FD /sys/kernel/kptr_restrict = %q, want \"2\\n\"", got)
+	}
+	if got := readProcFD(t, loadCtx, restoredFDs[12]); got != "30\n" {
+		t.Errorf("restored open FD /sys/vm/mmap_rnd_bits = %q, want \"30\\n\"", got)
+	}
+	if got := readProcPath(t, loadCtx, restoredVFS, restoredCreds, restoredRoot, "/sys/kernel/kptr_restrict"); got != "2\n" {
+		t.Errorf("/sys/kernel/kptr_restrict after restore = %q, want \"2\\n\"", got)
+	}
+	if got := readProcPath(t, loadCtx, restoredVFS, restoredCreds, restoredRoot, "/sys/vm/mmap_rnd_bits"); got != "30\n" {
+		t.Errorf("/sys/vm/mmap_rnd_bits after restore = %q, want \"30\\n\"", got)
+	}
+
 	checkRestoredNetnsSysctl(t, restoredFDs[2], restoredRoot, loadCtx, ctx)
 	if _, err := restoredFDs[4].PWrite(loadCtx, usermem.BytesIOSequence([]byte("2\n")), 0, vfs.WriteOptions{}); err != nil {
 		t.Fatalf("PWrite on restored lo/rp_filter FD: %v", err)
 	}
 	if got := readProcPath(t, loadCtx, restoredVFS, restoredCreds, restoredRoot, "/sys/net/ipv4/conf/lo/rp_filter"); got != "2\n" {
 		t.Errorf("/sys/net/ipv4/conf/lo/rp_filter after restore = %q, want \"2\\n\"", got)
+	}
+	if got := readProcFD(t, loadCtx, restoredFDs[5]); got != "2\n" {
+		t.Errorf("restored open FD /sys/net/ipv4/conf/lo/arp_ignore = %q, want \"2\\n\"", got)
+	}
+	if _, err := restoredFDs[6].PWrite(loadCtx, usermem.BytesIOSequence([]byte("1\n")), 0, vfs.WriteOptions{}); err != nil {
+		t.Fatalf("PWrite on restored lo/route_localnet FD: %v", err)
+	}
+	if got := readProcPath(t, loadCtx, restoredVFS, restoredCreds, restoredRoot, "/sys/net/ipv4/conf/lo/route_localnet"); got != "1\n" {
+		t.Errorf("/sys/net/ipv4/conf/lo/route_localnet after restore = %q, want \"1\\n\"", got)
+	}
+	if got := readProcFD(t, loadCtx, restoredFDs[13]); got != "2\n" {
+		t.Errorf("restored open FD /sys/net/ipv6/conf/lo/accept_ra = %q, want \"2\\n\"", got)
+	}
+	var confEntries []string
+	if err := restoredFDs[14].IterDirents(loadCtx, vfs.IterDirentsCallbackFunc(func(d vfs.Dirent) error {
+		confEntries = append(confEntries, d.Name)
+		return nil
+	})); err != nil {
+		t.Fatalf("IterDirents on restored /sys/net/ipv4/conf FD: %v", err)
+	}
+	for _, want := range []string{".", "..", "all", "default", "lo"} {
+		if !slices.Contains(confEntries, want) {
+			t.Errorf("restored /sys/net/ipv4/conf dirents = %v, missing %q", confEntries, want)
+		}
 	}
 
 	// Verify restored open FDs for /diskstats and /partitions read from kRestored's blockdev registry.

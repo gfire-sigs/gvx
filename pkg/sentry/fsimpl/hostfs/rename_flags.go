@@ -179,7 +179,7 @@ func (w *Workspace) exchangeLocked(aRel, bRel string) ([]demotedSymlink, error) 
 	if a.isDir() && strings.HasPrefix(bRel, aRel+"/") || b.isDir() && strings.HasPrefix(aRel, bRel+"/") {
 		return nil, errInvalidMove
 	}
-	if !a.virtual && !b.virtual && a.info.id == b.info.id && !a.isDir() {
+	if !a.virtual && !b.virtual && sameHostFile(a.info, b.info) && !a.isDir() {
 		// Two names of one file: the swap changes nothing.
 		return nil, nil
 	}
@@ -206,7 +206,7 @@ func (w *Workspace) exchangeLocked(aRel, bRel string) ([]demotedSymlink, error) 
 		if a.isDir() && strings.HasPrefix(bRel, aRel+"/") || b.isDir() && strings.HasPrefix(aRel, bRel+"/") {
 			return errInvalidMove
 		}
-		if !a.virtual && !b.virtual && a.info.id == b.info.id && !a.isDir() {
+		if !a.virtual && !b.virtual && sameHostFile(a.info, b.info) && !a.isDir() {
 			return nil
 		}
 		if a.virtual && b.virtual {

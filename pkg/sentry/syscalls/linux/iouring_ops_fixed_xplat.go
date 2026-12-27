@@ -15,8 +15,6 @@
 package linux
 
 import (
-	"io"
-
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
@@ -27,15 +25,13 @@ import (
 )
 
 // fixedRWArgs holds submit-time parameters for READ_FIXED, WRITE_FIXED,
-// READV_FIXED, and WRITEV_FIXED requests.
+// READV_FIXED, and WRITEV_FIXED requests. Iovecs holds the single range of the
+// first two, or the unvalidated guest iovecs of the last two.
 //
 // +stateify savable
 type fixedRWArgs struct {
-	Ranges     []hostarch.AddrRange
-	Addr       hostarch.Addr
-	Len        uint64
+	Iovecs     []hostarch.AddrRange
 	IsVectored bool
-	BufIndex   uint16
 	Offset     int64
 	RWFlags    uint32
 }
@@ -47,7 +43,7 @@ func init() {
 		Name:                  "READ_FIXED",
 		Class:                 iouring.ClassWorker,
 		PollMask:              eventMaskRead,
-		Caps:                  iouring.OpCapNeedFile | iouring.OpCapIOPrio | iouring.OpCapCheckpointRestartable,
+		Caps:                  iouring.OpCapNeedFile | iouring.OpCapFixedBuffer | iouring.OpCapIOPrio | iouring.OpCapCheckpointRestartable,
 		Prep:                  prepIOUringFixedRW,
 		Issue:                 issueIOUringFixedRead,
 		QuiesceTracked:        ioUringFileQuiesceTracked,
@@ -57,7 +53,7 @@ func init() {
 		Name:           "WRITE_FIXED",
 		Class:          iouring.ClassWorker,
 		PollMask:       eventMaskWrite,
-		Caps:           iouring.OpCapNeedFile | iouring.OpCapIOPrio,
+		Caps:           iouring.OpCapNeedFile | iouring.OpCapFixedBuffer | iouring.OpCapIOPrio,
 		Prep:           prepIOUringFixedRW,
 		Issue:          issueIOUringFixedWrite,
 		QuiesceTracked: ioUringFileQuiesceTracked,
@@ -66,7 +62,7 @@ func init() {
 		Name:                  "READV_FIXED",
 		Class:                 iouring.ClassWorker,
 		PollMask:              eventMaskRead,
-		Caps:                  iouring.OpCapNeedFile | iouring.OpCapIOPrio | iouring.OpCapCheckpointRestartable,
+		Caps:                  iouring.OpCapNeedFile | iouring.OpCapFixedBuffer | iouring.OpCapIOPrio | iouring.OpCapCheckpointRestartable,
 		Prep:                  prepIOUringFixedRWV,
 		Issue:                 issueIOUringFixedRead,
 		QuiesceTracked:        ioUringFileQuiesceTracked,
@@ -76,7 +72,7 @@ func init() {
 		Name:           "WRITEV_FIXED",
 		Class:          iouring.ClassWorker,
 		PollMask:       eventMaskWrite,
-		Caps:           iouring.OpCapNeedFile | iouring.OpCapIOPrio,
+		Caps:           iouring.OpCapNeedFile | iouring.OpCapFixedBuffer | iouring.OpCapIOPrio,
 		Prep:           prepIOUringFixedRWV,
 		Issue:          issueIOUringFixedWrite,
 		QuiesceTracked: ioUringFileQuiesceTracked,
@@ -97,184 +93,166 @@ func fixedReadCheckpointRestartable(req *iouring.Request) bool {
 	return ok && args != nil && args.Offset >= 0
 }
 
+// prepIOUringFixedRW validates only the priority. As in Linux v6.18
+// io_init_rw_fixed, the buffer and the range fail at issue, so a bad index
+// does not stop the submission of later SQEs.
 func prepIOUringFixedRW(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
 	if err := validateIOUringRWIOPrio(pc, sqe.IoPrio); err != nil {
 		return err
 	}
-	// Resolve and pin the fixed buffer at prep time (Linux v6.12
-	// io_uring/rw.c:io_prep_rw_fixed / io_import_fixed) so later buffer updates
-	// or unregistration do not redirect or invalidate an already-prepared SQE.
-	fb, err := req.ResolveFixedBuffer(pc, sqe.BufIndexOrGroup)
-	if err != nil {
-		return err
-	}
-	ar, err := fb.SliceRange(hostarch.Addr(sqe.AddrOrSpliceOff), uint64(sqe.Len))
-	if err != nil {
-		return err
-	}
-	var ranges []hostarch.AddrRange
-	if ar.Length() > 0 {
-		ranges = []hostarch.AddrRange{ar}
-	}
 	req.SetArgs(&fixedRWArgs{
-		Ranges:   ranges,
-		Addr:     hostarch.Addr(sqe.AddrOrSpliceOff),
-		Len:      uint64(sqe.Len),
-		BufIndex: sqe.BufIndexOrGroup,
-		Offset:   int64(sqe.OffOrAddrOrCmdOp),
-		RWFlags:  sqe.OpFlags(),
+		Iovecs:  []hostarch.AddrRange{rawAddrRange(sqe.AddrOrSpliceOff, uint64(sqe.Len))},
+		Offset:  int64(sqe.OffOrAddrOrCmdOp),
+		RWFlags: sqe.OpFlags(),
 	})
 	return nil
+}
+
+// rawAddrRange returns the range of a guest address and length without a
+// check. FixedBuffer rejects a range whose end wraps around.
+func rawAddrRange(addr, length uint64) hostarch.AddrRange {
+	return hostarch.AddrRange{Start: hostarch.Addr(addr), End: hostarch.Addr(addr + length)}
 }
 
 func prepIOUringFixedRWV(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
 	if err := validateIOUringRWIOPrio(pc, sqe.IoPrio); err != nil {
 		return err
 	}
-	iovcnt := int(sqe.Len)
-	if iovcnt < 0 || iovcnt > linux.UIO_MAXIOV {
-		return linuxerr.EINVAL
-	}
-	if err := req.ChargePrepBytes(uint64(iovcnt) * 16); err != nil {
-		return err
-	}
-	// Copy every struct iovec at submit time to satisfy IORING_FEAT_SUBMIT_STABLE.
-	ranges, err := pc.CopyInIovecs(hostarch.Addr(sqe.AddrOrSpliceOff), iovcnt)
+	iovecs, err := copyInFixedIovecs(pc, sqe, req)
 	if err != nil {
 		return err
-	}
-	fb, err := req.ResolveFixedBuffer(pc, sqe.BufIndexOrGroup)
-	if err != nil {
-		return err
-	}
-	if !fb.ContainsRanges(ranges) {
-		return linuxerr.EFAULT
 	}
 	req.SetArgs(&fixedRWArgs{
-		Ranges:     ranges,
+		Iovecs:     iovecs,
 		IsVectored: true,
-		BufIndex:   sqe.BufIndexOrGroup,
 		Offset:     int64(sqe.OffOrAddrOrCmdOp),
 		RWFlags:    sqe.OpFlags(),
 	})
 	return nil
 }
 
-func resolveFixedIOSequence(ic *iouring.IssueContext, req *iouring.Request, args *fixedRWArgs) (usermem.IOSequence, error) {
-	fb, err := req.ResolveFixedBuffer(ic.Ctx, args.BufIndex)
-	if err != nil {
-		return usermem.IOSequence{}, err
+// copyInFixedIovecs copies every struct iovec at submit time to satisfy
+// IORING_FEAT_SUBMIT_STABLE. As in Linux v6.18 io_prep_reg_iovec, prep refuses
+// only a negative length; the registered buffer bounds the ranges at issue.
+func copyInFixedIovecs(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) ([]hostarch.AddrRange, error) {
+	const iovecSize = 16
+	if sqe.Len > linux.UIO_MAXIOV {
+		return nil, linuxerr.EINVAL
 	}
-	return usermem.IOSequence{
-		IO:    fb.IO,
-		Addrs: hostarch.AddrRangeSeqFromSlice(args.Ranges),
+	if sqe.Len == 0 {
+		return nil, nil
+	}
+	size := uint64(sqe.Len) * iovecSize
+	if err := req.ChargePrepBytes(size); err != nil {
+		return nil, err
+	}
+	raw := make([]byte, size)
+	if _, err := pc.CopyInBytes(hostarch.Addr(sqe.AddrOrSpliceOff), raw); err != nil {
+		return nil, linuxerr.EFAULT
+	}
+	iovecs := make([]hostarch.AddrRange, 0, sqe.Len)
+	for ; len(raw) > 0; raw = raw[iovecSize:] {
+		base, length := hostarch.ByteOrder.Uint64(raw), hostarch.ByteOrder.Uint64(raw[8:])
+		if int64(length) < 0 {
+			return nil, linuxerr.EINVAL
+		}
+		iovecs = append(iovecs, rawAddrRange(base, length))
+	}
+	return iovecs, nil
+}
+
+// fixedRW is one validated transfer to or from a registered buffer.
+type fixedRW struct {
+	file      *vfs.FileDescription
+	seq       usermem.IOSequence
+	offset    int64
+	useCurPos bool
+	nowait    bool
+	flags     uint32
+}
+
+// prepareFixedRW validates req in the order of Linux v6.18: the range in the
+// registered buffer, the file mode, the RWF flags, and the file offset.
+func prepareFixedRW(ic *iouring.IssueContext, req *iouring.Request, isWrite bool) (fixedRW, error) {
+	file := req.File()
+	if file == nil || file.StatusFlags()&linux.O_PATH != 0 {
+		return fixedRW{}, linuxerr.EBADF
+	}
+	args, ok := req.Args().(*fixedRWArgs)
+	if !ok || args == nil {
+		return fixedRW{}, linuxerr.EINVAL
+	}
+	seq, err := fixedIOSequence(ic, req, args)
+	if err != nil {
+		return fixedRW{}, err
+	}
+	allowed, denyPositional := file.IsReadable(), file.Options().DenyPRead
+	if isWrite {
+		allowed, denyPositional = file.IsWritable(), file.Options().DenyPWrite
+	}
+	if !allowed {
+		return fixedRW{}, linuxerr.EBADF
+	}
+	if args.RWFlags&^(linux.RWF_VALID|rwfNowait) != 0 {
+		return fixedRW{}, linuxerr.EOPNOTSUPP
+	}
+	useCurPos, err := rwUseCurPos(args.Offset, denyPositional)
+	if err != nil {
+		return fixedRW{}, err
+	}
+	if err := rwCheckEnd(args.Offset, seq.NumBytes()); err != nil {
+		return fixedRW{}, err
+	}
+	return fixedRW{
+		file:      file,
+		seq:       seq,
+		offset:    args.Offset,
+		useCurPos: useCurPos,
+		nowait:    args.RWFlags&rwfNowait != 0,
+		flags:     args.RWFlags &^ rwfNowait,
 	}, nil
 }
 
+// fixedIOSequence bounds the ranges of args by the registered buffer that the
+// engine pinned on req.
+func fixedIOSequence(ic *iouring.IssueContext, req *iouring.Request, args *fixedRWArgs) (usermem.IOSequence, error) {
+	fb, err := req.ResolveFixedBuffer(ic.Ctx, req.SQE.BufIndexOrGroup)
+	if err != nil {
+		return usermem.IOSequence{}, err
+	}
+	var ranges []hostarch.AddrRange
+	if args.IsVectored {
+		ranges, err = fb.SliceIovecs(args.Iovecs)
+	} else {
+		iov := args.Iovecs[0]
+		var ar hostarch.AddrRange
+		ar, err = fb.SliceRange(iov.Start, uint64(iov.End-iov.Start))
+		ranges = []hostarch.AddrRange{ar}
+	}
+	if err != nil {
+		return usermem.IOSequence{}, err
+	}
+	return usermem.IOSequence{IO: fb.IO, Addrs: hostarch.AddrRangeSeqFromSlice(ranges)}, nil
+}
+
 func issueIOUringFixedRead(ic *iouring.IssueContext, req *iouring.Request) iouring.Result {
-	file := req.File()
-	if file == nil {
-		return iouring.Result{Err: linuxerr.EBADF}
-	}
-	args, ok := req.Args().(*fixedRWArgs)
-	if !ok || args == nil {
-		return iouring.Result{Err: linuxerr.EINVAL}
-	}
-	dst, err := resolveFixedIOSequence(ic, req, args)
+	rw, err := prepareFixedRW(ic, req, false)
 	if err != nil {
 		return iouring.Result{Err: err}
 	}
-	requested := dst.NumBytes()
-	nowait := args.RWFlags&rwfNowait != 0
-	opts := vfs.ReadOptions{Flags: args.RWFlags &^ rwfNowait}
-	useCurPos := args.Offset == -1 || file.Options().DenyPRead
-	if !useCurPos && args.Offset < 0 {
-		return iouring.Result{Err: linuxerr.EINVAL}
-	}
-
-	if ic.IsRegular {
-		total, err := readRegularLoop(ic.Ctx, file, dst, args.Offset, useCurPos, opts)
-		if total > 0 {
-			return iouring.Result{Res: int32(total), ShortIO: requested > 0 && total < requested}
-		}
-		if err == io.EOF {
-			return iouring.Result{Res: 0, ShortIO: requested > 0}
-		}
-		return iouring.Result{Err: err}
-	}
-
-	var n int64
-	if useCurPos {
-		n, err = file.Read(ic.Ctx, dst, opts)
-	} else {
-		n, err = file.PRead(ic.Ctx, dst, args.Offset, opts)
-	}
-	if n > 0 {
-		return iouring.Result{Res: int32(n), ShortIO: requested > 0 && n < requested}
-	}
-	if err == io.EOF {
-		return iouring.Result{Res: 0, ShortIO: requested > 0}
-	}
-	if linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
-		if nowait {
-			return iouring.Result{Err: linuxerr.EAGAIN}
-		}
-		return iouring.Result{Err: linuxerr.ErrWouldBlock}
-	}
-	return iouring.Result{Err: err}
+	n, err := readIOUringFile(ic, rw.file, rw.seq, rw.offset, rw.useCurPos, vfs.ReadOptions{Flags: rw.flags})
+	return readIOUringResult(n, rw.seq.NumBytes(), err, rw.nowait, !ic.IsRegular)
 }
 
 func issueIOUringFixedWrite(ic *iouring.IssueContext, req *iouring.Request) iouring.Result {
-	file := req.File()
-	if file == nil {
-		return iouring.Result{Err: linuxerr.EBADF}
-	}
-	args, ok := req.Args().(*fixedRWArgs)
-	if !ok || args == nil {
-		return iouring.Result{Err: linuxerr.EINVAL}
-	}
-	src, err := resolveFixedIOSequence(ic, req, args)
+	rw, err := prepareFixedRW(ic, req, true)
 	if err != nil {
 		return iouring.Result{Err: err}
 	}
-	requested := src.NumBytes()
-	nowait := args.RWFlags&rwfNowait != 0
-	opts := vfs.WriteOptions{Flags: args.RWFlags &^ rwfNowait}
-	useCurPos := args.Offset == -1 || file.Options().DenyPWrite
-	if !useCurPos && args.Offset < 0 {
-		return iouring.Result{Err: linuxerr.EINVAL}
-	}
-
+	write := writeIOUringOnce
 	if ic.IsRegular {
-		total, err := writeRegularLoop(ic.Ctx, file, src, args.Offset, useCurPos, opts)
-		if total > 0 {
-			return iouring.Result{Res: int32(total), ShortIO: requested > 0 && total < requested}
-		}
-		if linuxerr.Equals(linuxerr.ErrExceedsFileSizeLimit, err) {
-			sendIOUringSignal(ic, linux.SIGXFSZ)
-			return iouring.Result{Err: linuxerr.EFBIG}
-		}
-		return iouring.Result{Err: err}
+		write = writeRegularLoop
 	}
-
-	var n int64
-	if useCurPos {
-		n, err = file.Write(ic.Ctx, src, opts)
-	} else {
-		n, err = file.PWrite(ic.Ctx, src, args.Offset, opts)
-	}
-	if n > 0 {
-		return iouring.Result{Res: int32(n), ShortIO: requested > 0 && n < requested}
-	}
-	if linuxerr.Equals(linuxerr.ErrExceedsFileSizeLimit, err) {
-		sendIOUringSignal(ic, linux.SIGXFSZ)
-		return iouring.Result{Err: linuxerr.EFBIG}
-	}
-	if linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
-		if nowait {
-			return iouring.Result{Err: linuxerr.EAGAIN}
-		}
-		return iouring.Result{Err: linuxerr.ErrWouldBlock}
-	}
-	return iouring.Result{Err: err}
+	n, err := write(ic.Ctx, rw.file, rw.seq, rw.offset, rw.useCurPos, vfs.WriteOptions{Flags: rw.flags})
+	return writeIOUringResult(ic, n, rw.seq.NumBytes(), err, rw.nowait, !ic.IsRegular)
 }

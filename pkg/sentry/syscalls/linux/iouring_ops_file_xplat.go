@@ -22,12 +22,14 @@ import (
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/marshal/primitive"
+	"z.gfire.dev/gvx/pkg/sentry/arch"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/pipefs"
 	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/pipe"
 	"z.gfire.dev/gvx/pkg/sentry/limits"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
+	"z.gfire.dev/gvx/pkg/usermem"
 	"z.gfire.dev/gvx/pkg/waiter"
 )
 
@@ -42,6 +44,19 @@ const (
 		linux.SPLICE_F_GIFT
 
 	validIOUringSpliceFlags = validSpliceSyscallFlags | linux.SPLICE_F_FD_IN_FIXED
+
+	// fallocFlWriteZeroes matches Linux v6.18 FALLOC_FL_WRITE_ZEROES. No
+	// file system of the Sentry supports it.
+	fallocFlWriteZeroes = 0x80
+
+	// oNotificationPipe matches Linux O_NOTIFICATION_PIPE, which reuses the
+	// value of O_EXCL.
+	oNotificationPipe = linux.O_EXCL
+
+	// pipeBuf matches Linux PIPE_BUF and atomicIOBytes of package pipe.
+	pipeBuf = 4096
+
+	validIOUringPipeFlags = linux.O_NONBLOCK | linux.O_CLOEXEC | linux.O_DIRECT | oNotificationPipe
 )
 
 // syncFileRangeArgs stores submit-time arguments for IORING_OP_SYNC_FILE_RANGE.
@@ -170,9 +185,11 @@ func init() {
 		Name:      "SPLICE",
 		Class:     iouring.ClassPoll,
 		NeedsTask: true,
-		Caps:      iouring.OpCapNeedFile | iouring.OpCapNeedFDTable,
+		Caps:      iouring.OpCapNeedFile | iouring.OpCapNeedFDTable | iouring.OpCapCheckpointRestartable,
 		Prep:      prepIOUringSplice,
 		Issue:     issueIOUringSplice,
+
+		CheckpointRestartable: spliceCheckpointRestartable,
 	})
 	iouring.RegisterOp(linux.IORING_OP_TEE, iouring.OpDesc{
 		Name:      "TEE",
@@ -199,23 +216,16 @@ func init() {
 	})
 }
 
+// prepIOUringSyncFileRange leaves the flags and the range to Issue, because
+// Linux v6.18 io_sfr_prep passes them to sync_file_range unchecked.
 func prepIOUringSyncFileRange(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
 	if sqe.AddrOrSpliceOff != 0 || sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 {
 		return linuxerr.EINVAL
 	}
-	flags := sqe.OpFlags()
-	if flags&^validSyncFileRangeFlags != 0 {
-		return linuxerr.EINVAL
-	}
-	offset := int64(sqe.OffOrAddrOrCmdOp)
-	nbytes := int64(sqe.Len)
-	if offset < 0 || offset+nbytes < 0 {
-		return linuxerr.EINVAL
-	}
 	req.SetArgs(&syncFileRangeArgs{
-		Offset: offset,
-		NBytes: nbytes,
-		Flags:  flags,
+		Offset: int64(sqe.OffOrAddrOrCmdOp),
+		NBytes: int64(sqe.Len),
+		Flags:  sqe.OpFlags(),
 	})
 	return nil
 }
@@ -229,16 +239,36 @@ func issueIOUringSyncFileRange(ic *iouring.IssueContext, req *iouring.Request) i
 	if !ok || args == nil {
 		return iouring.Result{Err: linuxerr.EINVAL}
 	}
-	if args.Flags&linux.SYNC_FILE_RANGE_WAIT_BEFORE != 0 &&
-		args.Flags&linux.SYNC_FILE_RANGE_WAIT_AFTER == 0 {
+	if args.Flags&^validSyncFileRangeFlags != 0 || args.Offset < 0 || args.Offset+args.NBytes < 0 {
+		return iouring.Result{Err: linuxerr.EINVAL}
+	}
+	if !ic.IsRegular && !isSyncableFileType(ic.Ctx, file) {
+		return iouring.Result{Err: linuxerr.ESPIPE}
+	}
+	// WAIT_BEFORE alone returns ENOSYS, as sync_file_range(2) does in gVisor.
+	const waits = linux.SYNC_FILE_RANGE_WAIT_BEFORE | linux.SYNC_FILE_RANGE_WAIT_AFTER
+	if args.Flags&waits == linux.SYNC_FILE_RANGE_WAIT_BEFORE {
 		return iouring.Result{Err: linuxerr.ENOSYS}
 	}
 	if args.Flags&linux.SYNC_FILE_RANGE_WAIT_AFTER != 0 {
-		if err := file.Sync(ic.Ctx); err != nil {
-			return iouring.Result{Err: err}
-		}
+		return iouring.Result{Err: file.Sync(ic.Ctx)}
 	}
 	return iouring.Result{Res: 0}
+}
+
+// isSyncableFileType reports whether file has a type that Linux v6.18
+// sync_file_range accepts. Every other type fails with ESPIPE.
+func isSyncableFileType(ctx context.Context, file *vfs.FileDescription) bool {
+	st, err := file.Stat(ctx, vfs.StatOptions{Mask: linux.STATX_TYPE, Sync: linux.AT_STATX_DONT_SYNC})
+	if err != nil {
+		return false
+	}
+	switch st.Mode & linux.S_IFMT {
+	case linux.S_IFREG, linux.S_IFBLK, linux.S_IFDIR, linux.S_IFLNK:
+		return true
+	default:
+		return false
+	}
 }
 
 func prepIOUringFallocate(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
@@ -255,39 +285,92 @@ func prepIOUringFallocate(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iou
 
 func issueIOUringFallocate(ic *iouring.IssueContext, req *iouring.Request) iouring.Result {
 	file := req.File()
-	if file == nil || !file.IsWritable() {
+	if file == nil || file.StatusFlags()&linux.O_PATH != 0 {
 		return iouring.Result{Err: linuxerr.EBADF}
 	}
 	args, ok := req.Args().(*fallocateArgs)
 	if !ok || args == nil {
 		return iouring.Result{Err: linuxerr.EINVAL}
 	}
-	if err := checkFallocateMode(file, args.Mode, args.Offset, args.Length); err != nil {
+	if err := checkIOUringFallocate(ic, file, args); err != nil {
 		return iouring.Result{Err: err}
-	}
-	if args.Offset < 0 || args.Length <= 0 {
-		return iouring.Result{Err: linuxerr.EINVAL}
 	}
 	size := args.Offset + args.Length
-	if size < 0 {
+	// Linux v6.18 io_fallocate_prep forces io-wq, so inode_newsize_ok sends
+	// SIGXFSZ to the worker thread and the user task never receives it.
+	if limSet := limits.FromContext(ic.Ctx); args.Mode == 0 && limSet != nil && uint64(size) > limSet.Get(limits.FileSize).Cur {
 		return iouring.Result{Err: linuxerr.EFBIG}
-	}
-	if args.Mode == 0 {
-		// Linux v6.12 io_uring/sync.c:105 always runs io_fallocate on an io-wq
-		// PF_IO_WORKER thread, so inode_newsize_ok's send_sig(SIGXFSZ, current)
-		// targets the worker thread and never delivers SIGXFSZ to the user task.
-		if limSet := limits.FromContext(ic.Ctx); limSet != nil && uint64(size) > limSet.Get(limits.FileSize).Cur {
-			return iouring.Result{Err: linuxerr.EFBIG}
-		}
 	}
 	err := file.Allocate(ic.Ctx, args.Mode, uint64(args.Offset), uint64(args.Length))
-	if linuxerr.Equals(linuxerr.ErrExceedsFileSizeLimit, err) {
-		return iouring.Result{Err: linuxerr.EFBIG}
+	return iouring.Result{Err: mapFileSizeLimit(err)}
+}
+
+// checkIOUringFallocate validates args in the order of Linux v6.18
+// vfs_fallocate: the range, the mode, the file mode, the file type, the end of
+// the range, and then the support of the file system.
+func checkIOUringFallocate(ic *iouring.IssueContext, file *vfs.FileDescription, args *fallocateArgs) error {
+	if args.Offset < 0 || args.Length <= 0 {
+		return linuxerr.EINVAL
 	}
+	if !validFallocateMode(args.Mode) {
+		return linuxerr.EOPNOTSUPP
+	}
+	if !file.IsWritable() {
+		return linuxerr.EBADF
+	}
+	if err := checkFallocateType(ic, file); err != nil {
+		return err
+	}
+	if args.Offset+args.Length < 0 {
+		return linuxerr.EFBIG
+	}
+	return checkFallocateMode(file, args.Mode, args.Offset, args.Length)
+}
+
+// validFallocateMode reports whether mode is at most one operation of Linux
+// v6.18 FALLOC_FL_MODE_MASK, with FALLOC_FL_KEEP_SIZE where vfs_fallocate
+// requires or permits it.
+func validFallocateMode(mode uint64) bool {
+	keepSize := mode&linux.FALLOC_FL_KEEP_SIZE != 0
+	switch mode &^ linux.FALLOC_FL_KEEP_SIZE {
+	case 0, linux.FALLOC_FL_UNSHARE_RANGE, linux.FALLOC_FL_ZERO_RANGE:
+		return true
+	case linux.FALLOC_FL_PUNCH_HOLE:
+		return keepSize
+	case linux.FALLOC_FL_COLLAPSE_RANGE, linux.FALLOC_FL_INSERT_RANGE, fallocFlWriteZeroes:
+		return !keepSize
+	default:
+		return false
+	}
+}
+
+// checkFallocateType accepts a regular file and a block device. A directory
+// cannot be open for writing, so it already failed with EBADF.
+func checkFallocateType(ic *iouring.IssueContext, file *vfs.FileDescription) error {
+	if ic.IsRegular {
+		return nil
+	}
+	if _, isPipe := file.Impl().(*pipe.VFSPipeFD); isPipe {
+		return linuxerr.ESPIPE
+	}
+	st, err := file.Stat(ic.Ctx, vfs.StatOptions{Mask: linux.STATX_TYPE, Sync: linux.AT_STATX_DONT_SYNC})
 	if err != nil {
-		return iouring.Result{Err: err}
+		return err
 	}
-	return iouring.Result{Res: 0}
+	if st.Mode&linux.S_IFMT != linux.S_IFBLK {
+		return linuxerr.ENODEV
+	}
+	return nil
+}
+
+// mapFileSizeLimit replaces the internal RLIMIT_FSIZE error with EFBIG and
+// sends no SIGXFSZ. Its callers force io-wq in Linux, where the signal goes to
+// the worker thread.
+func mapFileSizeLimit(err error) error {
+	if linuxerr.Equals(linuxerr.ErrExceedsFileSizeLimit, err) {
+		return linuxerr.EFBIG
+	}
+	return err
 }
 
 func prepIOUringFtruncate(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
@@ -303,14 +386,14 @@ func prepIOUringFtruncate(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iou
 
 func issueIOUringFtruncate(ic *iouring.IssueContext, req *iouring.Request) iouring.Result {
 	file := req.File()
-	if file == nil {
+	if file == nil || file.StatusFlags()&linux.O_PATH != 0 {
 		return iouring.Result{Err: linuxerr.EBADF}
 	}
 	args, ok := req.Args().(*ftruncateArgs)
 	if !ok || args == nil {
 		return iouring.Result{Err: linuxerr.EINVAL}
 	}
-	if args.Length < 0 || !file.IsWritable() {
+	if args.Length < 0 || !ic.IsRegular || !file.IsWritable() {
 		return iouring.Result{Err: linuxerr.EINVAL}
 	}
 	err := file.SetStat(ic.Ctx, vfs.SetStatOptions{
@@ -320,28 +403,15 @@ func issueIOUringFtruncate(ic *iouring.IssueContext, req *iouring.Request) iouri
 		},
 		ClearPrivs: true,
 	})
-	if linuxerr.Equals(linuxerr.ErrExceedsFileSizeLimit, err) {
-		// Linux v6.12 io_uring/truncate.c:33,42 sets REQ_F_FORCE_ASYNC on
-		// io_ftruncate_prep so do_ftruncate runs on a PF_IO_WORKER thread
-		// (kernel/fork.c:2215-2219). inode_newsize_ok (fs/attr.c:268) sends
-		// SIGXFSZ to current (PIDTYPE_PID), where it is blocked and never
-		// delivered to the user task.
-		return iouring.Result{Err: linuxerr.EFBIG}
-	}
-	if err != nil {
-		return iouring.Result{Err: err}
-	}
-	return iouring.Result{Res: 0}
+	return iouring.Result{Err: mapFileSizeLimit(err)}
 }
 
 func prepIOUringFadvise(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
 	if sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 {
 		return linuxerr.EINVAL
 	}
-	if sqe.AddrOrSpliceOff != 0 && sqe.Len != 0 {
-		return linuxerr.EINVAL
-	}
-	// Accept 64-bit length in sqe.addr (fadvise64) or 32-bit length in sqe.len.
+	// As in Linux v6.18 io_fadvise_prep, a nonzero 64-bit length in sqe.addr
+	// wins over the 32-bit sqe.len.
 	length := int64(sqe.AddrOrSpliceOff)
 	if length == 0 {
 		length = int64(sqe.Len)
@@ -363,11 +433,12 @@ func issueIOUringFadvise(_ *iouring.IssueContext, req *iouring.Request) iouring.
 	if !ok || args == nil {
 		return iouring.Result{Err: linuxerr.EINVAL}
 	}
-	if args.Length < 0 {
-		return iouring.Result{Err: linuxerr.EINVAL}
-	}
+	// Linux v6.18 generic_fadvise refuses a FIFO before it checks the length.
 	if _, isPipe := file.Impl().(*pipe.VFSPipeFD); isPipe {
 		return iouring.Result{Err: linuxerr.ESPIPE}
+	}
+	if args.Length < 0 {
+		return iouring.Result{Err: linuxerr.EINVAL}
 	}
 	switch args.Advice {
 	case linux.POSIX_FADV_NORMAL,
@@ -386,10 +457,8 @@ func prepIOUringMadvise(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouri
 	if sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 {
 		return linuxerr.EINVAL
 	}
-	if sqe.OffOrAddrOrCmdOp != 0 && sqe.Len != 0 {
-		return linuxerr.EINVAL
-	}
-	// Accept 64-bit length in sqe.off (madvise64) or 32-bit length in sqe.len.
+	// As in Linux v6.18 io_madvise_prep, a nonzero 64-bit length in sqe.off
+	// wins over the 32-bit sqe.len.
 	length := sqe.OffOrAddrOrCmdOp
 	if length == 0 {
 		length = uint64(sqe.Len)
@@ -434,10 +503,7 @@ func issueIOUringMadvise(_ *iouring.IssueContext, req *iouring.Request) iouring.
 	default:
 		err = linuxerr.EINVAL
 	}
-	if err != nil {
-		return iouring.Result{Err: err}
-	}
-	return iouring.Result{Res: 0}
+	return iouring.Result{Err: err}
 }
 
 func prepIOUringSpliceCommon(sqe *linux.IOUringSqe, isTee bool) (*spliceArgs, error) {
@@ -485,6 +551,9 @@ func resolveSpliceInFile(ic *iouring.IssueContext, req *iouring.Request, args *s
 		if err != nil {
 			return nil, err
 		}
+		if inFile == nil || inFile.StatusFlags()&linux.O_PATH != 0 {
+			return nil, linuxerr.EBADF
+		}
 		args.inFile = inFile
 		args.inFileOwned = false
 		return inFile, nil
@@ -498,12 +567,12 @@ func resolveSpliceInFile(ic *iouring.IssueContext, req *iouring.Request, args *s
 	if inFile == nil {
 		return nil, linuxerr.EBADF
 	}
+	if inFile.StatusFlags()&linux.O_PATH != 0 {
+		dropIOUringFile(ic, req, inFile)
+		return nil, linuxerr.EBADF
+	}
 	if _, isRing := iouring.FromFile(inFile); isRing {
-		if ic.Task == nil {
-			req.DeferFileDrop(inFile)
-		} else {
-			inFile.DecRef(ic.Ctx)
-		}
+		dropIOUringFile(ic, req, inFile)
 		return nil, linuxerr.EINVAL
 	}
 	args.inFile = inFile
@@ -521,7 +590,7 @@ func issueIOUringTee(ic *iouring.IssueContext, req *iouring.Request) iouring.Res
 
 func issueIOUringSpliceOrTee(ic *iouring.IssueContext, req *iouring.Request, isTee bool) iouring.Result {
 	outFile := req.File()
-	if outFile == nil {
+	if outFile == nil || outFile.StatusFlags()&linux.O_PATH != 0 {
 		return iouring.Result{Err: linuxerr.EBADF}
 	}
 	args, ok := req.Args().(*spliceArgs)
@@ -532,137 +601,294 @@ func issueIOUringSpliceOrTee(ic *iouring.IssueContext, req *iouring.Request, isT
 	if err != nil {
 		return iouring.Result{Err: err}
 	}
-	if !inFile.IsReadable() || !outFile.IsWritable() {
-		return iouring.Result{Err: linuxerr.EBADF}
-	}
-	if outFile.Options().DenySpliceIn {
-		return iouring.Result{Err: linuxerr.EINVAL}
-	}
-
-	inPipeFD, inIsPipe := inFile.Impl().(*pipe.VFSPipeFD)
-	outPipeFD, outIsPipe := outFile.Impl().(*pipe.VFSPipeFD)
-	if isTee {
-		if !inIsPipe || !outIsPipe {
-			return iouring.Result{Err: linuxerr.EINVAL}
-		}
-	} else {
-		if !inIsPipe && !outIsPipe {
-			return iouring.Result{Err: linuxerr.EINVAL}
-		}
-		if args.OffIn != -1 {
-			if inIsPipe {
-				return iouring.Result{Err: linuxerr.ESPIPE}
-			}
-			if inFile.Options().DenyPRead || args.OffIn < 0 {
-				return iouring.Result{Err: linuxerr.EINVAL}
-			}
-		}
-		if args.OffOut != -1 {
-			if outIsPipe {
-				return iouring.Result{Err: linuxerr.ESPIPE}
-			}
-			if outFile.Options().DenyPWrite || args.OffOut < 0 {
-				return iouring.Result{Err: linuxerr.EINVAL}
-			}
-		}
-	}
-
+	// Linux v6.18 io_splice and io_tee inspect the files only for a nonzero
+	// length.
 	if args.Count == 0 {
 		return iouring.Result{Res: 0}
 	}
-
-	attempt := func() (int64, error) {
-		switch {
-		case isTee:
-			return pipe.Tee(ic.Ctx, outPipeFD, inPipeFD, args.Count)
-		case inIsPipe && outIsPipe:
-			return pipe.Splice(ic.Ctx, outPipeFD, inPipeFD, args.Count)
-		case inIsPipe:
-			return inPipeFD.SpliceToNonPipe(ic.Ctx, outFile, args.OffOut, args.Count)
-		default:
-			return outPipeFD.SpliceFromNonPipe(ic.Ctx, inFile, args.OffIn, args.Count)
-		}
-	}
-
-	n, err := attempt()
-	if n > 0 {
-		return iouring.Result{Res: int32(n), ShortIO: args.Count > 0 && n < args.Count}
-	}
-	if err == nil || err == io.EOF {
-		return iouring.Result{Res: 0, ShortIO: args.Count > 0}
-	}
-	if linuxerr.Equals(linuxerr.ErrExceedsFileSizeLimit, err) {
-		// Linux v6.12 io_uring/splice.c:37,97 sets REQ_F_FORCE_ASYNC on
-		// io_splice_prep so splice runs on a PF_IO_WORKER thread where
-		// SIGXFSZ is blocked (kernel/fork.c:2215-2219).
-		return iouring.Result{Err: linuxerr.EFBIG}
-	}
-	if !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
+	op, err := newSpliceOp(ic.Ctx, inFile, outFile, args, isTee)
+	if err != nil {
 		return iouring.Result{Err: err}
 	}
+	if ic.Task != nil && op.needsWorker() {
+		return iouring.Result{Offload: true}
+	}
+	return op.run(req)
+}
 
-	nonBlock := (args.Flags&linux.SPLICE_F_NONBLOCK != 0) ||
-		((inFile.StatusFlags()|outFile.StatusFlags())&linux.O_NONBLOCK != 0)
-	if nonBlock {
+// spliceOp is one validated SPLICE or TEE transfer.
+type spliceOp struct {
+	ctx             context.Context
+	in, out         *vfs.FileDescription
+	inPipe, outPipe *pipe.VFSPipeFD
+	offIn, offOut   int64
+	count           int64
+	isTee, nonBlock bool
+}
+
+// newSpliceOp validates the files and offsets in the order of Linux v6.18
+// do_splice and do_tee.
+func newSpliceOp(ctx context.Context, in, out *vfs.FileDescription, args *spliceArgs, isTee bool) (*spliceOp, error) {
+	if !in.IsReadable() || !out.IsWritable() {
+		return nil, linuxerr.EBADF
+	}
+	op := &spliceOp{
+		ctx:      ctx,
+		in:       in,
+		out:      out,
+		offIn:    args.OffIn,
+		offOut:   args.OffOut,
+		count:    args.Count,
+		isTee:    isTee,
+		nonBlock: args.Flags&linux.SPLICE_F_NONBLOCK != 0,
+	}
+	op.inPipe, _ = in.Impl().(*pipe.VFSPipeFD)
+	op.outPipe, _ = out.Impl().(*pipe.VFSPipeFD)
+	if out.Options().DenySpliceIn || (op.inPipe == nil && op.outPipe == nil) {
+		return nil, linuxerr.EINVAL
+	}
+	if isTee {
+		if op.inPipe == nil || op.outPipe == nil {
+			return nil, linuxerr.EINVAL
+		}
+		return op, nil
+	}
+	if err := checkSpliceOffset(args.OffIn, args.Count, op.inPipe != nil, in.Options().DenyPRead); err != nil {
+		return nil, err
+	}
+	if err := checkSpliceOffset(args.OffOut, args.Count, op.outPipe != nil, out.Options().DenyPWrite); err != nil {
+		return nil, err
+	}
+	if op.outPipe == nil && out.StatusFlags()&linux.O_APPEND != 0 {
+		return nil, linuxerr.EINVAL
+	}
+	return op, nil
+}
+
+// checkSpliceOffset validates the offset of one end. An offset of -1 selects
+// the file position. A pipe has no offset.
+func checkSpliceOffset(offset, count int64, isPipe, denyPositional bool) error {
+	switch {
+	case offset == -1:
+		return nil
+	case isPipe:
+		return linuxerr.ESPIPE
+	case denyPositional || offset < 0:
+		return linuxerr.EINVAL
+	default:
+		return rwCheckEnd(offset, count)
+	}
+}
+
+// needsWorker reports whether op must leave the task. Linux v6.18
+// __io_splice_prep forces io-wq for every SPLICE and TEE. Here a worker runs a
+// transfer between two pipes, and one whose other end can wait for storage or a
+// guest daemon. That transfer holds the lock of its pipe during the file I/O,
+// so the task must not touch a pipe that such a transfer can use.
+//
+// A socket, an eventfd, or a device stays on the task.
+func (op *spliceOp) needsWorker() bool {
+	switch {
+	case op.inPipe == nil:
+		return iouring.FileMayBlock(op.in)
+	case op.outPipe == nil:
+		return iouring.FileMayBlock(op.out)
+	default:
+		return true
+	}
+}
+
+// run transfers data once, or returns the end to wait for. It never waits for
+// readiness itself, neither on the task nor on a worker.
+//
+// Invariant: run returns a wait target only if that file sends readiness
+// events, and only after the file refused the transfer. A pipe always
+// qualifies. Another file qualifies if it is Epollable. The engine cleared
+// Request.woken before the refusal, so a later event of the file wakes the
+// request, although the file may report readiness all the time.
+func (op *spliceOp) run(req *iouring.Request) iouring.Result {
+	// Linux v6.18 splice_file_to_pipe waits for a free page before it reads.
+	if op.inPipe == nil && op.outPipeLacks(min(op.count, pipeBuf)) {
+		return op.wouldBlock(op.out, eventMaskWrite)
+	}
+	switch {
+	case op.inPipe == nil && !op.in.Epollable():
+		end := &spliceFileEnd{ctx: op.ctx, file: op.in, off: op.offIn}
+		n, err := op.outPipe.Pipe().ReadFrom(op.ctx, end, op.count)
+		return op.fileResult(n, err, end, op.out, eventMaskWrite)
+	case op.outPipe == nil && !op.out.Epollable():
+		end := &spliceFileEnd{ctx: op.ctx, file: op.out, off: op.offOut}
+		n, err := op.inPipe.Pipe().WriteTo(op.ctx, end, op.count, false /* dup */)
+		return op.fileResult(n, err, end, op.in, eventMaskRead)
+	default:
+		return op.runPolled(req)
+	}
+}
+
+// spliceFileEnd is the end of a transfer that is a file without readiness
+// events. The pipe calls it with its lock held and passes only its free or
+// queued bytes. The file therefore never moves a byte that the pipe refuses.
+type spliceFileEnd struct {
+	ctx  context.Context
+	file *vfs.FileDescription
+	off  int64 // -1 selects the file position.
+	used bool  // The pipe accepted the transfer and called the file.
+}
+
+// Read implements io.Reader.Read.
+func (e *spliceFileEnd) Read(dst []byte) (int, error) {
+	e.used = true
+	if e.off == -1 {
+		n, err := e.file.Read(e.ctx, usermem.BytesIOSequence(dst), vfs.ReadOptions{})
+		return int(n), err
+	}
+	n, err := e.file.PRead(e.ctx, usermem.BytesIOSequence(dst), e.off, vfs.ReadOptions{})
+	e.off += n
+	return int(n), err
+}
+
+// Write implements io.Writer.Write.
+func (e *spliceFileEnd) Write(src []byte) (int, error) {
+	e.used = true
+	if e.off == -1 {
+		n, err := e.file.Write(e.ctx, usermem.BytesIOSequence(src), vfs.WriteOptions{})
+		return int(n), err
+	}
+	n, err := e.file.PWrite(e.ctx, usermem.BytesIOSequence(src), e.off, vfs.WriteOptions{})
+	e.off += n
+	return int(n), err
+}
+
+// fileResult maps the outcome of a transfer between a pipe and end. If the
+// pipe refused it, the request waits for the pipe. If the file refused it, no
+// event can follow, so the request fails with EAGAIN.
+func (op *spliceOp) fileResult(n int64, err error, end *spliceFileEnd, pipeEnd *vfs.FileDescription, mask waiter.EventMask) iouring.Result {
+	res := op.result(n, err)
+	if !linuxerr.Equals(linuxerr.ErrWouldBlock, res.Err) {
+		return res
+	}
+	if end.used {
 		return iouring.Result{Err: linuxerr.EAGAIN}
 	}
-
-	pollFile, pollMask, retryRes, done := selectSpliceWaitTarget(ic, inFile, outFile, args.Count, attempt)
-	if done {
-		return retryRes
-	}
-	return iouring.Result{
-		Err:      linuxerr.ErrWouldBlock,
-		PollFile: pollFile,
-		PollMask: pollMask,
-	}
+	return op.wouldBlock(pipeEnd, mask)
 }
 
-// selectSpliceWaitTarget identifies the blocking end after ErrWouldBlock by
-// checking readiness on both inFile and outFile (whether pipe, eventfd, socket,
-// or tty). When both report readiness, it retries once to catch concurrent
-// wakes or distinguish an atomic write blocked on outFile space (M-3).
-func selectSpliceWaitTarget(
-	ic *iouring.IssueContext,
-	inFile, outFile *vfs.FileDescription,
-	requested int64,
-	attempt func() (int64, error),
-) (*vfs.FileDescription, waiter.EventMask, iouring.Result, bool) {
-	if inFile.Readiness(eventMaskRead)&eventMaskRead == 0 {
-		return inFile, eventMaskRead, iouring.Result{}, false
+// spliceAttempts bounds the transfers of one runPolled while other users of
+// the files change them.
+const spliceAttempts = 2
+
+// runPolled transfers data between two files that send readiness events. The
+// transfer does not tell which end refused it, so runPolled tests both.
+func (op *spliceOp) runPolled(req *iouring.Request) iouring.Result {
+	// A write of up to PIPE_BUF bytes is atomic and needs room for all of
+	// them. A longer one needs room for one byte. If the input is not a pipe,
+	// it can deliver less than op.count in one atomic write, so test the room
+	// that run waits for.
+	need := min(op.count, pipeBuf)
+	if op.inPipe != nil && op.count > pipeBuf {
+		need = 1
 	}
-	if outFile.Readiness(eventMaskWrite)&eventMaskWrite == 0 {
-		return outFile, eventMaskWrite, iouring.Result{}, false
+	for range spliceAttempts {
+		res := op.transferPolled()
+		if !linuxerr.Equals(linuxerr.ErrWouldBlock, res.Err) {
+			return res
+		}
+		if op.in.Readiness(eventMaskRead)&eventMaskRead == 0 {
+			return op.wouldBlock(op.in, eventMaskRead)
+		}
+		if op.out.Readiness(eventMaskWrite)&eventMaskWrite == 0 || op.outPipeLacks(need) {
+			return op.wouldBlock(op.out, eventMaskWrite)
+		}
 	}
-	// Both ends reported readiness; retry once before selecting a target.
-	n, err := attempt()
-	if n > 0 {
-		return nil, 0, iouring.Result{Res: int32(n), ShortIO: requested > 0 && n < requested}, true
+	// Both ends became ready after each refusal.
+	switch {
+	case op.inPipe == nil:
+		// The pipe had room after each transfer.
+		return op.wouldBlock(op.in, eventMaskRead)
+	case op.outPipe != nil:
+		// Either pipe can be the cause. Run again from task work.
+		req.MarkRetryPending()
 	}
-	if err == nil || err == io.EOF {
-		return nil, 0, iouring.Result{Res: 0, ShortIO: requested > 0}, true
-	}
-	if linuxerr.Equals(linuxerr.ErrExceedsFileSizeLimit, err) {
-		// Linux v6.12 io_uring/splice.c:37,97 sets REQ_F_FORCE_ASYNC so
-		// SIGXFSZ targets the PF_IO_WORKER thread (kernel/fork.c:2215-2219).
-		return nil, 0, iouring.Result{Err: linuxerr.EFBIG}, true
-	}
-	if !linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
-		return nil, 0, iouring.Result{Err: err}, true
-	}
-	if inFile.Readiness(eventMaskRead)&eventMaskRead == 0 {
-		return inFile, eventMaskRead, iouring.Result{}, false
-	}
-	return outFile, eventMaskWrite, iouring.Result{}, false
+	// An eventfd reports writable but refuses a value that overflows it.
+	return op.wouldBlock(op.out, eventMaskWrite)
 }
 
+// outPipeLacks reports whether the output pipe has less than need free bytes.
+// It is false for an output that is not a pipe, and for a pipe without readers,
+// because a write to that pipe fails and does not wait.
+func (op *spliceOp) outPipeLacks(need int64) bool {
+	if op.outPipe == nil || op.out.Readiness(waiter.EventErr)&waiter.EventErr != 0 {
+		return false
+	}
+	var queued [4]byte
+	if _, err := op.outPipe.Ioctl(op.ctx, &usermem.BytesIO{Bytes: queued[:]}, 0, arch.SyscallArguments{
+		1: {Value: linux.FIONREAD},
+	}); err != nil {
+		return false
+	}
+	return op.outPipe.PipeSize()-int64(hostarch.ByteOrder.Uint32(queued[:])) < need
+}
+
+func (op *spliceOp) transferPolled() iouring.Result {
+	var (
+		n   int64
+		err error
+	)
+	switch {
+	case op.isTee:
+		n, err = pipe.Tee(op.ctx, op.outPipe, op.inPipe, op.count)
+	case op.inPipe != nil && op.outPipe != nil:
+		n, err = pipe.Splice(op.ctx, op.outPipe, op.inPipe, op.count)
+	case op.inPipe != nil:
+		n, err = op.inPipe.SpliceToNonPipe(op.ctx, op.out, op.offOut, op.count)
+	default:
+		n, err = op.outPipe.SpliceFromNonPipe(op.ctx, op.in, op.offIn, op.count)
+	}
+	return op.result(n, err)
+}
+
+// result maps the outcome of a transfer. A partial transfer succeeds.
+func (op *spliceOp) result(n int64, err error) iouring.Result {
+	if n > 0 || err == nil || err == io.EOF {
+		return rwTransferred(n, op.count)
+	}
+	return iouring.Result{Err: mapFileSizeLimit(err)}
+}
+
+// wouldBlock returns the wait target, or EAGAIN for a nonblocking operation.
+// As in Linux v6.18 do_splice, O_NONBLOCK on either pipe applies to a transfer
+// between two pipes; otherwise only the flag of the end that waits counts.
+func (op *spliceOp) wouldBlock(target *vfs.FileDescription, mask waiter.EventMask) iouring.Result {
+	flags := target.StatusFlags()
+	if op.inPipe != nil && op.outPipe != nil {
+		flags = op.in.StatusFlags() | op.out.StatusFlags()
+	}
+	if op.nonBlock || flags&linux.O_NONBLOCK != 0 {
+		return iouring.Result{Err: linuxerr.EAGAIN}
+	}
+	return iouring.Result{Err: linuxerr.ErrWouldBlock, PollFile: target, PollMask: mask}
+}
+
+// spliceCheckpointRestartable permits checkpoint requeue of a splice that
+// reads a file at a fixed offset into a pipe. An interrupted read transfers
+// nothing and moves no file position (Q-2).
+func spliceCheckpointRestartable(req *iouring.Request) bool {
+	args, ok := req.Args().(*spliceArgs)
+	if !ok || args == nil || args.inFile == nil || args.OffIn < 0 {
+		return false
+	}
+	_, inIsPipe := args.inFile.Impl().(*pipe.VFSPipeFD)
+	return !inIsPipe
+}
+
+// prepIOUringPipe ignores sqe.len and sqe.buf_index, as Linux v6.18
+// io_pipe_prep does.
 func prepIOUringPipe(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
-	if sqe.Fd != 0 || sqe.OffOrAddrOrCmdOp != 0 || sqe.Len != 0 ||
-		sqe.BufIndexOrGroup != 0 || sqe.Addr3() != 0 {
+	if sqe.Fd != 0 || sqe.OffOrAddrOrCmdOp != 0 || sqe.Addr3() != 0 {
 		return linuxerr.EINVAL
 	}
 	flags := sqe.OpFlags()
-	if flags&^(linux.O_NONBLOCK|linux.O_CLOEXEC) != 0 {
+	if flags&^validIOUringPipeFlags != 0 {
 		return linuxerr.EINVAL
 	}
 	req.SetArgs(&pipeArgs{
@@ -670,6 +896,19 @@ func prepIOUringPipe(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.
 		Flags:     int32(flags),
 		FileIndex: uint32(sqe.SpliceFDOrFileIndex()),
 	})
+	return nil
+}
+
+// checkIOUringPipeFlags refuses flags at issue, where create_pipe_files and
+// io_pipe_fixed refuse them in Linux v6.18. O_DIRECT and O_NOTIFICATION_PIPE
+// fail as they do in pipe2(2) of gVisor.
+func checkIOUringPipeFlags(args *pipeArgs) error {
+	if args.Flags&(linux.O_DIRECT|oNotificationPipe) != 0 {
+		return linuxerr.EINVAL
+	}
+	if args.FileIndex != 0 && args.Flags&linux.O_CLOEXEC != 0 {
+		return linuxerr.EINVAL
+	}
 	return nil
 }
 
@@ -681,11 +920,10 @@ func issueIOUringPipe(ic *iouring.IssueContext, req *iouring.Request) iouring.Re
 	if !ok || args == nil {
 		return iouring.Result{Err: linuxerr.EINVAL}
 	}
-	k := kernel.KernelFromContext(ic.Ctx)
-	if k == nil {
-		k = ic.Task.Kernel()
+	if err := checkIOUringPipeFlags(args); err != nil {
+		return iouring.Result{Err: err}
 	}
-	rFile, wFile, err := pipefs.NewConnectedPipeFDs(ic.Ctx, k.PipeMount(), uint32(args.Flags&linux.O_NONBLOCK))
+	rFile, wFile, err := pipefs.NewConnectedPipeFDs(ic.Ctx, ic.Task.Kernel().PipeMount(), uint32(args.Flags&linux.O_NONBLOCK))
 	if err != nil {
 		return iouring.Result{Err: err}
 	}
@@ -693,29 +931,32 @@ func issueIOUringPipe(ic *iouring.IssueContext, req *iouring.Request) iouring.Re
 	defer wFile.DecRef(ic.Ctx)
 
 	if args.FileIndex != 0 {
-		if err := ic.Ring.InstallDirectPipe(ic.Ctx, req.DataIO(), args.Addr, rFile, wFile, args.FileIndex); err != nil {
-			return iouring.Result{Err: err}
-		}
-		return iouring.Result{Res: 0}
+		return iouring.Result{Err: ic.Ring.InstallDirectPipe(ic.Ctx, req.DataIO(), args.Addr, rFile, wFile, args.FileIndex)}
 	}
+	return iouring.Result{Err: installIOUringPipeFDs(ic, req, args, rFile, wFile)}
+}
 
+// installIOUringPipeFDs installs both ends as descriptors and copies the
+// numbers out. It removes them again when the copy fails.
+func installIOUringPipeFDs(ic *iouring.IssueContext, req *iouring.Request, args *pipeArgs, rFile, wFile *vfs.FileDescription) error {
 	fdt, err := req.InstallFDTable(ic.Task)
 	if err != nil {
-		return iouring.Result{Err: err}
+		return err
 	}
 	fds, err := fdt.NewFDs(ic.Task, 0, []*vfs.FileDescription{rFile, wFile}, kernel.FDFlags{
 		CloseOnExec: args.Flags&linux.O_CLOEXEC != 0,
 	})
 	if err != nil {
-		return iouring.Result{Err: err}
+		return err
 	}
-	if _, err := primitive.CopyInt32SliceOut(ic.Task, args.Addr, fds); err != nil {
-		for _, fd := range fds {
-			if file := fdt.Remove(ic.Task, fd); file != nil {
-				file.DecRef(ic.Task)
-			}
+	_, err = primitive.CopyInt32SliceOut(ic.Task, args.Addr, fds)
+	if err == nil {
+		return nil
+	}
+	for _, fd := range fds {
+		if file := fdt.Remove(ic.Task, fd); file != nil {
+			file.DecRef(ic.Task)
 		}
-		return iouring.Result{Err: err}
 	}
-	return iouring.Result{Res: 0}
+	return err
 }

@@ -39,13 +39,43 @@ type gemObject struct {
 	blob      *blob  // nil when the resource is not mappable
 	accounted uint64 // reserved bytes for a non-mappable blob; 0 when blob != nil
 
+	// res is the shared record of the resource, or nil when the renderer does
+	// not share resources. The handle holds one reference of it.
+	res *sharedResource
+
 	// mapSlot is the fake mmap slot that MAP assigned, or 0.
 	// Protected by renderFD.gemMu.
 	mapSlot uint64
 
 	// lastFence is the newest fence of an EXECBUFFER that listed this object
-	// in bo_handles (virgl contexts only), or nil. Protected by renderFD.gemMu.
+	// in bo_handles (virgl contexts only), or nil. Only an object without a
+	// shared record uses it. Otherwise res keeps the fences, so a WAIT in any
+	// file sees the fences of every file. Protected by renderFD.gemMu.
 	lastFence *fence
+}
+
+// pendingFences returns the fences of EXECBUFFER calls that listed the
+// resource and that are not signaled. Call it with renderFD.gemMu held.
+func (o *gemObject) pendingFences() []*fence {
+	if o.res != nil {
+		return o.res.pendingFences()
+	}
+	if o.lastFence == nil || o.lastFence.signaled.Load() {
+		return nil
+	}
+	return []*fence{o.lastFence}
+}
+
+// noteFence records f, a fence of context ctxID, when it is newer than the
+// fence on record. Call it with renderFD.gemMu held.
+func (o *gemObject) noteFence(ctxID uint32, f *fence) {
+	if o.res != nil {
+		o.res.noteFence(ctxID, f)
+		return
+	}
+	if o.lastFence == nil || o.lastFence.id < f.id {
+		o.lastFence = f
+	}
 }
 
 // handleHeap is a min-heap of freed GEM handle numbers.
@@ -76,6 +106,9 @@ type gemTable struct {
 	next     uint32     // smallest handle never used; starts at 1
 	slots    map[uint64]*gemObject
 	lastSlot uint64
+
+	// byRes maps a shared resource to the one handle of this file that names it.
+	byRes map[*sharedResource]uint32
 }
 
 func newGemTable() gemTable {
@@ -83,6 +116,7 @@ func newGemTable() gemTable {
 		objects: make(map[uint32]*gemObject),
 		next:    1,
 		slots:   make(map[uint64]*gemObject),
+		byRes:   make(map[*sharedResource]uint32),
 	}
 }
 
@@ -101,6 +135,9 @@ func (t *gemTable) insert(o *gemObject) uint32 {
 		t.next++
 	}
 	t.objects[h] = o
+	if o.res != nil {
+		t.byRes[o.res] = h
+	}
 	return h
 }
 
@@ -109,19 +146,17 @@ func (t *gemTable) lookup(h uint32) (*gemObject, bool) {
 	return o, ok
 }
 
-func (t *gemTable) lookupFence(h uint32) (*fence, bool) {
+func (t *gemTable) lookupFences(h uint32) ([]*fence, bool) {
 	o, ok := t.objects[h]
 	if !ok {
 		return nil, false
 	}
-	return o.lastFence, true
+	return o.pendingFences(), true
 }
 
-func (t *gemTable) recordFence(objs []*gemObject, f *fence) {
+func (t *gemTable) recordFence(objs []*gemObject, ctxID uint32, f *fence) {
 	for _, o := range objs {
-		if o.lastFence == nil || o.lastFence.id < f.id {
-			o.lastFence = f
-		}
+		o.noteFence(ctxID, f)
 	}
 }
 
@@ -135,6 +170,9 @@ func (t *gemTable) remove(h uint32) (*gemObject, bool) {
 		return nil, false
 	}
 	delete(t.objects, h)
+	if o.res != nil && t.byRes[o.res] == h {
+		delete(t.byRes, o.res)
+	}
 	if o.mapSlot != 0 {
 		delete(t.slots, o.mapSlot)
 	}
@@ -165,6 +203,7 @@ func (t *gemTable) takeAll() []*gemObject {
 	}
 	clear(t.objects)
 	clear(t.slots)
+	clear(t.byRes)
 	t.free = nil
 	return objs
 }
@@ -187,6 +226,25 @@ func (d *Device) allocResID() uint32 {
 func (d *Device) unrefResource(ctxID, resID uint32) {
 	if err := d.renderer.UnrefResource(ctxID, resID); err != nil {
 		log.Debugf("virtgpu: unref resource %d on context %d: %v", resID, ctxID, err)
+	}
+}
+
+// releaseHandle gives back what the handle o of a file with context c held in the
+// renderer. A handle of a shared resource drops one reference of the record. The
+// record sends RES_DETACH or RES_UNREF as its counts require. Any other handle
+// sends RES_UNREF in the name of the context. The context c is nil only for a
+// file that made no context, and such a file has no resource.
+func (d *Device) releaseHandle(c *fileContext, o *gemObject) {
+	if o.res != nil {
+		var ctxID uint32
+		if c != nil {
+			ctxID = c.id
+		}
+		o.res.drop(ctxID)
+		return
+	}
+	if c != nil {
+		d.unrefResource(c.id, o.resID)
 	}
 }
 
@@ -361,9 +419,7 @@ func (fd *renderFD) gemClose(ctx context.Context, uio usermem.IO, arg []byte) er
 		return linuxerr.EINVAL
 	}
 
-	if c := fd.ctx.Load(); c != nil {
-		fd.dev.unrefResource(c.id, o.resID)
-	}
+	fd.dev.releaseHandle(fd.ctx.Load(), o)
 	if o.blob != nil {
 		o.blob.decOwner()
 	} else if o.accounted != 0 {

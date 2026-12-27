@@ -1,0 +1,185 @@
+REF-KERNEL 7.0.0-44-generic
+version client 1 version=8
+mmap-write client 1 errno=EPERM
+mmap-twice client 1 errno=EBUSY
+manager-twice client 1 errno=EBUSY
+manager server 1 manager ok
+call server 1 BR_NOOP BR_TRANSACTION code=7 flags=0x0 data_size=16 offsets_size=0 data=30313233343536373839616263646566 target=0x5000 cookie=0x6000
+call client 1 BR_NOOP BR_TRANSACTION_COMPLETE BR_REPLY code=0 flags=0x0 data_size=8 offsets_size=0 data=7265706c792d3038 target=0x0 cookie=0x0
+call-split server 1 BR_NOOP BR_TRANSACTION code=7 flags=0x0 data_size=16 offsets_size=0 data=30313233343536373839616263646566 target=0x5000 cookie=0x6000
+call-split client 1 BR_NOOP BR_TRANSACTION_COMPLETE BR_REPLY code=0 flags=0x0 data_size=8 offsets_size=0 data=7265706c792d3038 target=0x0 cookie=0x0
+oneway server 1 BR_NOOP BR_TRANSACTION code=1 flags=0x1 data_size=4 offsets_size=0 data=6f772d31 target=0x5000 cookie=0x6000
+oneway server 2 BR_NOOP BR_TRANSACTION code=2 flags=0x1 data_size=4 offsets_size=0 data=6f772d32 target=0x5000 cookie=0x6000
+oneway server 3 BR_NOOP BR_TRANSACTION code=3 flags=0x1 data_size=4 offsets_size=0 data=6f772d33 target=0x5000 cookie=0x6000
+bad-handle client 1 BR_NOOP BR_FAILED_REPLY
+bad-handle client 2 ext command=BR_FAILED_REPLY param=EINVAL
+no-manager client 1 BR_NOOP BR_DEAD_REPLY
+no-manager client 2 ext command=BR_DEAD_REPLY param=EINVAL
+send-binder server 1 BR_NOOP BR_TRANSACTION code=7 flags=0x0 data_size=24 offsets_size=8 data=852a68730000000001000000000000000000000000000000 target=0x5000 cookie=0x6000 objects=[type=HANDLE handle=1]
+send-binder client 1 BR_NOOP BR_INCREFS ptr=0x7000 cookie=0x8000 BR_ACQUIRE ptr=0x7000 cookie=0x8000 BR_TRANSACTION_COMPLETE BR_REPLY code=0 flags=0x0 data_size=0 offsets_size=0 data= target=0x0 cookie=0x0
+send-back server 1 BR_NOOP BR_TRANSACTION code=7 flags=0x0 data_size=24 offsets_size=8 data=852a68730000000001000000000000000000000000000000 target=0x5000 cookie=0x6000 objects=[type=HANDLE handle=1]
+send-back client 1 BR_NOOP BR_INCREFS ptr=0x7000 cookie=0x8000 BR_ACQUIRE ptr=0x7000 cookie=0x8000 BR_TRANSACTION_COMPLETE BR_REPLY code=0 flags=0x0 data_size=24 offsets_size=8 data=852a62730000000000700000000000000080000000000000 target=0x0 cookie=0x0 objects=[type=BINDER ptr=0x7000 cookie=0x8000]
+send-fd server 1 BR_NOOP BR_TRANSACTION code=7 flags=0x0 data_size=24 offsets_size=8 data=852a64660000000000000000000000000000000000000000 target=0x5000 cookie=0x6000 objects=[type=FD]
+send-fd server 2 fd-cloexec=yes
+send-fd server 3 fd-data=68656c6c6f
+send-fd client 1 BR_NOOP BR_TRANSACTION_COMPLETE BR_REPLY code=0 flags=0x0 data_size=0 offsets_size=0 data= target=0x0 cookie=0x0
+send-fd-refused client 1 BR_NOOP BR_FAILED_REPLY
+send-fd-refused client 2 ext command=BR_FAILED_REPLY param=EPERM
+sg server 1 BR_NOOP BR_TRANSACTION code=7 flags=0x0 data_size=88 offsets_size=16 data=4441544130313233852a7470000000000000000000000000180000000000000000000000000000000000000000000000852a7470010000000000000000000000080000000000000000000000000000001000000000000000 target=0x5000 cookie=0x6000 objects=[type=PTR len=24; type=PTR len=8]
+sg server 2 sg parent-in-map=true parent-bytes=true child-ptr-in-map=true child-in-map=true child-bytes=true
+sg server 3 sg child-field-eq-parent-ptr=true child-minus-parent=24 parent-minus-offsets-end=0
+sg client 1 BR_NOOP BR_TRANSACTION_COMPLETE BR_REPLY code=0 flags=0x0 data_size=0 offsets_size=0 data= target=0x0 cookie=0x0
+death client 1 BR_NOOP BR_DEAD_BINDER cookie=0x9000
+death client 2 errno=EAGAIN
+dead-reply client 1 BR_NOOP BR_TRANSACTION_COMPLETE BR_DEAD_REPLY
+free-wrong server 1 BR_NOOP BR_TRANSACTION code=7 flags=0x0 data_size=16 offsets_size=0 data=30313233343536373839616263646566 target=0x5000 cookie=0x6000
+free-wrong client 1 BR_NOOP BR_TRANSACTION_COMPLETE BR_REPLY code=0 flags=0x0 data_size=8 offsets_size=0 data=7265706c792d3038 target=0x0 cookie=0x0
+poll server 1 readiness=none
+poll server 2 readiness=IN
+looper server 1 BR_SPAWN_LOOPER BR_TRANSACTION code=7 flags=0x1 data_size=4 offsets_size=0 data=6c6f6f70 target=0x5000 cookie=0x6000
+freeze client 1 BR_NOOP BR_FROZEN_REPLY
+freeze client 2 frozen sync-recv=1 async-recv=0
+nonblock client 1 errno=EAGAIN
+fault client 1 errno=EINVAL
+fault client 2 errno=EINVAL
+fault client 3 errno=EINVAL
+fault client 4 errno=EFAULT
+fault client 5 errno=EFAULT
+own-handle0 server 1 errno=EINVAL write_consumed=0
+small-read server 1 read_consumed=4 BR_NOOP
+small-read server 2 read_consumed=4 BR_NOOP
+small-read server 3 read_consumed=72 BR_NOOP BR_TRANSACTION code=7 flags=0x1 data_size=5 offsets_size=0 data=736d616c6c target=0x5000 cookie=0x6000
+write-error client 1 errno=EINVAL write_consumed=4 read_consumed=0
+bad-offsets client 1 BR_NOOP BR_FAILED_REPLY
+bad-offsets client 2 ext command=BR_FAILED_REPLY param=EINVAL
+bad-offsets client 3 BR_NOOP BR_FAILED_REPLY
+bad-offsets client 4 ext command=BR_FAILED_REPLY param=EFAULT
+bad-offsets client 5 BR_NOOP BR_FAILED_REPLY
+bad-offsets client 6 ext command=BR_FAILED_REPLY param=EINVAL
+bad-offsets client 7 BR_NOOP BR_FAILED_REPLY
+bad-offsets client 8 ext command=BR_FAILED_REPLY param=EFAULT
+bad-offsets client 9 BR_NOOP BR_FAILED_REPLY
+bad-offsets client 10 ext command=BR_FAILED_REPLY param=EINVAL
+bad-offsets client 11 BR_NOOP BR_FAILED_REPLY
+bad-offsets client 12 ext command=BR_FAILED_REPLY param=EINVAL
+bad-offsets client 13 BR_NOOP BR_FAILED_REPLY
+bad-offsets client 14 ext command=BR_FAILED_REPLY param=EFAULT
+bad-offsets client 15 BR_NOOP BR_FAILED_REPLY
+bad-offsets client 16 ext command=BR_FAILED_REPLY param=EINVAL
+bad-offsets client 17 BR_NOOP BR_FAILED_REPLY
+bad-offsets client 18 ext command=BR_FAILED_REPLY param=EFAULT
+bad-offsets client 19 BR_NOOP BR_FAILED_REPLY
+bad-offsets client 20 ext command=BR_FAILED_REPLY param=EFAULT
+death-clear client 1 errno=EAGAIN
+death-clear client 2 BR_NOOP BR_CLEAR_DEATH_NOTIFICATION_DONE cookie=0x9000
+death-clear client 3 errno=EAGAIN
+death-late client 1 BR_DEAD_BINDER cookie=0x9000
+nested server 1 BR_NOOP BR_TRANSACTION code=7 flags=0x0 data_size=24 offsets_size=8 data=852a68730000000001000000000000000000000000000000 target=0x5000 cookie=0x6000 objects=[type=HANDLE handle=1]
+nested server 2 BR_NOOP BR_TRANSACTION_COMPLETE BR_REPLY code=0 flags=0x0 data_size=4 offsets_size=0 data=6261636b target=0x0 cookie=0x0
+nested client 1 BR_NOOP BR_INCREFS ptr=0x7000 cookie=0x8000 BR_ACQUIRE ptr=0x7000 cookie=0x8000 BR_TRANSACTION_COMPLETE BR_TRANSACTION code=9 flags=0x0 data_size=2 offsets_size=0 data=6362 target=0x7000 cookie=0x8000
+nested client 2 BR_NOOP BR_TRANSACTION_COMPLETE BR_REPLY code=0 flags=0x0 data_size=6 offsets_size=0 data=6f7574657221 target=0x0 cookie=0x0
+thread-exit client 1 BR_NOOP BR_TRANSACTION_COMPLETE BR_DEAD_REPLY
+fd-array server 1 BR_NOOP BR_TRANSACTION code=7 flags=0x0 data_size=80 offsets_size=16 data=0000000000000000852a74700000000000000000000000000800000000000000000000000000000000000000000000008561646600000000020000000000000000000000000000000000000000000000 target=0x5000 cookie=0x6000 objects=[type=PTR len=8; type=FDA num=2]
+fd-array server 2 fd-data=61 62
+fd-array server 3 fd-cloexec=yes yes
+fd-array server 4 descriptors-closed=yes
+fd-array client 1 BR_NOOP BR_TRANSACTION_COMPLETE BR_REPLY code=0 flags=0x0 data_size=0 offsets_size=0 data= target=0x0 cookie=0x0
+spam client 1 spam first-suspect=52 counts BR_NOOP=60 BR_ONEWAY_SPAM_SUSPECT=1 BR_TRANSACTION_COMPLETE=59
+node-info server 1 BR_NOOP BR_TRANSACTION code=7 flags=0x0 data_size=24 offsets_size=8 data=852a68730000000001000000000000000000000000000000 target=0x5000 cookie=0x6000 objects=[type=HANDLE handle=1]
+node-info server 2 node-info strong=1 weak=0
+node-info server 3 errno=EINVAL
+node-info client 1 BR_NOOP BR_INCREFS ptr=0x7000 cookie=0x8000 BR_ACQUIRE ptr=0x7000 cookie=0x8000 BR_TRANSACTION_COMPLETE BR_REPLY code=0 flags=0x0 data_size=0 offsets_size=0 data= target=0x0 cookie=0x0
+node-info client 2 node-debug ptr=0x7000 cookie=0x8000 strong=1 weak=1
+node-info client 3 errno=EPERM
+oneway-free server 1 BR_NOOP BR_TRANSACTION code=1 flags=0x1 data_size=2 offsets_size=0 data=6f77 target=0x5000 cookie=0x6000
+oneway-free server 2 errno=EAGAIN
+oneway-free server 3 BR_NOOP BR_TRANSACTION code=2 flags=0x1 data_size=2 offsets_size=0 data=6f77 target=0x5000 cookie=0x6000
+oneway-free server 4 errno=EAGAIN
+oneway-free server 5 BR_NOOP BR_TRANSACTION code=3 flags=0x1 data_size=2 offsets_size=0 data=6f77 target=0x5000 cookie=0x6000
+reply-without-call client 1 BR_NOOP BR_FAILED_REPLY
+reply-without-call client 2 ext command=BR_FAILED_REPLY param=EPROTO
+first-read client 1 BR_NOOP
+first-read client 2 errno=EAGAIN
+first-read client 3 BR_NOOP BR_TRANSACTION_COMPLETE
+first-read client 4 BR_NOOP BR_REPLY code=0 flags=0x0 data_size=0 offsets_size=0 data= target=0x0 cookie=0x0
+first-read client 5 BR_NOOP
+sg-first client 1 BR_NOOP BR_FAILED_REPLY
+sg-first client 2 ext command=BR_FAILED_REPLY param=EINVAL
+sg-first client 3 BR_NOOP BR_FAILED_REPLY
+sg-first client 4 ext command=BR_FAILED_REPLY param=EINVAL
+second-call server 1 BR_NOOP BR_TRANSACTION code=1 flags=0x0 data_size=5 offsets_size=0 data=63616c6c41 target=0x5000 cookie=0x6000
+second-call server 2 BR_NOOP BR_TRANSACTION_COMPLETE
+second-call client 1 BR_NOOP BR_TRANSACTION_COMPLETE BR_FAILED_REPLY
+second-call client 2 BR_NOOP BR_REPLY code=0 flags=0x0 data_size=6 offsets_size=0 data=7265706c7941 target=0x0 cookie=0x0
+sender-id server 1 euid=1000 pid-match=true
+sender-id client 1 BR_NOOP BR_TRANSACTION_COMPLETE BR_REPLY code=0 flags=0x0 data_size=0 offsets_size=0 data= target=0x0 cookie=0x0
+sender-id-late server 1 euid=1000 pid-match=true
+sender-id-late client 1 BR_NOOP BR_TRANSACTION_COMPLETE BR_REPLY code=0 flags=0x0 data_size=0 offsets_size=0 data= target=0x0 cookie=0x0
+refcount server 1 BR_NOOP BR_TRANSACTION code=7 flags=0x0 data_size=24 offsets_size=8 data=852a68730000000001000000000000000000000000000000 target=0x5000 cookie=0x6000 objects=[type=HANDLE handle=1]
+refcount client 1 BR_NOOP BR_INCREFS ptr=0x7000 cookie=0x8000 BR_ACQUIRE ptr=0x7000 cookie=0x8000 BR_TRANSACTION_COMPLETE BR_REPLY code=0 flags=0x0 data_size=0 offsets_size=0 data= target=0x0 cookie=0x0
+refcount client 2 BR_NOOP BR_RELEASE ptr=0x7000 cookie=0x8000 BR_DECREFS ptr=0x7000 cookie=0x8000
+refcount-noack server 1 BR_NOOP BR_TRANSACTION code=7 flags=0x0 data_size=24 offsets_size=8 data=852a68730000000001000000000000000000000000000000 target=0x5000 cookie=0x6000 objects=[type=HANDLE handle=1]
+refcount-noack client 1 BR_NOOP BR_INCREFS ptr=0x7000 cookie=0x8000 BR_ACQUIRE ptr=0x7000 cookie=0x8000 BR_TRANSACTION_COMPLETE BR_REPLY code=0 flags=0x0 data_size=0 offsets_size=0 data= target=0x0 cookie=0x0
+refcount-noack client 2 errno=EAGAIN
+refcount-noack client 3 BR_NOOP BR_RELEASE ptr=0x7000 cookie=0x8000 BR_DECREFS ptr=0x7000 cookie=0x8000
+weak-handle server 1 BR_NOOP BR_TRANSACTION code=7 flags=0x0 data_size=24 offsets_size=8 data=852a68770000000001000000000000000000000000000000 target=0x5000 cookie=0x6000 objects=[type=WEAK_HANDLE handle=1]
+weak-handle server 2 BR_NOOP BR_FAILED_REPLY
+weak-handle server 3 ext command=BR_FAILED_REPLY param=EINVAL
+weak-handle client 1 BR_NOOP BR_INCREFS ptr=0x7000 cookie=0x8000 BR_TRANSACTION_COMPLETE BR_REPLY code=0 flags=0x0 data_size=0 offsets_size=0 data= target=0x0 cookie=0x0
+register server 1 errno=EAGAIN
+register server 2 BR_SPAWN_LOOPER BR_TRANSACTION code=7 flags=0x1 data_size=3 offsets_size=0 data=726567 target=0x5000 cookie=0x6000
+register server 3 errno=EAGAIN
+register server 4 errno=EAGAIN
+two-readers server 1 served codes=1,2
+two-readers server 2 distinct-threads=true
+two-readers client 1 BR_NOOP BR_TRANSACTION_COMPLETE BR_REPLY code=0 flags=0x0 data_size=0 offsets_size=0 data= target=0x0 cookie=0x0
+two-readers client 2 BR_NOOP BR_TRANSACTION_COMPLETE BR_REPLY code=0 flags=0x0 data_size=0 offsets_size=0 data= target=0x0 cookie=0x0
+client-dies server 1 BR_NOOP BR_TRANSACTION code=7 flags=0x0 data_size=24 offsets_size=8 data=852a68730000000001000000000000000000000000000000 target=0x5000 cookie=0x6000 objects=[type=HANDLE handle=1]
+client-dies server 2 BR_DEAD_BINDER cookie=0x9100
+death-cancel client 1 BR_DEAD_BINDER cookie=0x9000
+death-cancel client 2 errno=EAGAIN
+death-cancel client 3 BR_NOOP BR_CLEAR_DEATH_NOTIFICATION_DONE cookie=0x9000
+call-dead client 1 BR_DEAD_BINDER cookie=0x9000
+call-dead client 2 BR_NOOP BR_DEAD_REPLY
+call-dead client 3 ext command=BR_DEAD_REPLY param=EINVAL
+call-dead client 4 BR_NOOP BR_DEAD_REPLY
+call-dead client 5 ext command=BR_DEAD_REPLY param=EINVAL
+nospace client 1 BR_NOOP BR_FAILED_REPLY
+nospace client 2 ext command=BR_FAILED_REPLY param=ENOSPC
+nospace client 3 BR_NOOP BR_FAILED_REPLY
+nospace client 4 ext command=BR_FAILED_REPLY param=ENOSPC
+nospace client 5 oneway first-failing=9
+free-merge server 1 queued=8
+free-merge server 2 BR_NOOP BR_TRANSACTION
+free-merge client 1 BR_NOOP BR_TRANSACTION_COMPLETE BR_REPLY code=0 flags=0x0 data_size=0 offsets_size=0 data= target=0x0 cookie=0x0
+reply-fd server 1 BR_NOOP BR_TRANSACTION code=1 flags=0x0 data_size=3 offsets_size=0 data=66643f target=0x5000 cookie=0x6000
+reply-fd server 2 BR_NOOP BR_TRANSACTION_COMPLETE
+reply-fd server 3 BR_NOOP BR_TRANSACTION code=2 flags=0x10 data_size=3 offsets_size=0 data=66643f target=0x5000 cookie=0x6000
+reply-fd client 1 BR_NOOP BR_TRANSACTION_COMPLETE BR_FAILED_REPLY
+reply-fd client 2 BR_NOOP BR_TRANSACTION_COMPLETE BR_REPLY code=0 flags=0x0 data_size=24 offsets_size=8 data=852a64660000000000000000000000000000000000000000 target=0x0 cookie=0x0 objects=[type=FD]
+reply-fd client 3 reply-fd data=7265706c79
+fd-node server 1 BR_NOOP BR_TRANSACTION code=7 flags=0x0 data_size=24 offsets_size=8 data=852a64660000000000000000000000000000000000000000 target=0x5100 cookie=0x6100 objects=[type=FD]
+fd-node client 1 BR_NOOP BR_TRANSACTION_COMPLETE BR_REPLY code=0 flags=0x0 data_size=0 offsets_size=0 data= target=0x0 cookie=0x0
+fd-node client 2 BR_NOOP BR_FAILED_REPLY
+fd-node client 3 ext command=BR_FAILED_REPLY param=EPERM
+fork-share server 1 euid=0 pid-match=true
+fork-share client 1 errno=EINVAL
+fork-share client 2 BR_NOOP BR_TRANSACTION_COMPLETE BR_REPLY code=0 flags=0x0 data_size=0 offsets_size=0 data=bad-range target=0x0 cookie=0x0
+dup-flush server 1 BR_NOOP
+signal server 1 signal errno=EINTR
+signal server 2 BR_NOOP BR_TRANSACTION code=7 flags=0x1 data_size=6 offsets_size=0 data=7369676e616c target=0x5000 cookie=0x6000
+freeze-pending server 1 BR_NOOP BR_TRANSACTION code=7 flags=0x0 data_size=16 offsets_size=0 data=30313233343536373839616263646566 target=0x5000 cookie=0x6000
+freeze-pending client 1 errno=EAGAIN
+freeze-pending client 2 BR_NOOP BR_TRANSACTION_COMPLETE BR_FAILED_REPLY
+freeze-pending client 3 frozen sync-recv=2 async-recv=0
+freeze-oneway server 1 BR_NOOP BR_TRANSACTION code=7 flags=0x1 data_size=6 offsets_size=0 data=6f6e65776179 target=0x5000 cookie=0x6000
+freeze-oneway client 1 errno=OK
+freeze-oneway client 2 BR_NOOP BR_TRANSACTION_PENDING_FROZEN
+freeze-oneway client 3 frozen sync-recv=2 async-recv=1
+mgr-uid client 1 manager gone
+mgr-uid client 2 errno=EPERM
+mgr-uid client 3 errno=OK
+two-devices server 1 BR_NOOP BR_TRANSACTION code=7 flags=0x0 data_size=16 offsets_size=0 data=30313233343536373839616263646566 target=0x5000 cookie=0x6000
+two-devices server 2 errno=EAGAIN
+two-devices client 1 BR_NOOP BR_TRANSACTION_COMPLETE BR_REPLY code=0 flags=0x0 data_size=0 offsets_size=0 data= target=0x0 cookie=0x0
+BINDERPROBE-DONE 60

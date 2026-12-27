@@ -130,7 +130,7 @@ This table maps each file in `pkg/gvx` to its role.
 | `boot_net.go` | Root network namespace, default `/etc` files, NAT and WireGuard stacks, port forwarder pre-binding, and `--auto-publish`. |
 | `state_bridge.go` | Declarations of `ttyState`, `stdinPump`, `stdioDevice`, `stdioFD`, `guestNetnsCreator`, and `memoryFileChunks` with restore hooks. Context keys carry restore stdio, its collector, and the network-namespace hook. |
 | `boot_stdio.go` | `ttyState` methods: input translation, terminal ioctls, window size, kernel stdio setup, and checkpoint save barriers. Also defines `stdioFD` methods for guest standard-stream reads, writes, and ioctls. |
-| `console.go` | Registers the `/dev/console` (`5:1`) character device and creates its `/dev` nodes without following symlinks. |
+| `console.go` | Registers the `/dev/console` (`5:1`) character device and creates its `/dev` nodes without following symlinks. A sandbox with `Config.AndroidDevices` and without a terminal gets no console. |
 | `stdio_device.go` | Guest stdio device `Open`, creating file descriptions for standard streams. |
 | `stdin_pump.go` | `stdinPump` methods: host reads backing guest stdin and checkpoint save barriers. |
 | `tty_export.go`, `tty_darwin.go`, `tty_linux.go`, `tty_windows.go` | Host terminal detection, size, raw mode, and resize events. |

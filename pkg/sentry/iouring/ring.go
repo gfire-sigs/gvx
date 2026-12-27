@@ -894,6 +894,16 @@ func (r *Ring) checkSingleIssuerLocked(t *kernel.Task) error {
 	return nil
 }
 
+// issuerExited reports whether the task that IORING_SETUP_SINGLE_ISSUER binds
+// to r has started to exit.
+//
+// +checklocksexclude:r.submitMu
+func (r *Ring) issuerExited() bool {
+	r.submitMu.Lock()
+	defer r.submitMu.Unlock()
+	return r.issuerTask != nil && r.issuerTask.ExitState() != kernel.TaskExitNone
+}
+
 // incPendingTaskWork increments the ring's pending task-work count and sets
 // IORING_SQ_TASKRUN when TASKRUN_FLAG is configured.
 //

@@ -17,11 +17,14 @@ package route
 import (
 	"encoding/binary"
 	"errors"
+	"maps"
+	"slices"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/marshal/primitive"
 	"z.gfire.dev/gvx/pkg/sentry/inet"
+	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/socket/netlink"
 	"z.gfire.dev/gvx/pkg/sentry/socket/netlink/nlmsg"
 	"z.gfire.dev/gvx/pkg/sentry/socket/netstack"
@@ -62,6 +65,9 @@ const (
 
 	// ifNameSize is IFNAMSIZ, the size of an interface name with its NUL.
 	ifNameSize = 16
+
+	// fibRuleUIDRangeSize is the size of struct fib_rule_uid_range.
+	fibRuleUIDRangeSize = 8
 )
 
 // rtaxMTU is RTAX_MTU, the MTU entry of RTA_METRICS.
@@ -177,6 +183,12 @@ func parseRuleMessage(msg *nlmsg.Message, withAttrs bool) (fibRuleHdr, map[uint1
 	return h, attrs, ok
 }
 
+// ruleAndroidGuest reports whether the kernel of ctx runs an Android guest.
+// Only the UID range 0-0 depends on this flag.
+func ruleAndroidGuest(ctx context.Context) bool {
+	return kernel.KernelFromContext(ctx).AndroidGuest()
+}
+
 // processRule answers RTM_NEWRULE, RTM_DELRULE, and RTM_GETRULE.
 func (p *Protocol) processRule(ctx context.Context, s *netlink.Socket, msg *nlmsg.Message, ms *nlmsg.MessageSet) *syserr.Error {
 	ns, ok := s.Stack().(*netstack.Stack)
@@ -191,6 +203,7 @@ func (p *Protocol) processRule(ctx context.Context, s *netlink.Socket, msg *nlms
 	if !ok {
 		return syserr.ErrInvalidArgument
 	}
+	android := ruleAndroidGuest(ctx)
 	switch hdr.Type {
 	case linux.RTM_GETRULE:
 		if hdr.Flags&(linux.NLM_F_DUMP|linux.NLM_F_ROOT) == 0 {
@@ -203,7 +216,7 @@ func (p *Protocol) processRule(ctx context.Context, s *netlink.Socket, msg *nlms
 		var err *syserr.Error
 		ns.Stack.WithRuleOpLock(func() {
 			var r stack.PolicyRule
-			r, err = newRule(ns, hdr.Flags, h, attrs)
+			r, err = newRule(ns, hdr.Flags, h, attrs, android)
 			if err == nil {
 				notifyRule(ctx, s, ns, linux.RTM_NEWRULE, hdr, h.family, r)
 			}
@@ -213,7 +226,7 @@ func (p *Protocol) processRule(ctx context.Context, s *netlink.Socket, msg *nlms
 		var err *syserr.Error
 		ns.Stack.WithRuleOpLock(func() {
 			var r stack.PolicyRule
-			r, err = deleteRule(ns, h, attrs)
+			r, err = deleteRule(ns, h, attrs, android)
 			if err == nil {
 				notifyRule(ctx, s, ns, linux.RTM_DELRULE, hdr, h.family, r)
 			}
@@ -264,6 +277,8 @@ type ruleAttrs struct {
 // support. Linux accepts more matches: the interface group, the layer 3
 // master device, the UID range, the IP protocol, the ports, and the tunnel
 // ID. The stack has no value for them, so such a request fails with EOPNOTSUPP.
+// On an Android guest, the UID range 0-0 is the exception. dropRootUIDRange
+// removes it from attrs before this function reads them.
 func readRuleAttrs(h fibRuleHdr, attrs map[uint16]nlmsg.BytesView) (ruleAttrs, *syserr.Error) {
 	proto, ok := ruleProtocol(h.family)
 	if !ok {
@@ -273,10 +288,15 @@ func readRuleAttrs(h fibRuleHdr, attrs map[uint16]nlmsg.BytesView) (ruleAttrs, *
 	if h.family == linux.AF_INET6 {
 		ra.addrBytes = header.IPv6AddressSize
 	}
-	for typ, v := range attrs {
+	// Read the attributes in type order, so the first bad attribute decides the
+	// errno in every run. A Go map has no fixed iteration order.
+	for _, typ := range slices.Sorted(maps.Keys(attrs)) {
+		v := attrs[typ]
 		switch typ {
-		case fraUIDRange, fraIPProto, fraSportRange, fraDportRange, fraTunID, fraSuppressIfgroup:
+		case fraIPProto, fraSportRange, fraDportRange, fraTunID, fraSuppressIfgroup:
 			return ruleAttrs{}, syserr.ErrNotSupported
+		case fraUIDRange:
+			return ruleAttrs{}, uidRangeError(v)
 		case fraL3mdev:
 			if b, ok := v.Uint8(); !ok || b != 0 {
 				return ruleAttrs{}, syserr.ErrNotSupported
@@ -336,6 +356,44 @@ func readRuleAttrs(h fibRuleHdr, attrs map[uint16]nlmsg.BytesView) (ruleAttrs, *
 	return ra, nil
 }
 
+// uidRange returns the start and the end of a FRA_UID_RANGE value. It returns
+// false for a value of another length.
+func uidRange(v []byte) (start, end uint32, ok bool) {
+	if len(v) != fibRuleUIDRangeSize {
+		return 0, 0, false
+	}
+	return binary.NativeEndian.Uint32(v[0:]), binary.NativeEndian.Uint32(v[4:]), true
+}
+
+// dropRootUIDRange returns the attributes that readRuleAttrs reads. On an
+// Android guest, it returns a copy of attrs without a FRA_UID_RANGE of 0-0.
+// Otherwise it returns attrs.
+//
+// ip-rule(8) defines the range as inclusive, so Linux applies the range 0-0 to
+// UID 0 only. The gvx rule engine has no socket UID. On an Android guest, gvx
+// ignores the range, and the rule applies to every UID. This is a known
+// difference.
+func dropRootUIDRange(attrs map[uint16]nlmsg.BytesView, android bool) map[uint16]nlmsg.BytesView {
+	start, end, ok := uidRange(attrs[fraUIDRange])
+	if !android || !ok || start != 0 || end != 0 {
+		return attrs
+	}
+	kept := maps.Clone(attrs)
+	delete(kept, fraUIDRange)
+	return kept
+}
+
+// uidRangeError returns the error of a FRA_UID_RANGE value that the stack
+// refuses. A value of another length, or a start above the end, fails with
+// EINVAL on every guest. Other ranges fail with EOPNOTSUPP.
+func uidRangeError(v []byte) *syserr.Error {
+	start, end, ok := uidRange(v)
+	if !ok || start > end {
+		return syserr.ErrInvalidArgument
+	}
+	return syserr.ErrNotSupported
+}
+
 // ruleName returns the interface name of a FRA_IIFNAME or FRA_OIFNAME value.
 func ruleName(v []byte) (string, bool) {
 	if len(v) == 0 || len(v) > ifNameSize {
@@ -350,8 +408,8 @@ func ruleName(v []byte) (string, bool) {
 }
 
 // newRule handles RTM_NEWRULE like fib_nl_newrule().
-func newRule(ns *netstack.Stack, flags uint16, h fibRuleHdr, attrs map[uint16]nlmsg.BytesView) (stack.PolicyRule, *syserr.Error) {
-	ra, err := readRuleAttrs(h, attrs)
+func newRule(ns *netstack.Stack, flags uint16, h fibRuleHdr, attrs map[uint16]nlmsg.BytesView, android bool) (stack.PolicyRule, *syserr.Error) {
+	ra, err := readRuleAttrs(h, dropRootUIDRange(attrs, android))
 	if err != nil {
 		return stack.PolicyRule{}, err
 	}
@@ -410,9 +468,11 @@ func newRule(ns *netstack.Stack, flags uint16, h fibRuleHdr, attrs map[uint16]nl
 }
 
 // deleteRule handles RTM_DELRULE like fib_nl_delrule(). A request that leaves a
-// field out matches any value of it.
-func deleteRule(ns *netstack.Stack, h fibRuleHdr, attrs map[uint16]nlmsg.BytesView) (stack.PolicyRule, *syserr.Error) {
-	ra, err := readRuleAttrs(h, attrs)
+// field out matches any value of it. The UID range is not part of the match. A
+// delete with the range 0-0 removes the first rule that matches the other
+// fields, as a delete without FRA_UID_RANGE does.
+func deleteRule(ns *netstack.Stack, h fibRuleHdr, attrs map[uint16]nlmsg.BytesView, android bool) (stack.PolicyRule, *syserr.Error) {
+	ra, err := readRuleAttrs(h, dropRootUIDRange(attrs, android))
 	if err != nil {
 		return stack.PolicyRule{}, err
 	}

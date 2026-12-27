@@ -179,12 +179,20 @@ type TransferRequest struct {
 	Offset      uint64 `c:"offset"` // byte offset into the backing
 }
 
+// ResAttachRequest is the payload of a RES_ATTACH or RES_DETACH request. The
+// request names the context in its header. It exists only with
+// FeatureAttachResource, so the C header has no copy of it.
+type ResAttachRequest struct {
+	ResID    uint32 `c:"res_id"`
+	Reserved uint32 `c:"reserved"`
+}
+
 // fixedPayload lists the fixed-size payload structs.
 type fixedPayload interface {
 	HelloRequest | HelloReply | CapsetInfo | GetCapsetRequest | CtxCreateRequest |
 		BlobCreateRequest | BlobCreateReply | ResUnrefRequest | SubmitRequest |
 		FenceDoneEvent | CtxLostEvent | TestConfineReply |
-		ResCreateRequest | ResCreateReply | TransferRequest
+		ResCreateRequest | ResCreateReply | TransferRequest | ResAttachRequest
 }
 
 // PayloadSize returns the encoded size of T.

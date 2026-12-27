@@ -17,18 +17,18 @@
 package main
 
 import (
-	"bytes"
-	"encoding/binary"
+	"errors"
 	"fmt"
-	"syscall"
+	"os"
+	"slices"
 	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
 
-// Independent Linux uapi transcription for M9 network opcodes
-// (include/uapi/linux/io_uring.h, kernel v6.12).
+// Independent Linux uapi constants for the socket opcodes from
+// include/uapi/linux/io_uring.h.
 const (
 	ioRingOpSendMsg   = 9
 	ioRingOpRecvMsg   = 10
@@ -45,31 +45,18 @@ const (
 
 	ioRingRecvSendPollFirst  = 1 << 0
 	ioRingRecvMultishot      = 1 << 1
-	ioRingRecvSendFixedBuf   = 1 << 2
 	ioRingSendZCReportUsage  = 1 << 3
-	ioRingRecvSendBundle     = 1 << 4
 	ioRingNotifUsageZCCopied = 1 << 31
-
-	ioRingAcceptMultishot = 1 << 0
-	ioRingAcceptDontWait  = 1 << 1
-	ioRingAcceptPollFirst = 1 << 2
+	ioRingAcceptMultishot    = 1 << 0
 
 	ioRingCQEFSockNonEmpty = 1 << 2
 	ioRingCQEFNotif        = 1 << 3
 )
 
-type rawSockAddrIn struct {
-	Family uint16
-	Port   uint16
-	Addr   [4]byte
-	Zero   [8]byte
-}
+// netWait bounds each wait for CQEs in the net subtests.
+const netWait = 5 * time.Second
 
-type rawIOVec struct {
-	Base uint64
-	Len  uint64
-}
-
+// rawMsgHdr is struct user_msghdr.
 type rawMsgHdr struct {
 	Name       uint64
 	NameLen    uint32
@@ -78,1400 +65,589 @@ type rawMsgHdr struct {
 	IovLen     uint64
 	Control    uint64
 	ControlLen uint64
-	Flags      int32
-	Pad1       int32
-}
-
-type rawRecvMsgOut struct {
-	NameLen    uint32
-	ControlLen uint32
-	PayloadLen uint32
 	Flags      uint32
+	Pad1       uint32
 }
 
 var netSubtests = []subtest{
-	{"send-recv", testNetSendRecv},
-	{"sendmsg-recvmsg-scm-rights", testNetSendMsgRecvMsgSCMRights},
-	{"recv-multishot-pbuf", testNetRecvMultishotPbuf},
-	{"recvmsg-multishot-header", testNetRecvMsgMultishotHeader},
-	{"accept-multishot", testNetAcceptMultishot},
-	{"accept-direct-alloc", testNetAcceptDirectAlloc},
-	{"connect-inprogress", testNetConnectInProgress},
-	{"shutdown", testNetShutdown},
-	{"socket-direct", testNetSocketDirect},
-	{"bind-listen", testNetBindListen},
-	{"send-zc-notif", testNetSendZCNotif},
-	{"sendmsg-zc", testNetSendMsgZC},
-	{"poll-first", testNetPollFirst},
-	{"sock-nonempty", testNetSockNonEmpty},
-	{"link-accept-recv", testNetLinkAcceptRecv},
-	{"short-waitall", testNetShortWaitall},
+	{"send-recv", withNetRing(testNetSendRecv)},
+	{"sendmsg-recvmsg-scm-rights", withNetRing(testNetSendMsgRecvMsgSCMRights)},
+	{"recv-multishot-pbuf", withNetRing(testNetRecvMultishotPbuf)},
+	{"recvmsg-multishot-header", withNetRing(testNetRecvMsgMultishotHeader)},
+	{"accept-multishot", withNetRing(testNetAcceptMultishot)},
+	{"accept-direct-alloc", withNetRing(testNetAcceptDirectAlloc)},
+	{"connect-inprogress", withNetRing(testNetConnectInProgress)},
+	{"shutdown", withNetRing(testNetShutdown)},
+	{"socket-direct", withNetRing(testNetSocketDirect)},
+	{"bind-listen", withNetRing(testNetBindListen)},
+	{"send-zc-notif", withNetRing(testNetSendZCNotif)},
+	{"sendmsg-zc", withNetRing(testNetSendMsgZC)},
+	{"poll-first", withNetRing(testNetPollFirst)},
+	{"sock-nonempty", withNetRing(testNetSockNonEmpty)},
+	{"link-accept-recv", withNetRing(testNetLinkAcceptRecv)},
+	{"short-waitall", withNetRing(testNetShortWaitall)},
 	{"sqpoll-net", testNetSQPoll},
-	{"exit-armed-recv", testNetExitArmedRecv},
+	{"exit-armed-recv", withNetRing(testNetExitArmedRecv)},
 }
 
-func makeLoopbackAddr(port uint16) rawSockAddrIn {
-	return rawSockAddrIn{
-		Family: unix.AF_INET,
-		Port:   uint16(port>>8) | uint16(port<<8),
-		Addr:   [4]byte{127, 0, 0, 1},
-	}
+// netRing is a ring with memory for the buffers of its requests. The memory
+// comes from mmap, because a goroutine stack can move while a request runs.
+type netRing struct {
+	*probeRing
+	mem, free []byte
+	fds       []int
 }
 
-func netWaitCQEs(r *probeRing, head *uint32, want int, timeout time.Duration) ([]ioUringCQE, error) {
-	deadline := time.Now().Add(timeout)
-	out := make([]ioUringCQE, 0, want)
-	for len(out) < want {
-		tail := r.cqTail()
-		for *head != tail && len(out) < want {
-			out = append(out, r.readCQE(*head))
-			*head++
-		}
-		r.setCQHead(*head)
-		if len(out) >= want {
-			break
-		}
-		rem := time.Until(deadline)
-		if rem <= 0 {
-			return out, fmt.Errorf("timed out waiting for %d CQEs (got %d)", want, len(out))
-		}
-		ts := kernelTimespec{
-			Sec:  int64(rem / time.Second),
-			Nsec: int64(rem % time.Second),
-		}
-		arg := ioUringGeteventsArg{Ts: uint64(uintptr(unsafe.Pointer(&ts)))}
-		need := uint32(want - len(out))
-		_, errno := r.enter(0, need, ioRingEnterGetEvents|ioRingEnterExtArg, unsafe.Pointer(&arg), unsafe.Sizeof(arg))
-		if errno != 0 && errno != unix.ETIME && errno != unix.EINTR {
-			return out, fmt.Errorf("io_uring_enter wait: %v", errno)
-		}
-	}
-	return out, nil
-}
-
-func netSubmitAndWait(r *probeRing, head *uint32, sqes ...ioUringSQE) ([]ioUringCQE, error) {
-	for _, s := range sqes {
-		r.pushSQE(s)
-	}
-	n, errno := r.enter(uint32(len(sqes)), 0, 0, nil, 0)
-	if errno != 0 || n != len(sqes) {
-		return nil, fmt.Errorf("enter submit(%d) = (%d, %v)", len(sqes), n, errno)
-	}
-	return netWaitCQEs(r, head, len(sqes), 5*time.Second)
-}
-
-func newLoopbackTCPListener() (int, rawSockAddrIn, error) {
-	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+func newNetRing(r *probeRing) (*netRing, error) {
+	mem, err := mmapAnonBuf(4)
 	if err != nil {
-		return -1, rawSockAddrIn{}, err
+		return nil, fmt.Errorf("mmap buffers: %w", err)
 	}
-	_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_REUSEADDR, 1)
-	sa := makeLoopbackAddr(0)
-	if _, _, errno := syscall.Syscall(unix.SYS_BIND, uintptr(fd), uintptr(unsafe.Pointer(&sa)), unsafe.Sizeof(sa)); errno != 0 {
+	return &netRing{probeRing: r, mem: mem, free: mem}, nil
+}
+
+// release closes the descriptors and the ring, and unmaps the buffers.
+func (r *netRing) release() {
+	for _, fd := range r.fds {
 		_ = unix.Close(fd)
-		return -1, rawSockAddrIn{}, errno
 	}
-	if err := unix.Listen(fd, 16); err != nil {
-		_ = unix.Close(fd)
-		return -1, rawSockAddrIn{}, err
-	}
-	var bound rawSockAddrIn
-	slen := uint32(unsafe.Sizeof(bound))
-	if _, _, errno := syscall.Syscall(unix.SYS_GETSOCKNAME, uintptr(fd), uintptr(unsafe.Pointer(&bound)), uintptr(unsafe.Pointer(&slen))); errno != 0 {
-		_ = unix.Close(fd)
-		return -1, rawSockAddrIn{}, errno
-	}
-	return fd, bound, nil
+	r.Close()
+	_ = unix.Munmap(r.mem)
 }
 
-func newLoopbackTCPPair() (int, int, error) {
-	lfd, bound, err := newLoopbackTCPListener()
-	if err != nil {
-		return -1, -1, err
-	}
-	defer unix.Close(lfd)
-
-	cfd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
-	if err != nil {
-		return -1, -1, err
-	}
-	if _, _, errno := syscall.Syscall(unix.SYS_CONNECT, uintptr(cfd), uintptr(unsafe.Pointer(&bound)), unsafe.Sizeof(bound)); errno != 0 {
-		_ = unix.Close(cfd)
-		return -1, -1, errno
-	}
-	sfd, _, err := unix.Accept4(lfd, unix.SOCK_CLOEXEC)
-	if err != nil {
-		_ = unix.Close(cfd)
-		return -1, -1, err
-	}
-	return cfd, sfd, nil
-}
-
-func newLoopbackUDPSocket() (int, rawSockAddrIn, error) {
-	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
-	if err != nil {
-		return -1, rawSockAddrIn{}, err
-	}
-	sa := makeLoopbackAddr(0)
-	if _, _, errno := syscall.Syscall(unix.SYS_BIND, uintptr(fd), uintptr(unsafe.Pointer(&sa)), unsafe.Sizeof(sa)); errno != 0 {
-		_ = unix.Close(fd)
-		return -1, rawSockAddrIn{}, errno
-	}
-	var bound rawSockAddrIn
-	slen := uint32(unsafe.Sizeof(bound))
-	if _, _, errno := syscall.Syscall(unix.SYS_GETSOCKNAME, uintptr(fd), uintptr(unsafe.Pointer(&bound)), uintptr(unsafe.Pointer(&slen))); errno != 0 {
-		_ = unix.Close(fd)
-		return -1, rawSockAddrIn{}, errno
-	}
-	return fd, bound, nil
-}
-
-func testNetSendRecv() error {
-	r, err := openRing(16, ioRingSetupNoSQArray, 32)
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-	var cqHead uint32
-
-	// TCP loopback SEND + RECV.
-	c, s, err := newLoopbackTCPPair()
-	if err != nil {
-		return fmt.Errorf("tcp pair: %w", err)
-	}
-	defer unix.Close(c)
-	defer unix.Close(s)
-
-	msg := []byte("tcp-loopback-send-recv")
-	recvBuf := make([]byte, len(msg))
-	cqes, err := netSubmitAndWait(r, &cqHead,
-		ioUringSQE{
-			Opcode:   ioRingOpRecv,
-			FD:       int32(s),
-			Addr:     uint64(uintptr(unsafe.Pointer(&recvBuf[0]))),
-			Len:      uint32(len(recvBuf)),
-			OpFlags:  unix.MSG_WAITALL,
-			UserData: 1,
-		},
-		ioUringSQE{
-			Opcode:   ioRingOpSend,
-			FD:       int32(c),
-			Addr:     uint64(uintptr(unsafe.Pointer(&msg[0]))),
-			Len:      uint32(len(msg)),
-			UserData: 2,
-		},
-	)
-	if err != nil {
-		return err
-	}
-	for _, cqe := range cqes {
-		if cqe.Res != int32(len(msg)) {
-			return fmt.Errorf("tcp cqe %+v, want Res=%d", cqe, len(msg))
-		}
-	}
-	if !bytes.Equal(recvBuf, msg) {
-		return fmt.Errorf("tcp recv = %q, want %q", recvBuf, msg)
-	}
-
-	// UDP loopback SEND with destination addr2 + addr_len.
-	u1, _, err := newLoopbackUDPSocket()
-	if err != nil {
-		return err
-	}
-	defer unix.Close(u1)
-	u2, u2Addr, err := newLoopbackUDPSocket()
-	if err != nil {
-		return err
-	}
-	defer unix.Close(u2)
-
-	udpMsg := []byte("udp-sendto")
-	udpRecv := make([]byte, 32)
-	cqes, err = netSubmitAndWait(r, &cqHead,
-		ioUringSQE{
-			Opcode:   ioRingOpSend,
-			FD:       int32(u1),
-			Addr:     uint64(uintptr(unsafe.Pointer(&udpMsg[0]))),
-			Len:      uint32(len(udpMsg)),
-			Off:      uint64(uintptr(unsafe.Pointer(&u2Addr))),
-			SpliceFD: int32(unsafe.Sizeof(u2Addr)),
-			UserData: 3,
-		},
-		ioUringSQE{
-			Opcode:   ioRingOpRecv,
-			FD:       int32(u2),
-			Addr:     uint64(uintptr(unsafe.Pointer(&udpRecv[0]))),
-			Len:      uint32(len(udpRecv)),
-			UserData: 4,
-		},
-	)
-	if err != nil {
-		return err
-	}
-	for _, cqe := range cqes {
-		if cqe.Res != int32(len(udpMsg)) {
-			return fmt.Errorf("udp cqe %+v, want Res=%d", cqe, len(udpMsg))
-		}
-	}
-	if !bytes.Equal(udpRecv[:len(udpMsg)], udpMsg) {
-		return fmt.Errorf("udp recv = %q, want %q", udpRecv[:len(udpMsg)], udpMsg)
-	}
-	return nil
-}
-
-func testNetSendMsgRecvMsgSCMRights() error {
-	r, err := openRing(16, ioRingSetupNoSQArray, 32)
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-	var cqHead uint32
-
-	sv, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
-	if err != nil {
-		return err
-	}
-	defer unix.Close(sv[0])
-	defer unix.Close(sv[1])
-
-	// Passing an io_uring fd over SCM_RIGHTS via IORING_OP_SENDMSG must fail with EINVAL.
-	badData := []byte("x")
-	badIov := rawIOVec{Base: uint64(uintptr(unsafe.Pointer(&badData[0]))), Len: 1}
-	badCmsg := unix.UnixRights(r.fd)
-	badMsg := rawMsgHdr{
-		Iov:        uint64(uintptr(unsafe.Pointer(&badIov))),
-		IovLen:     1,
-		Control:    uint64(uintptr(unsafe.Pointer(&badCmsg[0]))),
-		ControlLen: uint64(len(badCmsg)),
-	}
-	cqes, err := netSubmitAndWait(r, &cqHead, ioUringSQE{
-		Opcode:   ioRingOpSendMsg,
-		FD:       int32(sv[0]),
-		Addr:     uint64(uintptr(unsafe.Pointer(&badMsg))),
-		UserData: 1,
-	})
-	if err != nil {
-		return err
-	}
-	if cqes[0].Res != -int32(unix.EINVAL) {
-		return fmt.Errorf("SENDMSG(SCM_RIGHTS, ringFD) res = %d, want -EINVAL", cqes[0].Res)
-	}
-	if err := unix.Sendmsg(sv[0], badData, badCmsg, nil, 0); err != unix.EINVAL {
-		return fmt.Errorf("sendmsg(SCM_RIGHTS, ringFD) err = %v, want EINVAL", err)
-	}
-
-	// Passing a normal pipe fd over SCM_RIGHTS succeeds and transfers the open file.
-	var pfd [2]int
-	if err := unix.Pipe2(pfd[:], unix.O_CLOEXEC); err != nil {
-		return err
-	}
-	defer unix.Close(pfd[0])
-	defer unix.Close(pfd[1])
-
-	if _, err := unix.Write(pfd[1], []byte("scm-pipe-ok")); err != nil {
-		return err
-	}
-
-	sendData := []byte("fdpass")
-	sendIov := rawIOVec{Base: uint64(uintptr(unsafe.Pointer(&sendData[0]))), Len: uint64(len(sendData))}
-	sendCmsg := unix.UnixRights(pfd[0])
-	sendMsg := rawMsgHdr{
-		Iov:        uint64(uintptr(unsafe.Pointer(&sendIov))),
-		IovLen:     1,
-		Control:    uint64(uintptr(unsafe.Pointer(&sendCmsg[0]))),
-		ControlLen: uint64(len(sendCmsg)),
-	}
-
-	recvData := make([]byte, 16)
-	recvIov := rawIOVec{Base: uint64(uintptr(unsafe.Pointer(&recvData[0]))), Len: uint64(len(recvData))}
-	recvCmsg := make([]byte, unix.CmsgSpace(4))
-	recvMsg := rawMsgHdr{
-		Iov:        uint64(uintptr(unsafe.Pointer(&recvIov))),
-		IovLen:     1,
-		Control:    uint64(uintptr(unsafe.Pointer(&recvCmsg[0]))),
-		ControlLen: uint64(len(recvCmsg)),
-	}
-
-	cqes, err = netSubmitAndWait(r, &cqHead,
-		ioUringSQE{
-			Opcode:   ioRingOpSendMsg,
-			FD:       int32(sv[0]),
-			Addr:     uint64(uintptr(unsafe.Pointer(&sendMsg))),
-			UserData: 2,
-		},
-		ioUringSQE{
-			Opcode:   ioRingOpRecvMsg,
-			FD:       int32(sv[1]),
-			Addr:     uint64(uintptr(unsafe.Pointer(&recvMsg))),
-			OpFlags:  unix.MSG_CMSG_CLOEXEC,
-			UserData: 3,
-		},
-	)
-	if err != nil {
-		return err
-	}
-	for _, cqe := range cqes {
-		if cqe.Res != int32(len(sendData)) {
-			return fmt.Errorf("scm-rights cqe %+v, want Res=%d", cqe, len(sendData))
-		}
-	}
-	if !bytes.Equal(recvData[:len(sendData)], sendData) {
-		return fmt.Errorf("recvmsg data = %q, want %q", recvData[:len(sendData)], sendData)
-	}
-	scms, err := unix.ParseSocketControlMessage(recvCmsg[:recvMsg.ControlLen])
-	if err != nil || len(scms) != 1 {
-		return fmt.Errorf("ParseSocketControlMessage = (%d, %v)", len(scms), err)
-	}
-	fds, err := unix.ParseUnixRights(&scms[0])
-	if err != nil || len(fds) != 1 {
-		return fmt.Errorf("ParseUnixRights = (%v, %v)", fds, err)
-	}
-	defer unix.Close(fds[0])
-
-	pipeOut := make([]byte, 16)
-	n, err := unix.Read(fds[0], pipeOut)
-	if err != nil || string(pipeOut[:n]) != "scm-pipe-ok" {
-		return fmt.Errorf("read received pipe fd = (%q, %v), want scm-pipe-ok", pipeOut[:n], err)
-	}
-	return nil
-}
-
-func registerMmapPbufRing(r *probeRing, bgid uint16, entries uint32) ([]byte, error) {
-	reg := ioUringBufReg{
-		RingEntries: entries,
-		Bgid:        bgid,
-		Flags:       iouPbufRingMmap,
-	}
-	if _, errno := r.register(ioRingRegisterPbufRing, unsafe.Pointer(&reg), 1); errno != 0 {
-		return nil, fmt.Errorf("REGISTER_PBUF_RING(%d): %v", bgid, errno)
-	}
-	off := ioRingOffPbufRing | (int64(bgid) << ioRingOffPbufShift)
-	size := max(int(entries)*16, unix.Getpagesize())
-	mem, err := unix.Mmap(r.fd, off, size, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
-	if err != nil {
-		return nil, fmt.Errorf("mmap pbuf ring: %w", err)
-	}
-	return mem, nil
-}
-
-func testNetRecvMultishotPbuf() error {
-	r, err := openRing(16, ioRingSetupNoSQArray, 32)
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-	var cqHead uint32
-
-	const bgid = 1
-	ringMem, err := registerMmapPbufRing(r, bgid, 8)
-	if err != nil {
-		return err
-	}
-	defer unix.Munmap(ringMem)
-
-	backing := make([]byte, 8*8)
-	for i := range uint16(4) {
-		writeBufRingEntry(ringMem, i, uint64(uintptr(unsafe.Pointer(&backing[int(i)*8]))), 8, 20+i)
-	}
-	storeBufRingTail(ringMem, 4)
-
-	c, s, err := newLoopbackTCPPair()
-	if err != nil {
-		return err
-	}
-	defer unix.Close(c)
-	defer unix.Close(s)
-
-	// Arm multishot RECV on TCP socket s.
-	r.pushSQE(ioUringSQE{
-		Opcode:   ioRingOpRecv,
-		Flags:    ioSQEBufferSelect,
-		IOPrio:   ioRingRecvMultishot,
-		FD:       int32(s),
-		BufIndex: bgid,
-		UserData: 10,
-	})
-	if n, errno := r.enter(1, 0, 0, nil, 0); errno != 0 || n != 1 {
-		return fmt.Errorf("submit mshot recv = (%d, %v)", n, errno)
-	}
-
-	if _, err := unix.Write(c, []byte("aaaa1111bbbb2222")); err != nil {
-		return err
-	}
-	cqes, err := netWaitCQEs(r, &cqHead, 2, 5*time.Second)
-	if err != nil {
-		return err
-	}
-	var assembled []byte
-	for _, cqe := range cqes {
-		if cqe.Res <= 0 || cqe.Flags&ioRingCQEFMore == 0 || cqe.Flags&ioRingCQEFBuffer == 0 {
-			return fmt.Errorf("mshot recv cqe = %+v, want Res>0 F_MORE|F_BUFFER", cqe)
-		}
-		bid := uint16(cqe.Flags >> ioRingCQEBufferShift)
-		idx := int(bid - 20)
-		assembled = append(assembled, backing[idx*8:idx*8+int(cqe.Res)]...)
-	}
-	if string(assembled) != "aaaa1111bbbb2222" {
-		return fmt.Errorf("mshot recv data = %q, want aaaa1111bbbb2222", assembled)
-	}
-
-	// Cancel multishot recv and verify terminal ECANCELED without F_MORE.
-	r.pushSQE(ioUringSQE{
-		Opcode:   ioRingOpAsyncCancel,
-		Addr:     10,
-		UserData: 11,
-	})
-	if n, errno := r.enter(1, 0, 0, nil, 0); errno != 0 || n != 1 {
-		return fmt.Errorf("cancel submit = (%d, %v)", n, errno)
-	}
-	cqes, err = netWaitCQEs(r, &cqHead, 2, 5*time.Second)
-	if err != nil {
-		return err
-	}
-	sawCancel, sawTerm := false, false
-	for _, cqe := range cqes {
-		switch cqe.UserData {
-		case 11:
-			if cqe.Res != 0 {
-				return fmt.Errorf("cancel res = %d, want 0", cqe.Res)
-			}
-			sawCancel = true
-		case 10:
-			if cqe.Res != -int32(unix.ECANCELED) || cqe.Flags&ioRingCQEFMore != 0 {
-				return fmt.Errorf("mshot term = %+v, want -ECANCELED without F_MORE", cqe)
-			}
-			sawTerm = true
-		}
-	}
-	if !sawCancel || !sawTerm {
-		return fmt.Errorf("cancel=%v term=%v", sawCancel, sawTerm)
-	}
-
-	// Also verify ring close with an armed multishot recv exits cleanly without hang.
-	r2, err := openRing(8, ioRingSetupNoSQArray, 16)
-	if err != nil {
-		return err
-	}
-	rm2, err := registerMmapPbufRing(r2, 2, 4)
-	if err != nil {
-		r2.Close()
-		return err
-	}
-	writeBufRingEntry(rm2, 0, uint64(uintptr(unsafe.Pointer(&backing[0]))), 8, 1)
-	storeBufRingTail(rm2, 1)
-	r2.pushSQE(ioUringSQE{
-		Opcode:   ioRingOpRecv,
-		Flags:    ioSQEBufferSelect,
-		IOPrio:   ioRingRecvMultishot,
-		FD:       int32(s),
-		BufIndex: 2,
-		UserData: 99,
-	})
-	_, _ = r2.enter(1, 0, 0, nil, 0)
-	_ = unix.Munmap(rm2)
-	r2.Close()
-	return nil
-}
-
-func testNetRecvMsgMultishotHeader() error {
-	r, err := openRing(16, ioRingSetupNoSQArray, 32)
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-	var cqHead uint32
-
-	const bgid = 3
-	ringMem, err := registerMmapPbufRing(r, bgid, 8)
-	if err != nil {
-		return err
-	}
-	defer unix.Munmap(ringMem)
-
-	bufs := make([]byte, 4*128)
-	for i := range uint16(4) {
-		writeBufRingEntry(ringMem, i, uint64(uintptr(unsafe.Pointer(&bufs[int(i)*128]))), 128, i)
-	}
-	storeBufRingTail(ringMem, 4)
-
-	u1, u1Addr, err := newLoopbackUDPSocket()
-	if err != nil {
-		return err
-	}
-	defer unix.Close(u1)
-	u2, u2Addr, err := newLoopbackUDPSocket()
-	if err != nil {
-		return err
-	}
-	defer unix.Close(u2)
-
-	tpl := rawMsgHdr{NameLen: uint32(unsafe.Sizeof(rawSockAddrIn{})), ControlLen: 0}
-	r.pushSQE(ioUringSQE{
-		Opcode:   ioRingOpRecvMsg,
-		Flags:    ioSQEBufferSelect,
-		IOPrio:   ioRingRecvMultishot,
-		FD:       int32(u2),
-		Addr:     uint64(uintptr(unsafe.Pointer(&tpl))),
-		BufIndex: bgid,
-		UserData: 10,
-	})
-	if n, errno := r.enter(1, 0, 0, nil, 0); errno != 0 || n != 1 {
-		return fmt.Errorf("submit mshot recvmsg = (%d, %v)", n, errno)
-	}
-
-	pkts := []string{"pkt-one", "pkt-two"}
-	for _, p := range pkts {
-		b := []byte(p)
-		if _, _, errno := syscall.Syscall6(unix.SYS_SENDTO, uintptr(u1), uintptr(unsafe.Pointer(&b[0])), uintptr(len(b)), 0, uintptr(unsafe.Pointer(&u2Addr)), unsafe.Sizeof(u2Addr)); errno != 0 {
-			return fmt.Errorf("sendto: %v", errno)
-		}
-	}
-
-	cqes, err := netWaitCQEs(r, &cqHead, 2, 5*time.Second)
-	if err != nil {
-		return err
-	}
-	for i, cqe := range cqes {
-		wantRes := int32(16 + tpl.NameLen + uint32(len(pkts[i])))
-		if cqe.Res != wantRes || cqe.Flags&ioRingCQEFMore == 0 || cqe.Flags&ioRingCQEFBuffer == 0 {
-			return fmt.Errorf("mshot recvmsg[%d] = %+v, want Res=%d F_MORE|F_BUFFER", i, cqe, wantRes)
-		}
-		bid := int(cqe.Flags >> ioRingCQEBufferShift)
-		base := bufs[bid*128 : (bid+1)*128]
-		hdr := (*rawRecvMsgOut)(unsafe.Pointer(&base[0]))
-		if hdr.NameLen != uint32(unsafe.Sizeof(rawSockAddrIn{})) || hdr.PayloadLen != uint32(len(pkts[i])) || hdr.ControlLen != 0 {
-			return fmt.Errorf("mshot recvmsg[%d] hdr = %+v", i, *hdr)
-		}
-		gotAddr := (*rawSockAddrIn)(unsafe.Pointer(&base[16]))
-		if gotAddr.Port != u1Addr.Port || gotAddr.Addr != u1Addr.Addr {
-			return fmt.Errorf("mshot recvmsg[%d] sender = %+v, want %+v", i, *gotAddr, u1Addr)
-		}
-		payload := string(base[16+tpl.NameLen : 16+tpl.NameLen+hdr.PayloadLen])
-		if payload != pkts[i] {
-			return fmt.Errorf("mshot recvmsg[%d] payload = %q, want %q", i, payload, pkts[i])
-		}
-	}
-
-	// Cancel multishot recvmsg.
-	_, err = netSubmitAndWait(r, &cqHead, ioUringSQE{
-		Opcode:   ioRingOpAsyncCancel,
-		Addr:     10,
-		UserData: 11,
-	})
-	if err != nil {
-		return err
-	}
-	_, err = netWaitCQEs(r, &cqHead, 1, 5*time.Second)
-	return err
-}
-
-func testNetAcceptMultishot() error {
-	r, err := openRing(16, ioRingSetupNoSQArray, 32)
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-	var cqHead uint32
-
-	lfd, bound, err := newLoopbackTCPListener()
-	if err != nil {
-		return err
-	}
-	defer unix.Close(lfd)
-
-	r.pushSQE(ioUringSQE{
-		Opcode:   ioRingOpAccept,
-		IOPrio:   ioRingAcceptMultishot,
-		FD:       int32(lfd),
-		OpFlags:  unix.SOCK_CLOEXEC,
-		UserData: 1,
-	})
-	if n, errno := r.enter(1, 0, 0, nil, 0); errno != 0 || n != 1 {
-		return fmt.Errorf("submit mshot accept = (%d, %v)", n, errno)
-	}
-
-	var clients [3]int
-	for i := range 3 {
-		cfd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+// withNetRing adapts fn to a subtest that runs on a new ring.
+func withNetRing(fn func(*netRing) error) func() error {
+	return func() error {
+		pr, err := openRing(16, ioRingSetupNoSQArray, 32)
 		if err != nil {
 			return err
 		}
-		clients[i] = cfd
-		defer unix.Close(cfd)
-		if _, _, errno := syscall.Syscall(unix.SYS_CONNECT, uintptr(cfd), uintptr(unsafe.Pointer(&bound)), unsafe.Sizeof(bound)); errno != 0 {
-			return fmt.Errorf("connect %d: %v", i, errno)
+		r, err := newNetRing(pr)
+		if err != nil {
+			pr.Close()
+			return err
+		}
+		defer r.release()
+		return fn(r)
+	}
+}
+
+// own closes fds when the ring is released.
+func (r *netRing) own(fds ...int) { r.fds = append(r.fds, fds...) }
+
+// alloc returns n zeroed bytes that stay in place.
+func (r *netRing) alloc(n int) []byte {
+	b := r.free[:n:n]
+	r.free = r.free[(n+15)&^15:]
+	return b
+}
+
+// str returns a copy of s that stays in place.
+func (r *netRing) str(s string) []byte {
+	b := r.alloc(len(s))
+	copy(b, s)
+	return b
+}
+
+func netAddr(b []byte) uint64 { return uint64(uintptr(unsafe.Pointer(&b[0]))) }
+
+// netPut stores v in the memory of r and returns the stored value and its
+// address.
+func netPut[T any](r *netRing, v T) (*T, uint64) {
+	b := r.alloc(int(unsafe.Sizeof(v)))
+	p := (*T)(unsafe.Pointer(&b[0]))
+	*p = v
+	return p, netAddr(b)
+}
+
+// msg stores a msghdr with one iovec for data.
+func (r *netRing) msg(data []byte, m rawMsgHdr) (*rawMsgHdr, uint64) {
+	_, m.Iov = netPut(r, probeIovec{Base: netAddr(data), Len: uint64(len(data))})
+	m.IovLen = 1
+	return netPut(r, m)
+}
+
+// submit submits sqes without waiting. It numbers their user data from 1.
+func (r *netRing) submit(sqes ...ioUringSQE) error {
+	for i, sqe := range sqes {
+		if sqe.UserData == 0 {
+			sqe.UserData = uint64(i + 1)
+		}
+		r.pushSQE(sqe)
+	}
+	if n, errno := r.enter(uint32(len(sqes)), 0, 0, nil, 0); errno != 0 || n != len(sqes) {
+		return fmt.Errorf("submit %d SQEs = (%d, %w)", len(sqes), n, errno)
+	}
+	return nil
+}
+
+// want waits for exactly the CQEs want, in order.
+func (r *netRing) want(step string, want ...ioUringCQE) error {
+	got, err := readCQEsWithTimeout(r.probeRing, len(want), netWait)
+	if err != nil {
+		return fmt.Errorf("%s: %w", step, err)
+	}
+	if !slices.Equal(got, want) {
+		return fmt.Errorf("%s: CQEs = %+v, want %+v", step, got, want)
+	}
+	return nil
+}
+
+// expect submits sqe and waits for its only CQE, which must have result res
+// and no flags.
+func (r *netRing) expect(step string, sqe ioUringSQE, res int32) error {
+	if err := r.submit(sqe); err != nil {
+		return fmt.Errorf("%s: %w", step, err)
+	}
+	return r.want(step, ioUringCQE{UserData: 1, Res: res})
+}
+
+// fd submits sqe and returns the descriptor or slot in its only CQE.
+func (r *netRing) fd(step string, sqe ioUringSQE) (int, error) {
+	if err := r.submit(sqe); err != nil {
+		return -1, fmt.Errorf("%s: %w", step, err)
+	}
+	got, err := readCQEsWithTimeout(r.probeRing, 1, netWait)
+	if err != nil {
+		return -1, fmt.Errorf("%s: %w", step, err)
+	}
+	if got[0].Res < 0 {
+		return -1, fmt.Errorf("%s: %w", step, unix.Errno(-got[0].Res))
+	}
+	return int(got[0].Res), nil
+}
+
+// cancel cancels the armed request with user data target and waits for both
+// CQEs.
+func (r *netRing) cancel(target uint64) error {
+	const cancelUD = 0xca
+	if err := r.submit(ioUringSQE{Opcode: ioRingOpAsyncCancel, Addr: target, UserData: cancelUD}); err != nil {
+		return err
+	}
+	got, err := readCQEsWithTimeout(r.probeRing, 2, netWait)
+	if err != nil {
+		return fmt.Errorf("cancel: %w", err)
+	}
+	for _, want := range []ioUringCQE{
+		{UserData: cancelUD},
+		{UserData: target, Res: -int32(unix.ECANCELED)},
+	} {
+		if !slices.Contains(got, want) {
+			return fmt.Errorf("cancel CQEs = %+v, want %+v among them", got, want)
+		}
+	}
+	return nil
+}
+
+func netBufSQE(op uint8, fd int, buf []byte, msgFlags uint32) ioUringSQE {
+	return ioUringSQE{Opcode: op, FD: int32(fd), Addr: netAddr(buf), Len: uint32(len(buf)), OpFlags: msgFlags}
+}
+
+func netLinked(sqe ioUringSQE) ioUringSQE {
+	sqe.Flags |= ioSQEIOLink
+	return sqe
+}
+
+// socket opens a socket that the ring owns.
+func (r *netRing) socket(domain, typ int) (int, error) {
+	fd, err := unix.Socket(domain, typ|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return -1, fmt.Errorf("socket: %w", err)
+	}
+	r.own(fd)
+	return fd, nil
+}
+
+// bound opens an IPv4 socket on a free loopback port and returns its address.
+func (r *netRing) bound(typ int) (int, *unix.SockaddrInet4, error) {
+	fd, err := r.socket(unix.AF_INET, typ)
+	if err != nil {
+		return -1, nil, err
+	}
+	if err := unix.Bind(fd, &unix.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}); err != nil {
+		return -1, nil, fmt.Errorf("bind: %w", err)
+	}
+	if typ == unix.SOCK_STREAM {
+		if err := unix.Listen(fd, 16); err != nil {
+			return -1, nil, fmt.Errorf("listen: %w", err)
+		}
+	}
+	sa, err := unix.Getsockname(fd)
+	if err != nil {
+		return -1, nil, fmt.Errorf("getsockname: %w", err)
+	}
+	in4, ok := sa.(*unix.SockaddrInet4)
+	if !ok {
+		return -1, nil, fmt.Errorf("getsockname returned %T", sa)
+	}
+	return fd, in4, nil
+}
+
+// dial connects a TCP socket to sa.
+func (r *netRing) dial(sa unix.Sockaddr) (int, error) {
+	fd, err := r.socket(unix.AF_INET, unix.SOCK_STREAM)
+	if err != nil {
+		return -1, err
+	}
+	if err := unix.Connect(fd, sa); err != nil {
+		return -1, fmt.Errorf("connect: %w", err)
+	}
+	return fd, nil
+}
+
+// tcpPair returns a connected pair of loopback TCP sockets.
+func (r *netRing) tcpPair() (client, server int, err error) {
+	listener, sa, err := r.bound(unix.SOCK_STREAM)
+	if err != nil {
+		return -1, -1, err
+	}
+	if client, err = r.dial(sa); err != nil {
+		return -1, -1, err
+	}
+	if server, _, err = unix.Accept4(listener, unix.SOCK_CLOEXEC); err != nil {
+		return -1, -1, fmt.Errorf("accept: %w", err)
+	}
+	r.own(server)
+	return client, server, nil
+}
+
+// rawInet4 returns the struct sockaddr_in of sa.
+func rawInet4(sa *unix.SockaddrInet4) unix.RawSockaddrInet4 {
+	return unix.RawSockaddrInet4{
+		Family: unix.AF_INET,
+		Port:   uint16(sa.Port>>8) | uint16(sa.Port<<8),
+		Addr:   sa.Addr,
+	}
+}
+
+func netWrite(fd int, s string) error {
+	if n, err := unix.Write(fd, []byte(s)); err != nil || n != len(s) {
+		return fmt.Errorf("write = (%d, %w), want %d", n, err, len(s))
+	}
+	return nil
+}
+
+func netRead(fd int, want string) error {
+	buf := make([]byte, len(want)+1)
+	if n, err := unix.Read(fd, buf); err != nil || string(buf[:n]) != want {
+		return fmt.Errorf("read = (%q, %w), want %q", buf[:max(n, 0)], err, want)
+	}
+	return nil
+}
+
+func wantBuf(step string, got []byte, want string) error {
+	if string(got) != want {
+		return fmt.Errorf("%s: buffer = %q, want %q", step, got, want)
+	}
+	return nil
+}
+
+// waitReadable waits until fd has data.
+func waitReadable(fd int) error {
+	pfd := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+	for {
+		n, err := unix.Poll(pfd, int(netWait/time.Millisecond))
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil || n != 1 {
+			return fmt.Errorf("poll = (%d, %w), want 1", n, err)
+		}
+		return nil
+	}
+}
+
+func testNetSendRecv(r *netRing) error {
+	client, server, err := r.tcpPair()
+	if err != nil {
+		return err
+	}
+	const text = "tcp-loopback-send-recv"
+	buf := r.alloc(len(text))
+	if err := r.submit(netBufSQE(ioRingOpRecv, server, buf, unix.MSG_WAITALL), netBufSQE(ioRingOpSend, client, r.str(text), 0)); err != nil {
+		return err
+	}
+	got, err := readCQEsWithTimeout(r.probeRing, 2, netWait)
+	if err != nil {
+		return err
+	}
+	for _, cqe := range got {
+		if cqe.Res != int32(len(text)) {
+			return fmt.Errorf("TCP CQE = %+v, want result %d", cqe, len(text))
+		}
+	}
+	if err := wantBuf("TCP RECV", buf, text); err != nil {
+		return err
+	}
+
+	// SEND to an address takes the address in addr2 and its length in addr_len.
+	from, _, err := r.bound(unix.SOCK_DGRAM)
+	if err != nil {
+		return err
+	}
+	to, toAddr, err := r.bound(unix.SOCK_DGRAM)
+	if err != nil {
+		return err
+	}
+	send := netBufSQE(ioRingOpSend, from, r.str("udp-sendto"), 0)
+	_, send.Off = netPut(r, rawInet4(toAddr))
+	send.SpliceFD = unix.SizeofSockaddrInet4
+	if err := r.expect("UDP SEND", send, 10); err != nil {
+		return err
+	}
+	buf = r.alloc(32)
+	if err := r.expect("UDP RECV", netBufSQE(ioRingOpRecv, to, buf, 0), 10); err != nil {
+		return err
+	}
+	return wantBuf("UDP RECV", buf[:10], "udp-sendto")
+}
+
+func testNetSendMsgRecvMsgSCMRights(r *netRing) error {
+	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("socketpair: %w", err)
+	}
+	r.own(pair[:]...)
+	sendRights := func(fd int) ioUringSQE {
+		control := r.str(string(unix.UnixRights(fd)))
+		_, msg := r.msg(r.str("fdpass"), rawMsgHdr{Control: netAddr(control), ControlLen: uint64(len(control))})
+		return ioUringSQE{Opcode: ioRingOpSendMsg, FD: int32(pair[0]), Addr: msg}
+	}
+	// Linux scm_fp_copy refuses to pass an io_uring descriptor.
+	if err := r.expect("SENDMSG with a ring descriptor", sendRights(r.probeRing.fd), -int32(unix.EINVAL)); err != nil {
+		return err
+	}
+	if err := unix.Sendmsg(pair[0], []byte("x"), unix.UnixRights(r.probeRing.fd), nil, 0); !errors.Is(err, unix.EINVAL) {
+		return fmt.Errorf("sendmsg with a ring descriptor = %w, want EINVAL", err)
+	}
+
+	var pipe [2]int
+	if err := unix.Pipe2(pipe[:], unix.O_CLOEXEC); err != nil {
+		return fmt.Errorf("pipe2: %w", err)
+	}
+	r.own(pipe[:]...)
+	if err := netWrite(pipe[1], "scm-pipe-ok"); err != nil {
+		return err
+	}
+	if err := r.expect("SENDMSG", sendRights(pipe[0]), 6); err != nil {
+		return err
+	}
+	buf, control := r.alloc(16), r.alloc(unix.CmsgSpace(4))
+	hdr, msg := r.msg(buf, rawMsgHdr{Control: netAddr(control), ControlLen: uint64(len(control))})
+	recv := ioUringSQE{Opcode: ioRingOpRecvMsg, FD: int32(pair[1]), Addr: msg, OpFlags: unix.MSG_CMSG_CLOEXEC}
+	if err := r.expect("RECVMSG", recv, 6); err != nil {
+		return err
+	}
+	if err := wantBuf("RECVMSG", buf[:6], "fdpass"); err != nil {
+		return err
+	}
+	scms, err := unix.ParseSocketControlMessage(control[:hdr.ControlLen])
+	if err != nil || len(scms) != 1 {
+		return fmt.Errorf("RECVMSG control messages = (%+v, %w), want 1", scms, err)
+	}
+	fds, err := unix.ParseUnixRights(&scms[0])
+	if err != nil || len(fds) != 1 {
+		return fmt.Errorf("RECVMSG rights = (%v, %w), want 1 descriptor", fds, err)
+	}
+	r.own(fds...)
+	return netRead(fds[0], "scm-pipe-ok")
+}
+
+func testNetShutdown(r *netRing) error {
+	client, server, err := r.tcpPair()
+	if err != nil {
+		return err
+	}
+	if err := r.expect("SHUTDOWN", ioUringSQE{Opcode: ioRingOpShutdown, FD: int32(client), Len: unix.SHUT_WR}, 0); err != nil {
+		return err
+	}
+	if err := r.submit(netBufSQE(ioRingOpRecv, server, r.alloc(8), 0)); err != nil {
+		return err
+	}
+	// Linux tcp_inq_hint counts a received FIN as unread data.
+	return r.want("RECV at the end of the stream", ioUringCQE{UserData: 1, Flags: ioRingCQEFSockNonEmpty})
+}
+
+func testNetSendZCNotif(r *netRing) error {
+	client, server, err := r.tcpPair()
+	if err != nil {
+		return err
+	}
+	const text = "zerocopy-payload"
+	send := netBufSQE(ioRingOpSendZC, client, r.str(text), 0)
+	send.IOPrio = ioRingSendZCReportUsage
+	if err := r.submit(send); err != nil {
+		return err
+	}
+	// The result has the sign bit set: IORING_NOTIF_USAGE_ZC_COPIED.
+	copied := uint32(ioRingNotifUsageZCCopied)
+	if err := r.want("SEND_ZC",
+		ioUringCQE{UserData: 1, Res: int32(len(text)), Flags: ioRingCQEFMore},
+		ioUringCQE{UserData: 1, Res: int32(copied), Flags: ioRingCQEFNotif}); err != nil {
+		return err
+	}
+	return netRead(server, text)
+}
+
+func testNetSendMsgZC(r *netRing) error {
+	from, _, err := r.bound(unix.SOCK_DGRAM)
+	if err != nil {
+		return err
+	}
+	to, toAddr, err := r.bound(unix.SOCK_DGRAM)
+	if err != nil {
+		return err
+	}
+	const text = "sendmsg-zc-udp"
+	_, name := netPut(r, rawInet4(toAddr))
+	_, msg := r.msg(r.str(text), rawMsgHdr{Name: name, NameLen: unix.SizeofSockaddrInet4})
+	if err := r.submit(ioUringSQE{Opcode: ioRingOpSendMsgZC, FD: int32(from), Addr: msg}); err != nil {
+		return err
+	}
+	if err := r.want("SENDMSG_ZC",
+		ioUringCQE{UserData: 1, Res: int32(len(text)), Flags: ioRingCQEFMore},
+		ioUringCQE{UserData: 1, Flags: ioRingCQEFNotif}); err != nil {
+		return err
+	}
+	return netRead(to, text)
+}
+
+func testNetPollFirst(r *netRing) error {
+	client, server, err := r.tcpPair()
+	if err != nil {
+		return err
+	}
+	if err := netWrite(client, "pollfirst"); err != nil {
+		return err
+	}
+	buf := r.alloc(9)
+	recv := netBufSQE(ioRingOpRecv, server, buf, unix.MSG_WAITALL)
+	recv.IOPrio = ioRingRecvSendPollFirst
+	if err := r.expect("RECV with IORING_RECVSEND_POLL_FIRST", recv, 9); err != nil {
+		return err
+	}
+	return wantBuf("RECV with IORING_RECVSEND_POLL_FIRST", buf, "pollfirst")
+}
+
+func testNetSockNonEmpty(r *netRing) error {
+	client, server, err := r.tcpPair()
+	if err != nil {
+		return err
+	}
+	if err := netWrite(client, "0123456789"); err != nil {
+		return err
+	}
+	if err := waitReadable(server); err != nil {
+		return err
+	}
+	buf := r.alloc(10)
+	if err := r.submit(netBufSQE(ioRingOpRecv, server, buf[:4], 0)); err != nil {
+		return err
+	}
+	if err := r.want("first RECV", ioUringCQE{UserData: 1, Res: 4, Flags: ioRingCQEFSockNonEmpty}); err != nil {
+		return err
+	}
+	if err := r.expect("second RECV", netBufSQE(ioRingOpRecv, server, buf[4:], unix.MSG_WAITALL), 6); err != nil {
+		return err
+	}
+	return wantBuf("RECV", buf, "0123456789")
+}
+
+func testNetShortWaitall(r *netRing) error {
+	client, server, err := r.tcpPair()
+	if err != nil {
+		return err
+	}
+	buf := r.alloc(8)
+	nop := ioUringSQE{Opcode: ioRingOpNOP}
+	// Linux io_recv fails a short receive only with MSG_WAITALL.
+	for _, tc := range []struct {
+		name    string
+		flags   uint32
+		nextRes int32
+	}{
+		{"short RECV", 0, 0},
+		{"short RECV with MSG_WAITALL", unix.MSG_WAITALL | unix.MSG_DONTWAIT, -int32(unix.ECANCELED)},
+	} {
+		if err := netWrite(client, "1234"); err != nil {
+			return err
+		}
+		if err := waitReadable(server); err != nil {
+			return err
+		}
+		if err := r.submit(netLinked(netBufSQE(ioRingOpRecv, server, buf, tc.flags)), nop); err != nil {
+			return err
+		}
+		if err := r.want(tc.name, ioUringCQE{UserData: 1, Res: 4}, ioUringCQE{UserData: 2, Res: tc.nextRes}); err != nil {
+			return err
 		}
 	}
 
-	cqes, err := netWaitCQEs(r, &cqHead, 3, 5*time.Second)
-	if err != nil {
+	// MSG_WAITALL collects two writes and keeps the link.
+	if err := r.submit(netLinked(netBufSQE(ioRingOpRecv, server, buf, unix.MSG_WAITALL)), nop); err != nil {
 		return err
 	}
-	for i, cqe := range cqes {
-		if cqe.Res < 0 || cqe.Flags&ioRingCQEFMore == 0 {
-			return fmt.Errorf("mshot accept[%d] = %+v, want fd>=0 with F_MORE", i, cqe)
-		}
-		_ = unix.Close(int(cqe.Res))
-	}
-
-	// Cancel multishot accept and verify clean termination.
-	r.pushSQE(ioUringSQE{
-		Opcode:   ioRingOpAsyncCancel,
-		Addr:     1,
-		UserData: 2,
-	})
-	if n, errno := r.enter(1, 0, 0, nil, 0); errno != 0 || n != 1 {
-		return fmt.Errorf("cancel mshot accept = (%d, %v)", n, errno)
-	}
-	cqes, err = netWaitCQEs(r, &cqHead, 2, 5*time.Second)
-	if err != nil {
-		return err
-	}
-	sawTerm := false
-	for _, cqe := range cqes {
-		if cqe.UserData == 1 && cqe.Res == -int32(unix.ECANCELED) && cqe.Flags&ioRingCQEFMore == 0 {
-			sawTerm = true
-		}
-	}
-	if !sawTerm {
-		return fmt.Errorf("missing terminal ECANCELED for multishot accept: %+v", cqes)
-	}
-
-	// Also verify ring close with armed multishot accept.
-	r2, err := openRing(8, ioRingSetupNoSQArray, 16)
-	if err != nil {
-		return err
-	}
-	r2.pushSQE(ioUringSQE{
-		Opcode:   ioRingOpAccept,
-		IOPrio:   ioRingAcceptMultishot,
-		FD:       int32(lfd),
-		UserData: 9,
-	})
-	_, _ = r2.enter(1, 0, 0, nil, 0)
-	r2.Close()
-	return nil
-}
-
-func testNetAcceptDirectAlloc() error {
-	r, err := openRing(16, ioRingSetupNoSQArray, 32)
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-	var cqHead uint32
-
-	reg := ioUringRsrcRegister{Nr: 8, Flags: ioRingRsrcRegisterSparse}
-	if _, errno := r.register(ioRingRegisterFiles2, unsafe.Pointer(&reg), uint32(unsafe.Sizeof(reg))); errno != 0 {
-		return fmt.Errorf("REGISTER_FILES2 sparse: %v", errno)
-	}
-
-	lfd, bound, err := newLoopbackTCPListener()
-	if err != nil {
-		return err
-	}
-	defer unix.Close(lfd)
-
-	cfd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
-	if err != nil {
-		return err
-	}
-	defer unix.Close(cfd)
-	if _, _, errno := syscall.Syscall(unix.SYS_CONNECT, uintptr(cfd), uintptr(unsafe.Pointer(&bound)), unsafe.Sizeof(bound)); errno != 0 {
-		return fmt.Errorf("connect: %v", errno)
-	}
-
-	var peer rawSockAddrIn
-	peerLen := uint32(unsafe.Sizeof(peer))
-	cqes, err := netSubmitAndWait(r, &cqHead, ioUringSQE{
-		Opcode:   ioRingOpAccept,
-		FD:       int32(lfd),
-		Addr:     uint64(uintptr(unsafe.Pointer(&peer))),
-		Off:      uint64(uintptr(unsafe.Pointer(&peerLen))),
-		SpliceFD: -1, // IORING_FILE_INDEX_ALLOC
-		UserData: 1,
-	})
-	if err != nil {
-		return err
-	}
-	slot := cqes[0].Res
-	if slot < 0 || peer.Family != unix.AF_INET {
-		return fmt.Errorf("direct accept = (%+v, peer=%+v)", cqes[0], peer)
-	}
-
-	// Send from client and receive on the direct slot using IOSQE_FIXED_FILE.
-	if _, err := unix.Write(cfd, []byte("direct-ok")); err != nil {
-		return err
-	}
-	buf := make([]byte, 9)
-	cqes, err = netSubmitAndWait(r, &cqHead, ioUringSQE{
-		Opcode:   ioRingOpRecv,
-		Flags:    ioSQEFixedFile,
-		FD:       slot,
-		Addr:     uint64(uintptr(unsafe.Pointer(&buf[0]))),
-		Len:      uint32(len(buf)),
-		OpFlags:  unix.MSG_WAITALL,
-		UserData: 2,
-	})
-	if err != nil || cqes[0].Res != 9 || string(buf) != "direct-ok" {
-		return fmt.Errorf("direct recv = (%+v, %q, %v)", cqes, buf, err)
-	}
-	return nil
-}
-
-func testNetConnectInProgress() error {
-	r, err := openRing(16, ioRingSetupNoSQArray, 32)
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-	var cqHead uint32
-
-	lfd, bound, err := newLoopbackTCPListener()
-	if err != nil {
-		return err
-	}
-	defer unix.Close(lfd)
-
-	// Non-blocking TCP socket still completes async IORING_OP_CONNECT with 0.
-	cfd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
-	if err != nil {
-		return err
-	}
-	defer unix.Close(cfd)
-
-	cqes, err := netSubmitAndWait(r, &cqHead, ioUringSQE{
-		Opcode:   ioRingOpConnect,
-		FD:       int32(cfd),
-		Addr:     uint64(uintptr(unsafe.Pointer(&bound))),
-		Off:      uint64(unsafe.Sizeof(bound)),
-		UserData: 1,
-	})
-	if err != nil || cqes[0].Res != 0 {
-		return fmt.Errorf("CONNECT(listening) = (%+v, %v), want Res=0", cqes, err)
-	}
-	sfd, _, err := unix.Accept4(lfd, unix.SOCK_CLOEXEC)
-	if err != nil {
-		return err
-	}
-	_ = unix.Close(sfd)
-
-	// Connecting to an unbound loopback port must fail asynchronously with ECONNREFUSED.
-	_ = unix.Close(lfd)
-	cfd2, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
-	if err != nil {
-		return err
-	}
-	defer unix.Close(cfd2)
-	cqes, err = netSubmitAndWait(r, &cqHead, ioUringSQE{
-		Opcode:   ioRingOpConnect,
-		FD:       int32(cfd2),
-		Addr:     uint64(uintptr(unsafe.Pointer(&bound))),
-		Off:      uint64(unsafe.Sizeof(bound)),
-		UserData: 2,
-	})
-	if err != nil || cqes[0].Res != -int32(unix.ECONNREFUSED) {
-		return fmt.Errorf("CONNECT(closed port) = (%+v, %v), want -ECONNREFUSED", cqes, err)
-	}
-	return nil
-}
-
-func testNetShutdown() error {
-	r, err := openRing(8, ioRingSetupNoSQArray, 16)
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-	var cqHead uint32
-
-	c, s, err := newLoopbackTCPPair()
-	if err != nil {
-		return err
-	}
-	defer unix.Close(c)
-	defer unix.Close(s)
-
-	cqes, err := netSubmitAndWait(r, &cqHead, ioUringSQE{
-		Opcode:   ioRingOpShutdown,
-		FD:       int32(c),
-		Len:      unix.SHUT_WR,
-		UserData: 1,
-	})
-	if err != nil || cqes[0].Res != 0 {
-		return fmt.Errorf("SHUTDOWN = (%+v, %v), want 0", cqes, err)
-	}
-	buf := make([]byte, 8)
-	cqes, err = netSubmitAndWait(r, &cqHead, ioUringSQE{
-		Opcode:   ioRingOpRecv,
-		FD:       int32(s),
-		Addr:     uint64(uintptr(unsafe.Pointer(&buf[0]))),
-		Len:      uint32(len(buf)),
-		UserData: 2,
-	})
-	if err != nil || cqes[0].Res != 0 {
-		return fmt.Errorf("RECV after SHUT_WR = (%+v, %v), want 0", cqes, err)
-	}
-	return nil
-}
-
-func testNetSocketDirect() error {
-	r, err := openRing(8, ioRingSetupNoSQArray, 16)
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-	var cqHead uint32
-
-	reg := ioUringRsrcRegister{Nr: 4, Flags: ioRingRsrcRegisterSparse}
-	if _, errno := r.register(ioRingRegisterFiles2, unsafe.Pointer(&reg), uint32(unsafe.Sizeof(reg))); errno != 0 {
-		return fmt.Errorf("REGISTER_FILES2: %v", errno)
-	}
-
-	cqes, err := netSubmitAndWait(r, &cqHead, ioUringSQE{
-		Opcode:   ioRingOpSocket,
-		FD:       unix.AF_INET,
-		Off:      unix.SOCK_STREAM,
-		SpliceFD: -1, // IORING_FILE_INDEX_ALLOC
-		UserData: 1,
-	})
-	if err != nil || cqes[0].Res != 0 {
-		return fmt.Errorf("SOCKET(direct alloc) = (%+v, %v), want slot 0", cqes, err)
-	}
-	sa := makeLoopbackAddr(0)
-	cqes, err = netSubmitAndWait(r, &cqHead, ioUringSQE{
-		Opcode:   ioRingOpBind,
-		Flags:    ioSQEFixedFile,
-		FD:       0,
-		Addr:     uint64(uintptr(unsafe.Pointer(&sa))),
-		Off:      uint64(unsafe.Sizeof(sa)),
-		UserData: 2,
-	})
-	if err != nil || cqes[0].Res != 0 {
-		return fmt.Errorf("BIND(direct) = (%+v, %v), want 0", cqes, err)
-	}
-	return nil
-}
-
-func testNetBindListen() error {
-	r, err := openRing(8, ioRingSetupNoSQArray, 16)
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-	var cqHead uint32
-
-	cqes, err := netSubmitAndWait(r, &cqHead, ioUringSQE{
-		Opcode:   ioRingOpSocket,
-		FD:       unix.AF_INET,
-		Off:      unix.SOCK_STREAM | unix.SOCK_CLOEXEC,
-		UserData: 1,
-	})
-	if err != nil || cqes[0].Res < 0 {
-		return fmt.Errorf("SOCKET = (%+v, %v)", cqes, err)
-	}
-	lfd := int(cqes[0].Res)
-	defer unix.Close(lfd)
-
-	sa := makeLoopbackAddr(0)
-	cqes, err = netSubmitAndWait(r, &cqHead,
-		ioUringSQE{
-			Opcode:   ioRingOpBind,
-			Flags:    ioSQEIOLink,
-			FD:       int32(lfd),
-			Addr:     uint64(uintptr(unsafe.Pointer(&sa))),
-			Off:      uint64(unsafe.Sizeof(sa)),
-			UserData: 2,
-		},
-		ioUringSQE{
-			Opcode:   ioRingOpListen,
-			FD:       int32(lfd),
-			Len:      8,
-			UserData: 3,
-		},
-	)
-	if err != nil || cqes[0].Res != 0 || cqes[1].Res != 0 {
-		return fmt.Errorf("BIND+LISTEN = (%+v, %v)", cqes, err)
-	}
-	return nil
-}
-
-func testNetSendZCNotif() error {
-	r, err := openRing(16, ioRingSetupNoSQArray, 32)
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-	var cqHead uint32
-
-	c, s, err := newLoopbackTCPPair()
-	if err != nil {
-		return err
-	}
-	defer unix.Close(c)
-	defer unix.Close(s)
-
-	data := []byte("zerocopy-payload")
-	r.pushSQE(ioUringSQE{
-		Opcode:   ioRingOpSendZC,
-		IOPrio:   ioRingSendZCReportUsage,
-		FD:       int32(c),
-		Addr:     uint64(uintptr(unsafe.Pointer(&data[0]))),
-		Len:      uint32(len(data)),
-		UserData: 50,
-	})
-	if n, errno := r.enter(1, 0, 0, nil, 0); errno != 0 || n != 1 {
-		return fmt.Errorf("enter SEND_ZC = (%d, %v)", n, errno)
-	}
-	cqes, err := netWaitCQEs(r, &cqHead, 2, 5*time.Second)
-	if err != nil {
-		return err
-	}
-	if cqes[0].UserData != 50 || cqes[0].Res != int32(len(data)) || cqes[0].Flags != ioRingCQEFMore {
-		return fmt.Errorf("SEND_ZC cqe[0] = %+v, want Res=%d F_MORE", cqes[0], len(data))
-	}
-	if cqes[1].UserData != 50 || uint32(cqes[1].Res) != ioRingNotifUsageZCCopied || cqes[1].Flags != ioRingCQEFNotif {
-		return fmt.Errorf("SEND_ZC cqe[1] = %+v, want ZC_COPIED F_NOTIF", cqes[1])
-	}
-
-	got := make([]byte, len(data))
-	if _, err := unix.Read(s, got); err != nil || !bytes.Equal(got, data) {
-		return fmt.Errorf("peer read = (%q, %v), want %q", got, err, data)
-	}
-	return nil
-}
-
-func testNetSendMsgZC() error {
-	r, err := openRing(16, ioRingSetupNoSQArray, 32)
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-	var cqHead uint32
-
-	u1, _, err := newLoopbackUDPSocket()
-	if err != nil {
-		return err
-	}
-	defer unix.Close(u1)
-	u2, u2Addr, err := newLoopbackUDPSocket()
-	if err != nil {
-		return err
-	}
-	defer unix.Close(u2)
-
-	payload := []byte("sendmsg-zc-udp")
-	iov := rawIOVec{Base: uint64(uintptr(unsafe.Pointer(&payload[0]))), Len: uint64(len(payload))}
-	msg := rawMsgHdr{
-		Name:    uint64(uintptr(unsafe.Pointer(&u2Addr))),
-		NameLen: uint32(unsafe.Sizeof(u2Addr)),
-		Iov:     uint64(uintptr(unsafe.Pointer(&iov))),
-		IovLen:  1,
-	}
-	r.pushSQE(ioUringSQE{
-		Opcode:   ioRingOpSendMsgZC,
-		FD:       int32(u1),
-		Addr:     uint64(uintptr(unsafe.Pointer(&msg))),
-		UserData: 60,
-	})
-	if n, errno := r.enter(1, 0, 0, nil, 0); errno != 0 || n != 1 {
-		return fmt.Errorf("enter SENDMSG_ZC = (%d, %v)", n, errno)
-	}
-	cqes, err := netWaitCQEs(r, &cqHead, 2, 5*time.Second)
-	if err != nil {
-		return err
-	}
-	if cqes[0].Res != int32(len(payload)) || cqes[0].Flags != ioRingCQEFMore {
-		return fmt.Errorf("SENDMSG_ZC cqe[0] = %+v", cqes[0])
-	}
-	if cqes[1].Res != 0 || cqes[1].Flags != ioRingCQEFNotif {
-		return fmt.Errorf("SENDMSG_ZC cqe[1] = %+v, want Res=0 F_NOTIF", cqes[1])
-	}
-
-	got := make([]byte, 32)
-	n, _, err := unix.Recvfrom(u2, got, 0)
-	if err != nil || string(got[:n]) != string(payload) {
-		return fmt.Errorf("udp recv = (%q, %v), want %q", got[:n], err, payload)
-	}
-	return nil
-}
-
-func testNetPollFirst() error {
-	r, err := openRing(16, ioRingSetupNoSQArray, 32)
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-	var cqHead uint32
-
-	c, s, err := newLoopbackTCPPair()
-	if err != nil {
-		return err
-	}
-	defer unix.Close(c)
-	defer unix.Close(s)
-
-	if _, err := unix.Write(c, []byte("pollfirst")); err != nil {
-		return err
-	}
-	buf := make([]byte, 9)
-	r.pushSQE(ioUringSQE{
-		Opcode:   ioRingOpRecv,
-		IOPrio:   ioRingRecvSendPollFirst,
-		FD:       int32(s),
-		Addr:     uint64(uintptr(unsafe.Pointer(&buf[0]))),
-		Len:      uint32(len(buf)),
-		OpFlags:  unix.MSG_WAITALL,
-		UserData: 1,
-	})
-	if n, errno := r.enter(1, 0, 0, nil, 0); errno != 0 || n != 1 {
-		return fmt.Errorf("enter POLL_FIRST = (%d, %v)", n, errno)
-	}
-	cqes, err := netWaitCQEs(r, &cqHead, 1, 5*time.Second)
-	if err != nil || cqes[0].Res != 9 || string(buf) != "pollfirst" {
-		return fmt.Errorf("POLL_FIRST recv = (%+v, %q, %v)", cqes, buf, err)
-	}
-	return nil
-}
-
-func testNetSockNonEmpty() error {
-	r, err := openRing(8, ioRingSetupNoSQArray, 16)
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-	var cqHead uint32
-
-	c, s, err := newLoopbackTCPPair()
-	if err != nil {
-		return err
-	}
-	defer unix.Close(c)
-	defer unix.Close(s)
-
-	if _, err := unix.Write(c, []byte("0123456789")); err != nil {
-		return err
-	}
-	// Wait until all 10 bytes have arrived on s before checking SOCK_NONEMPTY.
-	pfd := []unix.PollFd{{Fd: int32(s), Events: unix.POLLIN}}
-	if _, err := unix.Poll(pfd, 5000); err != nil {
-		return err
-	}
-
-	buf := make([]byte, 10)
-	cqes, err := netSubmitAndWait(r, &cqHead, ioUringSQE{
-		Opcode:   ioRingOpRecv,
-		FD:       int32(s),
-		Addr:     uint64(uintptr(unsafe.Pointer(&buf[0]))),
-		Len:      4,
-		UserData: 1,
-	})
-	if err != nil || cqes[0].Res != 4 || cqes[0].Flags&ioRingCQEFSockNonEmpty == 0 {
-		return fmt.Errorf("first recv = (%+v, %v), want Res=4 with F_SOCK_NONEMPTY", cqes, err)
-	}
-	cqes, err = netSubmitAndWait(r, &cqHead, ioUringSQE{
-		Opcode:   ioRingOpRecv,
-		FD:       int32(s),
-		Addr:     uint64(uintptr(unsafe.Pointer(&buf[4]))),
-		Len:      6,
-		OpFlags:  unix.MSG_WAITALL,
-		UserData: 2,
-	})
-	if err != nil || cqes[0].Res != 6 || cqes[0].Flags&ioRingCQEFSockNonEmpty != 0 {
-		return fmt.Errorf("second recv = (%+v, %v), want Res=6 without F_SOCK_NONEMPTY", cqes, err)
-	}
-	if string(buf) != "0123456789" {
-		return fmt.Errorf("buf = %q, want 0123456789", buf)
-	}
-	return nil
-}
-
-func testNetLinkAcceptRecv() error {
-	r, err := openRing(16, ioRingSetupNoSQArray, 32)
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-	var cqHead uint32
-
-	lfd, bound, err := newLoopbackTCPListener()
-	if err != nil {
-		return err
-	}
-	defer unix.Close(lfd)
-
-	// Pair already connected for the linked RECV after ACCEPT completes.
-	c2, s2, err := newLoopbackTCPPair()
-	if err != nil {
-		return err
-	}
-	defer unix.Close(c2)
-	defer unix.Close(s2)
-
-	if _, err := unix.Write(c2, []byte("after-accept")); err != nil {
-		return err
-	}
-	recvBuf := make([]byte, 12)
-
-	// Submit ACCEPT linked to RECV; ACCEPT arms until a client connects.
-	r.pushSQE(ioUringSQE{
-		Opcode:   ioRingOpAccept,
-		Flags:    ioSQEIOLink,
-		FD:       int32(lfd),
-		OpFlags:  unix.SOCK_CLOEXEC,
-		UserData: 1,
-	})
-	r.pushSQE(ioUringSQE{
-		Opcode:   ioRingOpRecv,
-		FD:       int32(s2),
-		Addr:     uint64(uintptr(unsafe.Pointer(&recvBuf[0]))),
-		Len:      12,
-		OpFlags:  unix.MSG_WAITALL,
-		UserData: 2,
-	})
-	if n, errno := r.enter(2, 0, 0, nil, 0); errno != 0 || n != 2 {
-		return fmt.Errorf("submit accept->recv = (%d, %v)", n, errno)
-	}
-
-	cfd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
-	if err != nil {
-		return err
-	}
-	defer unix.Close(cfd)
-	if _, _, errno := syscall.Syscall(unix.SYS_CONNECT, uintptr(cfd), uintptr(unsafe.Pointer(&bound)), unsafe.Sizeof(bound)); errno != 0 {
-		return fmt.Errorf("connect: %v", errno)
-	}
-
-	cqes, err := netWaitCQEs(r, &cqHead, 2, 5*time.Second)
-	if err != nil {
-		return err
-	}
-	if cqes[0].UserData != 1 || cqes[0].Res < 0 {
-		return fmt.Errorf("linked accept = %+v", cqes[0])
-	}
-	_ = unix.Close(int(cqes[0].Res))
-	if cqes[1].UserData != 2 || cqes[1].Res != 12 || string(recvBuf) != "after-accept" {
-		return fmt.Errorf("linked recv = (%+v, %q)", cqes[1], recvBuf)
-	}
-	return nil
-}
-
-func testNetShortWaitall() error {
-	r, err := openRing(16, ioRingSetupNoSQArray, 32)
-	if err != nil {
-		return err
-	}
-	defer r.Close()
-	var cqHead uint32
-
-	c, s, err := newLoopbackTCPPair()
-	if err != nil {
-		return err
-	}
-	defer unix.Close(c)
-	defer unix.Close(s)
-
-	// Short RECV (4 of 10 bytes) WITHOUT MSG_WAITALL does NOT break IOSQE_IO_LINK
-	// (Linux v6.12 io_uring/net.c sets min_ret only when MSG_WAITALL is set).
-	if _, err := unix.Write(c, []byte("1234")); err != nil {
-		return err
-	}
-	pfd := []unix.PollFd{{Fd: int32(s), Events: unix.POLLIN}}
-	if _, err := unix.Poll(pfd, 5000); err != nil {
-		return err
-	}
-
-	buf := make([]byte, 10)
-	cqes, err := netSubmitAndWait(r, &cqHead,
-		ioUringSQE{
-			Opcode:   ioRingOpRecv,
-			Flags:    ioSQEIOLink,
-			FD:       int32(s),
-			Addr:     uint64(uintptr(unsafe.Pointer(&buf[0]))),
-			Len:      10,
-			UserData: 1,
-		},
-		ioUringSQE{
-			Opcode:   ioRingOpNOP,
-			UserData: 2,
-		},
-	)
-	if err != nil {
-		return err
-	}
-	if cqes[0].UserData != 1 || cqes[0].Res != 4 {
-		return fmt.Errorf("short recv = %+v, want Res=4", cqes[0])
-	}
-	if cqes[1].UserData != 2 || cqes[1].Res != 0 {
-		return fmt.Errorf("linked NOP after non-MSG_WAITALL short recv = %+v, want Res=0", cqes[1])
-	}
-
-	// Short RECV WITH MSG_WAITALL | MSG_DONTWAIT DOES break IOSQE_IO_LINK.
-	if _, err := unix.Write(c, []byte("ab")); err != nil {
-		return err
-	}
-	if _, err := unix.Poll(pfd, 5000); err != nil {
-		return err
-	}
-	cqes, err = netSubmitAndWait(r, &cqHead,
-		ioUringSQE{
-			Opcode:   ioRingOpRecv,
-			Flags:    ioSQEIOLink,
-			FD:       int32(s),
-			Addr:     uint64(uintptr(unsafe.Pointer(&buf[0]))),
-			Len:      10,
-			OpFlags:  unix.MSG_WAITALL | unix.MSG_DONTWAIT,
-			UserData: 10,
-		},
-		ioUringSQE{
-			Opcode:   ioRingOpNOP,
-			UserData: 11,
-		},
-	)
-	if err != nil {
-		return err
-	}
-	if cqes[0].UserData != 10 || cqes[0].Res != 2 {
-		return fmt.Errorf("short MSG_WAITALL recv = %+v, want Res=2", cqes[0])
-	}
-	if cqes[1].UserData != 11 || cqes[1].Res != -int32(unix.ECANCELED) {
-		return fmt.Errorf("linked NOP after short MSG_WAITALL recv = %+v, want -ECANCELED", cqes[1])
-	}
-
-	// MSG_WAITALL collects two split writes and allows linked NOP to succeed.
-	buf2 := make([]byte, 8)
-	r.pushSQE(ioUringSQE{
-		Opcode:   ioRingOpRecv,
-		Flags:    ioSQEIOLink,
-		FD:       int32(s),
-		Addr:     uint64(uintptr(unsafe.Pointer(&buf2[0]))),
-		Len:      8,
-		OpFlags:  unix.MSG_WAITALL,
-		UserData: 3,
-	})
-	r.pushSQE(ioUringSQE{
-		Opcode:   ioRingOpNOP,
-		UserData: 4,
-	})
-	if n, errno := r.enter(2, 0, 0, nil, 0); errno != 0 || n != 2 {
-		return fmt.Errorf("submit waitall link = (%d, %v)", n, errno)
-	}
-	if _, err := unix.Write(c, []byte("WXYZ")); err != nil {
+	if err := netWrite(client, "WXYZ"); err != nil {
 		return err
 	}
 	time.Sleep(20 * time.Millisecond)
-	if _, err := unix.Write(c, []byte("5678")); err != nil {
+	if err := netWrite(client, "5678"); err != nil {
 		return err
 	}
-	cqes, err = netWaitCQEs(r, &cqHead, 2, 5*time.Second)
-	if err != nil {
+	if err := r.want("RECV with MSG_WAITALL", ioUringCQE{UserData: 1, Res: 8}, ioUringCQE{UserData: 2}); err != nil {
 		return err
 	}
-	if cqes[0].UserData != 3 || cqes[0].Res != 8 || string(buf2) != "WXYZ5678" {
-		return fmt.Errorf("waitall recv = (%+v, %q)", cqes[0], buf2)
-	}
-	if cqes[1].UserData != 4 || cqes[1].Res != 0 {
-		return fmt.Errorf("linked NOP after waitall = %+v, want 0", cqes[1])
-	}
-	return nil
+	return wantBuf("RECV with MSG_WAITALL", buf, "WXYZ5678")
 }
 
 func testNetSQPoll() error {
-	r, err := openRingWithParams(16, ioUringParams{
+	pr, err := openRingWithParams(16, ioUringParams{
 		Flags:        ioRingSetupSQPoll | ioRingSetupNoSQArray,
 		SQThreadIdle: 200,
 	})
 	if err != nil {
 		return err
 	}
-	defer r.Close()
-	var cqHead uint32
-
-	c, s, err := newLoopbackTCPPair()
+	r, err := newNetRing(pr)
+	if err != nil {
+		pr.Close()
+		return err
+	}
+	defer r.release()
+	client, server, err := r.tcpPair()
 	if err != nil {
 		return err
 	}
-	defer unix.Close(c)
-	defer unix.Close(s)
-
-	msg := []byte("sqpoll-tcp-msg")
-	buf := make([]byte, len(msg))
-
-	// Push task-bound SEND and RECV without calling io_uring_enter to submit.
-	r.pushSQE(ioUringSQE{
-		Opcode:   ioRingOpSend,
-		FD:       int32(c),
-		Addr:     uint64(uintptr(unsafe.Pointer(&msg[0]))),
-		Len:      uint32(len(msg)),
-		UserData: 1,
-	})
-	r.pushSQE(ioUringSQE{
-		Opcode:   ioRingOpRecv,
-		FD:       int32(s),
-		Addr:     uint64(uintptr(unsafe.Pointer(&buf[0]))),
-		Len:      uint32(len(buf)),
-		OpFlags:  unix.MSG_WAITALL,
-		UserData: 2,
-	})
-
-	cqes, err := netWaitCQEs(r, &cqHead, 2, 5*time.Second)
-	if err != nil {
+	const text = "sqpoll-tcp-msg"
+	buf := r.alloc(len(text))
+	// The SQPOLL thread takes the SQEs without an io_uring_enter submission.
+	r.pushSQE(netBufSQE(ioRingOpSend, client, r.str(text), 0))
+	r.pushSQE(netBufSQE(ioRingOpRecv, server, buf, unix.MSG_WAITALL))
+	if err := waitSQPollCQTail(pr, 2, netWait); err != nil {
 		return err
 	}
-	for _, cqe := range cqes {
-		if cqe.Res != int32(len(msg)) {
-			return fmt.Errorf("sqpoll net cqe = %+v, want Res=%d", cqe, len(msg))
-		}
+	res := int32(len(text))
+	if err := r.want("SQPOLL SEND and RECV", ioUringCQE{Res: res}, ioUringCQE{Res: res}); err != nil {
+		return err
 	}
-	if !bytes.Equal(buf, msg) {
-		return fmt.Errorf("sqpoll net recv = %q, want %q", buf, msg)
-	}
-	return nil
+	return wantBuf("SQPOLL RECV", buf, text)
 }
 
-func testNetExitArmedRecv() error {
-	r, err := openRing(8, ioRingSetupNoSQArray, 16)
+// testNetExitArmedRecv arms a RECV on a thread that exits. The exit must
+// cancel it.
+func testNetExitArmedRecv(r *netRing) error {
+	_, server, err := r.tcpPair()
 	if err != nil {
 		return err
 	}
-	defer r.Close()
-	var cqHead uint32
-
-	c, s, err := newLoopbackTCPPair()
-	if err != nil {
+	recv := netBufSQE(ioRingOpRecv, server, r.alloc(16), 0)
+	if err := runOnExitingOSThread(func() error { return r.submit(recv) }); err != nil {
 		return err
 	}
-	defer unix.Close(c)
-	defer unix.Close(s)
-
-	// Spawn a locked non-m0 OS thread that arms RECV on idle TCP socket s and
-	// exits via SYS_exit. The task exit hook must cancel the armed RECV with
-	// ECANCELED.
-	buf := make([]byte, 16)
-	if err := runOnExitingOSThread(func() error {
-		r.pushSQE(ioUringSQE{
-			Opcode:   ioRingOpRecv,
-			FD:       int32(s),
-			Addr:     uint64(uintptr(unsafe.Pointer(&buf[0]))),
-			Len:      uint32(len(buf)),
-			UserData: 777,
-		})
-		n, errno := r.enter(1, 0, 0, nil, 0)
-		if errno != 0 || n != 1 {
-			return fmt.Errorf("worker enter = (%d, %v)", n, errno)
-		}
-		return nil
-	}); err != nil {
-		return err
-	}
-
-	cqes, err := netWaitCQEs(r, &cqHead, 1, 5*time.Second)
-	if err != nil {
-		return err
-	}
-	if cqes[0].UserData != 777 || cqes[0].Res != -int32(unix.ECANCELED) {
-		return fmt.Errorf("exit armed recv CQE = %+v, want {777 -ECANCELED}", cqes[0])
-	}
-	return nil
+	return r.want("RECV of an exited thread", ioUringCQE{UserData: 1, Res: -int32(unix.ECANCELED)})
 }
 
-var _ = binary.LittleEndian
+// netSocketPath returns a new path for an AF_UNIX listener.
+func netSocketPath() string {
+	return fmt.Sprintf("%s/iouring-net-%d.sock", os.TempDir(), os.Getpid())
+}

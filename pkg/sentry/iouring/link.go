@@ -946,16 +946,18 @@ func (r *Ring) prepareChainMember(ctx context.Context, t *kernel.Task, sub *sqPo
 	return req, nil
 }
 
-// resolveRequestFile resolves sqe.Fd into req.file (and req.rsrcNode for fixed
-// descriptors) at issue time according to the following rules:
+// resolveRequestResources resolves sqe.Fd into req.file (and req.rsrcNode for
+// fixed descriptors), and then the registered buffer of an OpCapFixedBuffer
+// opcode into req.bufNode. It runs at issue time according to the following
+// rules, which apply to the buffer as to a fixed descriptor:
 //
-//   - Standalone non-drained requests call resolveRequestFile inside
+//   - Standalone non-drained requests call resolveRequestResources inside
 //     issueChainFromSubmitterBatch before executing or parking. For fixed files
 //     this pins req.rsrcNode immediately, so any subsequent FILES_UPDATE or
 //     UNREGISTER_FILES keeps the old file alive and delays its release tag CQE
 //     until req finishes (Linux rsrc_node lifetime).
 //   - Linked successors and drained requests capture req.id.fdTable at submit
-//     time in captureDeferredIdentity and defer resolveRequestFile until issue
+//     time in captureDeferredIdentity and defer resolveRequestResources until issue
 //     (issueChainFromSubmitterBatch for inline successors or
 //     issueDeferredFollowUp for async successors and drain-woken heads). They
 //     therefore observe descriptors installed, replaced, or closed by earlier
@@ -969,6 +971,22 @@ func (r *Ring) prepareChainMember(ctx context.Context, t *kernel.Task, sub *sqPo
 //     (creatorFDTable) because t is nil.
 //   - When inInflight is true, req.rsrcNode and req.file are published under
 //     r.mu to synchronize with concurrent cancelCriteria.matches.
+//
+// +checklocksexclude:r.tableMu
+// +checklocksexclude:r.mu
+func (r *Ring) resolveRequestResources(ctx context.Context, t *kernel.Task, sub *sqPollBatch, req *Request, inInflight bool) error {
+	if err := r.resolveRequestFile(ctx, t, sub, req, inInflight); err != nil {
+		return err
+	}
+	if req.desc.Caps&OpCapFixedBuffer == 0 {
+		return nil
+	}
+	_, err := req.ResolveFixedBuffer(ctx, req.SQE.BufIndexOrGroup)
+	return err
+}
+
+// resolveRequestFile implements the descriptor half of
+// resolveRequestResources.
 //
 // +checklocksexclude:r.tableMu
 // +checklocksexclude:r.mu
@@ -1010,7 +1028,7 @@ func (r *Ring) resolveRequestFile(ctx context.Context, t *kernel.Task, sub *sqPo
 		return linuxerr.EBADF
 	}
 	_, isRing := FromFile(file)
-	if isRing && req.desc.Caps&OpCapAllowRingFD == 0 {
+	if err := requestFileError(file, isRing, req.desc); err != nil {
 		if sub != nil {
 			sub.deferDrop(droppedRefs{file: file})
 		} else if inInflight || t == nil {
@@ -1018,7 +1036,7 @@ func (r *Ring) resolveRequestFile(ctx context.Context, t *kernel.Task, sub *sqPo
 		} else {
 			file.DecRef(ctx)
 		}
-		return linuxerr.EINVAL
+		return err
 	}
 	if inInflight {
 		r.mu.Lock()
@@ -1032,6 +1050,19 @@ func (r *Ring) resolveRequestFile(ctx context.Context, t *kernel.Task, sub *sqPo
 		if isRing {
 			req.trackInflight = true
 		}
+	}
+	return nil
+}
+
+// requestFileError reports why desc cannot use file from a descriptor table.
+// Linux v6.18 io_file_get_normal calls fget, which refuses an O_PATH file. A
+// file in a fixed table does not pass through this check.
+func requestFileError(file *vfs.FileDescription, isRing bool, desc OpDesc) error {
+	if file.StatusFlags()&linux.O_PATH != 0 {
+		return linuxerr.EBADF
+	}
+	if isRing && desc.Caps&OpCapAllowRingFD == 0 {
+		return linuxerr.EINVAL
 	}
 	return nil
 }
@@ -1170,7 +1201,7 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 			cur = next
 			continue
 		}
-		if err := r.resolveRequestFile(ctx, t, sub, cur, false); err != nil {
+		if err := r.resolveRequestResources(ctx, t, sub, cur, false); err != nil {
 			failRes := cur.failedResult(ctx, err, sub != nil)
 			next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, failRes)
 			if wrote {
@@ -1182,6 +1213,9 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 
 		asyncFlag := cur.SQE.Flags&linux.IOSQE_ASYNC != 0
 		site, isRegular, isSocket := classifyRequest(ctx, cur.file, cur.desc, &cur.SQE)
+		if site == siteInline && cur.inlineMayBlock(t, sub) {
+			site = siteWorker
+		}
 		cur.isRegular = isRegular
 		cur.dispatchedSite = site
 		if site == sitePoll {
@@ -1356,7 +1390,10 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 			if ic.WroteToCQ {
 				wroteAny = true
 			}
-			if !linuxerr.Equals(linuxerr.ErrWouldBlock, res.Err) {
+			if res.Offload {
+				site = siteWorker
+				cur.dispatchedSite = site
+			} else if !linuxerr.Equals(linuxerr.ErrWouldBlock, res.Err) {
 				next, wrote := r.completeInlineSubmitterBatch(ctx, t, sub, cur, res)
 				if wrote {
 					wroteAny = true
@@ -1490,7 +1527,7 @@ func (r *Ring) issueChainFromSubmitterBatch(ctx context.Context, t *kernel.Task,
 // batch started, while the creator thread group execs or exits. Once SQPOLL
 // admission is closed, cur is refused if it would borrow the batch's creator
 // memory manager or descriptor table, if it holds a transient pin such as the
-// fixed-buffer bufMM that Prep takes, or if revokedLocked refuses it. A
+// fixed-buffer bufMM, or if revokedLocked refuses it. A
 // request without such needs, such as a NOP, still issues.
 //
 // +checklocksexclude:r.mu
@@ -1867,7 +1904,7 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 		ownerTask = t
 	}
 
-	if err := r.resolveRequestFile(ctx, ownerTask, nil, req, true); err != nil {
+	if err := r.resolveRequestResources(ctx, ownerTask, nil, req, true); err != nil {
 		failRes := req.failedResult(ctx, err, true)
 		req.finishFromIssuingCollect(ctx, failRes, q)
 		return
@@ -1888,6 +1925,9 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 
 	asyncFlag := req.SQE.Flags&linux.IOSQE_ASYNC != 0
 	site, isRegular, isSocket := classifyRequest(issueCtx, req.file, req.desc, &req.SQE)
+	if site == siteInline && req.inlineMayBlock(ownerTask, nil) {
+		site = siteWorker
+	}
 	var start multishotStart
 	if site == sitePoll {
 		start = asyncMultishotStart(issueCtx, &req.SQE, req.file)
@@ -1960,7 +2000,10 @@ func (r *Ring) issueDeferredFollowUp(ctx context.Context, req *Request, q *follo
 			r.wakeCQWaiters()
 			r.flushEventFDSignal(ctx, true)
 		}
-		if !linuxerr.Equals(linuxerr.ErrWouldBlock, res.Err) {
+		if res.Offload {
+			site = siteWorker
+			req.setDispatchedSite(site)
+		} else if !linuxerr.Equals(linuxerr.ErrWouldBlock, res.Err) {
 			req.finishFromIssuingCollect(ctx, res, q)
 			return
 		}

@@ -29,6 +29,8 @@ import (
 type nameStat struct {
 	kind  hostKind
 	id    hostID
+	fid   fileKey
+	fidOK bool
 	size  int64
 	mtime int64
 	ctime int64
@@ -42,19 +44,35 @@ type nameStat struct {
 }
 
 func nameStatOf(info hostInfo) nameStat {
-	return nameStat{
+	st := nameStat{
 		kind:  info.kind,
 		id:    info.id,
+		fidOK: info.fidOK,
 		size:  info.size,
 		mtime: info.mtime.UnixNano(),
 		ctime: info.ctime.UnixNano(),
 		nlink: info.nlink,
 	}
+	if info.fidOK {
+		st.fid = info.fid
+	}
+	return st
+}
+
+func (s nameStat) inodeKey() inodeKey {
+	k := inodeKey{id: s.id, fidOK: s.fidOK}
+	if s.fidOK {
+		k.fid = s.fid
+	}
+	return k
 }
 
 // sameFile reports whether two states describe one host object.
 func (s nameStat) sameFile(o nameStat) bool {
-	return s.id == o.id && s.kind == o.kind
+	if s.id != o.id || s.kind != o.kind {
+		return false
+	}
+	return !(s.fidOK && o.fidOK && s.fid != o.fid)
 }
 
 // contentChanged reports a change of the modification time or of the size.

@@ -157,6 +157,22 @@ func (fs *filesystem) collectStateGraph(openFDs []*regularFD) ([]*dentry, []*ino
 		inodes = append(inodes, ino)
 	}
 
+	// Clear any savedRel left over from a prior checkpoint before populating
+	// from currently live non-dead dentries so dead-dentry-only inodes cannot
+	// keep a stale path and clobber a newer inode on restore.
+	for _, d := range dentries {
+		d.inode.savedRel = ""
+	}
+	for _, ino := range fs.inodes {
+		ino.savedRel = ""
+	}
+	for ino := range fs.liveInodes {
+		ino.savedRel = ""
+	}
+	for _, fd := range openFDs {
+		fd.dentry.inode.savedRel = ""
+	}
+
 	for _, d := range dentries {
 		if !d.dead {
 			d.inode.savedRel = d.path()
@@ -415,6 +431,7 @@ func (fs *filesystem) BeforeResume(ctx context.Context) {
 	fs.preserveSavedTmp = false
 	fs.ancestryMu.Lock()
 	for _, ino := range inodes {
+		ino.savedRel = ""
 		if ino.savedTmpRel != "" && (ino.tmp == nil || !ino.tmp.named()) {
 			staged = append(staged, ino.savedTmpRel)
 			ino.savedTmpRel = ""
@@ -547,7 +564,7 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, _ vfs.CompleteRestore
 	fs.ancestryMu.Unlock()
 	fs.mu.Unlock()
 
-	refreshedInodes := make(map[hostID]*inode, len(inodes))
+	refreshedInodes := make(map[inodeKey]*inode, len(inodes))
 	for _, ino := range inodes {
 		if ino.virtual || ino.unlinked.Load() {
 			continue
@@ -574,10 +591,14 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, _ vfs.CompleteRestore
 			ws.putRec(e.key, saved.attr, rel)
 			ws.mu.Unlock()
 		}
+		key := inodeKeyFor(e.info)
+		ino.attrMu.Lock()
 		ino.id = e.info.id
-		ino.update(e)
+		ino.key = key
+		ino.cur = e
+		ino.attrMu.Unlock()
 		if ino.kind != hostKindSymlink {
-			refreshedInodes[ino.id] = ino
+			refreshedInodes[key] = ino
 		}
 	}
 	fs.mu.Lock()
@@ -593,10 +614,12 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, _ vfs.CompleteRestore
 		fd.h = h
 		if ino.unlinked.Load() {
 			if info, statErr := h.fstat(ws.host); statErr == nil {
+				key := inodeKeyFor(info)
+				ino.attrMu.Lock()
 				ino.id = info.id
-				e := ino.snapshot()
-				e.info = info
-				ino.update(e)
+				ino.key = key
+				ino.cur.info = info
+				ino.attrMu.Unlock()
 			}
 		}
 	}
@@ -626,10 +649,12 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, _ vfs.CompleteRestore
 		}
 		if ino.unlinked.Load() {
 			if info, statErr := mh.fstat(ws.host); statErr == nil {
+				key := inodeKeyFor(info)
+				ino.attrMu.Lock()
 				ino.id = info.id
-				e := ino.snapshot()
-				e.info = info
-				ino.update(e)
+				ino.key = key
+				ino.cur.info = info
+				ino.attrMu.Unlock()
 			}
 		}
 		attachErr := ino.data.attachHandle(mh, writable)
@@ -638,6 +663,12 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, _ vfs.CompleteRestore
 			return vfs.ErrCorruption{Err: fmt.Errorf("hostfs: attach mapped handle %q during restore: %w", rel, attachErr)}
 		}
 	}
+
+	fs.mu.Lock()
+	for _, ino := range inodes {
+		ino.savedRel = ""
+	}
+	fs.mu.Unlock()
 
 	for _, ino := range inodes {
 		if ino.watches.Size() > 0 {

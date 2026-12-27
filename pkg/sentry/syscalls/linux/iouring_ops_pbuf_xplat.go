@@ -17,7 +17,6 @@ package linux
 import (
 	"io"
 	"math"
-	"math/bits"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/context"
@@ -26,7 +25,6 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/usermem"
-	"z.gfire.dev/gvx/pkg/waiter"
 )
 
 // maxReadMultishotBatch bounds the number of consecutive chunks read in one
@@ -80,12 +78,9 @@ func init() {
 	})
 }
 
+// prepIOUringProvideBuffers validates in the order of Linux v6.18
+// io_provide_buffers_prep, which ignores IOSQE_FIXED_FILE.
 func prepIOUringProvideBuffers(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
-	// Linux v6.12 io_uring/kbuf.c:470 (io_provide_buffers_prep) rejects
-	// IOSQE_FIXED_FILE, nonzero rw_flags, and nonzero splice_fd_in with -EINVAL.
-	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
-		return linuxerr.EINVAL
-	}
 	if sqe.OpFlags() != 0 || sqe.SpliceFDOrFileIndex() != 0 {
 		return linuxerr.EINVAL
 	}
@@ -94,10 +89,11 @@ func prepIOUringProvideBuffers(pc iouring.PrepContext, sqe *linux.IOUringSqe, re
 	}
 	nbufs := uint32(sqe.Fd)
 	length := sqe.Len
-	hi, size := bits.Mul64(uint64(length), uint64(nbufs))
-	if hi != 0 {
-		return linuxerr.EOVERFLOW
+	if length == 0 {
+		return linuxerr.EINVAL
 	}
+	// Neither factor exceeds 32 bits, so the product cannot overflow.
+	size := uint64(length) * uint64(nbufs)
 	if sqe.AddrOrSpliceOff > math.MaxUint64-size {
 		return linuxerr.EOVERFLOW
 	}
@@ -132,9 +128,6 @@ func issueIOUringProvideBuffers(ic *iouring.IssueContext, req *iouring.Request) 
 }
 
 func prepIOUringRemoveBuffers(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
-	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
-		return linuxerr.EINVAL
-	}
 	if sqe.OpFlags() != 0 || sqe.AddrOrSpliceOff != 0 || sqe.Len != 0 ||
 		sqe.OffOrAddrOrCmdOp != 0 || sqe.SpliceFDOrFileIndex() != 0 {
 		return linuxerr.EINVAL
@@ -161,33 +154,47 @@ func issueIOUringRemoveBuffers(ic *iouring.IssueContext, req *iouring.Request) i
 	return iouring.Result{Res: int32(removed)}
 }
 
-func prepIOUringReadMultishot(pc iouring.PrepContext, sqe *linux.IOUringSqe, _ *iouring.Request) error {
+// readMultishotArgs holds the file position and flags of a READ_MULTISHOT
+// request. Offset advances with every read from a file that has positions.
+//
+// +stateify savable
+type readMultishotArgs struct {
+	Offset  int64
+	RWFlags uint32
+}
+
+func (*readMultishotArgs) Release(context.Context) {}
+
+// prepIOUringReadMultishot validates in the order of Linux v6.18
+// io_read_mshot_prep, which accepts IOSQE_CQE_SKIP_SUCCESS.
+func prepIOUringReadMultishot(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
 	if sqe.Flags&linux.IOSQE_BUFFER_SELECT == 0 {
 		return linuxerr.EINVAL
 	}
-	if sqe.Flags&linux.IOSQE_CQE_SKIP_SUCCESS != 0 {
-		return linuxerr.EINVAL
-	}
-	// Linux v6.12 io_uring/rw.c:376 (io_read_mshot_prep -> io_prep_rw:271-275)
-	// validates sqe.ioprio via ioprio_check_cap.
 	if err := validateIOUringRWIOPrio(pc, sqe.IoPrio); err != nil {
 		return err
 	}
-	// Linux io_uring/rw.c:io_read_mshot_prep accepts nonzero sqe.off and checks
-	// only addr == 0 and len == 0.
 	if sqe.AddrOrSpliceOff != 0 || sqe.Len != 0 {
 		return linuxerr.EINVAL
 	}
+	req.SetArgs(&readMultishotArgs{
+		Offset:  int64(sqe.OffOrAddrOrCmdOp),
+		RWFlags: sqe.OpFlags(),
+	})
 	return nil
 }
 
 func issueIOUringReadMultishot(ic *iouring.IssueContext, req *iouring.Request) iouring.Result {
 	file := req.File()
-	if file == nil {
+	if file == nil || file.StatusFlags()&linux.O_PATH != 0 {
 		return iouring.Result{Err: linuxerr.EBADF}
 	}
-	// Linux v6.12 io_read_mshot requires a file that can poll
-	// (io_uring/rw.c:959-960), whatever its type.
+	args, ok := req.Args().(*readMultishotArgs)
+	if !ok || args == nil {
+		return iouring.Result{Err: linuxerr.EINVAL}
+	}
+	// Linux v6.18 io_read_mshot requires a file that can poll, whatever its
+	// type.
 	if !iouring.FileCanPoll(ic.Ctx, file) {
 		return iouring.Result{Err: linuxerr.EBADFD}
 	}
@@ -196,63 +203,82 @@ func issueIOUringReadMultishot(ic *iouring.IssueContext, req *iouring.Request) i
 		return iouring.Result{Err: err}
 	}
 
-	const readEvents = eventMaskRead | waiter.EventHUp | waiter.EventErr
-	postedAny := false
+	posted := false
 	for range maxReadMultishotBatch {
-		if req.Cancelled() {
-			if postedAny {
-				ic.Ring.NotifyMultishot(ic, req)
-			}
-			return iouring.Result{Err: linuxerr.ECANCELED}
-		}
-		// Match Linux v6.12 io_uring/rw.c:962: select a provided buffer before
-		// testing readiness so an exhausted group posts terminal -ENOBUFS.
-		ar, err := ic.Ring.SelectBuffer(ic, req, maxIOUringRWCount)
-		if err != nil {
-			if postedAny {
-				ic.Ring.NotifyMultishot(ic, req)
-			}
-			return iouring.Result{Err: err}
-		}
-		if file.Readiness(readEvents)&readEvents == 0 {
-			ic.Ring.RecycleBuffer(req)
-			if postedAny {
-				ic.Ring.NotifyMultishot(ic, req)
-			}
-			return iouring.Result{Err: linuxerr.ErrWouldBlock}
-		}
-		dst := usermem.IOSequence{
-			IO:    uio,
-			Addrs: hostarch.AddrRangeSeqOf(ar),
-		}
-		n, err := file.Read(ic.Ctx, dst, vfs.ReadOptions{})
-		if n > 0 {
-			bufFlags := ic.Ring.CommitBuffer(req)
-			posted, full := ic.Ring.PostMultishotCQE(ic, req, int32(n), bufFlags)
-			if full {
-				return iouring.Result{Res: int32(n), Flags: bufFlags}
-			}
-			if posted {
-				postedAny = true
-			}
+		res, more := readMultishotOnce(ic, req, uio, args)
+		posted = posted || more
+		if more && args.RWFlags&rwfNowait == 0 {
 			continue
 		}
-		ic.Ring.RecycleBuffer(req)
-		if err == io.EOF || err == nil {
-			return iouring.Result{Res: 0}
+		if posted {
+			ic.Ring.NotifyMultishot(ic, req)
 		}
-		if linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
-			if postedAny {
-				ic.Ring.NotifyMultishot(ic, req)
-			}
-			return iouring.Result{Err: linuxerr.ErrWouldBlock}
+		if more {
+			// Linux fails a REQ_F_NOWAIT request with EAGAIN instead of
+			// arming a poll, even after a completion.
+			return iouring.Result{Err: linuxerr.EAGAIN}
 		}
-		return iouring.Result{Err: err}
+		return res
 	}
-
-	if postedAny {
-		ic.Ring.NotifyMultishot(ic, req)
-	}
+	ic.Ring.NotifyMultishot(ic, req)
 	req.MarkRetryPending()
 	return iouring.Result{Err: linuxerr.ErrWouldBlock}
+}
+
+// readMultishotOnce reads once into a provided buffer. more reports that it
+// posted a CQE and the request stays armed; otherwise the result is final, or
+// ErrWouldBlock when the file has no data.
+func readMultishotOnce(ic *iouring.IssueContext, req *iouring.Request, uio usermem.IO, args *readMultishotArgs) (res iouring.Result, more bool) {
+	if req.Cancelled() {
+		return iouring.Result{Err: linuxerr.ECANCELED}, false
+	}
+	// Linux v6.18 __io_read selects a buffer before it tests the file, so an
+	// exhausted group ends the request with ENOBUFS.
+	ar, err := ic.Ring.SelectBuffer(ic, req, maxIOUringRWCount)
+	if err != nil {
+		return iouring.Result{Err: err}, false
+	}
+	dst := usermem.IOSequence{IO: uio, Addrs: hostarch.AddrRangeSeqOf(ar)}
+	n, err := readMultishotFile(ic.Ctx, req.File(), dst, args)
+	if n <= 0 {
+		ic.Ring.RecycleBuffer(req)
+		if err == nil || err == io.EOF {
+			return iouring.Result{Res: 0}, false
+		}
+		if linuxerr.Equals(linuxerr.ErrWouldBlock, err) {
+			return rwWouldBlock(args.RWFlags&rwfNowait != 0), false
+		}
+		return iouring.Result{Err: err}, false
+	}
+	flags := ic.Ring.CommitBuffer(req)
+	if _, full := ic.Ring.PostMultishotCQE(ic, req, int32(n), flags); full {
+		return iouring.Result{Res: int32(n), Flags: flags}, false
+	}
+	return iouring.Result{}, true
+}
+
+// readMultishotFile validates and reads once, in the order of Linux v6.18
+// __io_read: the file mode, the RWF flags, readiness, and the file offset.
+func readMultishotFile(ctx context.Context, file *vfs.FileDescription, dst usermem.IOSequence, args *readMultishotArgs) (int64, error) {
+	if !file.IsReadable() {
+		return 0, linuxerr.EBADF
+	}
+	if args.RWFlags&^(linux.RWF_VALID|rwfNowait) != 0 {
+		return 0, linuxerr.EOPNOTSUPP
+	}
+	if !rwReadReady(file) {
+		return 0, linuxerr.ErrWouldBlock
+	}
+	useCurPos, err := rwUseCurPos(args.Offset, file.Options().DenyPRead)
+	if err != nil {
+		return 0, err
+	}
+	if err := rwCheckEnd(args.Offset, dst.NumBytes()); err != nil {
+		return 0, err
+	}
+	n, err := readIOUringOnce(ctx, file, dst, args.Offset, useCurPos, vfs.ReadOptions{Flags: args.RWFlags &^ rwfNowait})
+	if !useCurPos && n > 0 {
+		args.Offset += n
+	}
+	return n, err
 }

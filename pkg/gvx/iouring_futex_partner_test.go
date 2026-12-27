@@ -15,415 +15,257 @@
 package gvx
 
 import (
-	"fmt"
-	"sync"
 	"testing"
 	"time"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
-	"z.gfire.dev/gvx/pkg/sentry/arch"
-	"z.gfire.dev/gvx/pkg/sentry/fsimpl/tmpfs"
-	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
-	"z.gfire.dev/gvx/pkg/sentry/memmap"
 )
 
-// contendedFutexRing is an owner ring whose parked shared FUTEX_WAIT
-// cannot finish fm.WaitComplete: a second process holds the shared futex
-// bucket mutex in WaitPrepare on a page whose fault blocks.
+// Values of user_data in the tests of a contended futex.
+const (
+	contendedWaitTag    = 0x8801
+	contendedTimeoutTag = 0x8802
+	contendedCancelTag  = 0x8803
+	contendedHeadTag    = 0x8804
+	contendedNOPTag     = 0x8805
+	contendedAgainTag   = 0x8806
+	contendedReadyTag   = 0x8807
+)
+
+// contendedFutexRing is an owner ring whose parked shared FUTEX_WAIT cannot
+// finish fm.WaitComplete, because another process holds the shared futex
+// bucket mutex until fault is released.
 type contendedFutexRing struct {
-	h         *ckptTaskHarness
-	owner     *ckptTaskHarness
-	ringFD    int32
-	params    linux.IOUringParams
-	ringsAddr hostarch.Addr
-	sqesAddr  hostarch.Addr
-	futexAddr hostarch.Addr
-	sqpoll    bool
-	sqTail    uint32
-	cqHead    uint32
-	release   func()
+	*waitOpRing
+
+	h     *ckptTaskHarness
+	fault *blockingFaultMappable
 }
 
 // setupContendedFutexRing boots a kernel and gives the owner a ring with
-// ringFlags. If linkTimeout is set, the owner's FUTEX_WAIT (user data
-// 0x8801) is linked to a 60 s LINK_TIMEOUT (user data 0x8802). It returns
-// once the blocker holds the shared bucket mutex.
+// ringFlags. If linkTimeout is set, the FUTEX_WAIT of the owner has a
+// LINK_TIMEOUT of 60 s.
 func setupContendedFutexRing(t *testing.T, name string, ringFlags uint32, linkTimeout bool) *contendedFutexRing {
 	t.Helper()
 	h := bootCkptIOUringKernel(t, name)
-	bm := &blockingFaultMappable{started: make(chan struct{}), release: make(chan struct{})}
-	var releaseOnce sync.Once
-	c := &contendedFutexRing{
-		h:       h,
-		owner:   spawnCkptPeerTask(t, h),
-		sqpoll:  ringFlags&linux.IORING_SETUP_SQPOLL != 0,
-		release: func() { releaseOnce.Do(func() { close(bm.release) }) },
-	}
-	t.Cleanup(c.release)
-	blocker := spawnCkptPeerTask(t, h)
-	page := uint64(hostarch.PageSize)
-
-	c.owner.run(t, func(task *kernel.Task) error {
-		shm, err := tmpfs.NewZeroFile(task, task.Credentials(), task.Kernel().ShmMount(), page)
+	owner := spawnCkptPeerTask(t, h)
+	c := &contendedFutexRing{h: h}
+	parked := uint64(1)
+	owner.run(t, func(task *kernel.Task) error {
+		addr, err := mmapSharedFutex(task)
 		if err != nil {
 			return err
 		}
-		defer shm.DecRef(task)
-		opts := memmap.MMapOpts{Length: page, Perms: hostarch.ReadWrite, MaxPerms: hostarch.AnyAccess}
-		if err := shm.ConfigureMMap(task, &opts); err != nil {
+		if c.waitOpRing, err = newWaitOpRing(task, owner, ringFlags); err != nil {
 			return err
 		}
-		if c.futexAddr, err = task.MemoryManager().MMap(task, opts); err != nil {
-			return err
-		}
-		if err := ckptPutU32(task, c.futexAddr, 0); err != nil {
-			return err
-		}
-		c.ringFD, c.params, c.ringsAddr, c.sqesAddr, err = ckptSetupRing(task, c.owner.scratch, 8, linux.IORING_SETUP_NO_SQARRAY|ringFlags)
-		if err != nil {
-			return err
-		}
-		futexFlags := uint8(0)
+		wait := ckptFutexSQE(linux.IORING_OP_FUTEX_WAIT, futexSharedU32, addr, 0, contendedWaitTag)
+		sqes := []ckptSQE{wait}
 		if linkTimeout {
-			futexFlags = linux.IOSQE_IO_LINK
-		}
-		sqe := linux.IOUringSqe{
-			Opcode:          linux.IORING_OP_FUTEX_WAIT,
-			Flags:           futexFlags,
-			Fd:              int32(linux.FUTEX2_SIZE_U32),
-			AddrOrSpliceOff: uint64(c.futexAddr),
-			UserData:        0x8801,
-		}
-		if err := putSQEWithAddr3(task, c.sqesAddr, 0, sqe, linux.FUTEX_BITSET_MATCH_ANY); err != nil {
-			return err
-		}
-		n := uint32(1)
-		if linkTimeout {
-			if err := c.putTimespec(task, 60, 0); err != nil {
+			parked = 2
+			if err := c.putTimespec(task, linux.Timespec{Sec: 60}); err != nil {
 				return err
 			}
-			if err := ckptPutSQE(task, c.sqesAddr, 1, linux.IOUringSqe{
-				Opcode:          linux.IORING_OP_LINK_TIMEOUT,
-				AddrOrSpliceOff: uint64(c.owner.scratch),
-				Len:             1,
-				UserData:        0x8802,
-			}, 0); err != nil {
-				return err
-			}
-			n = 2
+			sqes = []ckptSQE{wait.linked(), c.timeoutSQE(linux.IORING_OP_LINK_TIMEOUT, contendedTimeoutTag)}
 		}
-		return c.submit(task, n)
+		if ringFlags&linux.IORING_SETUP_SQPOLL != 0 {
+			// Wait for a trailing NOP CQE so the SQPOLL poller has completed
+			// FUTEX_WAIT's WaitPrepare and ParkFutexWait before
+			// holdSharedFutexBucket locks the shared futex bucket; Inflight
+			// reaches parked before issue runs.
+			sqes = append(sqes, ckptNopSQE(contendedReadyTag))
+		}
+		return c.submit(task, sqes...)
 	})
-	want := uint64(1)
-	if linkTimeout {
-		want = 2
+	if ringFlags&linux.IORING_SETUP_SQPOLL != 0 {
+		c.expectCQEs(t, "the owner FUTEX_WAIT parked", ckptCQE(contendedReadyTag, 0))
 	}
-	c.waitInflight(t, want, "the owner FUTEX_WAIT parked")
-
-	blocker.run(t, func(task *kernel.Task) error {
-		blockAddr, err := task.MemoryManager().MMap(task, memmap.MMapOpts{
-			Length:   page,
-			Perms:    hostarch.ReadWrite,
-			MaxPerms: hostarch.AnyAccess,
-			Mappable: bm,
-		})
-		if err != nil {
-			return err
-		}
-		ringFD, params, ringsAddr, sqesAddr, err := ckptSetupRing(task, blocker.scratch, 8, linux.IORING_SETUP_NO_SQARRAY|linux.IORING_SETUP_SQPOLL)
-		if err != nil {
-			return err
-		}
-		return submitSharedFutexWait(task, ringFD, params, ringsAddr, sqesAddr, blockAddr, 0x8901, linux.IORING_ENTER_SQ_WAKEUP)
-	})
-	select {
-	case <-bm.started:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the blocker FUTEX_WAIT never faulted on the blocking page")
-	}
+	waitIOUringInflight(t, h, "the owner FUTEX_WAIT parked", parked)
+	c.fault = holdSharedFutexBucket(t, h)
 	return c
 }
 
-// putTimespec writes a timespec at the owner's scratch address.
-func (c *contendedFutexRing) putTimespec(task *kernel.Task, sec, nsec int64) error {
-	var b [16]byte
-	hostarch.ByteOrder.PutUint64(b[0:8], uint64(sec))
-	hostarch.ByteOrder.PutUint64(b[8:16], uint64(nsec))
-	_, err := task.CopyOutBytes(c.owner.scratch, b[:])
+// putTimespec writes ts at the scratch address that timeoutSQE names.
+func (c *contendedFutexRing) putTimespec(task *kernel.Task, ts linux.Timespec) error {
+	_, err := ts.CopyOut(task, c.owner.scratch)
 	return err
 }
 
-// submit publishes n SQEs already written at the next SQ slots and enters
-// the ring once.
-func (c *contendedFutexRing) submit(task *kernel.Task, n uint32) error {
-	c.sqTail += n
-	if err := ckptPutU32(task, c.ringsAddr+hostarch.Addr(c.params.SqOff.Tail), c.sqTail); err != nil {
-		return err
-	}
-	flags := uintptr(0)
-	if c.sqpoll {
-		flags = linux.IORING_ENTER_SQ_WAKEUP
-	}
-	got, err := ckptInvokeSyscall(task, 426, arch.SyscallArguments{
-		{Value: uintptr(c.ringFD)}, {Value: uintptr(n)}, {Value: 0}, {Value: flags},
-	})
-	if err != nil || uint32(got) != n {
-		return fmt.Errorf("io_uring_enter(%d SQEs) = (%d, %v), want %d", n, got, err, n)
-	}
-	return nil
+func (c *contendedFutexRing) timeoutSQE(opcode uint8, userData uint64) ckptSQE {
+	return ckptSQE{Opcode: opcode, AddrOrSpliceOff: uint64(c.owner.scratch), Len: 1, UserData: userData}
 }
 
-// slot returns the SQE index of the i-th SQE after the current tail.
-func (c *contendedFutexRing) slot(i uint32) uint32 {
-	return (c.sqTail + i) & (c.params.SqEntries - 1)
-}
-
-func (c *contendedFutexRing) waitInflight(t *testing.T, want uint64, what string) {
+// submitMustReturn submits sqes and verifies that io_uring_enter returns while
+// the fault blocks.
+func (c *contendedFutexRing) submitMustReturn(t *testing.T, sqes ...ckptSQE) {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		st := iouring.SandboxStats(c.h.k)
-		if uint64(st.Inflight) == want {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("stats after %s = %+v, want Inflight=%d", what, st, want)
-		}
-		time.Sleep(time.Millisecond)
-	}
-}
-
-// peekCQEs reads up to want CQEs from the owner's CQ without blocking in
-// io_uring_enter, until timeout.
-func (c *contendedFutexRing) peekCQEs(t *testing.T, want int, timeout time.Duration) []linux.IOUringCqe {
-	t.Helper()
-	var out []linux.IOUringCqe
-	deadline := time.Now().Add(timeout)
-	for len(out) < want && time.Now().Before(deadline) {
-		c.owner.run(t, func(task *kernel.Task) error {
-			tail, err := ckptGetU32(task, c.ringsAddr+hostarch.Addr(c.params.CqOff.Tail))
-			if err != nil {
-				return err
-			}
-			for c.cqHead != tail && len(out) < want {
-				slot := c.cqHead & (c.params.CqEntries - 1)
-				var cqe linux.IOUringCqe
-				if _, err := cqe.CopyIn(task, c.ringsAddr+hostarch.Addr(c.params.CqOff.Cqes)+hostarch.Addr(slot)*16); err != nil {
-					return err
-				}
-				out = append(out, cqe)
-				c.cqHead++
-			}
-			return ckptPutU32(task, c.ringsAddr+hostarch.Addr(c.params.CqOff.Head), c.cqHead)
-		})
-		if len(out) < want {
-			time.Sleep(2 * time.Millisecond)
-		}
-	}
-	return out
-}
-
-// pauseMustReturn checks that Kernel.Pause returns while the fault blocks.
-func (c *contendedFutexRing) pauseMustReturn(t *testing.T) {
-	t.Helper()
-	pauseDone := make(chan struct{})
-	go func() {
-		c.h.k.Pause()
-		close(pauseDone)
-	}()
+	done := c.owner.runAsync(func(task *kernel.Task) error { return c.submit(task, sqes...) })
 	select {
-	case <-pauseDone:
-		c.h.k.Unpause()
-	case <-time.After(5 * time.Second):
-		c.release()
-		<-pauseDone
-		c.h.k.Unpause()
-		t.Fatal("Kernel.Pause blocked behind the futex watcher")
-	}
-}
-
-type cqeWant struct {
-	userData uint64
-	res      int32
-}
-
-func checkCQEOrder(t *testing.T, got []linux.IOUringCqe, want []cqeWant) {
-	t.Helper()
-	if len(got) != len(want) {
-		t.Fatalf("CQEs = %+v, want %+v", got, want)
-	}
-	for i := range want {
-		if got[i].UserData != want[i].userData || got[i].Res != want[i].res {
-			t.Fatalf("CQEs = %+v, want %+v (in order)", got, want)
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
 		}
+	case <-time.After(3 * time.Second):
+		c.fault.release()
+		<-done
+		t.Fatal("io_uring_enter joined the futex watcher that blocks in WaitComplete")
 	}
+}
+
+// expectCanceledWait releases the fault and verifies that the CQE of the
+// FUTEX_WAIT precedes the CQEs of after.
+func (c *contendedFutexRing) expectCanceledWait(t *testing.T, after ...linux.IOUringCqe) {
+	t.Helper()
+	c.fault.release()
+	want := append([]linux.IOUringCqe{ckptCQE(contendedWaitTag, ckptErrno(linuxerr.ECANCELED))}, after...)
+	c.expectCQEs(t, "after the fault returned", want...)
 }
 
 // TestIOUringSQPollAndLinkedAsyncCancelContendedFutexOrdersCQEsWithoutBlockingPause
-// cancels a parked shared FUTEX_WAIT whose fm.WaitComplete blocks behind a
-// contended futex bucket. On a SQPOLL ring the poller issues ASYNC_CANCEL;
-// on a plain ring a NOP linked to ASYNC_CANCEL runs it on the owner task;
-// on a SQPOLL ring a 1 ns TIMEOUT linked to it runs it on laneCont without
-// a task (issueDeferredFollowUp).
-// None may wait for the futex watcher: a later NOP completes and
-// Kernel.Pause returns while the fault blocks. Once it returns, the target
-// CQE precedes the ASYNC_CANCEL CQE.
+// cancels a parked shared FUTEX_WAIT whose fm.WaitComplete blocks. The poller
+// of an SQPOLL ring, the owner task after a linked NOP, or laneCont after a
+// linked TIMEOUT issues ASYNC_CANCEL. None of them may wait for the futex
+// watcher: a later NOP completes and Kernel.Pause returns while the fault
+// blocks. Then the CQE of the target precedes the CQE of ASYNC_CANCEL.
 func TestIOUringSQPollAndLinkedAsyncCancelContendedFutexOrdersCQEsWithoutBlockingPause(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		flags   uint32
-		linked  bool
-		offTask bool
+		name  string
+		flags uint32
+		// head returns the SQE that ASYNC_CANCEL links to.
+		head    func(c *contendedFutexRing) ckptSQE
+		headRes int32
 	}{
 		{name: "SQPoll", flags: linux.IORING_SETUP_SQPOLL},
-		{name: "Linked", linked: true},
-		{name: "LinkedOffTask", flags: linux.IORING_SETUP_SQPOLL, offTask: true},
+		{name: "Linked", head: func(*contendedFutexRing) ckptSQE { return ckptNopSQE(contendedHeadTag) }},
+		{
+			name:  "LinkedOffTask",
+			flags: linux.IORING_SETUP_SQPOLL,
+			head: func(c *contendedFutexRing) ckptSQE {
+				// ETIME_SUCCESS keeps the link after the expiry.
+				sqe := c.timeoutSQE(linux.IORING_OP_TIMEOUT, contendedHeadTag)
+				sqe.opFlags = linux.IORING_TIMEOUT_ETIME_SUCCESS
+				return sqe
+			},
+			headRes: ckptErrno(linuxerr.ETIME),
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := setupContendedFutexRing(t, "iouring-futex-cancel-order", tc.flags, false)
-			cancel := linux.IOUringSqe{
-				Opcode:          linux.IORING_OP_ASYNC_CANCEL,
-				AddrOrSpliceOff: 0x8801,
-				UserData:        0x8803,
+			c.owner.run(t, func(task *kernel.Task) error { return c.putTimespec(task, linux.Timespec{Nsec: 1}) })
+			sqes := []ckptSQE{ckptCancelSQE(contendedWaitTag, contendedCancelTag)}
+			if tc.head != nil {
+				sqes = []ckptSQE{tc.head(c).linked(), sqes[0]}
 			}
-			var want []cqeWant
-			done := c.owner.runAsync(func(task *kernel.Task) error {
-				n := uint32(0)
-				if tc.offTask {
-					// A 1 ns TIMEOUT with ETIME_SUCCESS keeps the link, so
-					// ASYNC_CANCEL runs as a laneCont follow-up with no task.
-					if err := c.putTimespec(task, 0, 1); err != nil {
-						return err
-					}
-					if err := ckptPutSQE(task, c.sqesAddr, c.slot(0), linux.IOUringSqe{
-						Opcode:          linux.IORING_OP_TIMEOUT,
-						Flags:           linux.IOSQE_IO_LINK,
-						AddrOrSpliceOff: uint64(c.owner.scratch),
-						Len:             1,
-						UserData:        0x8806,
-					}, linux.IORING_TIMEOUT_ETIME_SUCCESS); err != nil {
-						return err
-					}
-					n++
-				}
-				if tc.linked {
-					if err := ckptPutSQE(task, c.sqesAddr, c.slot(0), linux.IOUringSqe{
-						Opcode:   linux.IORING_OP_NOP,
-						Flags:    linux.IOSQE_IO_LINK,
-						UserData: 0x8804,
-					}, 0); err != nil {
-						return err
-					}
-					n++
-				}
-				if err := ckptPutSQE(task, c.sqesAddr, c.slot(n), cancel, 0); err != nil {
-					return err
-				}
-				return c.submit(task, n+1)
-			})
-			select {
-			case err := <-done:
-				if err != nil {
-					t.Fatal(err)
-				}
-			case <-time.After(3 * time.Second):
-				c.release()
-				<-done
-				t.Fatal("io_uring_enter joined the futex watcher blocked in WaitComplete")
+			c.submitMustReturn(t, sqes...)
+			if tc.head != nil {
+				c.expectCQEs(t, "head of the link", ckptCQE(contendedHeadTag, tc.headRes))
 			}
-			if tc.linked {
-				want = append(want, cqeWant{0x8804, 0})
-			}
-			if tc.offTask {
-				checkCQEOrder(t, c.peekCQEs(t, 1, 3*time.Second), []cqeWant{{0x8806, -int32(linuxerr.ETIME.Errno())}})
-			}
-			// A later NOP proves the issuer moved on.
-			c.owner.run(t, func(task *kernel.Task) error {
-				if err := ckptPutSQE(task, c.sqesAddr, c.slot(0), linux.IOUringSqe{
-					Opcode:   linux.IORING_OP_NOP,
-					UserData: 0x8805,
-				}, 0); err != nil {
-					return err
-				}
-				return c.submit(task, 1)
-			})
-			want = append(want, cqeWant{0x8805, 0})
-			if got := c.peekCQEs(t, len(want), 3*time.Second); len(got) != len(want) {
-				c.release()
-				t.Fatalf("CQEs while the fault blocks = %+v, want %+v: the issuer waited for the futex watcher", got, want)
-			} else {
-				checkCQEOrder(t, got, want)
-			}
-			c.pauseMustReturn(t)
-
-			c.release()
-			// io_futex_cancel returns the count of cancelled futexes, so
-			// ASYNC_CANCEL posts 1 (Linux v6.12 io_uring/cancel.c).
-			checkCQEOrder(t, c.peekCQEs(t, 2, 5*time.Second), []cqeWant{
-				{0x8801, -int32(linuxerr.ECANCELED.Errno())},
-				{0x8803, 1},
-			})
+			// A later NOP proves that the issuer moved on.
+			c.submitMustReturn(t, ckptNopSQE(contendedNOPTag))
+			c.expectCQEs(t, "while the fault blocks", ckptCQE(contendedNOPTag, 0))
+			pauseDuringFault(t, c.h, c.fault, nil)
+			// Linux io_futex_cancel returns the count of cancelled requests.
+			c.expectCanceledWait(t, ckptCQE(contendedCancelTag, 1))
 		})
 	}
 }
 
 // TestIOUringSQPollLinkTimeoutUpdateContendedFutexOrdersCQEsWithoutBlockingPause
-// links a parked shared FUTEX_WAIT to a LINK_TIMEOUT and makes the SQPOLL
-// poller expire it at once with IORING_LINK_TIMEOUT_UPDATE, while the
-// master's fm.WaitComplete blocks behind a contended futex bucket. The
-// poller must not wait for the futex watcher, a second update no longer
-// finds the fired LINK_TIMEOUT, and once the fault returns
-// the CQEs are [master(-ECANCELED), LINK_TIMEOUT(1), update(0)]. The
-// LINK_TIMEOUT posts the io_futex_cancel count, as in Linux v6.12
-// io_uring/timeout.c:io_req_task_link_timeout.
+// makes the poller expire the LINK_TIMEOUT of a parked shared FUTEX_WAIT with
+// IORING_LINK_TIMEOUT_UPDATE, while fm.WaitComplete of the wait blocks. The
+// poller must not wait for the futex watcher. A second update no longer finds
+// the LINK_TIMEOUT, because Linux io_link_timeout_fn removes it from the list.
 func TestIOUringSQPollLinkTimeoutUpdateContendedFutexOrdersCQEsWithoutBlockingPause(t *testing.T) {
 	c := setupContendedFutexRing(t, "iouring-futex-lt-update-order", linux.IORING_SETUP_SQPOLL, true)
-	c.owner.run(t, func(task *kernel.Task) error {
-		if err := c.putTimespec(task, 0, 0); err != nil {
-			return err
-		}
-		if err := ckptPutSQE(task, c.sqesAddr, c.slot(0), linux.IOUringSqe{
+	c.owner.run(t, func(task *kernel.Task) error { return c.putTimespec(task, linux.Timespec{}) })
+	update := func(userData uint64) ckptSQE {
+		return ckptSQE{
 			Opcode:           linux.IORING_OP_TIMEOUT_REMOVE,
-			AddrOrSpliceOff:  0x8802,
+			AddrOrSpliceOff:  contendedTimeoutTag,
 			OffOrAddrOrCmdOp: uint64(c.owner.scratch),
-			UserData:         0x8803,
-		}, linux.IORING_TIMEOUT_UPDATE|linux.IORING_LINK_TIMEOUT_UPDATE); err != nil {
-			return err
+			UserData:         userData,
+			opFlags:          linux.IORING_TIMEOUT_UPDATE | linux.IORING_LINK_TIMEOUT_UPDATE,
 		}
-		if err := ckptPutSQE(task, c.sqesAddr, c.slot(1), linux.IOUringSqe{
-			Opcode:   linux.IORING_OP_NOP,
-			UserData: 0x8805,
-		}, 0); err != nil {
-			return err
-		}
-		// The fired LINK_TIMEOUT has left the list (Linux
-		// io_link_timeout_fn), so a second update no longer finds it.
-		if err := ckptPutSQE(task, c.sqesAddr, c.slot(2), linux.IOUringSqe{
-			Opcode:           linux.IORING_OP_TIMEOUT_REMOVE,
-			AddrOrSpliceOff:  0x8802,
-			OffOrAddrOrCmdOp: uint64(c.owner.scratch),
-			UserData:         0x8807,
-		}, linux.IORING_TIMEOUT_UPDATE|linux.IORING_LINK_TIMEOUT_UPDATE); err != nil {
-			return err
-		}
-		return c.submit(task, 3)
-	})
-	want := []cqeWant{{0x8805, 0}, {0x8807, -int32(linuxerr.ENOENT.Errno())}}
-	if got := c.peekCQEs(t, 2, 3*time.Second); len(got) != 2 {
-		c.release()
-		t.Fatalf("CQEs while the fault blocks = %+v, want %+v: the poller waited for the futex watcher", got, want)
-	} else {
-		checkCQEOrder(t, got, want)
 	}
-	c.pauseMustReturn(t)
+	c.submitMustReturn(t, update(contendedCancelTag), ckptNopSQE(contendedNOPTag), update(contendedAgainTag))
+	c.expectCQEs(t, "while the fault blocks",
+		ckptCQE(contendedNOPTag, 0), ckptCQE(contendedAgainTag, ckptErrno(linuxerr.ENOENT)))
+	pauseDuringFault(t, c.h, c.fault, nil)
+	// LINK_TIMEOUT posts the count of io_futex_cancel instead of -ETIME.
+	c.expectCanceledWait(t, ckptCQE(contendedTimeoutTag, 1), ckptCQE(contendedCancelTag, 0))
+}
 
-	c.release()
-	checkCQEOrder(t, c.peekCQEs(t, 3, 5*time.Second), []cqeWant{
-		{0x8801, -int32(linuxerr.ECANCELED.Errno())},
-		{0x8802, 1},
-		{0x8803, 0},
+// TestIOUringAsyncCancelOfContendedFutexWithImmediateLinkTimeout links an
+// ASYNC_CANCEL of a parked FUTEX_WAIT to a LINK_TIMEOUT of zero. The cancel
+// already ran when its LINK_TIMEOUT arms, so the LINK_TIMEOUT posts -EALREADY
+// and leaves the cancel alone.
+func TestIOUringAsyncCancelOfContendedFutexWithImmediateLinkTimeout(t *testing.T) {
+	c := setupContendedFutexRing(t, "iouring-futex-cancel-lt0", 0, false)
+	c.owner.run(t, func(task *kernel.Task) error { return c.putTimespec(task, linux.Timespec{}) })
+	c.submitMustReturn(t,
+		ckptCancelSQE(contendedWaitTag, contendedCancelTag).linked(),
+		c.timeoutSQE(linux.IORING_OP_LINK_TIMEOUT, contendedAgainTag))
+	c.expectCQEs(t, "while the fault blocks", ckptCQE(contendedAgainTag, ckptErrno(linuxerr.EALREADY)))
+	pauseDuringFault(t, c.h, c.fault, nil)
+	c.expectCanceledWait(t, ckptCQE(contendedCancelTag, 1))
+}
+
+// TestIOUringSQPollFutexWaitvPrepareFailureDoesNotUnwindOnPoller submits a
+// FUTEX_WAITV on an SQPOLL ring. Entry 0 is a shared word and queues a waiter.
+// The page fault of entry 1 blocks. Meanwhile another process holds the shared
+// futex bucket mutex. When entry 1 fails, the removal of the waiter of entry 0
+// needs that mutex: the poller must hand it to laneDrop and serve later SQEs.
+func TestIOUringSQPollFutexWaitvPrepareFailureDoesNotUnwindOnPoller(t *testing.T) {
+	h := bootCkptIOUringKernel(t, "iouring-futex-waitv-unwind")
+	owner := spawnCkptPeerTask(t, h)
+	entryFault := newBlockingFault(t)
+	var r *waitOpRing
+	owner.run(t, func(task *kernel.Task) error {
+		sharedAddr, err := mmapSharedFutex(task)
+		if err != nil {
+			return err
+		}
+		faultAddr, err := entryFault.mmap(task)
+		if err != nil {
+			return err
+		}
+		if r, err = newWaitOpRing(task, owner, linux.IORING_SETUP_SQPOLL); err != nil {
+			return err
+		}
+		waitv, err := putCkptWaitv(task, owner.scratch+2048, []linux.FutexWaitv{
+			{Uaddr: uint64(sharedAddr), Flags: futexSharedU32},
+			{Uaddr: uint64(faultAddr), Flags: futexPrivateU32},
+		}, contendedWaitTag)
+		if err != nil {
+			return err
+		}
+		return r.submit(task, waitv)
 	})
+	entryFault.waitStarted(t)
+	bucketFault := holdSharedFutexBucket(t, h)
+	entryFault.release()
+
+	owner.run(t, func(task *kernel.Task) error { return r.submit(task, ckptNopSQE(contendedNOPTag)) })
+	r.expectCQEs(t, "while the bucket stays held", ckptCQE(contendedNOPTag, 0))
+	bucketFault.release()
+	r.expectCQEs(t, "after the bucket is free", ckptCQE(contendedWaitTag, ckptErrno(linuxerr.EFAULT)))
+}
+
+// putCkptWaitv writes entries at addr and returns a FUTEX_WAITV SQE for them.
+func putCkptWaitv(task *kernel.Task, addr hostarch.Addr, entries []linux.FutexWaitv, userData uint64) (ckptSQE, error) {
+	size := (*linux.FutexWaitv)(nil).SizeBytes()
+	buf := make([]byte, len(entries)*size)
+	for i := range entries {
+		entries[i].MarshalBytes(buf[i*size:])
+	}
+	_, err := task.CopyOutBytes(addr, buf)
+	return ckptSQE{
+		Opcode:          linux.IORING_OP_FUTEX_WAITV,
+		AddrOrSpliceOff: uint64(addr),
+		Len:             uint32(len(entries)),
+		UserData:        userData,
+	}, err
 }

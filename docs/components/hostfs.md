@@ -24,7 +24,7 @@ Before lockdown, `OpenWorkspace` anchors each host directory via `os.OpenRoot`. 
 - **macOS**: Uses `openat` with `O_NOFOLLOW | O_SYMLINK`, `renameat`, and `unlinkat`.
 - **Linux and Android**: Uses `openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`, falling back to single-component `O_NOFOLLOW` `openat` on `ENOSYS` or Android.
 
-Each `Workspace` caches up to 512 pinned directory handles (retiring after 5 seconds idle) and closes subtree handles before directory renames or removals. Positive and negative lookup entries expire after 1 second unless invalidated by guest writes. Pinned directory handles revalidate their parent `lstat` after 1 second to detect host swaps.
+Each `Workspace` caches up to 512 pinned directory handles (retiring after 5 seconds idle) and closes subtree handles before directory renames or removals. Positive and negative lookup entries expire after 1 second unless invalidated by guest writes. A cached entry keeps its inode only while the name still has the same host file identity. On Linux, that identity includes the birth time because ext4 reuses inode numbers, though kernels before 6.13 use coarse timestamp ticks so two files created within one tick can share a birth time. Pinned directory handles revalidate their parent `lstat` after 1 second to detect host swaps.
 
 ### 2.2 Mapped Files (`chunkcache`), Name Translation, and Clutter Filtering
 

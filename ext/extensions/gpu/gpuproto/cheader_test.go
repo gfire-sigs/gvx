@@ -114,6 +114,7 @@ func TestCHeaderHasNewNames(t *testing.T) {
 		"#define GVX_GPU_ARG_MODE \"--mode=\"",
 		"#define GVX_GPU_MODE_NAME_VENUS \"venus\"",
 		"#define GVX_GPU_MODE_NAME_VIRGL \"virgl\"",
+		"#define GVX_GPU_EXIT_DEVICE_LOST 8",
 		"struct gvx_gpu_res_create_request {",
 		"struct gvx_gpu_res_create_reply {",
 		"struct gvx_gpu_transfer_request {",

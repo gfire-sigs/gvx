@@ -401,7 +401,8 @@ func (*versionData) Generate(ctx context.Context, buf *bytes.Buffer) error {
 	// FIXME(mpratt): Using Version from the init task SyscallTable
 	// disregards the different version a task may have (e.g., in a uts
 	// namespace).
-	fmt.Fprintf(buf, "%s version %s %s\n", version.LinuxSysname, version.LinuxRelease(), version.LinuxVersion)
+	k := kernel.KernelFromContext(ctx)
+	fmt.Fprintf(buf, "%s version %s %s\n", version.LinuxSysname, k.LinuxRelease(), version.LinuxVersion)
 	return nil
 }
 
@@ -448,7 +449,8 @@ var _ dynamicInode = (*cmdLineData)(nil)
 
 // Generate implements vfs.DynamicByteSource.Generate.
 func (*cmdLineData) Generate(ctx context.Context, buf *bytes.Buffer) error {
-	fmt.Fprintf(buf, "BOOT_IMAGE=/vmlinuz-%s quiet\n", version.LinuxRelease())
+	k := kernel.KernelFromContext(ctx)
+	fmt.Fprintf(buf, "BOOT_IMAGE=/vmlinuz-%s quiet\n", k.LinuxRelease())
 	return nil
 }
 

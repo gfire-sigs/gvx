@@ -198,6 +198,24 @@ var refusedIoctls = map[uint32]refusal{
 	nrModeClosefb:           {name: "DRM_IOCTL_MODE_CLOSEFB", err: linuxerr.EACCES},
 }
 
+// primeIoctls replaces the refusal of the two PRIME requests on a device whose
+// renderer shares resources. Without such a renderer, refusedIoctls keeps
+// both requests refused with EOPNOTSUPP.
+var primeIoctls = map[uint32]ioctlEntry{
+	nrPrimeHandleToFD: {
+		name:  "DRM_IOCTL_PRIME_HANDLE_TO_FD",
+		cmd:   cmdPrimeHandleToFD,
+		fn:    (*renderFD).primeHandleToFD,
+		modes: modeVirgl,
+	},
+	nrPrimeFDToHandle: {
+		name:  "DRM_IOCTL_PRIME_FD_TO_HANDLE",
+		cmd:   cmdPrimeFDToHandle,
+		fn:    (*renderFD).primeFDToHandle,
+		modes: modeVirgl,
+	},
+}
+
 // ioctls maps a DRM request number (_IOC_NR) to its entry. It is built once
 // from servedIoctls and refusedIoctls and never changes.
 var ioctls = buildIoctlTable()
@@ -241,6 +259,9 @@ func (fd *renderFD) ioctl(ctx context.Context, uio usermem.IO, cmd uint32, argAd
 	}
 	nr := linux.IOC_NR(cmd)
 	e, ok := ioctls[nr]
+	if p, shared := primeIoctls[nr]; shared && fd.dev.sharer != nil {
+		e, ok = p, true
+	}
 	if !ok {
 		fd.logRefused(ctx, nr, "unknown", cmd, linuxerr.EINVAL)
 		return 0, linuxerr.EINVAL

@@ -92,7 +92,7 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		devMinor:   devMinor,
 		uniqueID:   uniqueID,
 		singleFile: ws.SingleFile(),
-		inodes:     make(map[hostID]*inode),
+		inodes:     make(map[inodeKey]*inode),
 		liveInodes: make(map[*inode]struct{}),
 		pruneAt:    pruneThreshold,
 		openFDs:    make(map[*regularFD]struct{}),
@@ -151,7 +151,7 @@ type filesystem struct {
 	ancestryMu sync.RWMutex `state:"nosave"`
 
 	root       *dentry
-	inodes     map[hostID]*inode
+	inodes     map[inodeKey]*inode
 	liveInodes map[*inode]struct{}
 	// pending holds references returned by the VFS that must be dropped after
 	// mu is released, because dropping them can release this filesystem.
@@ -289,6 +289,7 @@ func (fs *filesystem) Sync(ctx context.Context) error {
 type inode struct {
 	fs      *filesystem
 	id      hostID
+	key     inodeKey
 	virtual bool
 	kind    hostKind
 	ino     uint64
@@ -540,10 +541,30 @@ func (i *inode) identity() (virtual bool, id hostID) {
 	return i.virtual, i.id
 }
 
+func (i *inode) mapIdentity() (virtual bool, key inodeKey) {
+	i.attrMu.Lock()
+	defer i.attrMu.Unlock()
+	return i.virtual, i.key
+}
+
 func (i *inode) inoNum() uint64 {
 	i.attrMu.Lock()
 	defer i.attrMu.Unlock()
 	return i.ino
+}
+
+// replacedBy reports whether info describes a newer host file that reuses the
+// inode number of the file that i stands for. ext4 gives the number of a deleted
+// file to the next new file. Only fid tells the two apart, because it holds the
+// birth time on Linux. Without a usable fid on both sides, the number decides.
+func (i *inode) replacedBy(info hostInfo) bool {
+	i.attrMu.Lock()
+	defer i.attrMu.Unlock()
+	return i.replacedByLocked(info)
+}
+
+func (i *inode) replacedByLocked(info hostInfo) bool {
+	return i.key.fidOK && info.fidOK && i.key.fid != info.fid
 }
 
 func (i *inode) matches(e entry) bool {
@@ -552,45 +573,49 @@ func (i *inode) matches(e entry) bool {
 		// file. A host editor can replace the file under that name.
 		return !e.virtual && e.info.kind == i.kind
 	}
-	virtual, id := i.identity()
-	if virtual != e.virtual {
+	i.attrMu.Lock()
+	defer i.attrMu.Unlock()
+	if i.virtual != e.virtual {
 		return false
 	}
-	return virtual || (id == e.info.id && i.kind == e.info.kind)
+	return i.virtual || (i.id == e.info.id && i.kind == e.info.kind && !i.replacedByLocked(e.info))
 }
 
 // demoteToVirtualLocked converts a live host-symlink inode into a virtual
 // symlink inode in place without detaching its dentry. Callers hold fs.mu.
 func (fs *filesystem) demoteToVirtualLocked(ino *inode, rel string, e entry) {
-	virtual, oldID := ino.identity()
-	if !virtual && fs.inodes[oldID] == ino {
-		delete(fs.inodes, oldID)
-	}
 	ino.attrMu.Lock()
+	virtual, oldKey := ino.virtual, ino.key
 	ino.virtual = true
 	ino.id = hostID{}
+	ino.key = inodeKey{}
 	ino.ino = virtualInoFor(rel)
 	ino.cur = e
 	ino.metaValid = false
 	ino.metaSeq++
 	ino.attrMu.Unlock()
+	if !virtual && fs.inodes[oldKey] == ino {
+		delete(fs.inodes, oldKey)
+	}
 }
 
 // rebindHostSymlinkLocked updates a cached host-symlink inode after rollback
 // re-materialized the link with a new host inode identity. Callers hold fs.mu.
 func (fs *filesystem) rebindHostSymlinkLocked(ino *inode, e entry) {
-	virtual, oldID := ino.identity()
-	if !virtual && fs.inodes[oldID] == ino {
-		delete(fs.inodes, oldID)
-	}
+	newKey := inodeKeyFor(e.info)
 	ino.attrMu.Lock()
+	virtual, oldKey := ino.virtual, ino.key
 	ino.virtual = false
 	ino.id = e.info.id
+	ino.key = newKey
 	ino.ino = e.info.id.ino
 	ino.cur = e
 	ino.metaValid = false
 	ino.metaSeq++
 	ino.attrMu.Unlock()
+	if !virtual && fs.inodes[oldKey] == ino {
+		delete(fs.inodes, oldKey)
+	}
 }
 
 // applyDemotedSymlinksLocked updates any cached symlink dentry/inode whose
@@ -663,10 +688,13 @@ func (fs *filesystem) inodeForLocked(e entry, rel string, updateExisting bool) *
 	// Symbolic links do not share file data, locks, or mappings, and keeping
 	// one inode per symlink dentry prevents a demotion from mutating a
 	// pre-existing hard-linked sibling symlink.
+	key := inodeKeyFor(e.info)
 	if !e.virtual && e.info.kind != hostKindSymlink {
 		// An unlinked inode never names a file of the host again. The host
 		// can reuse its inode number once nothing holds the file open.
-		if ino, ok := fs.inodes[e.info.id]; ok && ino.kind == e.info.kind && !ino.unlinked.Load() {
+		// A host process can also delete the file while a dentry or an open FD
+		// still names its inode. The new file then gets an inode of its own.
+		if ino, ok := fs.inodes[key]; ok && ino.kind == e.info.kind && !ino.unlinked.Load() && !ino.replacedBy(e.info) {
 			if updateExisting {
 				ino.update(e)
 			}
@@ -676,6 +704,7 @@ func (fs *filesystem) inodeForLocked(e entry, rel string, updateExisting bool) *
 	ino := &inode{
 		fs:      fs,
 		id:      e.info.id,
+		key:     key,
 		virtual: e.virtual,
 		kind:    e.info.kind,
 		ino:     e.info.id.ino,
@@ -683,8 +712,9 @@ func (fs *filesystem) inodeForLocked(e entry, rel string, updateExisting bool) *
 	}
 	if e.virtual {
 		ino.ino = virtualInoFor(rel)
+		ino.key = inodeKey{}
 	} else if e.info.kind != hostKindSymlink {
-		fs.inodes[e.info.id] = ino
+		fs.inodes[key] = ino
 	}
 	if fs.liveInodes == nil {
 		fs.liveInodes = make(map[*inode]struct{})
@@ -803,9 +833,9 @@ func (fs *filesystem) destroyLocked(d *dentry) {
 	ino.refs--
 	if ino.refs == 0 {
 		delete(fs.liveInodes, ino)
-		virtual, id := ino.identity()
-		if !virtual && fs.inodes[id] == ino {
-			delete(fs.inodes, id)
+		virtual, key := ino.mapIdentity()
+		if !virtual && fs.inodes[key] == ino {
+			delete(fs.inodes, key)
 		}
 		ino.destroy()
 	}

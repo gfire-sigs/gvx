@@ -15,18 +15,16 @@
 package linux
 
 import (
-	"bytes"
 	"fmt"
+	"maps"
 	"strings"
 	"testing"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
-	"z.gfire.dev/gvx/pkg/fspath"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
-	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
 
 func TestIOUringXattrUnusedFieldAndFlagValidation(t *testing.T) {
@@ -40,70 +38,108 @@ func TestIOUringXattrUnusedFieldAndFlagValidation(t *testing.T) {
 		if err != nil {
 			return err
 		}
+		arena := newUserArena(task, h.scratch)
+		steps := xattrValidationSteps(arena, fd)
+		if arena.err != nil {
+			return arena.err
+		}
+		return ring.expectSteps(steps)
+	})
+}
 
-		pathAddr := h.scratch + 512
-		nameAddr := h.scratch + 640
-		emptyAddr := h.scratch + 768
-		longNameAddr := h.scratch + 1024
-		valAddr := h.scratch + 1536
-		if err := putCString(task, pathAddr, "/xval.txt"); err != nil {
+// xattrValidationSteps returns requests with one invalid field each.
+func xattrValidationSteps(arena *userArena, fd int32) []ringStep {
+	var (
+		path   = arena.str("/xval.txt")
+		name   = arena.str("user.k")
+		empty  = arena.str("")
+		long   = arena.str("user." + strings.Repeat("a", linux.XATTR_NAME_MAX))
+		val    = arena.put([]byte("val"))
+		einval = errRes(linuxerr.EINVAL)
+		ebadf  = errRes(linuxerr.EBADF)
+		erange = errRes(linuxerr.ERANGE)
+		efault = errRes(linuxerr.EFAULT)
+	)
+	const (
+		fset  = linux.IORING_OP_FSETXATTR
+		set   = linux.IORING_OP_SETXATTR
+		fget  = linux.IORING_OP_FGETXATTR
+		get   = linux.IORING_OP_GETXATTR
+		fixed = linux.IOSQE_FIXED_FILE
+	)
+	return []ringStep{
+		{"fsetxattr bad flags", rawIOUringSQE{opcode: fset, fd: fd, addr: name, off: val, length: 3, opFlags: 0x10}, einval},
+		{"fsetxattr empty name", rawIOUringSQE{opcode: fset, fd: fd, addr: empty, off: val, length: 3}, erange},
+		{"fsetxattr overlong name", rawIOUringSQE{opcode: fset, fd: fd, addr: long, off: val, length: 3}, erange},
+		{"fsetxattr value > XATTR_SIZE_MAX", rawIOUringSQE{opcode: fset, fd: fd, addr: name, off: val, length: linux.XATTR_SIZE_MAX + 1}, errRes(linuxerr.E2BIG)},
+		{"fsetxattr null name", rawIOUringSQE{opcode: fset, fd: fd, off: val, length: 3}, efault},
+
+		{"setxattr fixed flag", rawIOUringSQE{opcode: set, flags: fixed, addr: name, off: val, addr3: path, length: 3}, ebadf},
+		{"setxattr bad flags", rawIOUringSQE{opcode: set, addr: name, off: val, addr3: path, length: 3, opFlags: 0x4}, einval},
+		{"setxattr null name and empty path", rawIOUringSQE{opcode: set, off: val, addr3: empty, length: 3}, efault},
+		{"setxattr null path", rawIOUringSQE{opcode: set, addr: name, off: val, length: 3}, efault},
+
+		{"fgetxattr nonzero opFlags", rawIOUringSQE{opcode: fget, fd: fd, addr: name, off: val, length: 16, opFlags: 1}, einval},
+		{"fgetxattr empty name", rawIOUringSQE{opcode: fget, fd: fd, addr: empty, off: val, length: 16}, erange},
+
+		{"getxattr fixed flag", rawIOUringSQE{opcode: get, flags: fixed, addr: name, off: val, addr3: path, length: 16}, ebadf},
+		{"getxattr null name and empty path", rawIOUringSQE{opcode: get, off: val, addr3: empty, length: 16}, efault},
+		{"getxattr nonzero opFlags", rawIOUringSQE{opcode: get, addr: name, off: val, addr3: path, length: 16, opFlags: 1}, einval},
+	}
+}
+
+// xattrArgs names one extended attribute and its value buffer in guest memory.
+type xattrArgs struct {
+	name, val uint64
+	n         uint32
+	flags     uint32
+}
+
+func setxattrSQE(path uint64, a xattrArgs) rawIOUringSQE {
+	return rawIOUringSQE{opcode: linux.IORING_OP_SETXATTR, addr: a.name, off: a.val, addr3: path, length: a.n, opFlags: a.flags}
+}
+
+func getxattrSQE(path uint64, a xattrArgs) rawIOUringSQE {
+	return rawIOUringSQE{opcode: linux.IORING_OP_GETXATTR, addr: a.name, off: a.val, addr3: path, length: a.n}
+}
+
+func fsetxattrSQE(fd int32, sqeFlags uint8, a xattrArgs) rawIOUringSQE {
+	return rawIOUringSQE{opcode: linux.IORING_OP_FSETXATTR, flags: sqeFlags, fd: fd, addr: a.name, off: a.val, length: a.n, opFlags: a.flags}
+}
+
+func fgetxattrSQE(fd int32, sqeFlags uint8, a xattrArgs) rawIOUringSQE {
+	return rawIOUringSQE{opcode: linux.IORING_OP_FGETXATTR, flags: sqeFlags, fd: fd, addr: a.name, off: a.val, length: a.n}
+}
+
+// TestIOUringXattrIgnoredFields verifies that the xattr opcodes ignore
+// buf_index and splice_fd_in, as Linux v6.18 io_uring/xattr.c does.
+func TestIOUringXattrIgnoredFields(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-xattr-ignored")
+	h.run(t, func(task *kernel.Task) error {
+		ring, err := newTaskRingHelper(task, h.scratch, 8, 0)
+		if err != nil {
 			return err
 		}
-		if err := putCString(task, nameAddr, "user.k"); err != nil {
+		fd, err := createTaskRegularFD(task, "/xign.txt", []byte("x"))
+		if err != nil {
 			return err
 		}
-		if err := putCString(task, emptyAddr, ""); err != nil {
-			return err
+		arena := newUserArena(task, h.scratch)
+		path := arena.str("/xign.txt")
+		attr := xattrArgs{name: arena.str("user.k"), val: arena.put([]byte("val")), n: 3}
+		if arena.err != nil {
+			return arena.err
 		}
-		if err := putCString(task, longNameAddr, "user."+strings.Repeat("a", linux.XATTR_NAME_MAX)); err != nil {
-			return err
+		steps := []ringStep{
+			{"SETXATTR", setxattrSQE(path, attr), 0},
+			{"GETXATTR", getxattrSQE(path, attr), 3},
+			{"FSETXATTR", fsetxattrSQE(fd, 0, attr), 0},
+			{"FGETXATTR", fgetxattrSQE(fd, 0, attr), 3},
 		}
-		if _, err := task.CopyOutBytes(valAddr, []byte("val")); err != nil {
-			return err
+		for i := range steps {
+			steps[i].sqe.bufIndex, steps[i].sqe.spliceFD = 1, 1
 		}
-
-		wantEINVAL := -int32(linuxerr.EINVAL.Errno())
-		wantEBADF := -int32(linuxerr.EBADF.Errno())
-		wantERANGE := -int32(linuxerr.ERANGE.Errno())
-		wantE2BIG := -int32(linuxerr.E2BIG.Errno())
-		wantEFAULT := -int32(linuxerr.EFAULT.Errno())
-
-		cases := []struct {
-			name string
-			sqe  rawIOUringSQE
-			want int32
-		}{
-			{"fsetxattr nonzero buf_index", rawIOUringSQE{opcode: linux.IORING_OP_FSETXATTR, fd: fd, addr: uint64(nameAddr), off: uint64(valAddr), length: 3, bufIndex: 1}, wantEINVAL},
-			{"fsetxattr nonzero splice_fd", rawIOUringSQE{opcode: linux.IORING_OP_FSETXATTR, fd: fd, addr: uint64(nameAddr), off: uint64(valAddr), length: 3, spliceFD: 1}, wantEINVAL},
-			{"fsetxattr bad flags", rawIOUringSQE{opcode: linux.IORING_OP_FSETXATTR, fd: fd, addr: uint64(nameAddr), off: uint64(valAddr), length: 3, opFlags: 0x10}, wantEINVAL},
-			{"fsetxattr empty name", rawIOUringSQE{opcode: linux.IORING_OP_FSETXATTR, fd: fd, addr: uint64(emptyAddr), off: uint64(valAddr), length: 3}, wantERANGE},
-			{"fsetxattr overlong name", rawIOUringSQE{opcode: linux.IORING_OP_FSETXATTR, fd: fd, addr: uint64(longNameAddr), off: uint64(valAddr), length: 3}, wantERANGE},
-			{"fsetxattr value > XATTR_SIZE_MAX", rawIOUringSQE{opcode: linux.IORING_OP_FSETXATTR, fd: fd, addr: uint64(nameAddr), off: uint64(valAddr), length: linux.XATTR_SIZE_MAX + 1}, wantE2BIG},
-			{"fsetxattr null name", rawIOUringSQE{opcode: linux.IORING_OP_FSETXATTR, fd: fd, addr: 0, off: uint64(valAddr), length: 3}, wantEFAULT},
-
-			{"setxattr fixed flag", rawIOUringSQE{opcode: linux.IORING_OP_SETXATTR, flags: linux.IOSQE_FIXED_FILE, addr: uint64(nameAddr), off: uint64(valAddr), addr3: uint64(pathAddr), length: 3}, wantEBADF},
-			{"setxattr bad flags", rawIOUringSQE{opcode: linux.IORING_OP_SETXATTR, addr: uint64(nameAddr), off: uint64(valAddr), addr3: uint64(pathAddr), length: 3, opFlags: 0x4}, wantEINVAL},
-			{"setxattr null path", rawIOUringSQE{opcode: linux.IORING_OP_SETXATTR, addr: uint64(nameAddr), off: uint64(valAddr), addr3: 0, length: 3}, wantEFAULT},
-
-			{"fgetxattr nonzero opFlags", rawIOUringSQE{opcode: linux.IORING_OP_FGETXATTR, fd: fd, addr: uint64(nameAddr), off: uint64(valAddr), length: 16, opFlags: 1}, wantEINVAL},
-			{"fgetxattr empty name", rawIOUringSQE{opcode: linux.IORING_OP_FGETXATTR, fd: fd, addr: uint64(emptyAddr), off: uint64(valAddr), length: 16}, wantERANGE},
-
-			{"getxattr fixed flag", rawIOUringSQE{opcode: linux.IORING_OP_GETXATTR, flags: linux.IOSQE_FIXED_FILE, addr: uint64(nameAddr), off: uint64(valAddr), addr3: uint64(pathAddr), length: 16}, wantEBADF},
-			{"getxattr nonzero opFlags", rawIOUringSQE{opcode: linux.IORING_OP_GETXATTR, addr: uint64(nameAddr), off: uint64(valAddr), addr3: uint64(pathAddr), length: 16, opFlags: 1}, wantEINVAL},
-			{"getxattr nonzero buf_index", rawIOUringSQE{opcode: linux.IORING_OP_GETXATTR, addr: uint64(nameAddr), off: uint64(valAddr), addr3: uint64(pathAddr), length: 16, bufIndex: 1}, wantEINVAL},
-		}
-
-		for i, tc := range cases {
-			tc.sqe.userData = uint64(100 + i)
-			cqe, err := ring.submitAndWait(tc.sqe)
-			if err != nil {
-				return fmt.Errorf("%s: %w", tc.name, err)
-			}
-			if cqe.Res != tc.want {
-				return fmt.Errorf("%s: res = %d, want %d", tc.name, cqe.Res, tc.want)
-			}
-		}
-		return nil
+		return ring.expectSteps(steps)
 	})
 }
 
@@ -118,361 +154,162 @@ func TestIOUringXattrSetGetAndFixedFile(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		opathFD, err := openTmpfsFileFD(task, "/xfile.txt", linux.O_PATH)
-		if err != nil {
+		if err := xattrByPathSteps(ring, newUserArena(task, h.scratch)); err != nil {
 			return err
 		}
-		if err := registerSparseFiles(task, ring.ringFD, h.scratch+512, 2); err != nil {
-			return err
-		}
-		// Install fd into fixed slot 0 via REGISTER_FILES_UPDATE.
-		fdArr := h.scratch + 560
-		if err := putInt32Slice(task, fdArr, []int32{fd}); err != nil {
-			return err
-		}
-		up := linux.IOUringFilesUpdate{Offset: 0, Fds: uint64(fdArr)}
-		var upBuf [16]byte
-		up.MarshalBytes(upBuf[:])
-		if _, err := task.CopyOutBytes(h.scratch+512, upBuf[:]); err != nil {
-			return err
-		}
-		if err := registerIOUringOp(task, ring.ringFD, linux.IORING_REGISTER_FILES_UPDATE, h.scratch+512, 1); err != nil {
-			return fmt.Errorf("REGISTER_FILES_UPDATE: %w", err)
-		}
+		return xattrByFDSteps(ring, newUserArena(task, h.scratch), fd)
+	})
+}
 
-		pathAddr := h.scratch + 640
-		nameAddr := h.scratch + 768
-		valAddr := h.scratch + 896
-		outAddr := h.scratch + 1024
-		if err := putCString(task, pathAddr, "/xfile.txt"); err != nil {
-			return err
-		}
-		if err := putCString(task, nameAddr, "user.alpha"); err != nil {
-			return err
-		}
-		if _, err := task.CopyOutBytes(valAddr, []byte("hello-xattr")); err != nil {
-			return err
-		}
+// xattrByPathSteps creates user.alpha on /xfile.txt and reads it back.
+func xattrByPathSteps(ring *taskRingHelper, arena *userArena) error {
+	const value = "hello-xattr"
+	const n = uint32(len(value))
+	path, name := arena.str("/xfile.txt"), arena.str("user.alpha")
+	val, out := arena.put([]byte(value)), arena.reserve(32)
+	if arena.err != nil {
+		return arena.err
+	}
 
-		// XATTR_REPLACE on missing attribute returns -ENODATA.
-		cqe, err := ring.submitAndWait(rawIOUringSQE{
-			opcode:   linux.IORING_OP_SETXATTR,
-			addr:     uint64(nameAddr),
-			off:      uint64(valAddr),
-			addr3:    uint64(pathAddr),
-			length:   11,
-			opFlags:  linux.XATTR_REPLACE,
-			userData: 1,
-		})
-		if err != nil || cqe.Res != -int32(linuxerr.ENODATA.Errno()) {
-			return fmt.Errorf("SETXATTR REPLACE missing = (%+v, %v), want -ENODATA", cqe, err)
-		}
+	create := setxattrSQE(path, xattrArgs{name: name, val: val, n: n, flags: linux.XATTR_CREATE})
+	create.userData = 1
+	replace := setxattrSQE(path, xattrArgs{name: name, val: val, n: n, flags: linux.XATTR_REPLACE})
+	if err := ring.expect("SETXATTR XATTR_REPLACE of a missing attribute", replace, errRes(linuxerr.ENODATA)); err != nil {
+		return err
+	}
 
-		// SETXATTR with XATTR_CREATE + SUBMIT_STABLE (clobber buffers immediately after submit).
-		if err := ring.submitOnly(rawIOUringSQE{
-			opcode:   linux.IORING_OP_SETXATTR,
-			addr:     uint64(nameAddr),
-			off:      uint64(valAddr),
-			addr3:    uint64(pathAddr),
-			length:   11,
-			opFlags:  linux.XATTR_CREATE,
-			userData: 2,
-		}); err != nil {
-			return err
-		}
-		if _, err := task.CopyOutBytes(valAddr, []byte("CLOBBERED!!")); err != nil {
-			return err
-		}
-		cqe, err = ring.waitOne()
-		if err != nil || cqe.Res != 0 {
-			return fmt.Errorf("SETXATTR CREATE = (%+v, %v)", cqe, err)
-		}
+	// The request must use the value as it was at submission.
+	if err := ring.submitOnly(create); err != nil {
+		return err
+	}
+	arena.overwrite(val, []byte("CLOBBERED!!"))
+	if arena.err != nil {
+		return arena.err
+	}
+	cqe, err := ring.waitOne()
+	if err != nil {
+		return err
+	}
+	if cqe.Res != 0 {
+		return fmt.Errorf("SETXATTR XATTR_CREATE: CQE = %+v, want res 0", cqe)
+	}
 
-		// Duplicate XATTR_CREATE returns -EEXIST.
-		cqe, err = ring.submitAndWait(rawIOUringSQE{
-			opcode:   linux.IORING_OP_SETXATTR,
-			addr:     uint64(nameAddr),
-			off:      uint64(valAddr),
-			addr3:    uint64(pathAddr),
-			length:   11,
-			opFlags:  linux.XATTR_CREATE,
-			userData: 3,
-		})
-		if err != nil || cqe.Res != -int32(linuxerr.EEXIST.Errno()) {
-			return fmt.Errorf("SETXATTR duplicate CREATE = (%+v, %v), want -EEXIST", cqe, err)
-		}
+	if err := ring.expectSteps([]ringStep{
+		{"SETXATTR duplicate XATTR_CREATE", create, errRes(linuxerr.EEXIST)},
+		{"GETXATTR size query", getxattrSQE(path, xattrArgs{name: name}), int32(n)},
+		{"GETXATTR small buffer", getxattrSQE(path, xattrArgs{name: name, val: out, n: 4}), errRes(linuxerr.ERANGE)},
+		{"GETXATTR", getxattrSQE(path, xattrArgs{name: name, val: out, n: 32}), int32(n)},
+	}); err != nil {
+		return err
+	}
+	return expectUserBytes(ring.task, "GETXATTR", out, value)
+}
 
-		// GETXATTR size query (len=0, addr2=0) returns 11.
-		cqe, err = ring.submitAndWait(rawIOUringSQE{
-			opcode:   linux.IORING_OP_GETXATTR,
-			addr:     uint64(nameAddr),
-			off:      0,
-			addr3:    uint64(pathAddr),
-			length:   0,
-			userData: 4,
-		})
-		if err != nil || cqe.Res != 11 {
-			return fmt.Errorf("GETXATTR size query = (%+v, %v), want 11", cqe, err)
-		}
+// xattrByFDSteps updates user.alpha through a fixed file and through fd.
+func xattrByFDSteps(ring *taskRingHelper, arena *userArena, fd int32) error {
+	const value = "updated-fixed"
+	const n = uint32(len(value))
+	fds := arena.reserve(4)
+	name, empty := arena.str("user.alpha"), arena.str("user.empty")
+	val, out := arena.put([]byte(value)), arena.reserve(32)
+	if arena.err != nil {
+		return arena.err
+	}
+	opathFD, err := openTmpfsFileFD(ring.task, "/xfile.txt", linux.O_PATH)
+	if err != nil {
+		return err
+	}
+	if err := putInt32Slice(ring.task, hostarch.Addr(fds), []int32{fd}); err != nil {
+		return err
+	}
+	if err := registerIOUringOp(ring.task, ring.ringFD, linux.IORING_REGISTER_FILES, hostarch.Addr(fds), 1); err != nil {
+		return fmt.Errorf("REGISTER_FILES: %w", err)
+	}
 
-		// GETXATTR with too-small buffer returns -ERANGE.
-		cqe, err = ring.submitAndWait(rawIOUringSQE{
-			opcode:   linux.IORING_OP_GETXATTR,
-			addr:     uint64(nameAddr),
-			off:      uint64(outAddr),
-			addr3:    uint64(pathAddr),
-			length:   4,
-			userData: 5,
-		})
-		if err != nil || cqe.Res != -int32(linuxerr.ERANGE.Errno()) {
-			return fmt.Errorf("GETXATTR small buf = (%+v, %v), want -ERANGE", cqe, err)
-		}
-
-		// GETXATTR full read verifies SUBMIT_STABLE preserved "hello-xattr".
-		cqe, err = ring.submitAndWait(rawIOUringSQE{
-			opcode:   linux.IORING_OP_GETXATTR,
-			addr:     uint64(nameAddr),
-			off:      uint64(outAddr),
-			addr3:    uint64(pathAddr),
-			length:   32,
-			userData: 6,
-		})
-		if err != nil || cqe.Res != 11 {
-			return fmt.Errorf("GETXATTR full = (%+v, %v), want 11", cqe, err)
-		}
-		got := make([]byte, 11)
-		if _, err := task.CopyInBytes(outAddr, got); err != nil {
-			return err
-		}
-		if !bytes.Equal(got, []byte("hello-xattr")) {
-			return fmt.Errorf("GETXATTR value = %q, want %q", got, "hello-xattr")
-		}
-
-		// Linux v6.12 io_uring/xattr.c rejects IOSQE_FIXED_FILE on FSETXATTR and FGETXATTR with -EBADF.
-		if _, err := task.CopyOutBytes(valAddr, []byte("updated-fixed")); err != nil {
-			return err
-		}
-		cqe, err = ring.submitAndWait(rawIOUringSQE{
-			opcode:   linux.IORING_OP_FSETXATTR,
-			flags:    linux.IOSQE_FIXED_FILE,
-			fd:       0,
-			addr:     uint64(nameAddr),
-			off:      uint64(valAddr),
-			length:   13,
-			opFlags:  linux.XATTR_REPLACE,
-			userData: 7,
-		})
-		if err != nil || cqe.Res != -int32(linuxerr.EBADF.Errno()) {
-			return fmt.Errorf("FSETXATTR fixed = (%+v, %v), want -EBADF", cqe, err)
-		}
-		cqe, err = ring.submitAndWait(rawIOUringSQE{
-			opcode:   linux.IORING_OP_FGETXATTR,
-			flags:    linux.IOSQE_FIXED_FILE,
-			fd:       0,
-			addr:     uint64(nameAddr),
-			off:      uint64(outAddr),
-			length:   32,
-			userData: 8,
-		})
-		if err != nil || cqe.Res != -int32(linuxerr.EBADF.Errno()) {
-			return fmt.Errorf("FGETXATTR fixed = (%+v, %v), want -EBADF", cqe, err)
-		}
-
-		// FSETXATTR with XATTR_REPLACE updates value on a regular fd, and FGETXATTR reads it.
-		cqe, err = ring.submitAndWait(rawIOUringSQE{
-			opcode:   linux.IORING_OP_FSETXATTR,
-			flags:    linux.IOSQE_ASYNC,
-			fd:       fd,
-			addr:     uint64(nameAddr),
-			off:      uint64(valAddr),
-			length:   13,
-			opFlags:  linux.XATTR_REPLACE,
-			userData: 81,
-		})
-		if err != nil || cqe.Res != 0 {
-			return fmt.Errorf("FSETXATTR REPLACE = (%+v, %v)", cqe, err)
-		}
-		cqe, err = ring.submitAndWait(rawIOUringSQE{
-			opcode:   linux.IORING_OP_FGETXATTR,
-			flags:    linux.IOSQE_ASYNC,
-			fd:       fd,
-			addr:     uint64(nameAddr),
-			off:      uint64(outAddr),
-			length:   32,
-			userData: 82,
-		})
-		if err != nil || cqe.Res != 13 {
-			return fmt.Errorf("FGETXATTR = (%+v, %v), want 13", cqe, err)
-		}
-		got2 := make([]byte, 13)
-		if _, err := task.CopyInBytes(outAddr, got2); err != nil {
-			return err
-		}
-		if !bytes.Equal(got2, []byte("updated-fixed")) {
-			return fmt.Errorf("FGETXATTR value = %q, want %q", got2, "updated-fixed")
-		}
-
-		// Empty value (len=0, addr2=0) sets empty xattr and reads back 0.
-		if err := putCString(task, nameAddr, "user.empty"); err != nil {
-			return err
-		}
-		cqe, err = ring.submitAndWait(rawIOUringSQE{
-			opcode:   linux.IORING_OP_FSETXATTR,
-			fd:       fd,
-			addr:     uint64(nameAddr),
-			off:      0,
-			length:   0,
-			userData: 9,
-		})
-		if err != nil || cqe.Res != 0 {
-			return fmt.Errorf("FSETXATTR empty = (%+v, %v)", cqe, err)
-		}
-		cqe, err = ring.submitAndWait(rawIOUringSQE{
-			opcode:   linux.IORING_OP_FGETXATTR,
-			fd:       fd,
-			addr:     uint64(nameAddr),
-			off:      uint64(outAddr),
-			length:   16,
-			userData: 10,
-		})
-		if err != nil || cqe.Res != 0 {
-			return fmt.Errorf("FGETXATTR empty = (%+v, %v), want 0", cqe, err)
-		}
-
-		// O_PATH fd returns -EBADF for FSETXATTR and FGETXATTR.
-		cqe, err = ring.submitAndWait(rawIOUringSQE{
-			opcode:   linux.IORING_OP_FGETXATTR,
-			fd:       opathFD,
-			addr:     uint64(nameAddr),
-			off:      uint64(outAddr),
-			length:   16,
-			userData: 11,
-		})
-		if err != nil || cqe.Res != -int32(linuxerr.EBADF.Errno()) {
-			return fmt.Errorf("FGETXATTR O_PATH = (%+v, %v), want -EBADF", cqe, err)
-		}
-		cqe, err = ring.submitAndWait(rawIOUringSQE{
-			opcode:   linux.IORING_OP_FSETXATTR,
-			fd:       opathFD,
-			addr:     uint64(nameAddr),
-			off:      uint64(valAddr),
-			length:   4,
-			userData: 12,
-		})
-		if err != nil || cqe.Res != -int32(linuxerr.EBADF.Errno()) {
-			return fmt.Errorf("FSETXATTR O_PATH = (%+v, %v), want -EBADF", cqe, err)
-		}
-		return nil
+	const (
+		fixed = linux.IOSQE_FIXED_FILE
+		async = linux.IOSQE_ASYNC
+	)
+	ebadf := errRes(linuxerr.EBADF)
+	const fixedValue = "fixed"
+	fixedSet := xattrArgs{name: name, val: arena.put([]byte(fixedValue)), n: uint32(len(fixedValue)), flags: linux.XATTR_REPLACE}
+	if arena.err != nil {
+		return arena.err
+	}
+	set := xattrArgs{name: name, val: val, n: n, flags: linux.XATTR_REPLACE}
+	get := xattrArgs{name: name, val: out, n: 32}
+	if err := ring.expectSteps([]ringStep{
+		{"FSETXATTR fixed file", fsetxattrSQE(0, fixed, fixedSet), 0},
+		{"FGETXATTR fixed file", fgetxattrSQE(0, fixed, get), int32(len(fixedValue))},
+	}); err != nil {
+		return err
+	}
+	if err := expectUserBytes(ring.task, "FGETXATTR fixed file", out, fixedValue); err != nil {
+		return err
+	}
+	if err := ring.expectSteps([]ringStep{
+		{"FSETXATTR XATTR_REPLACE", fsetxattrSQE(fd, async, set), 0},
+		{"FGETXATTR", fgetxattrSQE(fd, async, get), int32(n)},
+	}); err != nil {
+		return err
+	}
+	if err := expectUserBytes(ring.task, "FGETXATTR", out, value); err != nil {
+		return err
+	}
+	return ring.expectSteps([]ringStep{
+		{"FSETXATTR empty value", fsetxattrSQE(fd, 0, xattrArgs{name: empty}), 0},
+		{"FGETXATTR empty value", fgetxattrSQE(fd, 0, xattrArgs{name: empty, val: out, n: 16}), 0},
+		{"FGETXATTR O_PATH", fgetxattrSQE(opathFD, 0, xattrArgs{name: empty, val: out, n: 16}), ebadf},
+		{"FSETXATTR O_PATH", fsetxattrSQE(opathFD, 0, xattrArgs{name: empty, val: val, n: 4}), ebadf},
 	})
 }
 
 func TestIOUringXattrPersonalityAndSQPoll(t *testing.T) {
+	const value = "sqp-ok"
+	const n = uint32(len(value))
 	hRoot := bootIOUringTestTask(t, "iouring-xattr-pers-sqp")
 	unprivCreds := auth.NewUserCredentials(65534, 65534, nil, &auth.TaskCapabilities{}, hRoot.k.RootUserNamespace())
 	hUnpriv := spawnPeerTaskWithCreds(t, hRoot, unprivCreds)
 
-	var (
-		ringFile  *vfs.FileDescription
-		ringFD    int32
-		params    linux.IOUringParams
-		ringsAddr hostarch.Addr
-		sqesAddr  hostarch.Addr
-		persID    uint16
-	)
+	var ring *taskRingHelper
 	hRoot.run(t, func(task *kernel.Task) error {
-		root := task.FSContext().RootDirectory()
-		defer root.DecRef(task)
-		pop := &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("/xsec")}
-		if err := task.Kernel().VFS().MkdirAt(task, task.Credentials(), pop, &vfs.MkdirOptions{Mode: 0o700}); err != nil {
+		if err := makeTaskDir(task, "/xsec", 0o700); err != nil {
 			return err
 		}
 		if _, err := createTaskRegularFD(task, "/xsec/f", []byte("x")); err != nil {
 			return err
 		}
 		var err error
-		ringFD, params, ringsAddr, sqesAddr, err = setupSQPollRingForTask(task, hRoot.scratch, 8, linux.IOUringParams{
-			Flags:        linux.IORING_SETUP_SQPOLL | linux.IORING_SETUP_NO_SQARRAY,
-			SqThreadIdle: 50,
-		})
-		if err != nil {
-			return err
-		}
-		ringFile = task.GetFile(ringFD)
-		return nil
+		ring, err = newTaskSQPollRing(task, hRoot.scratch, 8, 50)
+		return err
 	})
-	defer func() {
-		if ringFile != nil {
-			ringFile.DecRef(hRoot.k.SupervisorContext())
-		}
-	}()
-
-	hUnpriv.run(t, func(task *kernel.Task) error {
-		fd, err := task.NewFDFrom(0, ringFile, kernel.FDFlags{})
-		if err != nil {
-			return err
-		}
-		id, err := registerIOUringOpN(task, fd, linux.IORING_REGISTER_PERSONALITY, 0, 0)
-		if err != nil {
-			return err
-		}
-		persID = uint16(id)
-		return nil
-	})
+	ringFile := shareRing(t, hRoot, ring)
+	defer ringFile.DecRef(hRoot.k.SupervisorContext())
+	personality := registerPersonality(t, hUnpriv, ringFile)
 
 	hRoot.run(t, func(task *kernel.Task) error {
-		pAddr := hRoot.scratch + 512
-		nAddr := hRoot.scratch + 640
-		vAddr := hRoot.scratch + 768
-		oAddr := hRoot.scratch + 896
-		if err := putCString(task, pAddr, "/xsec/f"); err != nil {
-			return err
-		}
-		if err := putCString(task, nAddr, "user.sqp"); err != nil {
-			return err
-		}
-		if _, err := task.CopyOutBytes(vAddr, []byte("sqp-ok")); err != nil {
-			return err
+		arena := newUserArena(task, hRoot.scratch)
+		path, name := arena.str("/xsec/f"), arena.str("user.sqp")
+		val, out := arena.put([]byte(value)), arena.reserve(16)
+		if arena.err != nil {
+			return arena.err
 		}
 
-		// Submit via SQPOLL: unpriv SETXATTR returns -EACCES, root SETXATTR returns 0, and root GETXATTR returns 6.
-		sqes := []rawIOUringSQE{
-			{opcode: linux.IORING_OP_SETXATTR, addr: uint64(nAddr), off: uint64(vAddr), addr3: uint64(pAddr), length: 6, personality: persID, userData: 1},
-			{opcode: linux.IORING_OP_SETXATTR, flags: linux.IOSQE_IO_LINK, addr: uint64(nAddr), off: uint64(vAddr), addr3: uint64(pAddr), length: 6, userData: 2},
-			{opcode: linux.IORING_OP_GETXATTR, addr: uint64(nAddr), off: uint64(oAddr), addr3: uint64(pAddr), length: 16, userData: 3},
-		}
-		for i, sqe := range sqes {
-			raw := sqe.marshal()
-			if _, err := task.CopyOutBytes(sqesAddr+hostarch.Addr(i)*64, raw[:]); err != nil {
-				return err
-			}
-		}
-		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), uint32(len(sqes))); err != nil {
+		// The unprivileged personality cannot search /xsec. The root
+		// credentials set the attribute, and the linked request reads it.
+		denied := setxattrSQE(path, xattrArgs{name: name, val: val, n: n})
+		denied.personality, denied.userData = personality, 1
+		set := setxattrSQE(path, xattrArgs{name: name, val: val, n: n})
+		set.flags, set.userData = linux.IOSQE_IO_LINK, 2
+		get := getxattrSQE(path, xattrArgs{name: name, val: out, n: 16})
+		get.userData = 3
+		got, err := ring.sqpollBatch([]rawIOUringSQE{denied, set, get})
+		if err != nil {
 			return err
 		}
-		if _, err := ioUringEnterBounded(task, ringFD, 0, uint32(len(sqes)), linux.IORING_ENTER_SQ_WAKEUP); err != nil {
-			return err
+		if want := (map[uint64]int32{1: errRes(linuxerr.EACCES), 2: 0, 3: int32(n)}); !maps.Equal(got, want) {
+			return fmt.Errorf("SQPOLL results = %v, want %v", got, want)
 		}
-		gotRes := make(map[uint64]int32, 3)
-		for i := range uint32(3) {
-			cqe, err := getUserCQE(task, ringsAddr, params, i)
-			if err != nil {
-				return err
-			}
-			gotRes[cqe.UserData] = cqe.Res
-		}
-		if gotRes[1] != -int32(linuxerr.EACCES.Errno()) {
-			return fmt.Errorf("SQPOLL unpriv SETXATTR res = %d, want -EACCES", gotRes[1])
-		}
-		if gotRes[2] != 0 || gotRes[3] != 6 {
-			return fmt.Errorf("SQPOLL root SETXATTR/GETXATTR = (%d, %d), want (0, 6)", gotRes[2], gotRes[3])
-		}
-		got := make([]byte, 6)
-		if _, err := task.CopyInBytes(oAddr, got); err != nil {
-			return err
-		}
-		if !bytes.Equal(got, []byte("sqp-ok")) {
-			return fmt.Errorf("SQPOLL GETXATTR = %q, want sqp-ok", got)
-		}
-		return nil
+		return expectUserBytes(task, "SQPOLL GETXATTR", out, value)
 	})
 }

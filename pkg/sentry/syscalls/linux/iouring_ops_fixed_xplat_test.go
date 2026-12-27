@@ -15,8 +15,6 @@
 package linux
 
 import (
-	"bytes"
-	"encoding/binary"
 	"fmt"
 	"testing"
 	"time"
@@ -24,918 +22,539 @@ import (
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
-	"z.gfire.dev/gvx/pkg/sentry/arch"
 	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/limits"
 	"z.gfire.dev/gvx/pkg/sentry/memmap"
-	"z.gfire.dev/gvx/pkg/sentry/vfs"
-	"z.gfire.dev/gvx/pkg/usermem"
 )
 
-func putUserFixedIovecs(task *kernel.Task, addr hostarch.Addr, iovs [][2]uint64) error {
-	buf := make([]byte, len(iovs)*16)
-	for i, iv := range iovs {
-		binary.LittleEndian.PutUint64(buf[i*16:i*16+8], iv[0])
-		binary.LittleEndian.PutUint64(buf[i*16+8:i*16+16], iv[1])
+// fixedSQE returns a READ_FIXED or WRITE_FIXED of n bytes at the file position.
+func fixedSQE(op uint8, fd int32, addr uint64, n uint32, buf uint16) rawIOUringSQE {
+	return rawIOUringSQE{opcode: op, fd: fd, off: noOffset, addr: addr, length: n, bufIndex: buf}
+}
+
+// atOffset sets the file offset of sqe.
+func atOffset(sqe rawIOUringSQE, off uint64) rawIOUringSQE {
+	sqe.off = off
+	return sqe
+}
+
+// registerBuffers registers iovs as the fixed buffers of the ring.
+func (r *ringRig) registerBuffers(iovs ...[2]uint64) error {
+	addr := hostarch.Addr(r.iovecs(iovs...))
+	if err := registerIOUringOp(r.task, r.ringFD, linux.IORING_REGISTER_BUFFERS, addr, uint32(len(iovs))); err != nil {
+		return fmt.Errorf("REGISTER_BUFFERS: %w", err)
 	}
-	_, err := task.CopyOutBytes(addr, buf)
-	return err
+	return nil
 }
 
-func putUserFixedRsrcRegister(task *kernel.Task, addr hostarch.Addr, reg linux.IOUringRsrcRegister) error {
-	var raw [32]byte
-	reg.MarshalBytes(raw[:])
-	_, err := task.CopyOutBytes(addr, raw[:])
-	return err
+// updateBuffer replaces the fixed buffer in slot 0. A nonzero tag is the user
+// data of the CQE that reports the release of the new buffer.
+func (r *ringRig) updateBuffer(iov [2]uint64, tag uint64) error {
+	update := linux.IOUringRsrcUpdate2{Data: r.iovecs(iov), Nr: 1}
+	update.Tags = r.arena.put(hostarch.ByteOrder.AppendUint64(nil, tag))
+	buf := make([]byte, update.SizeBytes())
+	update.MarshalBytes(buf)
+	n, err := registerIOUringOpN(r.task, r.ringFD, linux.IORING_REGISTER_BUFFERS_UPDATE, hostarch.Addr(r.arena.put(buf)), uint32(len(buf)))
+	if err != nil {
+		return fmt.Errorf("REGISTER_BUFFERS_UPDATE: %w", err)
+	}
+	if n != 1 {
+		return fmt.Errorf("REGISTER_BUFFERS_UPDATE = %d, want 1", n)
+	}
+	return nil
 }
 
-func putUserFixedRsrcUpdate2(task *kernel.Task, addr hostarch.Addr, up linux.IOUringRsrcUpdate2) error {
-	var raw [32]byte
-	up.MarshalBytes(raw[:])
-	_, err := task.CopyOutBytes(addr, raw[:])
-	return err
+// registerSparseBuffers registers a table of n empty fixed buffers.
+func (r *ringRig) registerSparseBuffers(n uint32) error {
+	reg := linux.IOUringRsrcRegister{Nr: n, Flags: linux.IORING_RSRC_REGISTER_SPARSE}
+	buf := make([]byte, reg.SizeBytes())
+	reg.MarshalBytes(buf)
+	if err := registerIOUringOp(r.task, r.ringFD, linux.IORING_REGISTER_BUFFERS2, hostarch.Addr(r.arena.put(buf)), uint32(len(buf))); err != nil {
+		return fmt.Errorf("REGISTER_BUFFERS2: %w", err)
+	}
+	return nil
 }
 
-func putUserCloneBuffers(task *kernel.Task, addr hostarch.Addr, cb linux.IOUringCloneBuffers) error {
-	var raw [32]byte
-	cb.MarshalBytes(raw[:])
-	_, err := task.CopyOutBytes(addr, raw[:])
-	return err
+// pageIovec returns the iovec of page i after base.
+func pageIovec(base hostarch.Addr, i uint64) [2]uint64 {
+	size := uint64(hostarch.PageSize)
+	return [2]uint64{uint64(base) + i*size, size}
 }
 
-func TestIOUringRegisterBuffersAndFixedRW(t *testing.T) {
-	h := bootIOUringTestTask(t, "iouring-fixedbuf-rw")
-	h.run(t, func(task *kernel.Task) error {
-		ringFD, params, ringsAddr, sqesAddr, err := setupRingForTask(task, h.scratch, 16, linux.IORING_SETUP_NO_SQARRAY, 0)
+// TestIOUringRegisterBuffersValidation verifies the errors of REGISTER_BUFFERS
+// and UNREGISTER_BUFFERS, as Linux v6.18 io_buffer_validate reports them.
+func TestIOUringRegisterBuffersValidation(t *testing.T) {
+	runRingTest(t, "iouring-fixedbuf-register", 0, func(r *ringRig) error {
+		if r.params.Features&linux.IORING_FEAT_RSRC_TAGS == 0 {
+			return fmt.Errorf("features = %#x, want IORING_FEAT_RSRC_TAGS", r.params.Features)
+		}
+		page, err := r.pages(1)
 		if err != nil {
 			return err
 		}
-		if params.Features&linux.IORING_FEAT_RSRC_TAGS == 0 {
-			return fmt.Errorf("IORING_FEAT_RSRC_TAGS missing from Features %#x", params.Features)
-		}
-
-		// Unregister before registration returns ENXIO; nonzero args return EINVAL.
-		if err := registerIOUringOp(task, ringFD, linux.IORING_UNREGISTER_BUFFERS, 0, 0); !linuxerr.Equals(linuxerr.ENXIO, err) {
-			return fmt.Errorf("UNREGISTER_BUFFERS(no table) err = %v, want ENXIO", err)
-		}
-		if err := registerIOUringOp(task, ringFD, linux.IORING_UNREGISTER_BUFFERS, 1, 0); !linuxerr.Equals(linuxerr.EINVAL, err) {
-			return fmt.Errorf("UNREGISTER_BUFFERS(arg!=0) err = %v, want EINVAL", err)
-		}
-
-		// Allocate 2 writable pages and 1 read-only page for validation checks.
-		bufPages, err := mmapTaskAnonPages(task, 2)
-		if err != nil {
-			return err
-		}
-		buf0 := bufPages
-		buf1 := bufPages + hostarch.Addr(hostarch.PageSize)
-		roPage, err := task.MemoryManager().MMap(task, memmap.MMapOpts{
-			Length:   uint64(hostarch.PageSize),
-			Private:  true,
-			Perms:    hostarch.Read,
-			MaxPerms: hostarch.Read,
+		readOnly, err := r.task.MemoryManager().MMap(r.task, memmap.MMapOpts{
+			Length: uint64(hostarch.PageSize), Private: true, Perms: hostarch.Read, MaxPerms: hostarch.Read,
 		})
 		if err != nil {
 			return err
 		}
-
-		iovAddr := h.scratch + 512
-
-		// Linux io_buffer_validate errnos: nr=0 returns EINVAL, base!=0 with
-		// len==0 returns EINVAL, base==0 with len!=0 returns EFAULT, unmapped
-		// returns EFAULT, and PROT_READ returns EFAULT.
-		if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_BUFFERS, iovAddr, 0); !linuxerr.Equals(linuxerr.EINVAL, err) {
-			return fmt.Errorf("REGISTER_BUFFERS(nr=0) err = %v, want EINVAL", err)
-		}
-		if err := putUserFixedIovecs(task, iovAddr, [][2]uint64{{uint64(buf0), 0}}); err != nil {
-			return err
-		}
-		if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_BUFFERS, iovAddr, 1); !linuxerr.Equals(linuxerr.EINVAL, err) {
-			return fmt.Errorf("REGISTER_BUFFERS(base!=0,len=0) err = %v, want EINVAL", err)
-		}
-		if err := putUserFixedIovecs(task, iovAddr, [][2]uint64{{0, 64}}); err != nil {
-			return err
-		}
-		if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_BUFFERS, iovAddr, 1); !linuxerr.Equals(linuxerr.EFAULT, err) {
-			return fmt.Errorf("REGISTER_BUFFERS(base=0,len!=0) err = %v, want EFAULT", err)
-		}
-		if err := putUserFixedIovecs(task, iovAddr, [][2]uint64{{uint64(roPage), 64}}); err != nil {
-			return err
-		}
-		if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_BUFFERS, iovAddr, 1); !linuxerr.Equals(linuxerr.EFAULT, err) {
-			return fmt.Errorf("REGISTER_BUFFERS(PROT_READ) err = %v, want EFAULT", err)
-		}
-
-		// Register 3 slots: buf0 (4096B), empty sparse slot, buf1 (4096B).
-		if err := putUserFixedIovecs(task, iovAddr, [][2]uint64{
-			{uint64(buf0), uint64(hostarch.PageSize)},
-			{0, 0},
-			{uint64(buf1), uint64(hostarch.PageSize)},
-		}); err != nil {
-			return err
-		}
-		if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_BUFFERS, iovAddr, 3); err != nil {
-			return fmt.Errorf("REGISTER_BUFFERS: %w", err)
-		}
-		if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_BUFFERS, iovAddr, 3); !linuxerr.Equals(linuxerr.EBUSY, err) {
-			return fmt.Errorf("second REGISTER_BUFFERS err = %v, want EBUSY", err)
-		}
-
-		// Register one fixed file to test IOSQE_FIXED_FILE + READ_FIXED/WRITE_FIXED.
-		regFD, err := createTaskRegularFD(task, "/fixedbuf_rw.txt", nil)
-		if err != nil {
-			return err
-		}
-		fdsAddr := h.scratch + 1024
-		if err := putInt32Slice(task, fdsAddr, []int32{regFD}); err != nil {
-			return err
-		}
-		if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_FILES, fdsAddr, 1); err != nil {
-			return fmt.Errorf("REGISTER_FILES: %w", err)
-		}
-
-		payload := []byte("hello-fixed-buffer-world!")
-		if _, err := task.CopyOutBytes(buf0+16, payload); err != nil {
-			return err
-		}
-
-		var sqTail, cqHead uint32
-
-		// WRITE_FIXED from sub-range buf0+16 using IOSQE_FIXED_FILE and IOSQE_ASYNC
-		// to exercise worker-pool execution with borrowed fixed-buffer MM refs.
-		cqe, err := submitAndWaitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, &cqHead, linux.IOUringSqe{
-			Opcode:           linux.IORING_OP_WRITE_FIXED,
-			Flags:            linux.IOSQE_FIXED_FILE | linux.IOSQE_ASYNC,
-			Fd:               0,
-			OffOrAddrOrCmdOp: 0,
-			AddrOrSpliceOff:  uint64(buf0 + 16),
-			Len:              uint32(len(payload)),
-			BufIndexOrGroup:  0,
-			UserData:         101,
+		iov := func(addr, length uint64) hostarch.Addr { return hostarch.Addr(r.iovecs([2]uint64{addr, length})) }
+		const register, unregister = linux.IORING_REGISTER_BUFFERS, linux.IORING_UNREGISTER_BUFFERS
+		valid := iov(uint64(page), uint64(hostarch.PageSize))
+		return r.expectRegisters([]registerStep{
+			{"unregister without a table", unregister, 0, 0, linuxerr.ENXIO},
+			{"unregister with an argument", unregister, 1, 0, linuxerr.EINVAL},
+			{"no iovecs", register, valid, 0, linuxerr.EINVAL},
+			{"empty iovec with a base", register, iov(uint64(page), 0), 1, linuxerr.EINVAL},
+			{"iovec without a base", register, iov(0, 64), 1, linuxerr.EFAULT},
+			{"read-only page", register, iov(uint64(readOnly), 64), 1, linuxerr.EFAULT},
+			{"valid", register, valid, 1, nil},
+			{"second table", register, valid, 1, linuxerr.EBUSY},
+			{"unregister", unregister, 0, 0, nil},
 		})
-		if err != nil {
-			return err
-		}
-		if cqe.Res != int32(len(payload)) {
-			return fmt.Errorf("WRITE_FIXED cqe = %+v, want Res=%d", cqe, len(payload))
-		}
-
-		// READ_FIXED into buf1+32 at explicit offset 6.
-		cqe, err = submitAndWaitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, &cqHead, linux.IOUringSqe{
-			Opcode:           linux.IORING_OP_READ_FIXED,
-			Fd:               regFD,
-			OffOrAddrOrCmdOp: 6,
-			AddrOrSpliceOff:  uint64(buf1 + 32),
-			Len:              12,
-			BufIndexOrGroup:  2,
-			UserData:         102,
-		})
-		if err != nil {
-			return err
-		}
-		if cqe.Res != 12 {
-			return fmt.Errorf("READ_FIXED cqe = %+v, want Res=12", cqe)
-		}
-		got := make([]byte, 12)
-		if _, err := task.CopyInBytes(buf1+32, got); err != nil {
-			return err
-		}
-		if string(got) != "fixed-buffer" {
-			return fmt.Errorf("READ_FIXED data = %q, want %q", string(got), "fixed-buffer")
-		}
-
-		// Zero-length READ_FIXED at exact buffer end succeeds; outside buffer returns EFAULT.
-		cqe, err = submitAndWaitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, &cqHead, linux.IOUringSqe{
-			Opcode:           linux.IORING_OP_READ_FIXED,
-			Fd:               regFD,
-			OffOrAddrOrCmdOp: 0,
-			AddrOrSpliceOff:  uint64(buf0) + uint64(hostarch.PageSize),
-			Len:              0,
-			BufIndexOrGroup:  0,
-			UserData:         103,
-		})
-		if err != nil || cqe.Res != 0 {
-			return fmt.Errorf("READ_FIXED(end, 0) = (%+v, %v), want Res=0", cqe, err)
-		}
-		cqe, err = submitAndWaitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, &cqHead, linux.IOUringSqe{
-			Opcode:           linux.IORING_OP_READ_FIXED,
-			Fd:               regFD,
-			OffOrAddrOrCmdOp: 0,
-			AddrOrSpliceOff:  uint64(buf0) + uint64(hostarch.PageSize) + 1,
-			Len:              0,
-			BufIndexOrGroup:  0,
-			UserData:         104,
-		})
-		if err != nil || cqe.Res != -int32(linuxerr.EFAULT.Errno()) {
-			return fmt.Errorf("READ_FIXED(oob zero) = (%+v, %v), want -EFAULT", cqe, err)
-		}
-
-		// Empty sparse slot 1 and out-of-range slot 5 both return EFAULT.
-		for _, idx := range []uint16{1, 5} {
-			cqe, err = submitAndWaitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, &cqHead, linux.IOUringSqe{
-				Opcode:           linux.IORING_OP_READ_FIXED,
-				Fd:               regFD,
-				OffOrAddrOrCmdOp: 0,
-				AddrOrSpliceOff:  uint64(buf0),
-				Len:              4,
-				BufIndexOrGroup:  idx,
-				UserData:         uint64(110 + idx),
-			})
-			if err != nil || cqe.Res != -int32(linuxerr.EFAULT.Errno()) {
-				return fmt.Errorf("READ_FIXED(slot=%d) = (%+v, %v), want -EFAULT", idx, cqe, err)
-			}
-		}
-
-		// IOSQE_BUFFER_SELECT on READ_FIXED returns EOPNOTSUPP.
-		cqe, err = submitAndWaitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, &cqHead, linux.IOUringSqe{
-			Opcode:           linux.IORING_OP_READ_FIXED,
-			Flags:            linux.IOSQE_BUFFER_SELECT,
-			Fd:               regFD,
-			OffOrAddrOrCmdOp: 0,
-			AddrOrSpliceOff:  uint64(buf0),
-			Len:              4,
-			BufIndexOrGroup:  0,
-			UserData:         120,
-		})
-		if err != nil || cqe.Res != -int32(linuxerr.EOPNOTSUPP.Errno()) {
-			return fmt.Errorf("READ_FIXED(BUFFER_SELECT) = (%+v, %v), want -EOPNOTSUPP", cqe, err)
-		}
-
-		// WRITEV_FIXED and READV_FIXED scatter/gather inside fixed buffer 0.
-		if _, err := task.CopyOutBytes(buf0+128, []byte("ABCD")); err != nil {
-			return err
-		}
-		if _, err := task.CopyOutBytes(buf0+256, []byte("WXYZ")); err != nil {
-			return err
-		}
-		vecAddr := h.scratch + 1280
-		if err := putUserFixedIovecs(task, vecAddr, [][2]uint64{
-			{uint64(buf0 + 128), 4},
-			{uint64(buf0 + 256), 4},
-		}); err != nil {
-			return err
-		}
-		cqe, err = submitAndWaitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, &cqHead, linux.IOUringSqe{
-			Opcode:           linux.IORING_OP_WRITEV_FIXED,
-			Fd:               regFD,
-			OffOrAddrOrCmdOp: 0,
-			AddrOrSpliceOff:  uint64(vecAddr),
-			Len:              2,
-			BufIndexOrGroup:  0,
-			UserData:         130,
-		})
-		if err != nil || cqe.Res != 8 {
-			return fmt.Errorf("WRITEV_FIXED = (%+v, %v), want Res=8", cqe, err)
-		}
-
-		if err := putUserFixedIovecs(task, vecAddr, [][2]uint64{
-			{uint64(buf1 + 100), 3},
-			{uint64(buf1 + 200), 5},
-		}); err != nil {
-			return err
-		}
-		cqe, err = submitAndWaitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, &cqHead, linux.IOUringSqe{
-			Opcode:           linux.IORING_OP_READV_FIXED,
-			Fd:               regFD,
-			OffOrAddrOrCmdOp: 0,
-			AddrOrSpliceOff:  uint64(vecAddr),
-			Len:              2,
-			BufIndexOrGroup:  2,
-			UserData:         131,
-		})
-		if err != nil || cqe.Res != 8 {
-			return fmt.Errorf("READV_FIXED = (%+v, %v), want Res=8", cqe, err)
-		}
-		partA := make([]byte, 3)
-		partB := make([]byte, 5)
-		if _, err := task.CopyInBytes(buf1+100, partA); err != nil {
-			return err
-		}
-		if _, err := task.CopyInBytes(buf1+200, partB); err != nil {
-			return err
-		}
-		if string(partA) != "ABC" || string(partB) != "DWXYZ" {
-			return fmt.Errorf("READV_FIXED got (%q, %q), want (ABC, DWXYZ)", string(partA), string(partB))
-		}
-
-		// READV_FIXED with an iovec pointing into another buffer (buf0 instead of buf1) returns EFAULT.
-		if err := putUserFixedIovecs(task, vecAddr, [][2]uint64{
-			{uint64(buf1 + 100), 3},
-			{uint64(buf0 + 100), 5},
-		}); err != nil {
-			return err
-		}
-		cqe, err = submitAndWaitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, &cqHead, linux.IOUringSqe{
-			Opcode:           linux.IORING_OP_READV_FIXED,
-			Fd:               regFD,
-			OffOrAddrOrCmdOp: 0,
-			AddrOrSpliceOff:  uint64(vecAddr),
-			Len:              2,
-			BufIndexOrGroup:  2,
-			UserData:         132,
-		})
-		if err != nil || cqe.Res != -int32(linuxerr.EFAULT.Errno()) {
-			return fmt.Errorf("READV_FIXED(cross-buf) = (%+v, %v), want -EFAULT", cqe, err)
-		}
-
-		// Unregister succeeds cleanly.
-		if err := registerIOUringOp(task, ringFD, linux.IORING_UNREGISTER_BUFFERS, 0, 0); err != nil {
-			return fmt.Errorf("UNREGISTER_BUFFERS: %w", err)
-		}
-		return nil
 	})
 }
 
-func TestIOUringFixedBufferInflightUpdateUnregisterAndTags(t *testing.T) {
-	h := bootIOUringTestTask(t, "iouring-fixedbuf-inflight-tags")
-	h.run(t, func(task *kernel.Task) error {
-		ringFD, params, ringsAddr, sqesAddr, err := setupRingForTask(task, h.scratch, 16, linux.IORING_SETUP_NO_SQARRAY, 0)
+// TestIOUringFixedRW verifies the data of the four fixed-buffer opcodes, on
+// the submitter, on a worker, and with a fixed file.
+func TestIOUringFixedRW(t *testing.T) {
+	runRingTest(t, "iouring-fixedbuf-rw", 0, func(r *ringRig) error {
+		pages, err := r.pages(2)
 		if err != nil {
 			return err
 		}
-		pages, err := mmapTaskAnonPages(task, 3)
+		if err := r.registerBuffers(pageIovec(pages, 0), [2]uint64{}, pageIovec(pages, 1)); err != nil {
+			return err
+		}
+		fd, err := createTaskRegularFD(r.task, "/fixed.dat", nil)
 		if err != nil {
 			return err
 		}
-		page := hostarch.Addr(hostarch.PageSize)
-		buf0 := pages
-		buf1 := pages + page
-		buf2 := pages + 2*page
-
-		// Register sparse 2-slot table via REGISTER_BUFFERS2.
-		regAddr := h.scratch + 512
-		if err := putUserFixedRsrcRegister(task, regAddr, linux.IOUringRsrcRegister{
-			Nr:    2,
-			Flags: linux.IORING_RSRC_REGISTER_SPARSE,
+		if err := r.registerFiles(fd); err != nil {
+			return err
+		}
+		b0, _ := pageAddrs(pages)
+		b2 := pageIovec(pages, 1)[0]
+		const text = "hello-fixed-buffer"
+		r.arena.overwrite(b0+16, []byte(text))
+		r.arena.overwrite(b0+128, []byte("ABCDWXYZ"))
+		write := withAsync(atOffset(fixedSQE(linux.IORING_OP_WRITE_FIXED, 0, b0+16, uint32(len(text)), 0), 0))
+		write.flags |= linux.IOSQE_FIXED_FILE
+		gather := r.iovecs([2]uint64{b0 + 128, 4}, [2]uint64{b0 + 132, 4})
+		scatter := r.iovecs([2]uint64{b2 + 100, 3}, [2]uint64{b2 + 200, 5})
+		if err := r.expectSteps([]ringStep{
+			{"WRITE_FIXED on a worker", write, int32(len(text))},
+			{"READ_FIXED at an offset", atOffset(fixedSQE(linux.IORING_OP_READ_FIXED, fd, b2+32, 12, 2), 6), 12},
+			{"empty READ_FIXED at the end", atOffset(fixedSQE(linux.IORING_OP_READ_FIXED, fd, b0+uint64(hostarch.PageSize), 0, 0), 0), 0},
+			{"WRITEV_FIXED", atOffset(fixedSQE(linux.IORING_OP_WRITEV_FIXED, fd, gather, 2, 0), 0), 8},
+			{"READV_FIXED", atOffset(fixedSQE(linux.IORING_OP_READV_FIXED, fd, scatter, 2, 2), 0), 8},
 		}); err != nil {
 			return err
 		}
-		if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_BUFFERS2, regAddr, 32); err != nil {
-			return fmt.Errorf("REGISTER_BUFFERS2(sparse): %w", err)
-		}
-
-		// Populate slot 0 with buf0 and tag 0x1111 via REGISTER_BUFFERS_UPDATE.
-		iovAddr := h.scratch + 640
-		tagsAddr := h.scratch + 768
-		upAddr := h.scratch + 896
-		if err := putUserFixedIovecs(task, iovAddr, [][2]uint64{{uint64(buf0), uint64(hostarch.PageSize)}}); err != nil {
-			return err
-		}
-		if err := putUint64Slice(task, tagsAddr, []uint64{0x1111}); err != nil {
-			return err
-		}
-		if err := putUserFixedRsrcUpdate2(task, upAddr, linux.IOUringRsrcUpdate2{
-			Offset: 0,
-			Data:   uint64(iovAddr),
-			Tags:   uint64(tagsAddr),
-			Nr:     1,
-		}); err != nil {
-			return err
-		}
-		if n, err := registerIOUringOpN(task, ringFD, linux.IORING_REGISTER_BUFFERS_UPDATE, upAddr, 32); err != nil || n != 1 {
-			return fmt.Errorf("BUFFERS_UPDATE(slot 0) = (%d, %v), want (1, nil)", n, err)
-		}
-
-		// Arm a READ_FIXED on an empty pipe using slot 0 (buf0).
-		rFD, _, rFile, wFile, err := makePipeFDs(task, h.scratch+1024)
-		if err != nil {
-			return err
-		}
-		defer rFile.DecRef(task)
-		defer wFile.DecRef(task)
-
-		var sqTail, cqHead uint32
-		if err := putUserSQE(task, sqesAddr, sqTail&(params.SqEntries-1), linux.IOUringSqe{
-			Opcode:          linux.IORING_OP_READ_FIXED,
-			Fd:              rFD,
-			AddrOrSpliceOff: uint64(buf0),
-			Len:             11,
-			BufIndexOrGroup: 0,
-			UserData:        501,
-		}); err != nil {
-			return err
-		}
-		sqTail++
-		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), sqTail); err != nil {
-			return err
-		}
-		if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 1}, {Value: 0}, {Value: 0},
-		}); err != nil || n != 1 {
-			return fmt.Errorf("enter(arm READ_FIXED) = (%d, %v)", n, err)
-		}
-
-		// Replace slot 0 with buf1 (tag 0x2222) while READ_FIXED is in flight.
-		if err := putUserFixedIovecs(task, iovAddr, [][2]uint64{{uint64(buf1), uint64(hostarch.PageSize)}}); err != nil {
-			return err
-		}
-		if err := putUint64Slice(task, tagsAddr, []uint64{0x2222}); err != nil {
-			return err
-		}
-		if n, err := registerIOUringOpN(task, ringFD, linux.IORING_REGISTER_BUFFERS_UPDATE, upAddr, 32); err != nil || n != 1 {
-			return fmt.Errorf("BUFFERS_UPDATE(replace inflight) = (%d, %v)", n, err)
-		}
-
-		// Tag 0x1111 must NOT post while READ_FIXED still holds old buf0 node.
-		if tail, err := readTaskU32(task, ringsAddr+hostarch.Addr(params.CqOff.Tail)); err != nil || tail != cqHead {
-			return fmt.Errorf("cq.tail after inflight update = %d (err=%v), want %d (deferred tag)", tail, err, cqHead)
-		}
-
-		// Write to pipe: READ_FIXED completes into old buf0 AND tag 0x1111 posts.
-		if _, err := wFile.Write(task, usermem.BytesIOSequence([]byte("inflight-01")), vfs.WriteOptions{}); err != nil {
-			return err
-		}
-		if _, err := ioUringEnterBounded(task, ringFD, 0, 2, 0); err != nil {
-			return fmt.Errorf("enter(wait 2 CQEs): %w", err)
-		}
-		cqe0, err := getUserCQE(task, ringsAddr, params, cqHead)
-		if err != nil {
-			return err
-		}
-		cqe1, err := getUserCQE(task, ringsAddr, params, cqHead+1)
-		if err != nil {
-			return err
-		}
-		cqHead += 2
-		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Head), cqHead); err != nil {
-			return err
-		}
-		if cqe0.UserData != 501 || cqe0.Res != 11 {
-			return fmt.Errorf("cqe0 = %+v, want {UserData:501 Res:11}", cqe0)
-		}
-		if cqe1.UserData != 0x1111 || cqe1.Res != 0 {
-			return fmt.Errorf("cqe1 = %+v, want {UserData:0x1111 Res:0}", cqe1)
-		}
-		got := make([]byte, 11)
-		if _, err := task.CopyInBytes(buf0, got); err != nil {
-			return err
-		}
-		if string(got) != "inflight-01" {
-			return fmt.Errorf("old buf0 data = %q, want %q", string(got), "inflight-01")
-		}
-
-		// Now arm a second READ_FIXED on slot 0 (buf1, tag 0x2222) and UNREGISTER_BUFFERS.
-		if err := putUserSQE(task, sqesAddr, sqTail&(params.SqEntries-1), linux.IOUringSqe{
-			Opcode:          linux.IORING_OP_READ_FIXED,
-			Fd:              rFD,
-			AddrOrSpliceOff: uint64(buf1),
-			Len:             11,
-			BufIndexOrGroup: 0,
-			UserData:        502,
-		}); err != nil {
-			return err
-		}
-		sqTail++
-		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), sqTail); err != nil {
-			return err
-		}
-		if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 1}, {Value: 0}, {Value: 0},
-		}); err != nil || n != 1 {
-			return fmt.Errorf("enter(arm READ_FIXED 2) = (%d, %v)", n, err)
-		}
-		if err := registerIOUringOp(task, ringFD, linux.IORING_UNREGISTER_BUFFERS, 0, 0); err != nil {
-			return fmt.Errorf("UNREGISTER_BUFFERS while inflight: %w", err)
-		}
-		if tail, err := readTaskU32(task, ringsAddr+hostarch.Addr(params.CqOff.Tail)); err != nil || tail != cqHead {
-			return fmt.Errorf("cq.tail after inflight unregister = %d, want %d", tail, cqHead)
-		}
-
-		if _, err := wFile.Write(task, usermem.BytesIOSequence([]byte("inflight-02")), vfs.WriteOptions{}); err != nil {
-			return err
-		}
-		if _, err := ioUringEnterBounded(task, ringFD, 0, 2, 0); err != nil {
-			return fmt.Errorf("enter(wait 2 CQEs after unregister): %w", err)
-		}
-		cqe0, err = getUserCQE(task, ringsAddr, params, cqHead)
-		if err != nil {
-			return err
-		}
-		cqe1, err = getUserCQE(task, ringsAddr, params, cqHead+1)
-		if err != nil {
-			return err
-		}
-		cqHead += 2
-		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Head), cqHead); err != nil {
-			return err
-		}
-		if cqe0.UserData != 502 || cqe0.Res != 11 || cqe1.UserData != 0x2222 || cqe1.Res != 0 {
-			return fmt.Errorf("after unregister cqes = (%+v, %+v)", cqe0, cqe1)
-		}
-		if _, err := task.CopyInBytes(buf1, got); err != nil {
-			return err
-		}
-		if string(got) != "inflight-02" {
-			return fmt.Errorf("old buf1 data = %q, want %q", string(got), "inflight-02")
-		}
-
-		// Verify a new registration succeeds right after unregistering and uses buf2.
-		if err := putUserFixedIovecs(task, iovAddr, [][2]uint64{{uint64(buf2), uint64(hostarch.PageSize)}}); err != nil {
-			return err
-		}
-		if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_BUFFERS, iovAddr, 1); err != nil {
-			return fmt.Errorf("re-register after unregister: %w", err)
-		}
-		return nil
-	})
-}
-
-func TestIOUringFixedBufferMunmapAndCloneAndForkSharer(t *testing.T) {
-	h := bootIOUringTestTask(t, "iouring-fixedbuf-munmap-clone-fork")
-	sctx := h.k.SupervisorContext()
-
-	var (
-		ringFile    *vfs.FileDescription
-		params      linux.IOUringParams
-		creatorBuf0 hostarch.Addr
-	)
-
-	h.run(t, func(task *kernel.Task) error {
-		ringFD, p, ringsAddr, sqesAddr, err := setupRingForTask(task, h.scratch, 16, linux.IORING_SETUP_NO_SQARRAY, 0)
-		if err != nil {
-			return err
-		}
-		params = p
-		ringFile = task.GetFile(ringFD)
-
-		dstRingFD, dstParams, dstRingsAddr, dstSQEsAddr, err := setupRingForTask(task, h.scratch+2048, 8, linux.IORING_SETUP_NO_SQARRAY, 0)
-		if err != nil {
-			return err
-		}
-
-		pages, err := mmapTaskAnonPages(task, 2)
-		if err != nil {
-			return err
-		}
-		creatorBuf0 = pages
-		unmapBuf := pages + hostarch.Addr(hostarch.PageSize)
-		if _, err := task.CopyOutBytes(creatorBuf0, []byte("from-creator-mm!")); err != nil {
-			return err
-		}
-		if _, err := task.CopyOutBytes(unmapBuf, []byte("to-be-unmapped!!")); err != nil {
-			return err
-		}
-
-		iovAddr := h.scratch + 512
-		if err := putUserFixedIovecs(task, iovAddr, [][2]uint64{
-			{uint64(creatorBuf0), uint64(hostarch.PageSize)},
-			{uint64(unmapBuf), uint64(hostarch.PageSize)},
-		}); err != nil {
-			return err
-		}
-		if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_BUFFERS, iovAddr, 2); err != nil {
-			return fmt.Errorf("REGISTER_BUFFERS: %w", err)
-		}
-
-		// Clone buffers from ringFD to dstRingFD using full clone, then verify dstRingFD works.
-		cbAddr := h.scratch + 640
-		if err := putUserCloneBuffers(task, cbAddr, linux.IOUringCloneBuffers{
-			SrcFD: uint32(ringFD),
-		}); err != nil {
-			return err
-		}
-		if err := registerIOUringOp(task, dstRingFD, linux.IORING_REGISTER_CLONE_BUFFERS, cbAddr, 1); err != nil {
-			return fmt.Errorf("CLONE_BUFFERS: %w", err)
-		}
-		// Second clone without DST_REPLACE returns EBUSY.
-		if err := registerIOUringOp(task, dstRingFD, linux.IORING_REGISTER_CLONE_BUFFERS, cbAddr, 1); !linuxerr.Equals(linuxerr.EBUSY, err) {
-			return fmt.Errorf("second CLONE_BUFFERS without DST_REPLACE err = %v, want EBUSY", err)
-		}
-		// Offset clone with DST_REPLACE copies slot 0 to slot 1 on dstRingFD (self-clone).
-		if err := putUserCloneBuffers(task, cbAddr, linux.IOUringCloneBuffers{
-			SrcFD:  uint32(dstRingFD),
-			Flags:  linux.IORING_REGISTER_DST_REPLACE,
-			SrcOff: 0,
-			DstOff: 1,
-			Nr:     1,
-		}); err != nil {
-			return err
-		}
-		if err := registerIOUringOp(task, dstRingFD, linux.IORING_REGISTER_CLONE_BUFFERS, cbAddr, 1); err != nil {
-			return fmt.Errorf("self CLONE_BUFFERS(DST_REPLACE): %w", err)
-		}
-
-		regFD, err := createTaskRegularFD(task, "/clone_munmap.txt", nil)
-		if err != nil {
-			return err
-		}
-		var dstSQTail, dstCQHead uint32
-		cqe, err := submitAndWaitOne(task, dstRingFD, dstParams, dstRingsAddr, dstSQEsAddr, &dstSQTail, &dstCQHead, linux.IOUringSqe{
-			Opcode:           linux.IORING_OP_WRITE_FIXED,
-			Fd:               regFD,
-			OffOrAddrOrCmdOp: 0,
-			AddrOrSpliceOff:  uint64(creatorBuf0),
-			Len:              16,
-			BufIndexOrGroup:  1,
-			UserData:         701,
-		})
-		if err != nil || cqe.Res != 16 {
-			return fmt.Errorf("cloned WRITE_FIXED = (%+v, %v), want Res=16", cqe, err)
-		}
-
-		// Munmap unmapBuf and confirm later WRITE_FIXED on slot 1 of ringFD returns EFAULT.
-		if err := task.MemoryManager().MUnmap(task, unmapBuf, uint64(hostarch.PageSize)); err != nil {
-			return fmt.Errorf("MUnmap: %w", err)
-		}
-		var sqTail, cqHead uint32
-		cqe, err = submitAndWaitOne(task, ringFD, params, ringsAddr, sqesAddr, &sqTail, &cqHead, linux.IOUringSqe{
-			Opcode:           linux.IORING_OP_WRITE_FIXED,
-			Fd:               regFD,
-			OffOrAddrOrCmdOp: 0,
-			AddrOrSpliceOff:  uint64(unmapBuf),
-			Len:              16,
-			BufIndexOrGroup:  1,
-			UserData:         702,
-		})
-		if err != nil || cqe.Res != -int32(linuxerr.EFAULT.Errno()) {
-			return fmt.Errorf("WRITE_FIXED after munmap = (%+v, %v), want -EFAULT", cqe, err)
-		}
-		return nil
-	})
-	defer func() {
-		if ringFile != nil {
-			ringFile.DecRef(sctx)
-		}
-	}()
-
-	// Forked-like sharer (separate MM and FDTable) inherits ringFile and runs
-	// WRITE_FIXED + READ_FIXED using creator's registered buffer slot 0.
-	peer := spawnPeerTaskWithCreds(t, h, h.task.Credentials())
-	peer.run(t, func(task *kernel.Task) error {
-		peerRingFD, err := task.NewFDFrom(0, ringFile, kernel.FDFlags{})
-		if err != nil {
-			return err
-		}
-		peerRingsAddr, peerSQEsAddr, err := mapExistingRingForTask(task, peerRingFD, &params)
-		if err != nil {
-			return err
-		}
-		rfd, wfd, rFile, wFile, err := makePipeFDs(task, peer.scratch+512)
-		if err != nil {
-			return err
-		}
-		defer rFile.DecRef(task)
-		defer wFile.DecRef(task)
-
-		sqTail, err := readTaskU32(task, peerRingsAddr+hostarch.Addr(params.SqOff.Tail))
-		if err != nil {
-			return err
-		}
-		cqHead, err := readTaskU32(task, peerRingsAddr+hostarch.Addr(params.CqOff.Head))
-		if err != nil {
-			return err
-		}
-
-		// Peer's WRITE_FIXED reads from creator's MM (not peer's MM) into pipe.
-		cqe, err := submitAndWaitOne(task, peerRingFD, params, peerRingsAddr, peerSQEsAddr, &sqTail, &cqHead, linux.IOUringSqe{
-			Opcode:          linux.IORING_OP_WRITE_FIXED,
-			Fd:              wfd,
-			AddrOrSpliceOff: uint64(creatorBuf0),
-			Len:             16,
-			BufIndexOrGroup: 0,
-			UserData:        801,
-		})
-		if err != nil || cqe.Res != 16 {
-			return fmt.Errorf("peer WRITE_FIXED = (%+v, %v), want Res=16", cqe, err)
-		}
-		got := make([]byte, 16)
-		if n, err := rFile.Read(task, usermem.BytesIOSequence(got), vfs.ReadOptions{}); err != nil || n != 16 {
-			return fmt.Errorf("pipe read = (%d, %v)", n, err)
-		}
-		if string(got) != "from-creator-mm!" {
-			return fmt.Errorf("peer WRITE_FIXED read %q, want %q", string(got), "from-creator-mm!")
-		}
-
-		// Peer's READ_FIXED writes from pipe into creator's MM at creatorBuf0+64.
-		if _, err := wFile.Write(task, usermem.BytesIOSequence([]byte("peer-to-creator!")), vfs.WriteOptions{}); err != nil {
-			return err
-		}
-		cqe, err = submitAndWaitOne(task, peerRingFD, params, peerRingsAddr, peerSQEsAddr, &sqTail, &cqHead, linux.IOUringSqe{
-			Opcode:          linux.IORING_OP_READ_FIXED,
-			Fd:              rfd,
-			AddrOrSpliceOff: uint64(creatorBuf0 + 64),
-			Len:             16,
-			BufIndexOrGroup: 0,
-			UserData:        802,
-		})
-		if err != nil || cqe.Res != 16 {
-			return fmt.Errorf("peer READ_FIXED = (%+v, %v), want Res=16", cqe, err)
-		}
-		return nil
-	})
-
-	// Creator observes the bytes written by peer's READ_FIXED in creator's MM.
-	h.run(t, func(task *kernel.Task) error {
-		got := make([]byte, 16)
-		if _, err := task.CopyInBytes(creatorBuf0+64, got); err != nil {
-			return err
-		}
-		if string(got) != "peer-to-creator!" {
-			return fmt.Errorf("creatorBuf0+64 = %q, want %q", string(got), "peer-to-creator!")
-		}
-		return nil
-	})
-}
-
-func TestIOUringFixedBufferSQPollAndMemlock(t *testing.T) {
-	h := bootIOUringTestTask(t, "iouring-fixedbuf-sqpoll-memlock")
-
-	// 1. SQPOLL ring using fixed buffers (WRITE_FIXED, READ_FIXED, and inflight unregister).
-	h.run(t, func(task *kernel.Task) error {
-		ringFD, params, ringsAddr, sqesAddr, err := setupRingForTask(task, h.scratch, 8, linux.IORING_SETUP_SQPOLL|linux.IORING_SETUP_NO_SQARRAY, 0)
-		if err != nil {
-			return err
-		}
-		bufPage, err := mmapTaskAnonPages(task, 1)
-		if err != nil {
-			return err
-		}
-		if _, err := task.CopyOutBytes(bufPage, []byte("sqpoll-fixed-io!")); err != nil {
-			return err
-		}
-		iovAddr := h.scratch + 512
-		if err := putUserFixedIovecs(task, iovAddr, [][2]uint64{{uint64(bufPage), uint64(hostarch.PageSize)}}); err != nil {
-			return err
-		}
-		if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_BUFFERS, iovAddr, 1); err != nil {
-			return fmt.Errorf("REGISTER_BUFFERS(SQPOLL): %w", err)
-		}
-		rfd, wfd, rFile, wFile, err := makePipeFDs(task, h.scratch+640)
-		if err != nil {
-			return err
-		}
-		defer rFile.DecRef(task)
-		defer wFile.DecRef(task)
-
-		var sqTail uint32
-		if err := putUserSQE(task, sqesAddr, sqTail&(params.SqEntries-1), linux.IOUringSqe{
-			Opcode:          linux.IORING_OP_WRITE_FIXED,
-			Fd:              wfd,
-			AddrOrSpliceOff: uint64(bufPage),
-			Len:             16,
-			BufIndexOrGroup: 0,
-			UserData:        901,
-		}); err != nil {
-			return err
-		}
-		sqTail++
-		if err := putUserSQE(task, sqesAddr, sqTail&(params.SqEntries-1), linux.IOUringSqe{
-			Opcode:          linux.IORING_OP_READ_FIXED,
-			Fd:              rfd,
-			AddrOrSpliceOff: uint64(bufPage + 64),
-			Len:             16,
-			BufIndexOrGroup: 0,
-			UserData:        902,
-		}); err != nil {
-			return err
-		}
-		sqTail++
-		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), sqTail); err != nil {
-			return err
-		}
-
-		// Wait for SQPOLL to consume and complete both SQEs without submit.
-		deadline := time.Now().Add(5 * time.Second)
-		for {
-			tail, err := readTaskU32(task, ringsAddr+hostarch.Addr(params.CqOff.Tail))
-			if err != nil {
+		for _, w := range []struct {
+			step string
+			addr uint64
+			want string
+		}{
+			{"READ_FIXED data", b2 + 32, "fixed-buffer"},
+			{"READV_FIXED first part", b2 + 100, "ABC"},
+			{"READV_FIXED second part", b2 + 200, "DWXYZ"},
+		} {
+			if err := expectUserBytes(r.task, w.step, w.addr, w.want); err != nil {
 				return err
 			}
-			if tail >= 2 {
-				break
-			}
-			if time.Now().After(deadline) {
-				return fmt.Errorf("SQPOLL fixed-buffer completions timed out: cq.tail=%d", tail)
-			}
-			_, _, _ = ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-				{Value: uintptr(ringFD)}, {Value: 0}, {Value: 0}, {Value: linux.IORING_ENTER_SQ_WAKEUP},
-			})
-			time.Sleep(time.Millisecond)
-		}
-		c0, err := getUserCQE(task, ringsAddr, params, 0)
-		if err != nil {
-			return err
-		}
-		c1, err := getUserCQE(task, ringsAddr, params, 1)
-		if err != nil {
-			return err
-		}
-		if c0.Res != 16 || c1.Res != 16 {
-			return fmt.Errorf("SQPOLL fixed cqes = (%+v, %+v), want Res=16 each", c0, c1)
-		}
-		got := make([]byte, 16)
-		if _, err := task.CopyInBytes(bufPage+64, got); err != nil {
-			return err
-		}
-		if !bytes.Equal(got, []byte("sqpoll-fixed-io!")) {
-			return fmt.Errorf("SQPOLL READ_FIXED data = %q, want %q", string(got), "sqpoll-fixed-io!")
 		}
 		return nil
 	})
+}
 
-	// 2. Unprivileged task enforces RLIMIT_MEMLOCK without CAP_IPC_LOCK.
-	unprivCreds := auth.NewUserCredentials(auth.KUID(1000), auth.KGID(1000), nil, nil, h.task.Credentials().UserNamespace)
-	unpriv := spawnPeerTaskWithCreds(t, h, unprivCreds)
-	unpriv.run(t, func(task *kernel.Task) error {
+// pageAddrs returns the addresses of the first two pages after base.
+func pageAddrs(base hostarch.Addr) (first, second uint64) {
+	return uint64(base), uint64(base) + uint64(hostarch.PageSize)
+}
+
+// TestIOUringFixedRWErrors verifies the errors that Linux v6.18 reports in
+// Issue: the buffer, the range, the file mode, the RWF flags, and the offset,
+// in this order. None of them stops a submission.
+func TestIOUringFixedRWErrors(t *testing.T) {
+	runRingTest(t, "iouring-fixedbuf-errors", 0, func(r *ringRig) error {
+		pages, err := r.pages(2)
+		if err != nil {
+			return err
+		}
+		if err := r.registerBuffers(pageIovec(pages, 0), [2]uint64{}); err != nil {
+			return err
+		}
+		fd, err := createTaskRegularFD(r.task, "/fixed.dat", []byte("0123456789"))
+		if err != nil {
+			return err
+		}
+		readOnly, err := openTmpfsFileFD(r.task, "/fixed.dat", linux.O_RDONLY)
+		if err != nil {
+			return err
+		}
+		writeOnly, err := openTmpfsFileFD(r.task, "/fixed.dat", linux.O_WRONLY)
+		if err != nil {
+			return err
+		}
+		const badFlag = 1 << 30
+		b0, outside := pageAddrs(pages)
+		read := func(fd int32, addr uint64, buf uint16) rawIOUringSQE {
+			return atOffset(fixedSQE(linux.IORING_OP_READ_FIXED, fd, addr, 4, buf), 0)
+		}
+		readv := func(iovs ...[2]uint64) rawIOUringSQE {
+			return atOffset(fixedSQE(linux.IORING_OP_READV_FIXED, fd, r.iovecs(iovs...), uint32(len(iovs)), 0), 0)
+		}
+		empty := read(fd, outside+1, 0)
+		empty.length = 0
+		write := read(readOnly, b0, 0)
+		write.opcode = linux.IORING_OP_WRITE_FIXED
+		efault, ebadf := errRes(linuxerr.EFAULT), errRes(linuxerr.EBADF)
+		return r.expectStages(false, []ringStep{
+			{"empty slot", read(fd, b0, 1), efault},
+			{"slot out of range", read(fd, b0, 5), efault},
+			{"bad descriptor before the slot", read(-1, b0, 5), ebadf},
+			{"range outside the buffer", read(fd, outside, 0), efault},
+			{"empty range outside the buffer", empty, efault},
+			{"range that wraps around", read(fd, ^uint64(0)-1, 0), efault},
+			{"iovec outside the buffer", readv([2]uint64{b0, 3}, [2]uint64{outside, 5}), efault},
+			{"empty iovec", readv([2]uint64{b0, 3}, [2]uint64{b0, 0}), efault},
+			{"range before the file mode", read(writeOnly, outside, 0), efault},
+			{"READ_FIXED write-only", read(writeOnly, b0, 0), ebadf},
+			{"WRITE_FIXED read-only", write, ebadf},
+			{"file mode before the RWF flags", withOpFlags(read(writeOnly, b0, 0), badFlag), ebadf},
+			{"unknown RWF flag", withOpFlags(read(fd, b0, 0), badFlag), errRes(linuxerr.EOPNOTSUPP)},
+			{"RWF flags before the offset", withOpFlags(atOffset(read(fd, b0, 0), 1<<63), badFlag), errRes(linuxerr.EOPNOTSUPP)},
+			{"negative offset", atOffset(read(fd, b0, 0), 1<<63), errRes(linuxerr.EINVAL)},
+		})
+	})
+}
+
+// TestIOUringFixedRWPrepErrors verifies the errors that stop a submission: the
+// priority, the buffer selection, and the copy of the iovecs.
+func TestIOUringFixedRWPrepErrors(t *testing.T) {
+	runRingTest(t, "iouring-fixedbuf-prep", 0, func(r *ringRig) error {
+		pages, err := r.pages(1)
+		if err != nil {
+			return err
+		}
+		if err := r.registerBuffers(pageIovec(pages, 0)); err != nil {
+			return err
+		}
+		fd, err := createTaskRegularFD(r.task, "/fixed.dat", nil)
+		if err != nil {
+			return err
+		}
+		sqe := fixedSQE(linux.IORING_OP_READ_FIXED, fd, uint64(pages), 4, 0)
+		badPrio, selectBuffer := sqe, sqe
+		badPrio.ioPrio = 0xffff
+		selectBuffer.flags = linux.IOSQE_BUFFER_SELECT
+		readv := func(addr uint64, n uint32) rawIOUringSQE {
+			return fixedSQE(linux.IORING_OP_READV_FIXED, fd, addr, n, 0)
+		}
+		return r.expectStages(true, []ringStep{
+			{"bad ioprio", badPrio, errRes(linuxerr.EINVAL)},
+			{"IOSQE_BUFFER_SELECT", selectBuffer, errRes(linuxerr.EOPNOTSUPP)},
+			{"unmapped iovecs", readv(1, 1), errRes(linuxerr.EFAULT)},
+			{"too many iovecs", readv(1, linux.UIO_MAXIOV+1), errRes(linuxerr.EINVAL)},
+			{"negative iovec length", readv(r.iovecs([2]uint64{uint64(pages), 1 << 63}), 1), errRes(linuxerr.EINVAL)},
+		})
+	})
+}
+
+// TestIOUringFixedBufferResolvedAtIssue verifies when a request takes its fixed
+// buffer. A standalone request takes it at submission. Linux v6.18
+// io_find_buf_node runs in Issue, so a linked successor observes an update that
+// happens before its head completes.
+func TestIOUringFixedBufferResolvedAtIssue(t *testing.T) {
+	const tag = 0xBEEF
+	runRingTest(t, "iouring-fixedbuf-issue", 0, func(r *ringRig) error {
+		pages, err := r.pages(2)
+		if err != nil {
+			return err
+		}
+		b0, b1 := pageAddrs(pages)
+		r.arena.overwrite(b1, []byte("from-buf1"))
+		if err := r.registerSparseBuffers(1); err != nil {
+			return err
+		}
+		if err := r.updateBuffer(pageIovec(pages, 0), tag); err != nil {
+			return err
+		}
+		rfd, wfd, err := r.pipe(0)
+		if err != nil {
+			return err
+		}
+		out, err := createTaskRegularFD(r.task, "/out.dat", nil)
+		if err != nil {
+			return err
+		}
+		if err := r.submitBatch([]rawIOUringSQE{
+			{opcode: linux.IORING_OP_POLL_ADD, flags: linux.IOSQE_IO_LINK, fd: rfd, opFlags: linux.POLLIN, userData: 1},
+			withUserData(fixedSQE(linux.IORING_OP_WRITE_FIXED, out, b1, 9, 0), 2),
+			withUserData(fixedSQE(linux.IORING_OP_READ_FIXED, rfd, b0, 4, 0), 3),
+		}); err != nil {
+			return err
+		}
+		// The armed READ_FIXED holds buffer 0, so its tag stays pending.
+		if err := r.updateBuffer(pageIovec(pages, 1), 0); err != nil {
+			return err
+		}
+		if err := r.expectPending("release of a buffer in use"); err != nil {
+			return err
+		}
+		if err := writeTaskFD(r.task, wfd, "data"); err != nil {
+			return err
+		}
+		if err := r.expectAll("requests after the update", map[uint64]int32{1: linux.POLLIN, 2: 9, 3: 4, tag: 0}); err != nil {
+			return err
+		}
+		return expectUserBytes(r.task, "READ_FIXED data", b0, "data")
+	})
+}
+
+// TestIOUringFixedBufferTagsAfterInflightUse verifies that an update and an
+// unregister of a buffer in use post its tag only after the request completes.
+func TestIOUringFixedBufferTagsAfterInflightUse(t *testing.T) {
+	runRingTest(t, "iouring-fixedbuf-tags", 0, func(r *ringRig) error {
+		pages, err := r.pages(2)
+		if err != nil {
+			return err
+		}
+		if err := r.registerSparseBuffers(2); err != nil {
+			return err
+		}
+		if err := r.updateBuffer(pageIovec(pages, 0), 100); err != nil {
+			return err
+		}
+		rfd, wfd, err := r.pipe(0)
+		if err != nil {
+			return err
+		}
+		for i, release := range []func() error{
+			func() error { return r.updateBuffer(pageIovec(pages, 1), 101) },
+			func() error { return registerIOUringOp(r.task, r.ringFD, linux.IORING_UNREGISTER_BUFFERS, 0, 0) },
+		} {
+			step, buf := fmt.Sprintf("round %d", i), pageIovec(pages, uint64(i))[0]
+			if err := r.submitOnly(withUserData(fixedSQE(linux.IORING_OP_READ_FIXED, rfd, buf, 8, 0), 1)); err != nil {
+				return err
+			}
+			if err := release(); err != nil {
+				return fmt.Errorf("%s: %w", step, err)
+			}
+			if err := r.expectPending(step); err != nil {
+				return err
+			}
+			if err := writeTaskFD(r.task, wfd, "inflight"); err != nil {
+				return err
+			}
+			if err := r.expectNext(step+" READ_FIXED", 1, cqeWant{res: 8}); err != nil {
+				return err
+			}
+			if err := r.expectNext(step+" tag", uint64(100+i), cqeWant{}); err != nil {
+				return err
+			}
+			if err := expectUserBytes(r.task, step, buf, "inflight"); err != nil {
+				return err
+			}
+		}
+		return r.registerBuffers(pageIovec(pages, 0))
+	})
+}
+
+// TestIOUringFixedBufferCloneAndMunmap verifies CLONE_BUFFERS, and that a fixed
+// buffer whose pages the task unmapped fails with EFAULT.
+func TestIOUringFixedBufferCloneAndMunmap(t *testing.T) {
+	runRingTest(t, "iouring-fixedbuf-clone", 0, func(r *ringRig) error {
+		pages, err := r.pages(2)
+		if err != nil {
+			return err
+		}
+		b0, b1 := pageAddrs(pages)
+		r.arena.overwrite(b0, []byte("cloned-buffer"))
+		if err := r.registerBuffers(pageIovec(pages, 0), pageIovec(pages, 1)); err != nil {
+			return err
+		}
+		dst, err := newTaskRingHelper(r.task, r.h.scratch+hostarch.Addr(hostarch.PageSize), 8, 0)
+		if err != nil {
+			return err
+		}
+		clone := func(c linux.IOUringCloneBuffers) hostarch.Addr {
+			buf := make([]byte, c.SizeBytes())
+			c.MarshalBytes(buf)
+			return hostarch.Addr(r.arena.put(buf))
+		}
+		all := clone(linux.IOUringCloneBuffers{SrcFD: uint32(r.ringFD)})
+		self := clone(linux.IOUringCloneBuffers{SrcFD: uint32(dst.ringFD), Flags: linux.IORING_REGISTER_DST_REPLACE, DstOff: 1, Nr: 1})
+		if err := dst.expectRegisters([]registerStep{
+			{"clone all", linux.IORING_REGISTER_CLONE_BUFFERS, all, 1, nil},
+			{"clone over a table", linux.IORING_REGISTER_CLONE_BUFFERS, all, 1, linuxerr.EBUSY},
+			{"clone slot 0 to slot 1", linux.IORING_REGISTER_CLONE_BUFFERS, self, 1, nil},
+		}); err != nil {
+			return err
+		}
+		fd, err := createTaskRegularFD(r.task, "/clone.dat", nil)
+		if err != nil {
+			return err
+		}
+		if err := dst.expect("WRITE_FIXED from a clone", fixedSQE(linux.IORING_OP_WRITE_FIXED, fd, b0, 13, 1), 13); err != nil {
+			return err
+		}
+		if err := r.task.MemoryManager().MUnmap(r.task, hostarch.Addr(b1), uint64(hostarch.PageSize)); err != nil {
+			return fmt.Errorf("munmap: %w", err)
+		}
+		return r.expect("WRITE_FIXED after munmap", fixedSQE(linux.IORING_OP_WRITE_FIXED, fd, b1, 16, 1), errRes(linuxerr.EFAULT))
+	})
+}
+
+// TestIOUringFixedBufferSharedRing verifies that a task with another memory
+// manager uses the memory of the task that registered the buffer.
+func TestIOUringFixedBufferSharedRing(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-fixedbuf-shared")
+	var (
+		r   *ringRig
+		buf uint64
+	)
+	h.run(t, func(task *kernel.Task) error {
+		var err error
+		if r, err = newRingRig(h, task, 0); err != nil {
+			return err
+		}
+		pages, err := r.pages(1)
+		if err != nil {
+			return err
+		}
+		buf = uint64(pages)
+		r.arena.overwrite(buf, []byte("from-the-creator"))
+		return r.registerBuffers(pageIovec(pages, 0))
+	})
+	ringFile := shareRing(t, h, r.taskRingHelper)
+	defer ringFile.DecRef(h.k.SupervisorContext())
+	peer := spawnPeerTaskWithCreds(t, h, h.task.Credentials())
+	peer.run(t, func(task *kernel.Task) error {
+		ring, err := attachTaskRing(task, ringFile, r.params)
+		if err != nil {
+			return err
+		}
+		rfd, wfd, err := makeFileOpsPipeFDs(task, peer.scratch+512)
+		if err != nil {
+			return err
+		}
+		if err := ring.expect("WRITE_FIXED of a peer", fixedSQE(linux.IORING_OP_WRITE_FIXED, wfd, buf, 16, 0), 16); err != nil {
+			return err
+		}
+		if err := expectFDData(task, "WRITE_FIXED of a peer", rfd, "from-the-creator"); err != nil {
+			return err
+		}
+		if err := writeTaskFD(task, wfd, "peer-to-creator!"); err != nil {
+			return err
+		}
+		return ring.expect("READ_FIXED of a peer", fixedSQE(linux.IORING_OP_READ_FIXED, rfd, buf+64, 16, 0), 16)
+	})
+	h.run(t, func(task *kernel.Task) error {
+		return expectUserBytes(task, "memory of the creator", buf+64, "peer-to-creator!")
+	})
+}
+
+// TestIOUringFixedBufferSQPoll verifies fixed buffers on the SQPOLL thread.
+func TestIOUringFixedBufferSQPoll(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-fixedbuf-sqpoll")
+	h.run(t, func(task *kernel.Task) error {
+		ring, err := newTaskSQPollRing(task, h.scratch, 8, 50)
+		if err != nil {
+			return err
+		}
+		r := &ringRig{taskRingHelper: ring, h: h, arena: newUserArena(task, h.scratch)}
+		pages, err := r.pages(1)
+		if err != nil {
+			return err
+		}
+		b0 := uint64(pages)
+		r.arena.overwrite(b0, []byte("sqpoll-fixed-io!"))
+		if err := r.registerBuffers(pageIovec(pages, 0)); err != nil {
+			return err
+		}
+		rfd, wfd, err := r.pipe(0)
+		if err != nil {
+			return err
+		}
+		if err := r.expectBatch("SQPOLL", []rawIOUringSQE{
+			withUserData(fixedSQE(linux.IORING_OP_WRITE_FIXED, wfd, b0, 16, 0), 1),
+			withUserData(fixedSQE(linux.IORING_OP_READ_FIXED, rfd, b0+64, 16, 0), 2),
+		}, map[uint64]int32{1: 16, 2: 16}); err != nil {
+			return err
+		}
+		return expectUserBytes(task, "SQPOLL READ_FIXED data", b0+64, "sqpoll-fixed-io!")
+	})
+}
+
+// TestIOUringFixedBufferMemlock verifies RLIMIT_MEMLOCK for a task without
+// CAP_IPC_LOCK.
+func TestIOUringFixedBufferMemlock(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-fixedbuf-memlock")
+	creds := auth.NewUserCredentials(auth.KUID(1000), auth.KGID(1000), nil, nil, h.task.Credentials().UserNamespace)
+	peer := spawnPeerTaskWithCreds(t, h, creds)
+	peer.run(t, func(task *kernel.Task) error {
 		page := uint64(hostarch.PageSize)
 		if _, err := task.Limits().Set(limits.MemoryLocked, limits.Limit{Cur: page, Max: page}, true); err != nil {
 			return err
 		}
-		ringFD, _, _, _, err := setupRingForTask(task, unpriv.scratch, 4, linux.IORING_SETUP_NO_SQARRAY, 0)
+		r, err := newRingRig(peer, task, 0)
 		if err != nil {
 			return err
 		}
-		pages, err := mmapTaskAnonPages(task, 2)
+		pages, err := r.pages(2)
 		if err != nil {
 			return err
 		}
-		iovAddr := unpriv.scratch + 512
-		// 2 pages exceeds RLIMIT_MEMLOCK=1 page and returns ENOMEM.
-		if err := putUserFixedIovecs(task, iovAddr, [][2]uint64{{uint64(pages), 2 * page}}); err != nil {
-			return err
-		}
-		if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_BUFFERS, iovAddr, 1); !linuxerr.Equals(linuxerr.ENOMEM, err) {
-			return fmt.Errorf("REGISTER_BUFFERS(>RLIMIT_MEMLOCK) err = %v, want ENOMEM", err)
-		}
-		// 1 page fits within RLIMIT_MEMLOCK and succeeds.
-		if err := putUserFixedIovecs(task, iovAddr, [][2]uint64{{uint64(pages), page}}); err != nil {
-			return err
-		}
-		if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_BUFFERS, iovAddr, 1); err != nil {
-			return fmt.Errorf("REGISTER_BUFFERS(==RLIMIT_MEMLOCK): %w", err)
-		}
-		if err := registerIOUringOp(task, ringFD, linux.IORING_UNREGISTER_BUFFERS, 0, 0); err != nil {
-			return fmt.Errorf("UNREGISTER_BUFFERS: %w", err)
-		}
-		return nil
+		return r.expectRegisters([]registerStep{
+			{"two pages", linux.IORING_REGISTER_BUFFERS, hostarch.Addr(r.iovecs([2]uint64{uint64(pages), 2 * page})), 1, linuxerr.ENOMEM},
+			{"one page", linux.IORING_REGISTER_BUFFERS, hostarch.Addr(r.iovecs([2]uint64{uint64(pages), page})), 1, nil},
+			{"unregister", linux.IORING_UNREGISTER_BUFFERS, 0, 0, nil},
+		})
 	})
 }
 
-func TestIOUringFixedBufferTaskExitNoCycleAndCancelsInflight(t *testing.T) {
-	h := bootIOUringTestTask(t, "iouring-fixedbuf-exit-nocycle")
-
-	// Create a peer task that opens a ring, mmaps it, registers a fixed buffer,
-	// arms a READ_FIXED on an empty pipe, and exits WITHOUT unregistering,
-	// unmapping, or closing the ring. Verify Ring.Release runs (no MM cycle!).
-	exiter := spawnPeerTaskWithCreds(t, h, h.task.Credentials())
-	exiter.run(t, func(task *kernel.Task) error {
-		ringFD, params, ringsAddr, sqesAddr, err := setupRingForTask(task, exiter.scratch, 4, linux.IORING_SETUP_NO_SQARRAY, 0)
+// TestIOUringFixedBufferTaskExitReleasesRing verifies that a task that exits
+// with a registered buffer and an armed READ_FIXED releases its ring. The ring
+// and the memory manager must not keep each other alive.
+func TestIOUringFixedBufferTaskExitReleasesRing(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-fixedbuf-exit")
+	peer := spawnPeerTaskWithCreds(t, h, h.task.Credentials())
+	peer.run(t, func(task *kernel.Task) error {
+		r, err := newRingRig(peer, task, 0)
 		if err != nil {
 			return err
 		}
-		bufPage, err := mmapTaskAnonPages(task, 1)
+		pages, err := r.pages(1)
 		if err != nil {
 			return err
 		}
-		iovAddr := exiter.scratch + 512
-		if err := putUserFixedIovecs(task, iovAddr, [][2]uint64{{uint64(bufPage), uint64(hostarch.PageSize)}}); err != nil {
+		if err := r.registerBuffers(pageIovec(pages, 0)); err != nil {
 			return err
 		}
-		if err := registerIOUringOp(task, ringFD, linux.IORING_REGISTER_BUFFERS, iovAddr, 1); err != nil {
-			return err
-		}
-		rfd, _, rFile, wFile, err := makePipeFDs(task, exiter.scratch+640)
+		rfd, _, err := r.pipe(0)
 		if err != nil {
 			return err
 		}
-		defer rFile.DecRef(task)
-		defer wFile.DecRef(task)
-
-		if err := putUserSQE(task, sqesAddr, 0, linux.IOUringSqe{
-			Opcode:          linux.IORING_OP_READ_FIXED,
-			Fd:              rfd,
-			AddrOrSpliceOff: uint64(bufPage),
-			Len:             16,
-			BufIndexOrGroup: 0,
-			UserData:        999,
-		}); err != nil {
-			return err
-		}
-		if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 1); err != nil {
-			return err
-		}
-		if n, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 1}, {Value: 0}, {Value: 0},
-		}); err != nil || n != 1 {
-			return fmt.Errorf("enter(arm before exit) = (%d, %v)", n, err)
-		}
-		return nil
+		return r.submitOnly(fixedSQE(linux.IORING_OP_READ_FIXED, rfd, uint64(pages), 16, 0))
 	})
+	killPeer(t, peer)
+	waitRingsReleased(t, h.k)
+}
 
-	// Terminate exiter's task without explicit ring cleanup.
-	if err := h.k.SendExternalSignalThreadGroup(exiter.task.ThreadGroup(), &linux.SignalInfo{Signo: int32(linux.SIGKILL)}); err != nil {
-		t.Fatalf("SendExternalSignalThreadGroup(SIGKILL): %v", err)
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if st := iouring.SandboxStats(h.k); st.Rings == 0 && st.Workers == 0 {
-			break
+// waitRingsReleased waits until the sandbox has no ring and no worker.
+func waitRingsReleased(t *testing.T, k *kernel.Kernel) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		st := iouring.SandboxStats(k)
+		if st.Rings == 0 && st.Workers == 0 {
+			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatal("ring leaked after exiter task exited with mapped ring and registered fixed buffer (Ring<->MM cycle)")
+			t.Fatalf("rings = %d and workers = %d after the exit, want 0", st.Rings, st.Workers)
 		}
-		time.Sleep(5 * time.Millisecond)
 	}
 }

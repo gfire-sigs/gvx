@@ -28,6 +28,7 @@ import (
 	"z.gfire.dev/gvx/pkg/gvx/shm"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
+	"z.gfire.dev/gvx/pkg/sentry/ktime"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/sync"
 	"z.gfire.dev/gvx/pkg/usermem"
@@ -88,6 +89,11 @@ type Device struct {
 	modes   modeMask
 	capsets uint64 // bit n set: Device serves capset n (VIRTGPU_PARAM_SUPPORTED_CAPSET_IDs)
 
+	// sharer is the renderer as a ResourceSharer when it granted the attachment of
+	// resources in virgl mode, and nil otherwise. It never changes after Register.
+	// Only a device with a sharer serves PRIME.
+	sharer ResourceSharer
+
 	// lastCtxID is the last context ID that allocCtxID returned.
 	lastCtxID atomicbitops.Uint32
 
@@ -96,6 +102,17 @@ type Device struct {
 
 	// lastFenceID is the last fence ID that submit allocated.
 	lastFenceID atomicbitops.Uint64
+
+	// guestClock returns the CLOCK_MONOTONIC clock of the guest for the
+	// context of an ioctl. A fence records its signal time on that clock.
+	// Register sets kernelMonotonicClock. Tests replace it before the first
+	// open of the node, and it never changes after that.
+	guestClock func(context.Context) ktime.Clock
+
+	// syncFileRegisterHook runs in newSyncFile for each active fence, after
+	// the first reading of its state and before the registration of the
+	// callback. Only tests set it, before they make the sync file.
+	syncFileRegisterHook func(f *fence)
 
 	// lost is set once, when the renderer is lost. It is never cleared.
 	lost atomicbitops.Bool
@@ -164,6 +181,10 @@ func RegisterWithImporter(vfsObj *vfs.VirtualFilesystem, r Renderer, imp *shm.Im
 		}
 		capsets |= uint64(1) << id
 	}
+	var sharer ResourceSharer
+	if s, ok := r.(ResourceSharer); ok && mode == gpuproto.ModeVirgl && s.SharesResources() {
+		sharer = s
+	}
 	lim = lim.withDefaults()
 	d := &Device{
 		vfs:          vfsObj,
@@ -171,12 +192,14 @@ func RegisterWithImporter(vfsObj *vfs.VirtualFilesystem, r Renderer, imp *shm.Im
 		mode:         mode,
 		modes:        modes,
 		capsets:      capsets,
+		sharer:       sharer,
 		limits:       lim,
 		budget:       blobBudget{limit: lim.BlobBytes},
 		submitBudget: submitByteBudget{limit: lim.SubmitBytes},
 		contexts:     make(map[uint32]*fileContext),
 		blobs:        map[*blob]struct{}{},
 		importer:     imp,
+		guestClock:   kernelMonotonicClock,
 	}
 	if err := vfsObj.RegisterDevice(vfs.CharDevice, DRMMajor, RenderMinor, d, &vfs.RegisterDeviceOptions{
 		GroupName: "drm",
@@ -253,9 +276,7 @@ func (fd *renderFD) Release(ctx context.Context) {
 
 	c := fd.ctx.Load()
 	for _, o := range objs {
-		if c != nil {
-			fd.dev.unrefResource(c.id, o.resID)
-		}
+		fd.dev.releaseHandle(c, o)
 		if o.blob != nil {
 			o.blob.decOwner()
 		} else if o.accounted != 0 {

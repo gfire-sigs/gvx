@@ -18,6 +18,14 @@ package gvx
 
 import "z.gfire.dev/gvx/pkg/sentry/arch"
 
+const (
+	ckptSysClose           = 57
+	ckptSysExecve          = 221
+	ckptSysIOUringRegister = 427
+	ckptSysGetpid          = 172
+	ckptSysUnshare         = 97
+)
+
 // ckptLoadSyscall loads sysno and args into ac as the arm64 svc #0 ABI does.
 func ckptLoadSyscall(ac *arch.Context64, sysno uintptr, args ...uintptr) {
 	ac.Regs.Regs[8] = uint64(sysno)
@@ -25,12 +33,3 @@ func ckptLoadSyscall(ac *arch.Context64, sysno uintptr, args ...uintptr) {
 		ac.Regs.Regs[i] = uint64(a)
 	}
 }
-
-const (
-	ckptSysClose           = 57
-	ckptSysExecve          = 221
-	ckptSysIOUringRegister = 427
-	ckptSysGetpid          = 172
-	ckptSysFutex           = 98
-	ckptSysUnshare         = 97
-)

@@ -105,6 +105,7 @@ func (fs *filesystem) newTasksInode(ctx context.Context, k *kernel.Kernel, pidns
 		contents["cgroups"] = fs.newInode(ctx, root, 0444, &cgroupsData{})
 	}
 	fs.addNvproxyFiles(ctx, root, k, contents)
+	fs.addPressureDir(ctx, root, k, contents)
 
 	for _, name := range internalData.OverrideProcs {
 		contents[name] = fs.newInode(ctx, root, 0444, newStaticFile(""))
@@ -158,7 +159,7 @@ func (i *tasksInode) Lookup(ctx context.Context, name string) (kernfs.Inode, err
 		return nil, linuxerr.ENOENT
 	}
 
-	return i.fs.newTaskInode(ctx, task, i.pidns, true, i.fakeCgroupControllers)
+	return i.fs.newTaskInodeWithStartStack(ctx, task, i.pidns, i.fakeCgroupControllers)
 }
 
 // IterDirents implements kernfs.inodeDirectory.IterDirents.

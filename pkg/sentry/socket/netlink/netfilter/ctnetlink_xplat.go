@@ -22,6 +22,7 @@ import (
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/log"
 	"z.gfire.dev/gvx/pkg/marshal/primitive"
+	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/socket/netlink"
 	"z.gfire.dev/gvx/pkg/sentry/socket/netlink/nlmsg"
 	"z.gfire.dev/gvx/pkg/sentry/socket/netstack"
@@ -128,6 +129,10 @@ func (p *Protocol) processXplat(ctx context.Context, s *netlink.Socket, msg *nlm
 		return processExpect(msg, ms), true
 	case linux.NFNL_SUBSYS_IPSET:
 		return processIPSet(ctx, s, msg, ms), true
+	case linux.NFNL_SUBSYS_ULOG:
+		if kernel.KernelFromContext(ctx).AndroidGuest() {
+			return processULog(msg), true
+		}
 	case linux.NFNL_SUBSYS_NFTABLES, linux.NFNL_SUBSYS_NFT_COMPAT:
 		if nftables.IsNFTablesEnabled() {
 			return nil, false

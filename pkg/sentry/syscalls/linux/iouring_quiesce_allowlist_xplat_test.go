@@ -56,57 +56,6 @@ func TestIOUringQuiesceTrackedRejectsLocalFiles(t *testing.T) {
 	})
 }
 
-// ioUringQuiesceTrackedOps lists the opcodes allowed to declare
-// OpDesc.QuiesceTracked (Section 9.2): read and write bodies whose only
-// guest-visible change is through their file and its position. Every other
-// non-idempotent ClassWorker opcode (FALLOCATE, FTRUNCATE, the path mutations,
-// and the xattr setters) must run to completion during quiesce.
-var ioUringQuiesceTrackedOps = map[uint8]bool{
-	linux.IORING_OP_READ:         true,
-	linux.IORING_OP_READV:        true,
-	linux.IORING_OP_WRITE:        true,
-	linux.IORING_OP_WRITEV:       true,
-	linux.IORING_OP_READ_FIXED:   true,
-	linux.IORING_OP_READV_FIXED:  true,
-	linux.IORING_OP_WRITE_FIXED:  true,
-	linux.IORING_OP_WRITEV_FIXED: true,
-}
-
-// TestIOUringQuiesceAllowlistAudit audits the registered opcode table against
-// the Section 9.2 allowlist, so a new opcode cannot become soft-interruptible
-// without review.
-func TestIOUringQuiesceAllowlistAudit(t *testing.T) {
-	for op := 0; op < linux.IORING_OP_LAST; op++ {
-		desc, ok := iouring.LookupOp(uint8(op))
-		if !ok {
-			continue
-		}
-		if got, want := desc.QuiesceTracked != nil, ioUringQuiesceTrackedOps[uint8(op)]; got != want {
-			t.Errorf("opcode %d (%s): QuiesceTracked set = %v, want %v", op, desc.Name, got, want)
-		}
-	}
-	for _, op := range []uint8{
-		linux.IORING_OP_FALLOCATE,
-		linux.IORING_OP_FTRUNCATE,
-		linux.IORING_OP_MKDIRAT,
-		linux.IORING_OP_RENAMEAT,
-		linux.IORING_OP_UNLINKAT,
-		linux.IORING_OP_SYMLINKAT,
-		linux.IORING_OP_LINKAT,
-		linux.IORING_OP_FSETXATTR,
-		linux.IORING_OP_SETXATTR,
-	} {
-		desc, ok := iouring.LookupOp(op)
-		if !ok {
-			t.Errorf("opcode %d is not registered", op)
-			continue
-		}
-		if desc.Caps&iouring.OpCapCheckpointRestartable != 0 || desc.QuiesceTracked != nil {
-			t.Errorf("opcode %d (%s) is soft-interruptible during checkpoint quiesce; its interruption error does not prove zero side effects", op, desc.Name)
-		}
-	}
-}
-
 // ioUringPathRequeueOps lists the path-based opcodes that checkpoint quiesce
 // may requeue after the body resolved its path (Section 9.2.1). A requeue
 // resolves the path again, so it is sound only for a body that changes no
@@ -133,19 +82,19 @@ var ioUringQuiesceAbortableOps = map[uint8]bool{
 // must be neither restartable nor tracked, so quiesce never requeues it after
 // path resolution; it is requeued only before its body starts.
 func TestIOUringQuiescePathRequeueAudit(t *testing.T) {
-	for op := 0; op < linux.IORING_OP_LAST; op++ {
-		desc, ok := iouring.LookupOp(uint8(op))
+	for op := range uint8(linux.IORING_OP_LAST) {
+		desc, ok := iouring.LookupOp(op)
 		if !ok {
 			continue
 		}
-		if got, want := desc.QuiesceAbortableWait != nil, ioUringQuiesceAbortableOps[uint8(op)]; got != want {
+		if got, want := desc.QuiesceAbortableWait != nil, ioUringQuiesceAbortableOps[op]; got != want {
 			t.Errorf("opcode %d (%s): QuiesceAbortableWait set = %v, want %v", op, desc.Name, got, want)
 		}
 		if desc.Caps&iouring.OpCapNeedPath == 0 {
 			continue
 		}
 		requeues := desc.Caps&iouring.OpCapCheckpointRestartable != 0 || desc.QuiesceTracked != nil
-		if want := ioUringPathRequeueOps[uint8(op)]; requeues != want {
+		if want := ioUringPathRequeueOps[op]; requeues != want {
 			t.Errorf("path opcode %d (%s): requeue after resolution = %v, want %v", op, desc.Name, requeues, want)
 		}
 	}

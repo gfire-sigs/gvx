@@ -23,6 +23,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
+	"slices"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -221,6 +222,28 @@ func testNOP() error {
 	return nil
 }
 
+// landedOps lists the engine opcodes and the opcode groups of
+// pkg/sentry/syscalls/linux that have landed. IORING_REGISTER_PROBE reports
+// exactly these opcodes as supported.
+var landedOps = []int{
+	ioRingOpNOP, ioRingOpPollAdd, ioRingOpPollRemove, ioRingOpTimeout,
+	ioRingOpTimeoutRemove, ioRingOpAsyncCancel, ioRingOpLinkTimeout,
+	ioRingOpReadv, ioRingOpWritev, ioRingOpFsync, ioRingOpRead, ioRingOpWrite,
+	ioRingOpOpenat, ioRingOpOpenat2, ioRingOpStatx, ioRingOpRenameat,
+	ioRingOpUnlinkat, ioRingOpMkdirat, ioRingOpSymlinkat, ioRingOpLinkat,
+	ioRingOpFsetxattr, ioRingOpSetxattr, ioRingOpFgetxattr, ioRingOpGetxattr,
+	ioRingOpClose, ioRingOpFilesUpdate, ioRingOpFixedFDInstall,
+	ioRingOpSyncFileRange, ioRingOpFallocate, ioRingOpFadvise, ioRingOpMadvise,
+	ioRingOpSplice, ioRingOpTee, ioRingOpFtruncate, ioRingOpPipe,
+	ioRingOpReadFixed, ioRingOpWriteFixed, ioRingOpReadvFixed, ioRingOpWritevFixed,
+	ioRingOpProvideBuffers, ioRingOpRemoveBuffers, ioRingOpReadMultishot,
+	ioRingOpEpollCtl, ioRingOpEpollWait, ioRingOpMsgRing, ioRingOpWaitid,
+	ioRingOpFutexWait, ioRingOpFutexWake, ioRingOpFutexWaitv,
+	ioRingOpSendMsg, ioRingOpRecvMsg, ioRingOpAccept, ioRingOpConnect,
+	ioRingOpSend, ioRingOpRecv, ioRingOpShutdown, ioRingOpSocket,
+	ioRingOpSendZC, ioRingOpSendMsgZC, ioRingOpBind, ioRingOpListen,
+}
+
 func testProbeExact() error {
 	r, err := openRing(4, 0, 0)
 	if err != nil {
@@ -253,67 +276,7 @@ func testProbeExact() error {
 		if int(op.Op) != i {
 			return fmt.Errorf("ops[%d].Op = %d, want %d", i, op.Op, i)
 		}
-		wantSupported := i == ioRingOpNOP ||
-			i == ioRingOpReadv ||
-			i == ioRingOpWritev ||
-			i == ioRingOpFsync ||
-			i == ioRingOpReadFixed ||
-			i == ioRingOpWriteFixed ||
-			i == ioRingOpPollAdd ||
-			i == ioRingOpPollRemove ||
-			i == ioRingOpSyncFileRange ||
-			i == ioRingOpTimeout ||
-			i == ioRingOpTimeoutRemove ||
-			i == ioRingOpAsyncCancel ||
-			i == ioRingOpLinkTimeout ||
-			i == ioRingOpFallocate ||
-			i == ioRingOpClose ||
-			i == ioRingOpFilesUpdate ||
-			i == ioRingOpRead ||
-			i == ioRingOpWrite ||
-			i == ioRingOpFadvise ||
-			i == ioRingOpMadvise ||
-			i == ioRingOpEpollCtl ||
-			i == ioRingOpSplice ||
-			i == ioRingOpProvideBuffers ||
-			i == ioRingOpRemoveBuffers ||
-			i == ioRingOpTee ||
-			i == ioRingOpReadMultishot ||
-			i == ioRingOpFixedFDInstall ||
-			i == ioRingOpFtruncate ||
-			i == ioRingOpEpollWait ||
-			i == ioRingOpReadvFixed ||
-			i == ioRingOpWritevFixed ||
-			i == ioRingOpPipe ||
-			i == ioRingOpOpenat ||
-			i == ioRingOpStatx ||
-			i == ioRingOpOpenat2 ||
-			i == ioRingOpRenameat ||
-			i == ioRingOpUnlinkat ||
-			i == ioRingOpMkdirat ||
-			i == ioRingOpSymlinkat ||
-			i == ioRingOpLinkat ||
-			i == ioRingOpFsetxattr ||
-			i == ioRingOpSetxattr ||
-			i == ioRingOpFgetxattr ||
-			i == ioRingOpGetxattr ||
-			i == ioRingOpSendMsg ||
-			i == ioRingOpRecvMsg ||
-			i == ioRingOpAccept ||
-			i == ioRingOpConnect ||
-			i == ioRingOpSend ||
-			i == ioRingOpRecv ||
-			i == ioRingOpShutdown ||
-			i == ioRingOpSocket ||
-			i == ioRingOpSendZC ||
-			i == ioRingOpSendMsgZC ||
-			i == ioRingOpBind ||
-			i == ioRingOpListen ||
-			i == ioRingOpMsgRing ||
-			i == ioRingOpWaitid ||
-			i == ioRingOpFutexWait ||
-			i == ioRingOpFutexWake ||
-			i == ioRingOpFutexWaitv
+		wantSupported := slices.Contains(landedOps, i)
 		gotSupported := op.Flags&ioUringOpSupported != 0
 		if gotSupported != wantSupported {
 			return fmt.Errorf("ops[%d].Flags = %#x, want supported=%v", i, op.Flags, wantSupported)

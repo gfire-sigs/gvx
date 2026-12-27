@@ -22,6 +22,10 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
 
+// ext4Xattrs is the name policy of ext4lite. It accepts the POSIX ACL names,
+// which the node stores in the ext4 layout.
+var ext4Xattrs = fsutilx.XattrPolicy{POSIXACL: true}
+
 // listXattr returns the names of the attributes that the caller may see. The
 // trusted namespace stays hidden from a caller without CAP_SYS_ADMIN, as in
 // fs/xattr.c:simple_xattr_list().
@@ -30,12 +34,18 @@ func (i *inode) listXattr(creds *auth.Credentials, size uint64) ([]string, error
 	if err != nil {
 		return nil, toLinuxErr(err)
 	}
-	return fsutilx.FilterXattrList(all, creds, size)
+	return ext4Xattrs.FilterList(all, creds, size)
 }
 
 func (i *inode) getXattr(creds *auth.Credentials, opts *vfs.GetXattrOptions) (string, error) {
-	mode, uid, gid := i.owner()
-	if err := fsutilx.CheckGetXattr(creds, mode, uid, gid, opts.Name); err != nil {
+	if fsutilx.IsPOSIXACLName(opts.Name) {
+		return i.getPosixACLXattr(creds, opts)
+	}
+	mode, uid, gid, acl, err := i.ownerACL()
+	if err != nil {
+		return "", err
+	}
+	if err := ext4Xattrs.CheckGet(creds, mode, uid, gid, acl, opts.Name); err != nil {
 		return "", err
 	}
 	raw, err := i.n.getXattr(opts.Name)
@@ -46,8 +56,14 @@ func (i *inode) getXattr(creds *auth.Credentials, opts *vfs.GetXattrOptions) (st
 }
 
 func (i *inode) setXattr(creds *auth.Credentials, mnt *vfs.Mount, opts *vfs.SetXattrOptions) error {
-	mode, uid, gid := i.owner()
-	if err := fsutilx.CheckSetXattr(creds, mode, uid, gid, opts.Name); err != nil {
+	if fsutilx.IsPOSIXACLName(opts.Name) {
+		return i.setPosixACLXattr(creds, mnt, opts)
+	}
+	mode, uid, gid, acl, err := i.ownerACL()
+	if err != nil {
+		return err
+	}
+	if err := ext4Xattrs.CheckSet(creds, mode, uid, gid, acl, opts.Name); err != nil {
 		return err
 	}
 	value, err := fsutilx.PrepareSetXattrValue(creds, uid, gid, opts)
@@ -66,8 +82,14 @@ func (i *inode) setXattr(creds *auth.Credentials, mnt *vfs.Mount, opts *vfs.SetX
 }
 
 func (i *inode) removeXattr(creds *auth.Credentials, mnt *vfs.Mount, name string) error {
-	mode, uid, gid := i.owner()
-	if err := fsutilx.CheckRemoveXattr(creds, mode, uid, gid, name); err != nil {
+	if fsutilx.IsPOSIXACLName(name) {
+		return i.removePosixACLXattr(creds, mnt, name)
+	}
+	mode, uid, gid, acl, err := i.ownerACL()
+	if err != nil {
+		return err
+	}
+	if err := ext4Xattrs.CheckRemove(creds, mode, uid, gid, acl, name); err != nil {
 		return err
 	}
 	return i.fs.writeOp(mnt, func(policy allocPolicy) error {

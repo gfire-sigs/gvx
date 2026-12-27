@@ -1,10 +1,10 @@
 # Research Proposal: GPU Acceleration for Browser and GUI Guests
 
-Linux browser and GUI guests access the host GPU through three layers. These layers are guest Mesa drivers, a virtual DRM render node in the Sentry, and a confined host renderer. The optional `ext/` submodule implements Phase 0 browser gates and headless macOS Phase 2 paths (`rungvx run -gpu=venus` and `-gpu=virgl`) behind `-tags ext_gpu`. Windows support and Phase 3 remain proposals.
+Linux browser and GUI guests access the host GPU through three layers. These layers are guest Mesa drivers, a virtual DRM render node in the Sentry, and a confined host renderer. The optional `ext/` submodule implements Phase 0 browser gates and headless macOS Phase 2 paths (`rungvx run -gpu=venus` and `-gpu=virgl`) behind `-tags ext_gpu`. On Windows, `-gpu=virgl` runs on the `whpx` backend. `-gpu=venus` on Windows and Phase 3 remain proposals.
 
 | Field | Value |
 | :--- | :--- |
-| **Status** | Phase 0 browser gates and headless macOS Phase 2 (`-gpu=venus`, `-gpu=virgl`) implemented in `ext/` (`-tags ext_gpu`); Windows and Phase 3 proposed. |
+| **Status** | Phase 0 browser gates and headless macOS Phase 2 (`-gpu=venus`, `-gpu=virgl`) implemented in `ext/` (`-tags ext_gpu`); `-gpu=virgl` implemented on Windows with `whpx`; `-gpu=venus` on Windows and Phase 3 proposed. |
 | **Isolation Tier** | Tier 1: `ext/extensions/gpu/` (`virtgpu`, `gpuproto`, `client`, `gpuprobe`), `ext/workers/gpu-renderer/`, `ext/e2e/`, and `scripts/gpu/`; Tier 2: `pkg/sentry/fsimpl/sys/ext_xplat.go`; Tier 3: existing `seam` in `pkg/sentry/fsimpl/sys/sys.go`. |
 | **Target Hosts** | `darwin/arm64` (implemented, headless), `windows/amd64`, `windows/arm64` (proposed); `linux/amd64` and `linux/arm64` optional. |
 | **Companion Specifications** | [`architecture.md`](architecture.md), [`components/gpu-extension.md`](components/gpu-extension.md), [`extensions-plan.md`](extensions-plan.md), [`systrap-windows.md`](systrap-windows.md) |
@@ -15,7 +15,7 @@ Execution proceeds strictly in phases; each phase begins only after the precedin
 | :--- | :--- | :--- |
 | Phase 0 | Software-rendering baseline gates for Chromium, Playwright, and Electron | Implemented in `ext/e2e/` (`GVX_E2E_BROWSER=1`) on `hvf`; Windows and Linux runs pending |
 | Phase 1 | Renderer bring-up without Sentry changes | Done on macOS; Windows `vtest` prototype not started |
-| Phase 2 | Virtual DRM render node in Sentry (`ext/extensions/gpu/virtgpu`) plus confined headless host renderer (`ext/workers/gpu-renderer`) | Implemented on macOS (`-gpu=venus` and `-gpu=virgl` behind `-tags ext_gpu`); Windows not started |
+| Phase 2 | Virtual DRM render node in Sentry (`ext/extensions/gpu/virtgpu`) plus confined headless host renderer (`ext/workers/gpu-renderer`) | Implemented on macOS (`-gpu=venus` and `-gpu=virgl` behind `-tags ext_gpu`) and on Windows with `whpx` (`-gpu=virgl` only) |
 | Phase 3 | Display presentation to the host desktop | Not started |
 
 ---

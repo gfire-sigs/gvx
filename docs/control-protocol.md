@@ -122,10 +122,19 @@ Each `REQUEST` payload is a JSON object `{"method": "...", "params": {...}}`; ea
 | `proc.list` / `proc.signal` | Unary | Snapshot guest thread groups or deliver a POSIX signal. |
 | `kernel.log` | Unary or event stream | Read or follow `/dev/kmsg` ring records. |
 | `debug.log_level` | Unary | Set Sentry log verbosity (`warning`, `info`, or `debug`). |
+| `input.touch` | Unary | Write one frame of touch contacts into the virtual touch screen of a sandbox that runs with `-android-devices`. |
 
 In `HELLO`, the `net_qos` feature advertises support for optional unsigned integer fields `net_tx_bps` and `net_rx_bps` on `resource.update` (requiring `resource.network`; omitted fields remain unchanged, `0` removes the limit, and both apply atomically).
 
 An `rpcfs.req` `create` request carries only the Linux `O_EXCL` (`0o200`) and `O_TRUNC` (`0o1000`) bits in `flags`. The sandbox always sends `O_EXCL` for `create` and retries lookup on `EEXIST` when the guest open omits `O_EXCL`. Racing host or guest creations therefore undergo symlink and guest VFS permission checks and stay compatible with older `rungvx mount serve` peers. When a wire `create` request omits `O_EXCL`, `rungvx mount serve` rejects symlinks and non-regular files before opening or truncating an existing regular file.
+
+The params of `input.touch` hold `contacts`, the full list of fingers in the new frame. Each finger has `id`, `x`, and `y`. The value `id` is an unsigned 32-bit integer that names one finger across frames. A frame that has the `id` of a finger on the screen moves that finger. A finger whose `id` is missing from the frame lifts. A new `id` puts a new finger down.
+
+A frame holds at most 10 fingers, and the `id` values in one frame differ. The values `x` and `y` run from 0 to 32767 over the whole screen. A null or omitted `contacts` equals an empty list. An empty list lifts every finger. A frame that breaks a limit gives `INVALID_ARGUMENT`, writes no event, and takes no token of the rate limit. The result is `{}`.
+
+A sandbox without `-android-devices` does not list the capability `input.touch`, so the request gives `FORBIDDEN_BY_POLICY`. The `readonly` profile does not list it either. The first request makes the touch screen and its node in `/dev/input` of the guest. Until the guest opens the device, each request writes no frame and gives `BUSY`.
+
+The errors `BUSY` and `LIMIT_EXCEEDED` of `input.touch` carry `retryable: true`. A request that gives `BUSY` writes no frame, so the client sends the same frame again. It can retry every 100 ms, and it gives up after a time of its own. A sandbox accepts at most 240 frames for each second, with a burst of 60. A request over that limit writes no frame, and the client sends it again after a short wait.
 
 ### 3.1 Structured Error Codes
 
@@ -136,12 +145,12 @@ Failed RPCs return a `ProtoError` carrying `code`, `message`, optional Linux `er
 | `UNAUTHORIZED` | `126` | Missing or invalid token, or peer UID mismatch. |
 | `FORBIDDEN_BY_POLICY` | `126` | Capability disabled by `--control-policy` or `--control-disable`. |
 | `LOCKDOWN_DENIED` | `126` | Request violates active host lockdown rules. |
-| `INVALID_ARGUMENT` | `1` | Malformed argument, immutable tunable, or mismatched directory. |
+| `INVALID_ARGUMENT` | `1` | Malformed argument, immutable tunable, or mismatched directory. For `input.touch`: more than 10 contacts, a repeated `id`, or a coordinate outside 0 to 32767. |
 | `UNSUPPORTED` | `1` | Unavailable on the active host OS, transport, or configuration (such as checkpointing an ephemeral `ext4lite` volume). |
 | `ALREADY_PAUSED` / `NOT_PAUSED` | `1` | Sandbox pause state disagrees with the request (paused sandboxes also reject `exec.start`). |
 | `NOT_FOUND` / `ALREADY_EXISTS` | `1` | Target PID, path, port, or mount is absent or conflicts with an existing entry. |
-| `BUSY` | `1` | Resource in use, an open published UDP session at checkpoint, a canceled or timed-out guest TCP drain, or `net.dial` during a checkpoint drain. |
-| `LIMIT_EXCEEDED` | `1` | Concurrency or resource ceiling exceeded (such as shrinking memory below usage without `--force-memory`). |
+| `BUSY` | `1` | Resource in use, an open published UDP session at checkpoint, a canceled or timed-out guest TCP drain, or `net.dial` during a checkpoint drain. For `input.touch`: the guest has not opened the touch screen. The error is retryable. |
+| `LIMIT_EXCEEDED` | `1` | Concurrency or resource ceiling exceeded (such as shrinking memory below usage without `--force-memory`). For `input.touch`: more than 240 frames for each second. The error is retryable. |
 | `EXEC_ACTIVE` | `1` | Active `exec` sessions block checkpointing without `--force`. |
 | `SANDBOX_EXITING` | `1` | Sandbox is terminating and accepts no new streams. |
 

@@ -25,6 +25,7 @@ import (
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/log"
+	"z.gfire.dev/gvx/pkg/sentry/ktime"
 	"z.gfire.dev/gvx/pkg/sync"
 	"z.gfire.dev/gvx/pkg/usermem"
 )
@@ -38,6 +39,11 @@ type fileContext struct {
 	id       uint32
 	capsetID uint32
 	numRings uint32 // VIRTGPU_CONTEXT_PARAM_NUM_RINGS; 0 when the guest did not set it
+
+	// clock is the CLOCK_MONOTONIC clock of the guest that made the context,
+	// or nil. Each fence of the context records its signal time on it. It
+	// never changes after construction.
+	clock ktime.Clock
 
 	// lost is set by the event sink when the renderer reports the context
 	// lost or the renderer is lost, or when a fence times out. It is never
@@ -122,6 +128,7 @@ func (fd *renderFD) createContextLocked(ctx context.Context, capsetID, rings uin
 		id:       id,
 		capsetID: capsetID,
 		numRings: rings,
+		clock:    fd.dev.guestClock(ctx),
 	}
 	fd.dev.mu.Lock()
 	if fd.dev.lost.Load() {

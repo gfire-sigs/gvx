@@ -348,6 +348,8 @@ type lifecyclePool struct {
 
 	// pending counts queued and running jobs of every lane.
 	pending atomicbitops.Int64
+	// aborted is non-zero between abortDrops and resumeDrops.
+	aborted atomicbitops.Uint32
 
 	mu sync.Mutex
 	// draining is true between beginDrain and endDrain. Idle workers exit
@@ -443,11 +445,17 @@ func (p *lifecyclePool) abortChan() <-chan struct{} {
 func (p *lifecyclePool) abortDrops() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.aborted.Store(1)
 	select {
 	case <-p.abortCh:
 	default:
 		close(p.abortCh)
 	}
+}
+
+// isAbortingDrops reports whether abortDrops is active.
+func (p *lifecyclePool) isAbortingDrops() bool {
+	return p.aborted.Load() != 0
 }
 
 // resumeDrops undoes abortDrops after a checkpoint rollback or a save that
@@ -457,6 +465,7 @@ func (p *lifecyclePool) abortDrops() {
 func (p *lifecyclePool) resumeDrops() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.aborted.Store(0)
 	select {
 	case <-p.abortCh:
 		p.abortCh = make(chan struct{})

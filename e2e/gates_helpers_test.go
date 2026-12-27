@@ -199,6 +199,8 @@ type guestSpec struct {
 	netRaw        bool
 	// hostCACerts turns on gvx.Config.HostCACerts.
 	hostCACerts bool
+	// androidDevices turns on gvx.Config.AndroidDevices.
+	androidDevices bool
 	// tuning sets the host-side tunables of the sandbox.
 	tuning tuning.Values
 	// packetWrite and allowSUID are the other two privileges of rungvx
@@ -233,6 +235,7 @@ func (g guestSpec) config(cache string, stdout, stderr io.Writer) gvx.Config {
 		ReadOnlyRoot:           g.readOnlyRoot,
 		PublishAll:             g.publishAll,
 		HostCACerts:            g.hostCACerts,
+		AndroidDevices:         g.androidDevices,
 		NetRaw:                 g.netRaw,
 		AllowPacketSocketWrite: g.packetWrite,
 		AllowSUID:              g.allowSUID,

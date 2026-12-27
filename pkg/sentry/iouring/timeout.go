@@ -635,7 +635,7 @@ func (r *Ring) armLinkTimeout(ctx context.Context, lt *Request) (immediateExpire
 			} else if won {
 				res = p.res
 			} else {
-				res = Result{Err: linuxerr.EALREADY}
+				res = linkTimeoutLostResult(master)
 			}
 		}
 		lt.finishFromIssuingCollect(ctx, res, &q)
@@ -709,6 +709,18 @@ func linkTimeoutWonResult(master *Request, res Result) Result {
 		return Result{Res: 1}
 	}
 	return res
+}
+
+// linkTimeoutLostResult returns the result of a LINK_TIMEOUT that expired
+// after another completion claimed master. Linux v6.18 io_try_cancel no longer
+// finds the waiter of such a futex wait and returns -ENOENT.
+func linkTimeoutLostResult(master *Request) Result {
+	switch master.SQE.Opcode {
+	case linux.IORING_OP_FUTEX_WAIT, linux.IORING_OP_FUTEX_WAITV:
+		return Result{Err: linuxerr.ENOENT}
+	default:
+		return Result{Err: linuxerr.EALREADY}
+	}
 }
 
 // finalizeMasterThen publishes the master that lt's expiry won, then lt
@@ -846,12 +858,12 @@ func (req *Request) handleTimeoutExpiry(ctx context.Context, exp uint64, fromTim
 		// (Linux v6.12 io_uring/timeout.c:io_req_task_link_timeout). Under
 		// timer.mu (fromTimer), one laneCont job publishes both in that
 		// order with a pinned Ring file reference (Invariant B-1). If master
-		// already finished, LINK_TIMEOUT posts -EALREADY.
+		// already finished, LINK_TIMEOUT posts linkTimeoutLostResult.
 		res := timeoutExpiryResult(ts.etimeSuccess, false)
 		if master := req.linkMaster; master != nil {
 			st := master.state.Load()
 			if st == reqCompleting || st == reqDone || master.parkedAsPartner() {
-				res = Result{Err: linuxerr.EALREADY}
+				res = linkTimeoutLostResult(master)
 			} else {
 				master.cancelErrno.Store(1)
 				master.cancelled.Store(1)
@@ -885,7 +897,7 @@ func (req *Request) handleTimeoutExpiry(ctx context.Context, exp uint64, fromTim
 					// again, and LINK_TIMEOUT must still report -ETIME.
 					st2 := master.state.Load()
 					if st2 == reqCompleting || st2 == reqDone || master.parkedAsPartner() {
-						res = Result{Err: linuxerr.EALREADY}
+						res = linkTimeoutLostResult(master)
 					} else if wctx := master.workerCtx.Load(); wctx != nil {
 						wctx.Interrupt()
 					}
@@ -1084,7 +1096,7 @@ func issueTimeoutRemove(ic *IssueContext, req *Request) Result {
 			} else {
 				st := target.linkMaster.state.Load()
 				if st == reqCompleting || st == reqDone || master.parkedAsPartner() {
-					res = Result{Err: linuxerr.EALREADY}
+					res = linkTimeoutLostResult(master)
 				}
 			}
 		}

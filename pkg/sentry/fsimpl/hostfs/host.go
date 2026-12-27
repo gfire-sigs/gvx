@@ -182,6 +182,37 @@ func (k fileKey) isZero() bool {
 	return k == fileKey{}
 }
 
+// inodeKey identifies a live host file in maps such as filesystem.inodes and
+// roContentCache. When fidOK is true, fid distinguishes files that share a
+// reused inode number or a truncated 64-bit hostID (such as Windows ReFS
+// 128-bit FILE_ID_INFO). When fidOK is false, fid is normalized to zero so
+// keying falls back to id.
+//
+// +stateify savable
+type inodeKey struct {
+	id    hostID
+	fid   fileKey
+	fidOK bool
+}
+
+func inodeKeyFor(info hostInfo) inodeKey {
+	k := inodeKey{id: info.id, fidOK: info.fidOK}
+	if info.fidOK {
+		k.fid = info.fid
+	}
+	return k
+}
+
+// sameHostFile reports whether a and b describe the same host file. When both
+// carry a usable fid, fid must also match so a reused or truncated hostID does
+// not alias distinct files.
+func sameHostFile(a, b hostInfo) bool {
+	if a.id != b.id || a.kind != b.kind {
+		return false
+	}
+	return !(a.fidOK && b.fidOK && a.fid != b.fid)
+}
+
 // hostInfo is the host metadata of one entry, obtained without following
 // symbolic links.
 //

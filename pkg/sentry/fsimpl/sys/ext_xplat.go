@@ -304,9 +304,42 @@ type mergedNode struct {
 // ValidateTopologyAdditions verifies that all nodes in additions are well-formed
 // and contain no conflicting leaf or directory-vs-file collisions. Callers
 // should run this during Sandbox initialization before mounting sysfs.
+//
+// It also refuses the device paths that a mount of sysfs builds itself:
+// /sys/devices/system, and block, input, and dmi in /sys/devices/virtual. A mount
+// replaces or hides such an entry of an extension, so the sandbox must not start.
 func ValidateTopologyAdditions(additions []TopologyAddition) error {
-	_, err := mergeTopologyAdditions(additions)
-	return err
+	mt, err := mergeTopologyAdditions(additions)
+	if err != nil {
+		return err
+	}
+	return mt.refuseReservedDevices()
+}
+
+// reservedVirtualDevices names the entries of /sys/devices/virtual that a mount
+// of sysfs builds itself, when the guest has the matching devices.
+var reservedVirtualDevices = []string{"block", "input", "dmi"}
+
+// refuseReservedDevices returns ErrTopologyConflict when the topology holds a
+// device path that a mount of sysfs builds itself. Linux always has the folder
+// devices/virtual, so a file or a link there is refused too.
+func (mt *mergedTopology) refuseReservedDevices() error {
+	if _, ok := mt.devices["system"]; ok {
+		return fmt.Errorf("%w: /sys/devices/system is reserved for the mount", ErrTopologyConflict)
+	}
+	virtual := mt.devices["virtual"]
+	if virtual == nil {
+		return nil
+	}
+	if virtual.kind != NodeDir {
+		return fmt.Errorf("%w: /sys/devices/virtual must be a folder", ErrTopologyConflict)
+	}
+	for _, name := range reservedVirtualDevices {
+		if _, ok := virtual.children[name]; ok {
+			return fmt.Errorf("%w: /sys/devices/virtual/%s is reserved for the mount", ErrTopologyConflict, name)
+		}
+	}
+	return nil
 }
 
 type mergedTopology struct {

@@ -112,3 +112,45 @@ func TestStackSecondsAcceptsLinuxZero(t *testing.T) {
 		}
 	}
 }
+
+// nodeSpec returns the spec of the file name in the directory dir of nodeSysctlSpecs.
+func nodeSpec(t *testing.T, dir, name string) *sysctlSpec {
+	t.Helper()
+	for _, s := range nodeSysctlSpecs[dir] {
+		if s.name == name {
+			return s
+		}
+	}
+	t.Fatalf("nodeSysctlSpecs[%q] has no spec named %q", dir, name)
+	return nil
+}
+
+func TestKernelKptrRestrictAndMmapRndBits(t *testing.T) {
+	tests := []struct {
+		dir, name, key, def string
+		// low and high are the edges of the range. below and above lie outside it.
+		low, high, below, above string
+	}{
+		{dir: "kernel", name: "kptr_restrict", key: "kernel/kptr_restrict", def: "0", low: "0", high: "2", below: "-1", above: "3"},
+		{dir: "vm", name: "mmap_rnd_bits", key: "vm/mmap_rnd_bits", def: "28", low: "28", high: "32", below: "27", above: "33"},
+	}
+	for _, tc := range tests {
+		spec := nodeSpec(t, tc.dir, tc.name)
+		if spec.key != tc.key || spec.def != tc.def {
+			t.Errorf("%s: key = %q, def = %q, want %q and %q", tc.name, spec.key, spec.def, tc.key, tc.def)
+		}
+		if spec.scope != scopeNode || spec.apply != nil {
+			t.Errorf("%s: scope = %v, apply set = %v, want scopeNode and no apply", tc.name, spec.scope, spec.apply != nil)
+		}
+		for _, text := range []string{tc.low, tc.high} {
+			if got, err := spec.parse(text, tc.def); err != nil || got != text {
+				t.Errorf("%s: parse(%q) = %q, %v, want %q", tc.name, text, got, err, text)
+			}
+		}
+		for _, text := range []string{tc.below, tc.above} {
+			if got, err := spec.parse(text, tc.def); !errors.Is(err, linuxerr.EINVAL) {
+				t.Errorf("%s: parse(%q) = %q, %v, want EINVAL", tc.name, text, got, err)
+			}
+		}
+	}
+}

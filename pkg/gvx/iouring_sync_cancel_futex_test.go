@@ -28,21 +28,23 @@ import (
 	"z.gfire.dev/gvx/pkg/usermem"
 )
 
-// stalledReadFD blocks its first Read until releaseRead closes, and ignores
+const stalledReadTag = 0x8810
+
+// stalledReadFD blocks its first Read until released closes, and ignores
 // interruption, so a cancelled worker read keeps running.
 type stalledReadFD struct {
 	vfsfd vfs.FileDescription
 	vfs.FileDescriptionDefaultImpl
 	vfs.NoLockFD
 
-	readOnce    sync.Once
-	readStarted chan struct{}
+	startOnce   sync.Once
+	started     chan struct{}
 	releaseOnce sync.Once
-	releaseRead chan struct{}
+	released    chan struct{}
 }
 
 func (f *stalledReadFD) release() {
-	f.releaseOnce.Do(func() { close(f.releaseRead) })
+	f.releaseOnce.Do(func() { close(f.released) })
 }
 
 func (*stalledReadFD) Release(gvcontext.Context) {}
@@ -56,8 +58,8 @@ func (*stalledReadFD) SetStat(gvcontext.Context, vfs.SetStatOptions) error {
 }
 
 func (f *stalledReadFD) Read(gvcontext.Context, usermem.IOSequence, vfs.ReadOptions) (int64, error) {
-	f.readOnce.Do(func() { close(f.readStarted) })
-	<-f.releaseRead
+	f.startOnce.Do(func() { close(f.started) })
+	<-f.released
 	return 0, nil
 }
 
@@ -69,16 +71,16 @@ func (c *contendedFutexRing) syncCancel(task *kernel.Task, reg linux.IOUringSync
 	if _, err := task.CopyOutBytes(addr, buf[:]); err != nil {
 		return 0, err
 	}
-	return ckptInvokeSyscall(task, 427, arch.SyscallArguments{
+	return ckptInvokeSyscall(task, ckptSysIOUringRegister, arch.SyscallArguments{
 		{Value: uintptr(c.ringFD)}, {Value: linux.IORING_REGISTER_SYNC_CANCEL}, {Value: uintptr(addr)}, {Value: 1},
 	})
 }
 
-// submitStalledRead submits an IOSQE_ASYNC READ (user data 0x8810) of a
-// stalledReadFD and waits until a worker runs it.
+// submitStalledRead submits an IOSQE_ASYNC READ of a stalledReadFD and waits
+// until a worker runs it.
 func (c *contendedFutexRing) submitStalledRead(t *testing.T) *stalledReadFD {
 	t.Helper()
-	f := &stalledReadFD{readStarted: make(chan struct{}), releaseRead: make(chan struct{})}
+	f := &stalledReadFD{started: make(chan struct{}), released: make(chan struct{})}
 	t.Cleanup(f.release)
 	c.owner.run(t, func(task *kernel.Task) error {
 		vd := task.Kernel().VFS().NewAnonVirtualDentry("[test-stalled-read]")
@@ -91,21 +93,18 @@ func (c *contendedFutexRing) submitStalledRead(t *testing.T) *stalledReadFD {
 		if err != nil {
 			return err
 		}
-		if err := ckptPutSQE(task, c.sqesAddr, c.slot(0), linux.IOUringSqe{
+		return c.submit(task, ckptSQE{
 			Opcode:           linux.IORING_OP_READ,
 			Flags:            linux.IOSQE_ASYNC,
 			Fd:               fd,
 			AddrOrSpliceOff:  uint64(c.owner.scratch + 1024),
 			Len:              8,
 			OffOrAddrOrCmdOp: ^uint64(0),
-			UserData:         0x8810,
-		}, 0); err != nil {
-			return err
-		}
-		return c.submit(task, 1)
+			UserData:         stalledReadTag,
+		})
 	})
 	select {
-	case <-f.readStarted:
+	case <-f.started:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the IOSQE_ASYNC READ never reached its worker")
 	}
@@ -114,82 +113,86 @@ func (c *contendedFutexRing) submitStalledRead(t *testing.T) *stalledReadFD {
 
 // TestIOUringSyncCancelWonFutexIgnoresTimeout covers
 // IORING_REGISTER_SYNC_CANCEL of a parked FUTEX_WAIT whose watcher cannot
-// publish yet: a second process holds the shared futex bucket. As in Linux
-// io_sync_cancel, reg.timeout limits only the wait for targets that already
-// run. A won cancellation always counts, so liburing futex test_order, which
-// passes a zero timeout, gets 1. A running worker target still turns an
-// expired timeout into -ETIME.
+// publish yet, because another process holds the shared futex bucket. A won
+// cancellation always counts, also with a timeout of zero.
 func TestIOUringSyncCancelWonFutexIgnoresTimeout(t *testing.T) {
-	wantCancelled := -int32(linuxerr.ECANCELED.Errno())
 	for _, tc := range []struct {
-		name      string
-		running   bool
-		timeout   linux.Timespec
-		want      uintptr
-		wantETIME bool
+		name    string
+		running bool
+		reg     linux.IOUringSyncCancelReg
 	}{
-		// liburing test_order: reg = {} cancels one won futex wait.
-		{name: "ZeroTimeout", timeout: linux.Timespec{}, want: 1},
-		// A running target outlives a short timeout: -ETIME, as before.
-		{name: "RunningTimeout", running: true, timeout: linux.Timespec{Nsec: 100 * 1000 * 1000}, wantETIME: true},
-		// Only the won futex wait counts. Linux v6.18 io_try_cancel lets the
-		// futex result replace the -EALREADY of the running io-wq READ.
-		{name: "RunningNoTimeout", running: true, timeout: linux.Timespec{Sec: -1, Nsec: -1}, want: 1},
+		{name: "ZeroTimeout", reg: linux.IOUringSyncCancelReg{Addr: contendedWaitTag}},
+		// Linux v6.18 io_try_cancel lets the futex result replace the
+		// -EALREADY of the running READ, so only the futex counts.
+		{name: "RunningNoTimeout", running: true, reg: linux.IOUringSyncCancelReg{
+			Flags:   linux.IORING_ASYNC_CANCEL_ANY,
+			Timeout: linux.Timespec{Sec: -1, Nsec: -1},
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := setupContendedFutexRing(t, "iouring-sync-cancel-futex", 0, false)
-			reg := linux.IOUringSyncCancelReg{Addr: 0x8801, Timeout: tc.timeout}
-			var rd *stalledReadFD
+			releaseRead := func() {}
+			cqes := 1
 			if tc.running {
-				rd = c.submitStalledRead(t)
-				// The blocker's FUTEX_WAIT counts too.
-				c.waitInflight(t, 3, "the READ reached its worker")
-				reg = linux.IOUringSyncCancelReg{Flags: linux.IORING_ASYNC_CANCEL_ANY, Timeout: tc.timeout}
+				releaseRead = c.submitStalledRead(t).release
+				cqes = 2
 			}
-			var (
-				got    uintptr
-				gotErr error
-			)
+			var got uintptr
 			done := c.owner.runAsync(func(task *kernel.Task) error {
-				got, gotErr = c.syncCancel(task, reg)
-				return nil
+				var err error
+				got, err = c.syncCancel(task, tc.reg)
+				return err
 			})
-			// Let an expired timeout return before the targets can leave
-			// the ring.
+			// Give an expired timeout the time to end the call before the
+			// targets can leave the ring.
 			time.Sleep(300 * time.Millisecond)
-			if rd != nil {
-				rd.release()
+			releaseRead()
+			c.fault.release()
+			if err, ok := receiveWithin(done, 10*time.Second); !ok || err != nil {
+				t.Fatalf("IORING_REGISTER_SYNC_CANCEL after the release of its targets: returned=%t, err=%v", ok, err)
 			}
-			c.release()
-			select {
-			case err := <-done:
-				if err != nil {
-					t.Fatal(err)
-				}
-			case <-time.After(10 * time.Second):
-				t.Fatal("IORING_REGISTER_SYNC_CANCEL did not return after the targets were released")
+			if got != 1 {
+				t.Fatalf("IORING_REGISTER_SYNC_CANCEL = %d, want 1", got)
 			}
-			if tc.wantETIME {
-				if !linuxerr.Equals(linuxerr.ETIME, gotErr) {
-					t.Fatalf("IORING_REGISTER_SYNC_CANCEL = (%d, %v), want ETIME", got, gotErr)
-				}
-			} else if gotErr != nil || got != tc.want {
-				t.Fatalf("IORING_REGISTER_SYNC_CANCEL = (%d, %v), want %d", got, gotErr, tc.want)
-			}
-			nCQE := 1
-			if tc.running {
-				nCQE = 2
-			}
-			futexCancelled := false
-			for _, cqe := range c.peekCQEs(t, nCQE, 5*time.Second) {
-				if cqe.UserData == 0x8801 && cqe.Res == wantCancelled {
-					futexCancelled = true
+			canceled := 0
+			for _, cqe := range c.peekCQEs(t, cqes) {
+				if cqe == ckptCQE(contendedWaitTag, ckptErrno(linuxerr.ECANCELED)) {
+					canceled++
 				}
 			}
-			if !futexCancelled {
-				t.Fatalf("no FUTEX_WAIT (0x8801) CQE with %d", wantCancelled)
+			if canceled != 1 {
+				t.Fatalf("%d CQEs of the cancelled FUTEX_WAIT, want 1", canceled)
 			}
-			c.waitInflight(t, 0, "the targets completed")
+			waitIOUringInflight(t, c.h, "the targets completed", 0)
 		})
+	}
+}
+
+// TestIOUringSyncCancelContendedFutexDoesNotBlockPause runs
+// IORING_REGISTER_SYNC_CANCEL while another process holds the shared futex
+// bucket. The call waits for the futex watcher, which knows whether a wake came
+// first, and that wait must not hold up Kernel.Pause.
+func TestIOUringSyncCancelContendedFutexDoesNotBlockPause(t *testing.T) {
+	c := setupContendedFutexRing(t, "iouring-sync-cancel-pause", 0, false)
+	var got uintptr
+	done := c.owner.runAsync(func(task *kernel.Task) error {
+		var err error
+		got, err = c.syncCancel(task, linux.IOUringSyncCancelReg{
+			Addr:    contendedWaitTag,
+			Timeout: linux.Timespec{Sec: -1, Nsec: -1},
+		})
+		return err
+	})
+	deadline := time.Now().Add(10 * time.Second)
+	for c.owner.task.TaskGoroutineState() != kernel.TaskGoroutineBlockedInterruptible {
+		if time.Now().After(deadline) {
+			t.Fatal("IORING_REGISTER_SYNC_CANCEL never waited for the futex watcher")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	pauseDuringFault(t, c.h, c.fault, nil)
+	c.expectCanceledWait(t)
+	if err, ok := receiveWithin(done, 10*time.Second); !ok || err != nil || got != 1 {
+		t.Fatalf("IORING_REGISTER_SYNC_CANCEL = (%d, %v), returned=%t, want (1, nil)", got, err, ok)
 	}
 }

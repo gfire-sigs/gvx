@@ -79,6 +79,22 @@ func (req *Request) OwnerTask() *kernel.Task {
 
 // Cross-ring messaging (IORING_OP_MSG_RING and IORING_REGISTER_SEND_MSG_RING).
 
+// MsgDataCQEFlags checks the fields of an IORING_MSG_DATA request that has a
+// ring as its target, and returns the flags of the target CQE. These are the
+// first checks of Linux v6.18 io_uring/msg_ring.c:__io_msg_ring_data.
+func MsgDataCQEFlags(msgFlags, srcFD, fileIndex uint32) (uint32, error) {
+	if srcFD != 0 || msgFlags&^linux.IORING_MSG_RING_FLAGS_PASS != 0 {
+		return 0, linuxerr.EINVAL
+	}
+	if msgFlags&linux.IORING_MSG_RING_FLAGS_PASS != 0 {
+		return fileIndex, nil
+	}
+	if fileIndex != 0 {
+		return 0, linuxerr.EINVAL
+	}
+	return 0, nil
+}
+
 // DeliverMsgData posts a single MSG_DATA CQE onto target.
 //
 // Lock order (Invariant I8): the caller holds no locks on any ring. target's
@@ -158,6 +174,21 @@ func SendMsgFD(ctx context.Context, srcRing, target *Ring, req *Request, deferDr
 		return 0, postedTag, linuxerr.EBADF
 	}
 	defer dropFile(file)
+
+	// Linux io_msg_fd_remote installs the file from task work of the submitter
+	// of a DEFER_TASKRUN ring, which fails once that task exits.
+	if target.deferTaskrun && target.issuerExited() {
+		return 0, postedTag, linuxerr.EOWNERDEAD
+	}
+
+	// Linux __io_fixed_fd_install turns index 0 into slot 0xffffffff, which
+	// io_install_fixed_file refuses after it looks for a table.
+	if dstIndex == 0 {
+		if _, registered := target.fileTableLen(); !registered {
+			return 0, postedTag, linuxerr.ENXIO
+		}
+		return 0, postedTag, linuxerr.EINVAL
+	}
 
 	// InstallDirectFile rejects io_uring files with EBADF (preventing ring
 	// reference cycles) and supports both explicit slots and IORING_FILE_INDEX_ALLOC.
@@ -323,28 +354,15 @@ func RegisterSendMsgRing(t *kernel.Task, arg hostarch.Addr, nrArgs uint32) (int,
 	var sqe linux.IOUringSqe
 	sqe.UnmarshalBytes(buf[:])
 
-	// Linux io_uring/msg_ring.c:io_uring_sync_msg_ring rejects any SQE flags,
-	// ioprio, buf_index, personality, or non-MSG_DATA command.
-	if sqe.Flags != 0 || sqe.IoPrio != 0 || sqe.BufIndexOrGroup != 0 || sqe.Personality() != 0 {
+	// Linux v6.18 io_uring_register_send_msg_ring checks sqe.flags and the
+	// opcode. io_uring_sync_msg_ring ignores sqe.ioprio and the last 8 bytes.
+	if sqe.Flags != 0 || sqe.Opcode != linux.IORING_OP_MSG_RING {
 		return 0, linuxerr.EINVAL
 	}
-	if sqe.Opcode != 0 && sqe.Opcode != linux.IORING_OP_MSG_RING {
+	if sqe.BufIndexOrGroup != 0 || sqe.Personality() != 0 || sqe.OpFlags()&^msgRingAllowedFlags != 0 {
 		return 0, linuxerr.EINVAL
 	}
-	if sqe.AddrOrSpliceOff != linux.IORING_MSG_DATA {
-		return 0, linuxerr.EINVAL
-	}
-	msgFlags := sqe.OpFlags()
-	if msgFlags&^msgRingAllowedFlags != 0 {
-		return 0, linuxerr.EINVAL
-	}
-	if msgFlags&linux.IORING_MSG_RING_CQE_SKIP != 0 || sqe.Addr3() != 0 || hostarch.ByteOrder.Uint64(buf[56:64]) != 0 {
-		return 0, linuxerr.EINVAL
-	}
-	var cqeFlags uint32
-	if msgFlags&linux.IORING_MSG_RING_FLAGS_PASS != 0 {
-		cqeFlags = uint32(sqe.SpliceFDOrFileIndex())
-	} else if sqe.SpliceFDOrFileIndex() != 0 {
+	if uint32(sqe.AddrOrSpliceOff) != linux.IORING_MSG_DATA {
 		return 0, linuxerr.EINVAL
 	}
 
@@ -353,10 +371,17 @@ func RegisterSendMsgRing(t *kernel.Task, arg hostarch.Addr, nrArgs uint32) (int,
 		return 0, linuxerr.EBADF
 	}
 	defer file.DecRef(t)
+	if file.StatusFlags()&linux.O_PATH != 0 {
+		return 0, linuxerr.EBADF
+	}
 
 	target, ok := FromFile(file)
 	if !ok {
 		return 0, linuxerr.EBADFD
+	}
+	cqeFlags, err := MsgDataCQEFlags(sqe.OpFlags(), uint32(sqe.Addr3()), uint32(sqe.SpliceFDOrFileIndex()))
+	if err != nil {
+		return 0, err
 	}
 	if err := DeliverMsgData(t, target, sqe.OffOrAddrOrCmdOp, int32(sqe.Len), cqeFlags); err != nil {
 		return 0, err
@@ -375,6 +400,12 @@ func RegisterSendMsgRing(t *kernel.Task, arg hostarch.Addr, nrArgs uint32) (int,
 // continuation in cont, and closes stopCh. The watcher runs fm.WaitComplete
 // and then cont, so a contended futex bucket delays only the watcher.
 //
+// Invariant W-2: a request with a waiter that FUTEX_WAKE removed and counted
+// completes as woken, whoever claimed it, and the cancel that claimed it
+// reports that it did not find it. Only the watcher knows this, after
+// fm.WaitComplete, so it decides both results. Linux v6.18
+// io_uring/futex.c:__io_futex_cancel decides under the hash bucket lock.
+//
 // Invariant R-1: at most one live watcher exists for a Request. A paused or
 // rolled-back request re-arms only after its watcher has detached.
 type futexWatchState struct {
@@ -388,6 +419,12 @@ type futexWatchState struct {
 	// watcher after stopCh closes. woken and idx report a wake that the
 	// watcher received.
 	cont func(ctx context.Context, woken bool, idx int)
+
+	// published, if not nil, closes after req published its CQE. lostCancel
+	// then reports that a wake took req before the cancel (W-2). The cancel
+	// that claimed req stores published before stopCh closes.
+	published  chan struct{}
+	lostCancel bool
 }
 
 // settle stores cont and wakes the watcher without waiting for it. The
@@ -432,8 +469,8 @@ func (req *Request) ParkFutexWait(ctx context.Context, fromSQPoll bool, fm *fute
 		return Result{Err: linuxerr.EINVAL}
 	}
 	if req.cancelled.Load() != 0 {
-		res := Result{Err: linuxerr.ECANCELED}
-		return req.unwindFutexWait(ctx, fm, target, waiters, &res)
+		// A FUTEX_WAKE may have taken a waiter already (W-2).
+		return req.UnwindFutexWaitv(ctx, fm, target, waiters, Result{Err: linuxerr.ECANCELED})
 	}
 
 	ws := &futexWatchState{
@@ -458,8 +495,13 @@ func (req *Request) ParkFutexWait(ctx context.Context, fromSQPoll bool, fm *fute
 	if !req.tryWaitFromIssuing() {
 		r.setFutexWatch(req, nil, false)
 		reg.releaseFutexWatcher()
-		req.unwindFutexWait(ctx, fm, target, waiters, nil)
-		return Result{Parked: true}
+		// req has another owner, which publishes it.
+		return req.runFutexUnwind(ctx, false, func() Result {
+			for _, w := range waiters {
+				fm.WaitComplete(w, target)
+			}
+			return Result{Parked: true}
+		})
 	}
 	// Invariant Q-3: a watcher that parks while a checkpoint quiesce lasts
 	// pauses itself, as armTimeout and armLinkTimeout pause their timers.
@@ -504,9 +546,9 @@ func (req *Request) ParkFutexWait(ctx context.Context, fromSQPoll bool, fm *fute
 				}
 			}
 		}
-		if woken && req.tryEnterIssuingFromWaiting() {
+		if woken && req.tryWinCompletionFromWaiting() {
 			r.setFutexWatch(req, nil, false)
-			req.finishFromIssuing(sctx, futexWokenResult(waitv, wokenIdx), true)
+			req.finalizeCollect(sctx, futexWokenResult(waitv, wokenIdx), true, false, nil)
 			return
 		}
 		// A claimer owns req. It stores its continuation before it closes
@@ -518,11 +560,8 @@ func (req *Request) ParkFutexWait(ctx context.Context, fromSQPoll bool, fm *fute
 	})
 
 	if req.cancelled.Load() != 0 {
-		if fromSQPoll {
-			req.cancelOffload(ctx)
-		} else {
-			req.cancel(ctx)
-		}
+		// The issuer must not wait for the watcher, as tryCancel can.
+		req.tryCancelFor(ctx, fromSQPoll, nil, nil)
 	}
 	return Result{Parked: true}
 }
@@ -535,25 +574,10 @@ func futexWokenResult(waitv bool, idx int) Result {
 	return Result{}
 }
 
-// unwindFutexWait unqueues prepared waiters of req and returns *res before
-// req parks. A nil res publishes nothing, for a caller that no longer owns
-// req.
-func (req *Request) unwindFutexWait(ctx context.Context, fm *futex.Manager, target futex.Target, waiters []*futex.Waiter, res *Result) Result {
-	return req.runFutexUnwind(ctx, res != nil, func() Result {
-		for _, w := range waiters {
-			fm.WaitComplete(w, target)
-		}
-		if res == nil {
-			return Result{Parked: true}
-		}
-		return *res
-	})
-}
-
-// UnwindFutexWaitv unqueues the waiters that a FUTEX_WAITV prepared before
-// one entry failed with fail. If a waiter was woken first, req completes with
-// its index instead, as Linux kernel/futex/waitwake.c:futex_unqueue_multiple
-// does.
+// UnwindFutexWaitv unqueues the waiters that a futex wait prepared before it
+// failed with fail, for example because a later FUTEX_WAITV entry failed. If a
+// waiter was woken first, req completes with its index instead, as Linux
+// kernel/futex/waitwake.c:futex_unqueue_multiple does.
 //
 // Precondition: caller owns req in reqIssuing state and every waiter in
 // waiters has been prepared via fm.WaitPrepare with target.

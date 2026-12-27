@@ -2527,6 +2527,10 @@ func (e *env) removeXattr(p, name string) error {
 	return e.vfsObj.RemoveXattrAt(e.ctx, e.creds, e.pop(p), name)
 }
 
+func (e *env) removeXattrAs(creds *auth.Credentials, p, name string) error {
+	return e.vfsObj.RemoveXattrAt(e.ctx, creds, e.pop(p), name)
+}
+
 // userCreds returns the credentials of an unprivileged user.
 func (e *env) userCreds(uid auth.KUID) *auth.Credentials {
 	return auth.NewUserCredentials(uid, auth.KGID(uid), nil, nil, e.creds.UserNamespace)
@@ -2651,10 +2655,38 @@ func TestXattrNamespaces(t *testing.T) {
 		t.Fatalf("root lists %v (%v), want both names", names, err)
 	}
 
-	// security.* is read-only, except security.capability.
-	wantErrno(t, "write of security.selinux", e.setXattr("mine", "security.selinux", "ctx", 0), linuxerr.EOPNOTSUPP)
+	// security.* is read-only, except security.capability and security.selinux.
+	// The owner of a file may set security.selinux.
 	_, err = e.getXattr("mine", "security.selinux")
 	wantErrno(t, "read of an unset security.selinux", err, linuxerr.ENODATA)
+	if err := e.setXattrAs(alice, "mine", "security.selinux", "ctx", 0); err != nil {
+		t.Fatalf("owner sets security.selinux: %v", err)
+	}
+	if got, err := e.getXattrAs(alice, "mine", "security.selinux", 0); err != nil || got != "ctx" {
+		t.Fatalf("read of security.selinux = (%q, %v), want ctx", got, err)
+	}
+	wantErrno(t, "write of security.foo", e.setXattr("mine", "security.foo", "x", 0), linuxerr.EOPNOTSUPP)
+
+	// On a file of mode 0666, another user may write data but not the label.
+	fd, err = e.vfsObj.OpenAt(e.ctx, alice, e.pop("open"), &vfs.OpenOptions{Flags: linux.O_CREAT | linux.O_WRONLY, Mode: 0o644})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fd.DecRef(e.ctx)
+	e.chmod("open", 0o666)
+	if err := e.setXattrAs(alice, "open", "security.selinux", "ctx", 0); err != nil {
+		t.Fatalf("owner sets security.selinux on mode 0666: %v", err)
+	}
+	wantErrno(t, "write of security.selinux by another user on mode 0666", e.setXattrAs(bob, "open", "security.selinux", "no", 0), linuxerr.EPERM)
+	wantErrno(t, "remove of security.selinux by another user on mode 0666", e.removeXattrAs(bob, "open", "security.selinux"), linuxerr.EPERM)
+	if got, err := e.getXattrAs(alice, "open", "security.selinux", 0); err != nil || got != "ctx" {
+		t.Fatalf("security.selinux after the denied write and remove = (%q, %v), want ctx", got, err)
+	}
+	if err := e.removeXattrAs(alice, "open", "security.selinux"); err != nil {
+		t.Fatalf("owner removes security.selinux: %v", err)
+	}
+	_, err = e.getXattrAs(alice, "open", "security.selinux", 0)
+	wantErrno(t, "read of security.selinux after the owner removes it", err, linuxerr.ENODATA)
 
 	// system.* and unknown namespaces are not supported.
 	wantErrno(t, "write of system.posix_acl_access", e.setXattr("mine", "system.posix_acl_access", "x", 0), linuxerr.EOPNOTSUPP)

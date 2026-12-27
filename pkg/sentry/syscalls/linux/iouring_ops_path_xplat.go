@@ -42,10 +42,12 @@ const validOpenat2ResolveFlags = linux.RESOLVE_BENEATH |
 type openatArgs struct {
 	DirFD        int32
 	Path         string
-	Flags        uint32
-	Mode         uint32
+	Flags        uint64
+	Mode         uint64
 	ResolveFlags uint64
 	FileIndex    uint32
+	// Openat2 selects the stricter flag validation of OPENAT2.
+	Openat2 bool
 }
 
 func (*openatArgs) Release(context.Context) {}
@@ -196,7 +198,19 @@ func dropIOUringFile(ic *iouring.IssueContext, req *iouring.Request, f *vfs.File
 	f.DecRef(ic.Ctx)
 }
 
+// copyInIOUringPath copies a path at submission. It refuses an empty path, as
+// Linux getname does during prep.
 func copyInIOUringPath(pc iouring.PrepContext, req *iouring.Request, addr hostarch.Addr) (string, error) {
+	path, err := copyInIOUringPathOrEmpty(pc, req, addr)
+	if err == nil && path == "" {
+		return "", linuxerr.ENOENT
+	}
+	return path, err
+}
+
+// copyInIOUringPathOrEmpty is copyInIOUringPath for a request with
+// AT_EMPTY_PATH (Linux getname_uflags).
+func copyInIOUringPathOrEmpty(pc iouring.PrepContext, req *iouring.Request, addr hostarch.Addr) (string, error) {
 	if addr == 0 {
 		return "", linuxerr.EFAULT
 	}
@@ -262,80 +276,80 @@ func (p *ioUringPathOperation) Release(ctx context.Context) {
 	}
 }
 
+// ioUringPathLookup names a path as an opcode receives it.
+type ioUringPathLookup struct {
+	dirFD        int32
+	path         fspath.Path
+	emptyPath    shouldAllowEmptyPathType
+	followFinal  shouldFollowFinalSymlink
+	resolveFlags uint64
+}
+
 // getIOUringPathOperation builds a vfs.PathOperation from the request's
 // captured filesystem context, credentials, and FDTable without reading
 // kernel.Task directly.
-func getIOUringPathOperation(
-	ic *iouring.IssueContext,
-	req *iouring.Request,
-	dirfd int32,
-	path fspath.Path,
-	emptyPathCheck shouldAllowEmptyPathType,
-	followFinal shouldFollowFinalSymlink,
-	resolveFlags uint64,
-) (ioUringPathOperation, error) {
+func getIOUringPathOperation(ic *iouring.IssueContext, req *iouring.Request, l ioUringPathLookup) (ioUringPathOperation, error) {
+	if !l.path.Absolute && !l.path.HasComponents() && !l.emptyPath.allow() {
+		return ioUringPathOperation{}, linuxerr.ENOENT
+	}
+	if l.resolveFlags&linux.RESOLVE_BENEATH != 0 && l.path.Absolute {
+		return ioUringPathOperation{}, linuxerr.EXDEV
+	}
 	root := vfs.RootFromContext(ic.Ctx)
 	if !root.Ok() {
 		return ioUringPathOperation{}, linuxerr.ENOENT
 	}
-	releaseRoot := true
-	defer func() {
-		if releaseRoot {
-			root.DecRef(ic.Ctx)
-		}
-	}()
-
-	start := root
-	haveStartRef := false
-
-	if !path.Absolute && !path.HasComponents() && !emptyPathCheck.allow() {
-		return ioUringPathOperation{}, linuxerr.ENOENT
-	}
-	if resolveFlags&linux.RESOLVE_BENEATH != 0 && path.Absolute {
-		return ioUringPathOperation{}, linuxerr.EXDEV
-	}
-
-	if !path.Absolute || resolveFlags&linux.RESOLVE_IN_ROOT != 0 {
-		if dirfd == linux.AT_FDCWD {
-			start = vfs.WorkingDirectoryFromContext(ic.Ctx)
-			if !start.Ok() {
-				return ioUringPathOperation{}, linuxerr.ENOENT
-			}
-			haveStartRef = true
-		} else {
-			fdt := taskOrCapturedFDTable(ic, req)
-			if fdt == nil {
-				return ioUringPathOperation{}, linuxerr.EBADF
-			}
-			dirfile, _ := fdt.Get(dirfd)
-			if dirfile == nil {
-				return ioUringPathOperation{}, linuxerr.EBADF
-			}
-			defer dropIOUringFile(ic, req, dirfile)
-
-			if emptyPathCheck == allowEmptyPathWithCredsCheck {
-				creds := auth.CredentialsFromContext(ic.Ctx)
-				if creds == nil || (dirfile.Credentials() != creds && !creds.HasCapabilityIn(linux.CAP_DAC_READ_SEARCH, dirfile.Credentials().UserNamespace)) {
-					return ioUringPathOperation{}, linuxerr.ENOENT
-				}
-			}
-			start = dirfile.VirtualDentry()
-			start.IncRef()
-			haveStartRef = true
-		}
-	}
-
-	releaseRoot = false
-	return ioUringPathOperation{
+	op := ioUringPathOperation{
 		pop: vfs.PathOperation{
 			Root:               root,
-			Start:              start,
-			Path:               path,
-			FollowFinalSymlink: bool(followFinal),
-			ResolveFlags:       resolveFlags,
+			Start:              root,
+			Path:               l.path,
+			FollowFinalSymlink: bool(l.followFinal),
+			ResolveFlags:       l.resolveFlags,
 		},
-		haveStartRef: haveStartRef,
-	}, nil
+	}
+	if l.path.Absolute && l.resolveFlags&linux.RESOLVE_IN_ROOT == 0 {
+		return op, nil
+	}
+	start, err := ioUringPathStart(ic, req, l)
+	if err != nil {
+		root.DecRef(ic.Ctx)
+		return ioUringPathOperation{}, err
+	}
+	op.pop.Start = start
+	op.haveStartRef = true
+	return op, nil
+}
+
+// ioUringPathStart returns the directory that a relative lookup starts from. It
+// takes a reference on the returned dentry.
+func ioUringPathStart(ic *iouring.IssueContext, req *iouring.Request, l ioUringPathLookup) (vfs.VirtualDentry, error) {
+	if l.dirFD == linux.AT_FDCWD {
+		wd := vfs.WorkingDirectoryFromContext(ic.Ctx)
+		if !wd.Ok() {
+			return vfs.VirtualDentry{}, linuxerr.ENOENT
+		}
+		return wd, nil
+	}
+	fdt := taskOrCapturedFDTable(ic, req)
+	if fdt == nil {
+		return vfs.VirtualDentry{}, linuxerr.EBADF
+	}
+	dirfile, _ := fdt.Get(l.dirFD)
+	if dirfile == nil {
+		return vfs.VirtualDentry{}, linuxerr.EBADF
+	}
+	defer dropIOUringFile(ic, req, dirfile)
+
+	if l.emptyPath == allowEmptyPathWithCredsCheck {
+		creds := auth.CredentialsFromContext(ic.Ctx)
+		if creds == nil || (dirfile.Credentials() != creds && !creds.HasCapabilityIn(linux.CAP_DAC_READ_SEARCH, dirfile.Credentials().UserNamespace)) {
+			return vfs.VirtualDentry{}, linuxerr.ENOENT
+		}
+	}
+	start := dirfile.VirtualDentry()
+	start.IncRef()
+	return start, nil
 }
 
 // openatCheckpointRestartable permits checkpoint requeue only when OPENAT or
@@ -353,47 +367,37 @@ func openatCheckpointRestartable(req *iouring.Request) bool {
 }
 
 func prepIOUringOpenat(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
-	// Linux v6.12 io_uring/openclose.c:56 (__io_openat_prep) rejects
-	// IOSQE_FIXED_FILE with -EBADF and nonzero buf_index with -EINVAL.
-	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
-		return linuxerr.EBADF
-	}
 	if sqe.BufIndexOrGroup != 0 {
 		return linuxerr.EINVAL
 	}
+	// Linux v6.18 io_uring/openclose.c:__io_openat_prep rejects
+	// IOSQE_FIXED_FILE with -EBADF.
+	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
+		return linuxerr.EBADF
+	}
 	flags := sqe.OpFlags()
 	fileIndex := uint32(sqe.SpliceFDOrFileIndex())
-	// Direct descriptors cannot carry O_CLOEXEC (Linux io_uring/openclose.c:__io_openat_prep).
-	if fileIndex != 0 && flags&linux.O_CLOEXEC != 0 {
-		return linuxerr.EINVAL
-	}
 	path, err := copyInIOUringPath(pc, req, hostarch.Addr(sqe.AddrOrSpliceOff))
 	if err != nil {
 		return err
 	}
+	// Direct descriptors cannot carry O_CLOEXEC (Linux io_uring/openclose.c:__io_openat_prep).
+	if fileIndex != 0 && flags&linux.O_CLOEXEC != 0 {
+		return linuxerr.EINVAL
+	}
 	req.SetArgs(&openatArgs{
 		DirFD:     sqe.Fd,
 		Path:      path,
-		Flags:     flags,
-		Mode:      sqe.Len,
+		Flags:     uint64(flags),
+		Mode:      uint64(sqe.Len),
 		FileIndex: fileIndex,
 	})
 	return nil
 }
 
-func prepIOUringOpenat2(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
-	// Linux v6.12 io_uring/openclose.c:56 (__io_openat_prep) rejects
-	// IOSQE_FIXED_FILE with -EBADF and nonzero buf_index with -EINVAL.
-	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
-		return linuxerr.EBADF
-	}
-	if sqe.BufIndexOrGroup != 0 {
-		return linuxerr.EINVAL
-	}
-	how, err := copyInIOUringOpenHow(pc, hostarch.Addr(sqe.OffOrAddrOrCmdOp), uint(sqe.Len))
-	if err != nil {
-		return err
-	}
+// validateIOUringOpenHow rejects the flag and mode combinations that Linux
+// fs/open.c:build_open_flags rejects with -EINVAL.
+func validateIOUringOpenHow(how linux.OpenHow) error {
 	if how.Resolve&^validOpenat2ResolveFlags != 0 {
 		return linuxerr.EINVAL
 	}
@@ -415,27 +419,60 @@ func prepIOUringOpenat2(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iour
 	if how.Mode&^0o7777 != 0 {
 		return linuxerr.EINVAL
 	}
-	fileIndex := uint32(sqe.SpliceFDOrFileIndex())
-	// Direct descriptors cannot carry O_CLOEXEC (Linux io_uring/openclose.c:__io_openat_prep).
-	if fileIndex != 0 && how.Flags&linux.O_CLOEXEC != 0 {
+	return nil
+}
+
+func prepIOUringOpenat2(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
+	how, err := copyInIOUringOpenHow(pc, hostarch.Addr(sqe.OffOrAddrOrCmdOp), uint(sqe.Len))
+	if err != nil {
+		return err
+	}
+	if sqe.BufIndexOrGroup != 0 {
 		return linuxerr.EINVAL
 	}
-	// Reject RESOLVE_CACHED with creation or truncation flags (Linux fs/open.c:build_open_flags).
-	if how.Resolve&linux.RESOLVE_CACHED != 0 && how.Flags&(linux.O_TRUNC|linux.O_CREAT|linux.O_TMPFILE) != 0 {
-		return linuxerr.EAGAIN
+	// Linux v6.18 io_uring/openclose.c:__io_openat_prep rejects
+	// IOSQE_FIXED_FILE with -EBADF.
+	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
+		return linuxerr.EBADF
 	}
 	path, err := copyInIOUringPath(pc, req, hostarch.Addr(sqe.AddrOrSpliceOff))
 	if err != nil {
 		return err
 	}
+	fileIndex := uint32(sqe.SpliceFDOrFileIndex())
+	// Direct descriptors cannot carry O_CLOEXEC (Linux io_uring/openclose.c:__io_openat_prep).
+	if fileIndex != 0 && how.Flags&linux.O_CLOEXEC != 0 {
+		return linuxerr.EINVAL
+	}
 	req.SetArgs(&openatArgs{
 		DirFD:        sqe.Fd,
 		Path:         path,
-		Flags:        uint32(how.Flags),
-		Mode:         uint32(how.Mode),
+		Flags:        how.Flags,
+		Mode:         how.Mode,
 		ResolveFlags: how.Resolve,
 		FileIndex:    fileIndex,
+		Openat2:      true,
 	})
+	return nil
+}
+
+// validateIOUringOpen rejects flags at issue, as Linux io_openat2 does through
+// build_open_flags. A request that fails here therefore does not stop the rest
+// of its submission batch.
+func validateIOUringOpen(args *openatArgs) error {
+	if args.Openat2 {
+		how := linux.OpenHow{Flags: args.Flags, Mode: args.Mode, Resolve: args.ResolveFlags}
+		if err := validateIOUringOpenHow(how); err != nil {
+			return err
+		}
+	}
+	// openat(2) ignores O_CREAT when O_PATH is set.
+	if args.Flags&(linux.O_DIRECTORY|linux.O_CREAT|linux.O_PATH) == linux.O_DIRECTORY|linux.O_CREAT {
+		return linuxerr.EINVAL
+	}
+	if args.ResolveFlags&linux.RESOLVE_CACHED != 0 && args.Flags&(linux.O_TRUNC|linux.O_CREAT|linux.O_TMPFILE) != 0 {
+		return linuxerr.EAGAIN
+	}
 	return nil
 }
 
@@ -450,15 +487,16 @@ func issueIOUringOpenat(ic *iouring.IssueContext, req *iouring.Request) iouring.
 		return iouring.Result{Err: linuxerr.EINVAL}
 	}
 
-	pop, err := getIOUringPathOperation(
-		ic,
-		req,
-		args.DirFD,
-		fspath.Parse(args.Path),
-		disallowEmptyPath,
-		shouldFollowFinalSymlink(args.Flags&linux.O_NOFOLLOW == 0),
-		args.ResolveFlags,
-	)
+	if err := validateIOUringOpen(args); err != nil {
+		return iouring.Result{Err: err}
+	}
+
+	pop, err := getIOUringPathOperation(ic, req, ioUringPathLookup{
+		dirFD:        args.DirFD,
+		path:         fspath.Parse(args.Path),
+		followFinal:  shouldFollowFinalSymlink(args.Flags&linux.O_NOFOLLOW == 0),
+		resolveFlags: args.ResolveFlags,
+	})
 	if err != nil {
 		return iouring.Result{Err: err}
 	}
@@ -468,8 +506,8 @@ func issueIOUringOpenat(ic *iouring.IssueContext, req *iouring.Request) iouring.
 	// soft-interrupt that wait (OpDesc.QuiesceAbortableWait, Section 9.2.2).
 	umask := req.Umask()
 	file, err := k.VFS().OpenAt(ic.Ctx, creds, &pop.pop, &vfs.OpenOptions{
-		Flags: args.Flags | linux.O_LARGEFILE,
-		Mode:  linux.FileMode(uint(args.Mode) & (0777 | linux.S_ISUID | linux.S_ISGID | linux.S_ISVTX) &^ umask),
+		Flags: uint32(args.Flags) | linux.O_LARGEFILE,
+		Mode:  linux.FileMode(uint(args.Mode) & (0o777 | linux.S_ISUID | linux.S_ISGID | linux.S_ISVTX) &^ umask),
 	})
 	if err != nil {
 		return iouring.Result{Err: err}
@@ -498,26 +536,19 @@ func issueIOUringOpenat(ic *iouring.IssueContext, req *iouring.Request) iouring.
 }
 
 func prepIOUringStatx(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
-	// Linux v6.12 io_uring/statx.c:io_statx_prep rejects IOSQE_FIXED_FILE with -EBADF.
-	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
-		return linuxerr.EBADF
-	}
 	if sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 {
 		return linuxerr.EINVAL
 	}
-	flags := int32(sqe.OpFlags()) &^ linux.AT_NO_AUTOMOUNT
-	if flags&^(linux.AT_EMPTY_PATH|linux.AT_SYMLINK_NOFOLLOW|linux.AT_STATX_SYNC_TYPE) != 0 {
-		return linuxerr.EINVAL
+	// Linux v6.18 io_uring/statx.c:io_statx_prep rejects IOSQE_FIXED_FILE with -EBADF.
+	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
+		return linuxerr.EBADF
 	}
-	syncType := uint32(flags & linux.AT_STATX_SYNC_TYPE)
-	if syncType != 0 && syncType&(syncType-1) != 0 {
-		return linuxerr.EINVAL
+	flags := int32(sqe.OpFlags())
+	copyInPath := copyInIOUringPath
+	if flags&linux.AT_EMPTY_PATH != 0 {
+		copyInPath = copyInIOUringPathOrEmpty
 	}
-	mask := sqe.Len
-	if mask&linux.STATX__RESERVED != 0 {
-		return linuxerr.EINVAL
-	}
-	path, err := copyInIOUringPath(pc, req, hostarch.Addr(sqe.AddrOrSpliceOff))
+	path, err := copyInPath(pc, req, hostarch.Addr(sqe.AddrOrSpliceOff))
 	if err != nil {
 		return err
 	}
@@ -526,8 +557,21 @@ func prepIOUringStatx(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iourin
 		Path:      path,
 		StatxAddr: hostarch.Addr(sqe.OffOrAddrOrCmdOp),
 		Flags:     flags,
-		Mask:      mask,
+		Mask:      sqe.Len,
 	})
+	return nil
+}
+
+// validateIOUringStatx rejects the flags and masks that Linux do_statx and
+// vfs_statx reject at issue.
+func validateIOUringStatx(args *statxArgs) error {
+	const valid = linux.AT_EMPTY_PATH | linux.AT_SYMLINK_NOFOLLOW | linux.AT_NO_AUTOMOUNT | linux.AT_STATX_SYNC_TYPE
+	if args.Flags&^valid != 0 || args.Mask&linux.STATX__RESERVED != 0 {
+		return linuxerr.EINVAL
+	}
+	if args.Flags&linux.AT_STATX_SYNC_TYPE == linux.AT_STATX_SYNC_TYPE {
+		return linuxerr.EINVAL
+	}
 	return nil
 }
 
@@ -559,15 +603,16 @@ func issueIOUringStatx(ic *iouring.IssueContext, req *iouring.Request) iouring.R
 		return iouring.Result{Err: linuxerr.EINVAL}
 	}
 
+	if err := validateIOUringStatx(args); err != nil {
+		return iouring.Result{Err: err}
+	}
+
 	opts := vfs.StatOptions{
 		Mask: args.Mask,
 		Sync: uint32(args.Flags & linux.AT_STATX_SYNC_TYPE),
 	}
 	path := fspath.Parse(args.Path)
 	if !path.Absolute && !path.HasComponents() {
-		if args.Flags&linux.AT_EMPTY_PATH == 0 {
-			return iouring.Result{Err: linuxerr.ENOENT}
-		}
 		if args.DirFD != linux.AT_FDCWD {
 			fdt := taskOrCapturedFDTable(ic, req)
 			if fdt == nil {
@@ -586,15 +631,12 @@ func issueIOUringStatx(ic *iouring.IssueContext, req *iouring.Request) iouring.R
 		}
 	}
 
-	pop, err := getIOUringPathOperation(
-		ic,
-		req,
-		args.DirFD,
-		path,
-		shouldAllowEmptyPath(args.Flags&linux.AT_EMPTY_PATH != 0),
-		shouldFollowFinalSymlink(args.Flags&linux.AT_SYMLINK_NOFOLLOW == 0),
-		0,
-	)
+	pop, err := getIOUringPathOperation(ic, req, ioUringPathLookup{
+		dirFD:       args.DirFD,
+		path:        path,
+		emptyPath:   shouldAllowEmptyPath(args.Flags&linux.AT_EMPTY_PATH != 0),
+		followFinal: shouldFollowFinalSymlink(args.Flags&linux.AT_SYMLINK_NOFOLLOW == 0),
+	})
 	if err != nil {
 		return iouring.Result{Err: err}
 	}
@@ -608,12 +650,12 @@ func issueIOUringStatx(ic *iouring.IssueContext, req *iouring.Request) iouring.R
 }
 
 func prepIOUringRenameat(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
-	// Linux v6.12 io_uring/fs.c:io_renameat_prep rejects IOSQE_FIXED_FILE with -EBADF.
-	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
-		return linuxerr.EBADF
-	}
 	if sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 {
 		return linuxerr.EINVAL
+	}
+	// Linux v6.18 io_uring/fs.c:io_renameat_prep rejects IOSQE_FIXED_FILE with -EBADF.
+	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
+		return linuxerr.EBADF
 	}
 	oldPath, err := copyInIOUringPath(pc, req, hostarch.Addr(sqe.AddrOrSpliceOff))
 	if err != nil {
@@ -644,13 +686,13 @@ func issueIOUringRenameat(ic *iouring.IssueContext, req *iouring.Request) iourin
 		return iouring.Result{Err: linuxerr.EINVAL}
 	}
 
-	oldpop, err := getIOUringPathOperation(ic, req, args.OldDirFD, fspath.Parse(args.OldPath), disallowEmptyPath, nofollowFinalSymlink, 0)
+	oldpop, err := getIOUringPathOperation(ic, req, ioUringPathLookup{dirFD: args.OldDirFD, path: fspath.Parse(args.OldPath)})
 	if err != nil {
 		return iouring.Result{Err: err}
 	}
 	defer oldpop.Release(ic.Ctx)
 
-	newpop, err := getIOUringPathOperation(ic, req, args.NewDirFD, fspath.Parse(args.NewPath), disallowEmptyPath, nofollowFinalSymlink, 0)
+	newpop, err := getIOUringPathOperation(ic, req, ioUringPathLookup{dirFD: args.NewDirFD, path: fspath.Parse(args.NewPath)})
 	if err != nil {
 		return iouring.Result{Err: err}
 	}
@@ -665,12 +707,12 @@ func issueIOUringRenameat(ic *iouring.IssueContext, req *iouring.Request) iourin
 }
 
 func prepIOUringUnlinkat(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
-	// Linux v6.12 io_uring/fs.c:io_unlinkat_prep rejects IOSQE_FIXED_FILE with -EBADF.
-	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
-		return linuxerr.EBADF
-	}
 	if sqe.OffOrAddrOrCmdOp != 0 || sqe.Len != 0 || sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 {
 		return linuxerr.EINVAL
+	}
+	// Linux v6.18 io_uring/fs.c:io_unlinkat_prep rejects IOSQE_FIXED_FILE with -EBADF.
+	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
+		return linuxerr.EBADF
 	}
 	flags := int32(sqe.OpFlags())
 	if flags&^linux.AT_REMOVEDIR != 0 {
@@ -699,7 +741,7 @@ func issueIOUringUnlinkat(ic *iouring.IssueContext, req *iouring.Request) iourin
 		return iouring.Result{Err: linuxerr.EINVAL}
 	}
 
-	pop, err := getIOUringPathOperation(ic, req, args.DirFD, fspath.Parse(args.Path), disallowEmptyPath, nofollowFinalSymlink, 0)
+	pop, err := getIOUringPathOperation(ic, req, ioUringPathLookup{dirFD: args.DirFD, path: fspath.Parse(args.Path)})
 	if err != nil {
 		return iouring.Result{Err: err}
 	}
@@ -717,12 +759,12 @@ func issueIOUringUnlinkat(ic *iouring.IssueContext, req *iouring.Request) iourin
 }
 
 func prepIOUringMkdirat(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
-	// Linux v6.12 io_uring/fs.c:io_mkdirat_prep rejects IOSQE_FIXED_FILE with -EBADF.
-	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
-		return linuxerr.EBADF
-	}
 	if sqe.OffOrAddrOrCmdOp != 0 || sqe.OpFlags() != 0 || sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 {
 		return linuxerr.EINVAL
+	}
+	// Linux v6.18 io_uring/fs.c:io_mkdirat_prep rejects IOSQE_FIXED_FILE with -EBADF.
+	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
+		return linuxerr.EBADF
 	}
 	path, err := copyInIOUringPath(pc, req, hostarch.Addr(sqe.AddrOrSpliceOff))
 	if err != nil {
@@ -747,7 +789,7 @@ func issueIOUringMkdirat(ic *iouring.IssueContext, req *iouring.Request) iouring
 		return iouring.Result{Err: linuxerr.EINVAL}
 	}
 
-	pop, err := getIOUringPathOperation(ic, req, args.DirFD, fspath.Parse(args.Path), disallowEmptyPath, nofollowFinalSymlink, 0)
+	pop, err := getIOUringPathOperation(ic, req, ioUringPathLookup{dirFD: args.DirFD, path: fspath.Parse(args.Path)})
 	if err != nil {
 		return iouring.Result{Err: err}
 	}
@@ -755,7 +797,7 @@ func issueIOUringMkdirat(ic *iouring.IssueContext, req *iouring.Request) iouring
 
 	umask := req.Umask()
 	if err := k.VFS().MkdirAt(ic.Ctx, creds, &pop.pop, &vfs.MkdirOptions{
-		Mode: linux.FileMode(uint(args.Mode) & (0777 | linux.S_ISVTX) &^ umask),
+		Mode: linux.FileMode(uint(args.Mode) & (0o777 | linux.S_ISVTX) &^ umask),
 	}); err != nil {
 		return iouring.Result{Err: err}
 	}
@@ -763,19 +805,16 @@ func issueIOUringMkdirat(ic *iouring.IssueContext, req *iouring.Request) iouring
 }
 
 func prepIOUringSymlinkat(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
-	// Linux v6.12 io_uring/fs.c:io_symlinkat_prep rejects IOSQE_FIXED_FILE with -EBADF.
-	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
-		return linuxerr.EBADF
-	}
 	if sqe.Len != 0 || sqe.OpFlags() != 0 || sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 {
 		return linuxerr.EINVAL
+	}
+	// Linux v6.18 io_uring/fs.c:io_symlinkat_prep rejects IOSQE_FIXED_FILE with -EBADF.
+	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
+		return linuxerr.EBADF
 	}
 	target, err := copyInIOUringPath(pc, req, hostarch.Addr(sqe.AddrOrSpliceOff))
 	if err != nil {
 		return err
-	}
-	if len(target) == 0 {
-		return linuxerr.ENOENT
 	}
 	linkPath, err := copyInIOUringPath(pc, req, hostarch.Addr(sqe.OffOrAddrOrCmdOp))
 	if err != nil {
@@ -800,7 +839,7 @@ func issueIOUringSymlinkat(ic *iouring.IssueContext, req *iouring.Request) iouri
 		return iouring.Result{Err: linuxerr.EINVAL}
 	}
 
-	pop, err := getIOUringPathOperation(ic, req, args.NewDirFD, fspath.Parse(args.LinkPath), disallowEmptyPath, nofollowFinalSymlink, 0)
+	pop, err := getIOUringPathOperation(ic, req, ioUringPathLookup{dirFD: args.NewDirFD, path: fspath.Parse(args.LinkPath)})
 	if err != nil {
 		return iouring.Result{Err: err}
 	}
@@ -813,18 +852,19 @@ func issueIOUringSymlinkat(ic *iouring.IssueContext, req *iouring.Request) iouri
 }
 
 func prepIOUringLinkat(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
-	// Linux v6.12 io_uring/fs.c:io_linkat_prep rejects IOSQE_FIXED_FILE with -EBADF.
-	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
-		return linuxerr.EBADF
-	}
 	if sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 {
 		return linuxerr.EINVAL
 	}
-	flags := int32(sqe.OpFlags())
-	if flags&^(linux.AT_EMPTY_PATH|linux.AT_SYMLINK_FOLLOW) != 0 {
-		return linuxerr.EINVAL
+	// Linux v6.18 io_uring/fs.c:io_linkat_prep rejects IOSQE_FIXED_FILE with -EBADF.
+	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
+		return linuxerr.EBADF
 	}
-	oldPath, err := copyInIOUringPath(pc, req, hostarch.Addr(sqe.AddrOrSpliceOff))
+	flags := int32(sqe.OpFlags())
+	copyInOldPath := copyInIOUringPath
+	if flags&linux.AT_EMPTY_PATH != 0 {
+		copyInOldPath = copyInIOUringPathOrEmpty
+	}
+	oldPath, err := copyInOldPath(pc, req, hostarch.Addr(sqe.AddrOrSpliceOff))
 	if err != nil {
 		return err
 	}
@@ -853,25 +893,26 @@ func issueIOUringLinkat(ic *iouring.IssueContext, req *iouring.Request) iouring.
 		return iouring.Result{Err: linuxerr.EINVAL}
 	}
 
+	// Linux do_linkat rejects unknown flags at issue.
+	if args.Flags&^(linux.AT_EMPTY_PATH|linux.AT_SYMLINK_FOLLOW) != 0 {
+		return iouring.Result{Err: linuxerr.EINVAL}
+	}
 	emptyCheck := disallowEmptyPath
 	if args.Flags&linux.AT_EMPTY_PATH != 0 {
 		emptyCheck = allowEmptyPathWithCredsCheck
 	}
-	oldpop, err := getIOUringPathOperation(
-		ic,
-		req,
-		args.OldDirFD,
-		fspath.Parse(args.OldPath),
-		emptyCheck,
-		shouldFollowFinalSymlink(args.Flags&linux.AT_SYMLINK_FOLLOW != 0),
-		0,
-	)
+	oldpop, err := getIOUringPathOperation(ic, req, ioUringPathLookup{
+		dirFD:       args.OldDirFD,
+		path:        fspath.Parse(args.OldPath),
+		emptyPath:   emptyCheck,
+		followFinal: shouldFollowFinalSymlink(args.Flags&linux.AT_SYMLINK_FOLLOW != 0),
+	})
 	if err != nil {
 		return iouring.Result{Err: err}
 	}
 	defer oldpop.Release(ic.Ctx)
 
-	newpop, err := getIOUringPathOperation(ic, req, args.NewDirFD, fspath.Parse(args.NewPath), disallowEmptyPath, nofollowFinalSymlink, 0)
+	newpop, err := getIOUringPathOperation(ic, req, ioUringPathLookup{dirFD: args.NewDirFD, path: fspath.Parse(args.NewPath)})
 	if err != nil {
 		return iouring.Result{Err: err}
 	}

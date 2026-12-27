@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build !darwin
+//go:build !darwin && !windows
 
 package gpurender
 
@@ -22,80 +22,81 @@ import (
 	"z.gfire.dev/gvx/ext/extensions/gpu/gpuproto"
 )
 
-// Client is a stub on non-darwin hosts. Start always returns ErrUnsupported.
+// Client is a stub on a host that is neither darwin nor Windows. Start always
+// returns ErrUnsupported.
 type Client struct{}
 
-// Start returns ErrUnsupported on non-darwin hosts.
+// Start returns ErrUnsupported on this host.
 func Start(ctx context.Context, opts Options) (*Client, error) {
 	return nil, ErrUnsupported
 }
 
-// Mode returns 0 on non-darwin hosts.
+// Mode returns 0 on this host.
 func (c *Client) Mode() gpuproto.Mode {
 	return 0
 }
 
-// CreateResource returns ErrUnsupported on non-darwin hosts.
+// CreateResource returns ErrUnsupported on this host.
 func (c *Client) CreateResource(ctx context.Context, req gpuproto.ResourceCreate) (gpuproto.Blob, error) {
 	return gpuproto.Blob{}, ErrUnsupported
 }
 
-// Transfer returns ErrUnsupported on non-darwin hosts.
+// Transfer returns ErrUnsupported on this host.
 func (c *Client) Transfer(ctx context.Context, req gpuproto.Transfer) error {
 	return ErrUnsupported
 }
 
-// Capset returns nil and false on non-darwin hosts.
+// Capset returns nil and false on this host.
 func (c *Client) Capset(id, version uint32) ([]byte, bool) {
 	return nil, false
 }
 
-// CreateContext returns ErrUnsupported on non-darwin hosts.
+// CreateContext returns ErrUnsupported on this host.
 func (c *Client) CreateContext(ctx context.Context, ctxID, capsetID uint32, name string) error {
 	return ErrUnsupported
 }
 
-// DestroyContext returns ErrUnsupported on non-darwin hosts.
+// DestroyContext returns ErrUnsupported on this host.
 func (c *Client) DestroyContext(ctxID uint32) error {
 	return ErrUnsupported
 }
 
-// CreateBlob returns ErrUnsupported on non-darwin hosts.
+// CreateBlob returns ErrUnsupported on this host.
 func (c *Client) CreateBlob(ctx context.Context, req gpuproto.BlobCreate) (gpuproto.Blob, error) {
 	return gpuproto.Blob{}, ErrUnsupported
 }
 
-// UnrefResource returns ErrUnsupported on non-darwin hosts.
+// UnrefResource returns ErrUnsupported on this host.
 func (c *Client) UnrefResource(ctxID, resID uint32) error {
 	return ErrUnsupported
 }
 
-// Submit returns ErrUnsupported on non-darwin hosts.
+// Submit returns ErrUnsupported on this host.
 func (c *Client) Submit(ctxID uint32, cmd []byte, fence *gpuproto.Fence) error {
 	return ErrUnsupported
 }
 
-// TestConfinement returns ErrUnsupported on non-darwin hosts.
+// TestConfinement returns ErrUnsupported on this host.
 func (c *Client) TestConfinement(ctx context.Context) (gpuproto.TestConfineReply, error) {
 	return gpuproto.TestConfineReply{}, ErrUnsupported
 }
 
-// SetEventSink panics with ErrUnsupported on non-darwin hosts.
+// SetEventSink panics with ErrUnsupported on this host.
 func (c *Client) SetEventSink(sink gpuproto.EventSink) {
 	panic(ErrUnsupported)
 }
 
-// Close returns ErrUnsupported on non-darwin hosts.
+// Close returns ErrUnsupported on this host.
 func (c *Client) Close() error {
 	return ErrUnsupported
 }
 
-// PID returns 0 on non-darwin hosts.
+// PID returns 0 on this host.
 func (c *Client) PID() int {
 	return 0
 }
 
-// Build returns an empty string on non-darwin hosts.
+// Build returns an empty string on this host.
 func (c *Client) Build() string {
 	return ""
 }

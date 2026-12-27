@@ -19,6 +19,7 @@ import (
 	"os"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -26,6 +27,7 @@ import (
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/fspath"
+	"z.gfire.dev/gvx/pkg/gvx/shm"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/memutil"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
@@ -48,8 +50,8 @@ const (
 
 func requireBlobHost(t *testing.T) {
 	t.Helper()
-	if runtime.GOOS != "darwin" {
-		t.Skip("blob views require darwin (blob_other.go stub)")
+	if runtime.GOOS != "darwin" && runtime.GOOS != "windows" && runtime.GOOS != "linux" {
+		t.Skip("blob views require darwin, windows, or linux")
 	}
 }
 
@@ -58,12 +60,33 @@ type fixedClock struct{}
 func (fixedClock) Now() ktime.Time                     { return ktime.FromNanoseconds(1_700_000_000_000_000_000) }
 func (fixedClock) NewTimer(ktime.Listener) ktime.Timer { panic("fixedClock has no timers") }
 
+// Each reading of a stepClock is stepClockStep after the reading before. The
+// first reading is near stepClockBase, far from the host clocks. So a host
+// time is outside each interval between two readings.
+const (
+	stepClockBase = int64(1) << 56
+	stepClockStep = int64(1000)
+)
+
+// stepClock is the CLOCK_MONOTONIC clock of the guest in the package tests.
+type stepClock struct {
+	n atomic.Int64
+}
+
+func (c *stepClock) Now() ktime.Time {
+	return ktime.FromNanoseconds(stepClockBase + c.n.Add(1)*stepClockStep)
+}
+
+func (*stepClock) NewTimer(ktime.Listener) ktime.Timer { panic("stepClock has no timers") }
+
 type testNode struct {
 	dev   *Device
 	vfs   *vfs.VirtualFilesystem
 	root  vfs.VirtualDentry
 	ctx   context.Context
 	creds *auth.Credentials
+	// clock is the guest clock of dev.
+	clock *stepClock
 }
 
 func newTestNode(t *testing.T, r Renderer) *testNode {
@@ -95,6 +118,19 @@ func (c *isolatedContext) BlockWithTimeout(ch chan struct{}, haveTimeout bool, t
 	case <-timer.C:
 		return 0, linuxerr.ETIMEDOUT
 	}
+}
+
+// testImporter returns the importer of a test node, or nil for the default one.
+// A Linux mapping has the alignment of a Linux page. The production importer
+// expects the alignment of a host page. So a Linux test node uses page alignment.
+func testImporter(lim Limits) *shm.Importer {
+	if runtime.GOOS != "linux" {
+		return nil
+	}
+	return shm.NewImporter(shm.Options{
+		HostMappingAlign: uint64(hostarch.PageSize),
+		QuotaBytes:       lim.withDefaults().BlobBytes,
+	})
 }
 
 func newTestNodeWithLimits(t *testing.T, r Renderer, lim Limits) *testNode {
@@ -140,10 +176,13 @@ func newTestNodeWithLimits(t *testing.T, r Renderer, lim Limits) *testNode {
 		AllowUserList:  true,
 	})
 
-	d, err := Register(v, r, lim)
+	d, err := RegisterWithImporter(v, r, testImporter(lim), lim)
 	if err != nil {
 		t.Fatalf("Register: %v", err)
 	}
+	// The test kernel has no timekeeper, so the device reads this clock.
+	clock := &stepClock{}
+	d.guestClock = func(context.Context) ktime.Clock { return clock }
 
 	mntns, err := v.NewMountNamespace(ctx, creds, "", dev.Name, &vfs.MountOptions{}, nil)
 	if err != nil {
@@ -162,6 +201,7 @@ func newTestNodeWithLimits(t *testing.T, r Renderer, lim Limits) *testNode {
 		root:  root,
 		ctx:   ctx,
 		creds: creds,
+		clock: clock,
 	}
 }
 
@@ -297,7 +337,7 @@ func newTestTaskCtx(t *testing.T, base context.Context) *testTaskCtx {
 	// Occupy standard descriptors 0, 1, and 2 so allocated sync_file FDs
 	// start at 3 and RLIMIT_NOFILE=3 exhausts the table.
 	if v, ok := base.Value(ctxTestVFS{}).(*vfs.VirtualFilesystem); ok && v != nil {
-		placeholder, err := newSyncFile(tc, v, &fence{})
+		placeholder, err := newSyncFile(tc, v, nil, "", []*fence{{}})
 		if err != nil {
 			t.Fatalf("newSyncFile(placeholder): %v", err)
 		}

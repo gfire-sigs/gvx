@@ -15,14 +15,19 @@
 package iouring
 
 import (
+	"encoding/binary"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/eventfd"
+	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
+	"z.gfire.dev/gvx/pkg/usermem"
 )
 
 func newTestEventFD(t *testing.T, ctx context.Context, vfsObj *vfs.VirtualFilesystem) *vfs.FileDescription {
@@ -425,4 +430,133 @@ func TestTagCQEsStayWithinInflightLimit(t *testing.T) {
 	if dropped {
 		t.Fatal("cqDropped still set after EBADR was reported")
 	}
+}
+
+type toggleInterruptCtx struct {
+	context.Context
+	interrupted atomic.Bool
+}
+
+func (c *toggleInterruptCtx) Interrupted() bool {
+	return c.interrupted.Load()
+}
+
+type interruptingIO struct {
+	usermem.IO
+	afterCopyOuts int
+	copyOuts      int
+	onTrigger     func()
+}
+
+func (io *interruptingIO) CopyOut(ctx context.Context, addr hostarch.Addr, src []byte, opts usermem.IOOpts) (int, error) {
+	n, err := io.IO.CopyOut(ctx, addr, src, opts)
+	if err == nil {
+		io.copyOuts++
+		if io.copyOuts >= io.afterCopyOuts && io.onTrigger != nil {
+			io.onTrigger()
+		}
+	}
+	return n, err
+}
+
+func makeAllocTestFDArray(fd int32, n int) (hostarch.Addr, *usermem.BytesIO) {
+	const base = 8
+	buf := make([]byte, base+n*4)
+	for i := range n {
+		binary.LittleEndian.PutUint32(buf[base+i*4:], uint32(fd))
+	}
+	return hostarch.Addr(base), &usermem.BytesIO{Bytes: buf}
+}
+
+func setupAllocBoundRing(t *testing.T, numSlots int) (*testContext, *Ring, *kernel.FDTable, *vfs.FileDescription, int32) {
+	t.Helper()
+	ctx, k, _, _ := newTestEnv(t, "iouring-alloc-bound")
+	var params linux.IOUringParams
+	rfd, err := New(ctx, 8, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	t.Cleanup(func() { rfd.DecRef(ctx) })
+	r, _ := FromFile(rfd)
+	if err := r.registry.tryReserveFixedFiles(numSlots); err != nil {
+		t.Fatalf("tryReserveFixedFiles: %v", err)
+	}
+	r.tableMu.Lock()
+	r.files = fileTable{registered: true, slots: make([]*rsrcNode, numSlots), allocStart: 0, allocEnd: uint32(numSlots)}
+	r.tableMu.Unlock()
+	t.Cleanup(func() { r.clearFiles(ctx) })
+	if k.MaxFDLimit.Load() == 0 {
+		k.MaxFDLimit.Store(1024)
+	}
+	fdt := k.NewFDTable()
+	t.Cleanup(func() { fdt.DecRef(ctx) })
+	evf := newTestEventFD(t, ctx, k.VFS())
+	fd, err := fdt.NewFD(ctx, 0, evf, kernel.FDFlags{})
+	if err != nil {
+		t.Fatalf("NewFD: %v", err)
+	}
+	return ctx, r, fdt, evf, fd
+}
+
+func TestUpdateFilesAllocBoundedAndInterruptible(t *testing.T) {
+	const numSlots = 4
+	ctx, r, fdt, evf, fd := setupAllocBoundRing(t, numSlots)
+
+	t.Run("HugeNRBoundedByTableLen", func(t *testing.T) {
+		var stopCloser atomic.Bool
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			for !stopCloser.Load() {
+				_ = r.CloseDirectFile(ctx, 0)
+			}
+		})
+		baseAddr, uio := makeAllocTestFDArray(fd, numSlots+4)
+		got, err := r.UpdateFilesFromOp(ctx, fdt, uio, linux.IORING_FILE_INDEX_ALLOC, true, baseAddr, ^uint32(0))
+		stopCloser.Store(true)
+		wg.Wait()
+		if err != nil || got < 1 || got > numSlots {
+			t.Fatalf("UpdateFilesFromOp(nr=0xffffffff) = (%d, %v), want (1..%d, nil)", got, err, numSlots)
+		}
+	})
+
+	t.Run("FullTableENFILE", func(t *testing.T) {
+		for slot := range uint32(numSlots) {
+			if _, err := r.InstallDirectFile(ctx, evf, slot+1); err != nil {
+				t.Fatalf("InstallDirectFile(slot %d): %v", slot, err)
+			}
+		}
+		baseAddr, uio := makeAllocTestFDArray(fd, numSlots+2)
+		if got, err := r.UpdateFilesFromOp(ctx, fdt, uio, linux.IORING_FILE_INDEX_ALLOC, true, baseAddr, uint32(numSlots+2)); got != 0 || !linuxerr.Equals(linuxerr.ENFILE, err) {
+			t.Fatalf("UpdateFilesFromOp(full table, nr>tableLen) = (%d, %v), want (0, ENFILE)", got, err)
+		}
+		for slot := range uint32(numSlots) {
+			if err := r.CloseDirectFile(ctx, slot); err != nil {
+				t.Fatalf("CloseDirectFile(slot %d): %v", slot, err)
+			}
+		}
+	})
+
+	t.Run("InterruptedAndQuiescing", func(t *testing.T) {
+		ictx := &toggleInterruptCtx{Context: ctx}
+		ictx.interrupted.Store(true)
+		baseAddr, uio := makeAllocTestFDArray(fd, numSlots)
+		if got, err := r.UpdateFilesFromOp(ictx, fdt, uio, linux.IORING_FILE_INDEX_ALLOC, true, baseAddr, numSlots); got != 0 || !linuxerr.Equals(linuxerr.EINTR, err) {
+			t.Fatalf("UpdateFilesFromOp(pre-interrupted) = (%d, %v), want (0, EINTR)", got, err)
+		}
+
+		ictx.interrupted.Store(false)
+		baseAddr, uio = makeAllocTestFDArray(fd, numSlots)
+		midIO := &interruptingIO{IO: uio, afterCopyOuts: 2, onTrigger: func() { ictx.interrupted.Store(true) }}
+		if got, err := r.UpdateFilesFromOp(ictx, fdt, midIO, linux.IORING_FILE_INDEX_ALLOC, true, baseAddr, numSlots); got != 2 || err != nil {
+			t.Fatalf("UpdateFilesFromOp(mid-loop interrupt) = (%d, %v), want (2, nil)", got, err)
+		}
+
+		r.registry.cbState.Store(cbQuiescingBit)
+		baseAddr, uio = makeAllocTestFDArray(fd, numSlots)
+		got, err := r.UpdateFilesFromOp(ctx, fdt, uio, linux.IORING_FILE_INDEX_ALLOC, true, baseAddr, numSlots)
+		r.registry.cbState.Store(0)
+		if got != 0 || !linuxerr.Equals(linuxerr.EINTR, err) {
+			t.Fatalf("UpdateFilesFromOp(quiescing) = (%d, %v), want (0, EINTR)", got, err)
+		}
+	})
 }

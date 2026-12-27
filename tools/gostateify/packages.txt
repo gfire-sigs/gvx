@@ -37,6 +37,7 @@ pkg/sentry/socket/netlink
 pkg/sentry/socket/netlink/genetlink
 pkg/sentry/socket/netlink/genetlink/wireguard
 pkg/sentry/socket/netstack
+pkg/sentry/socket/unix/transport tier2
 pkg/sentry/syscalls/linux tier2
 pkg/sentry/uniqueid
 pkg/sentry/vfs tier2

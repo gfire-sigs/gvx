@@ -131,8 +131,11 @@ func (i *inode) setStat(ctx context.Context, creds *auth.Credentials, mnt *vfs.M
 	if mask == 0 {
 		return nil
 	}
-	mode, uid, gid := i.owner()
-	if err := fsutilx.CheckSetStat(ctx, creds, opts, mode, uid, gid); err != nil {
+	mode, uid, gid, acl, err := i.ownerACL()
+	if err != nil {
+		return err
+	}
+	if err := fsutilx.CheckSetStatACL(ctx, creds, opts, fsutilx.FileAccess{Mode: mode, ACL: acl, UID: uid, GID: gid}); err != nil {
 		return err
 	}
 	if opts.NeedWritePerm {
@@ -152,9 +155,13 @@ func (i *inode) setStat(ctx context.Context, creds *auth.Credentials, mnt *vfs.M
 				return err
 			}
 		}
+		// The permission bits of a chmod go to the access ACL only after the
+		// truncate step. The ACL change and the mode change share one node lock,
+		// so a failed step leaves the ACL and the mode as they were.
+		perm := uint16(stat.Mode & 0o777)
 		now := i.fs.now()
 		clearPrivs := opts.ClearPrivs
-		i.mutate(func(n *node) {
+		apply := func(n *node) {
 			if mask&linux.STATX_UID != 0 {
 				n.uid = stat.UID
 				bumpC = true
@@ -164,7 +171,7 @@ func (i *inode) setStat(ctx context.Context, creds *auth.Credentials, mnt *vfs.M
 				bumpC = true
 			}
 			if mask&linux.STATX_MODE != 0 {
-				m := (n.mode & modeTypeMask) | uint16(stat.Mode&0o7777)
+				m := (n.mode & modeTypeMask) | uint16(stat.Mode&0o7000) | perm
 				if clearPrivs {
 					m = clearSUIDAndSGID(m)
 					clearPrivs = false
@@ -191,7 +198,21 @@ func (i *inode) setStat(ctx context.Context, creds *auth.Credentials, mnt *vfs.M
 			if bumpC {
 				n.ctime = now
 			}
-		})
+		}
+		n := i.n
+		n.mu.Lock()
+		if mask&linux.STATX_MODE != 0 {
+			// The mask of an ACL takes the group bits of the mode, as chmod does.
+			newPerm, err := n.chmodACLLocked(perm, policy)
+			if err != nil {
+				n.mu.Unlock()
+				return toWriteOpErr(err)
+			}
+			perm = newPerm
+		}
+		apply(n)
+		n.markDirtyLocked()
+		n.mu.Unlock()
 		if opts.ClearPrivs {
 			// A change of the content or the owner removes the file capabilities.
 			if err := i.n.removeXattrPolicy(linux.XATTR_SECURITY_CAPABILITY, policy); err != nil && !linuxerr.Equals(linuxerr.ENODATA, err) {

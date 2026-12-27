@@ -15,14 +15,13 @@
 package linux
 
 import (
-	"math"
-
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
 
 // closeArgs holds submit-time arguments for IORING_OP_CLOSE.
@@ -63,6 +62,8 @@ func init() {
 		Caps:  iouring.OpCapNeedFDTable,
 		Prep:  prepIOUringClose,
 		Issue: issueIOUringClose,
+
+		InlineMayBlock: closeMayFlush,
 	})
 	iouring.RegisterOp(linux.IORING_OP_FILES_UPDATE, iouring.OpDesc{
 		Name:  "FILES_UPDATE",
@@ -91,13 +92,13 @@ func taskOrCapturedFDTable(ic *iouring.IssueContext, req *iouring.Request) *kern
 }
 
 func prepIOUringClose(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
-	// Linux io_uring/openclose.c:io_close_prep rejects IOSQE_FIXED_FILE with -EBADF.
-	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
-		return linuxerr.EBADF
-	}
 	if sqe.OffOrAddrOrCmdOp != 0 || sqe.AddrOrSpliceOff != 0 || sqe.Len != 0 ||
 		sqe.OpFlags() != 0 || sqe.BufIndexOrGroup != 0 {
 		return linuxerr.EINVAL
+	}
+	// Linux io_uring/openclose.c:io_close_prep rejects IOSQE_FIXED_FILE with -EBADF.
+	if sqe.Flags&linux.IOSQE_FIXED_FILE != 0 {
+		return linuxerr.EBADF
 	}
 	fileSlot := uint32(sqe.SpliceFDOrFileIndex())
 	if fileSlot != 0 && sqe.Fd != 0 {
@@ -108,6 +109,27 @@ func prepIOUringClose(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring
 		FileSlot: fileSlot,
 	})
 	return nil
+}
+
+// closeMayFlush reports whether CLOSE targets a file with a flush operation.
+// Linux v6.18 io_uring/openclose.c:io_close sends such a request to io-wq,
+// because the flush can wait for a fuse daemon.
+func closeMayFlush(t *kernel.Task, fdt *kernel.FDTable, req *iouring.Request) bool {
+	args, ok := req.Args().(*closeArgs)
+	if !ok || args == nil || args.FileSlot != 0 {
+		return false
+	}
+	file, _ := fdt.Get(args.FD)
+	if file == nil {
+		return false
+	}
+	mayFlush := iouring.FileHasFlush(file)
+	if t == nil {
+		req.DeferFileDrop(file)
+	} else {
+		file.DecRef(t)
+	}
+	return mayFlush
 }
 
 func issueIOUringClose(ic *iouring.IssueContext, req *iouring.Request) iouring.Result {
@@ -126,29 +148,14 @@ func issueIOUringClose(ic *iouring.IssueContext, req *iouring.Request) iouring.R
 	if fdt == nil {
 		return iouring.Result{Err: linuxerr.EBADF}
 	}
-	file, _ := fdt.Get(args.FD)
-	if file == nil {
+	removed, ok := fdt.RemoveCond(ic.Ctx, args.FD, func(file *vfs.FileDescription) bool {
+		_, isRing := iouring.FromFile(file)
+		return !isRing
+	})
+	if !ok || removed == nil {
 		return iouring.Result{Err: linuxerr.EBADF}
 	}
-	_, isRing := iouring.FromFile(file)
-	if ic.Task == nil {
-		req.DeferFileDrop(file)
-	} else {
-		file.DecRef(ic.Ctx)
-	}
-	if isRing {
-		return iouring.Result{Err: linuxerr.EBADF}
-	}
-
-	removed := fdt.Remove(ic.Ctx, args.FD)
-	if removed == nil {
-		return iouring.Result{Err: linuxerr.EBADF}
-	}
-	if ic.Task == nil {
-		req.DeferFileDrop(removed)
-	} else {
-		defer removed.DecRef(ic.Ctx)
-	}
+	defer dropIOUringFile(ic, req, removed)
 
 	if err := removed.OnClose(ic.Ctx); err != nil {
 		return iouring.Result{Err: err}
@@ -166,23 +173,13 @@ func prepIOUringFilesUpdate(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *i
 	if sqe.Len == 0 {
 		return linuxerr.EINVAL
 	}
-	var (
-		offset uint32
-		alloc  bool
-	)
-	rawOff := sqe.OffOrAddrOrCmdOp
-	if rawOff == uint64(linux.IORING_FILE_INDEX_ALLOC) || rawOff == ^uint64(0) {
-		alloc = true
-	} else if rawOff > math.MaxUint32 {
-		return linuxerr.EINVAL
-	} else {
-		offset = uint32(rawOff)
-	}
+	// Linux v6.18 io_uring/rsrc.c:io_files_update_prep keeps the low 32 bits.
+	offset := uint32(sqe.OffOrAddrOrCmdOp)
 	req.SetArgs(&filesUpdateArgs{
 		Addr:   hostarch.Addr(sqe.AddrOrSpliceOff),
 		Offset: offset,
 		NrArgs: sqe.Len,
-		Alloc:  alloc,
+		Alloc:  offset == linux.IORING_FILE_INDEX_ALLOC,
 	})
 	return nil
 }
@@ -212,7 +209,7 @@ func prepIOUringFixedFDInstall(_ iouring.PrepContext, sqe *linux.IOUringSqe, req
 	if flags&^uint32(linux.IORING_FIXED_FD_NO_CLOEXEC) != 0 {
 		return linuxerr.EINVAL
 	}
-	// Linux v6.12 io_uring/openclose.c:280-282 rejects registered
+	// Linux v6.18 io_uring/openclose.c:io_install_fixed_fd_prep rejects registered
 	// personalities when installing a fixed file descriptor.
 	if sqe.Personality() != 0 {
 		return linuxerr.EPERM

@@ -19,23 +19,24 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
-	"z.gfire.dev/gvx/pkg/fspath"
-	"z.gfire.dev/gvx/pkg/usermem"
+
+	"io"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/fspath"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/memmap"
 	"z.gfire.dev/gvx/pkg/sentry/state/stateio"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
+	"z.gfire.dev/gvx/pkg/usermem"
 )
 
 // bufWriteCloser collects an in-memory checkpoint stream for the io_uring
@@ -312,7 +313,7 @@ func vetoExpectFIFOWithoutWriter(task *kernel.Task, p string) error {
 	}
 	n, err := file.Read(task, usermem.BytesIOSequence(make([]byte, 8)), vfs.ReadOptions{})
 	if n != 0 || (err != nil && !errors.Is(err, io.EOF)) {
-		return fmt.Errorf("read %s = (%d, %v), want end of file (no writer left)", p, n, err)
+		return fmt.Errorf("read %s = (%d, %w), want end of file (no writer left)", p, n, err)
 	}
 	return nil
 }

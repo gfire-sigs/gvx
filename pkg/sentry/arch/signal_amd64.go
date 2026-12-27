@@ -224,8 +224,16 @@ func (c *Context64) SignalSetup(st *Stack, act *linux.SigAction, info *linux.Sig
 	c.Regs.Rdx = uint64(ucAddr)
 	c.Regs.Rax = 0
 	c.Regs.Eflags &^= eflagsDF | eflagsRF | eflagsTF
-	c.Regs.Ds = userDS
-	c.Regs.Es = userDS
+	// The whpx platform loads only 0 and 0x2b (userDS) into ds and es. A
+	// handler must not start with another value, so clear any other value.
+	// This rule acts on the Sentry copy of ds and es. The platforms do not
+	// update that copy from the hardware, which is a known limit.
+	if c.Regs.Ds != 0 && c.Regs.Ds != userDS {
+		c.Regs.Ds = 0
+	}
+	if c.Regs.Es != 0 && c.Regs.Es != userDS {
+		c.Regs.Es = 0
+	}
 	c.Regs.Cs = userCS
 	c.Regs.Ss = userDS
 

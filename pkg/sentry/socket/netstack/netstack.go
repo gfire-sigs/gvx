@@ -3650,6 +3650,22 @@ func Ioctl(ctx context.Context, ep commonEndpoint, io usermem.IO, sysno uintptr,
 		}
 		return 0, nil
 
+	case siocSetIfAddr, siocSetIfNetmask:
+		// Only an Android guest sets IPv4 addresses with these ioctls. Other
+		// guests keep the ENOTTY of the default result.
+		if !t.Kernel().AndroidGuest() {
+			break
+		}
+		var ifr linux.IFReq
+		if _, err := ifr.CopyIn(t, args[2].Pointer()); err != nil {
+			return 0, err
+		}
+		admin := t.NetworkNamespace().HasCapability(ctx, linux.CAP_NET_ADMIN)
+		if err := setInterfaceAddrIoctl(ctx, admin, arg, &ifr); err != nil {
+			return 0, err.ToError()
+		}
+		return 0, nil
+
 	case linux.SIOCGIFCONF:
 		// Return a list of interface addresses or the buffer size
 		// necessary to hold the list.

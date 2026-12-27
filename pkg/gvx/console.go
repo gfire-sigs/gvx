@@ -32,8 +32,15 @@ const consoleDevMinor = 1
 // addGuestConsole registers character device 5:1 (/dev/console) backed by the
 // sandbox terminal in TTY mode, or by an output-only TTY writing to Stdout
 // otherwise. systemd as PID 1 opens /dev/console and writes boot logs there.
+// An Android guest without a terminal gets no console.
 func (s *Sandbox) addGuestConsole(ctx gvcontext.Context, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, root vfs.VirtualDentry, tty *ttyState, stdoutMu *sync.Mutex) error {
 	if vfsObj.IsDeviceRegistered(vfs.CharDevice, linux.TTYAUX_MAJOR, consoleDevMinor) {
+		return nil
+	}
+	// Android init runs a shell on the console. An output-only console gives
+	// that shell EOF at once, so init starts the shell again every 5 s. An
+	// Android guest without a terminal therefore gets no console.
+	if tty == nil && s.cfg.AndroidDevices {
 		return nil
 	}
 	in := s.cfg.Stdin

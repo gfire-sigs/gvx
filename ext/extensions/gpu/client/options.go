@@ -45,7 +45,7 @@ const (
 	// its reply.
 	DefaultSubmitTimeout = 30 * time.Second
 	// KillGrace is how long Close waits for the renderer to exit after end of
-	// file on its socket before it sends SIGKILL.
+	// file on its socket or pipes. After that, Close kills the renderer.
 	KillGrace = 500 * time.Millisecond
 )
 
@@ -80,9 +80,11 @@ type Options struct {
 	// gpuproto.ModeVenus. Start passes it as gpuproto.ArgMode and verifies that
 	// the HELLO reply confirms it.
 	Mode gpuproto.Mode
-	// SpawnHelper optionally launches the renderer through the sandbox
-	// PreLockdownEnv.SpawnHelper hook so core tracks and reaps the worker.
-	// When nil, Start executes opts.Path directly via os/exec.
+	// SpawnHelper launches the renderer through the sandbox
+	// PreLockdownEnv.SpawnHelper hook so core tracks and reaps the worker. On
+	// darwin, a nil SpawnHelper makes Start execute opts.Path directly via
+	// os/exec. On Windows, a nil SpawnHelper makes Start fail with
+	// ErrNoSpawnHelper.
 	SpawnHelper func(ctx context.Context, spec gvx.HelperSpec) (*gvx.HelperProcess, error)
 }
 
@@ -156,6 +158,8 @@ func exitCodeWords(code int) string {
 		return "self-test failed"
 	case gpuproto.ExitMemoryLimit:
 		return "memory limit"
+	case gpuproto.ExitDeviceLost:
+		return "device lost"
 	default:
 		return fmt.Sprintf("exit code %d", code)
 	}
@@ -176,9 +180,9 @@ func (e *ExitError) Error() string {
 // deadline. Client wraps it together with gpuproto.ErrRendererLost.
 var ErrRendererHung = errors.New("gpurender: renderer did not answer in time")
 
-// ErrUnsupported signals that the host OS is not darwin. Start returns it on
-// every non-darwin OS, and it wraps errors.ErrUnsupported.
-var ErrUnsupported = fmt.Errorf("gpurender: the GPU renderer runs only on darwin: %w", errors.ErrUnsupported)
+// ErrUnsupported signals that the host OS is neither darwin nor Windows.
+// Start returns it on every other OS, and it wraps errors.ErrUnsupported.
+var ErrUnsupported = fmt.Errorf("gpurender: the GPU renderer runs only on darwin and Windows: %w", errors.ErrUnsupported)
 
 // ErrNotFound reports that no renderer executable exists at a searched path.
 var ErrNotFound = errors.New("gpurender: renderer executable not found")

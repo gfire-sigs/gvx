@@ -24,13 +24,14 @@ import (
 	"z.gfire.dev/gvx/internal/xsys/unix"
 )
 
-// CreateMemFD creates a memfd file and returns the fd.
+// CreateMemFD creates a memfd file and returns the fd. The descriptor is
+// close-on-exec so exec'ed children never inherit the backing memory file.
 func CreateMemFD(name string, flags int) (int, error) {
 	p, err := unix.BytePtrFromString(name)
 	if err != nil {
 		return -1, err
 	}
-	fd, _, e := unix.Syscall(unix.SYS_MEMFD_CREATE, uintptr(unsafe.Pointer(p)), uintptr(flags), 0)
+	fd, _, e := unix.Syscall(unix.SYS_MEMFD_CREATE, uintptr(unsafe.Pointer(p)), uintptr(flags|unix.MFD_CLOEXEC), 0)
 	if e != 0 {
 		if e == unix.ENOSYS {
 			return -1, fmt.Errorf("memfd_create(2) is not implemented. Check that you have Linux 3.17 or higher")

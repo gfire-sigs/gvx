@@ -66,3 +66,35 @@ func TestE2EIOUringNet(t *testing.T) {
 		})
 	}
 }
+
+// TestE2EIOUringCheckpointNetArmedConcurrentSandboxes checkpoints and restores
+// a sandbox with a parked RECV and a multishot ACCEPT. A second sandbox in the
+// same host process runs the net subtests at the same time.
+func TestE2EIOUringCheckpointNetArmedConcurrentSandboxes(t *testing.T) {
+	bin := acceptprog.BuildIOUringProbe(t, runtime.GOARCH)
+	for _, b := range fixedAddressBackends() {
+		t.Run(b.name, func(t *testing.T) {
+			requireFixedAddressBackend(t, b)
+			loadDone := make(chan struct{})
+			go func() {
+				// A failed boot ends this goroutine through t.Fatal or t.Skip.
+				defer close(loadDone)
+				// WHPX allows one partition per host process.
+				if b.plat == gvx.PlatformWHPX {
+					return
+				}
+				code, out := runIOUringProbe(t, b, bin, gvx.IOUringConfig{Enabled: true}, "net")
+				if code != 0 || !strings.Contains(out, "DONE\n") {
+					t.Errorf("concurrent iouringprobe net exited with %d:\n%s", code, out)
+				}
+			}()
+			defer func() { <-loadDone }()
+			runIOUringCheckpointRestoreScenario(t, b, bin, ioUringCheckpointScenario{
+				mode:                  "checkpoint-net-armed",
+				readyMarker:           "READY:net-armed",
+				verifyMarker:          "VERIFIED:net-armed",
+				alsoCheckLeaveRunning: true,
+			})
+		})
+	}
+}

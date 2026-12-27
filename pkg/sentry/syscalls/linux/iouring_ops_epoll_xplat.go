@@ -31,6 +31,7 @@ import (
 //
 // +stateify savable
 type epollCtlArgs struct {
+	EpFD   int32
 	Op     int32
 	FD     int32
 	Events uint32
@@ -45,6 +46,9 @@ func (*epollCtlArgs) Release(context.Context) {}
 type epollWaitArgs struct {
 	EventsAddr hostarch.Addr
 	MaxEvents  uint32
+	// AccessOK is the result of access_ok for the event array. Linux checks
+	// it at issue time.
+	AccessOK bool
 }
 
 func (*epollWaitArgs) Release(context.Context) {}
@@ -53,7 +57,7 @@ func init() {
 	iouring.RegisterOp(linux.IORING_OP_EPOLL_CTL, iouring.OpDesc{
 		Name:  "EPOLL_CTL",
 		Class: iouring.ClassInline,
-		Caps:  iouring.OpCapNeedFile | iouring.OpCapNeedFDTable,
+		Caps:  iouring.OpCapNeedFDTable,
 		Prep:  prepIOUringEpollCtl,
 		Issue: issueIOUringEpollCtl,
 	})
@@ -67,114 +71,146 @@ func init() {
 	})
 }
 
+// prepIOUringEpollCtl follows Linux v6.18 io_uring/epoll.c:io_epoll_ctl_prep,
+// which does not look at sqe.rw_flags.
 func prepIOUringEpollCtl(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
-	if sqe.OpFlags() != 0 || sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 {
+	if sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 {
 		return linuxerr.EINVAL
 	}
 	op := int32(sqe.Len)
-	fd := int32(sqe.OffOrAddrOrCmdOp)
 
 	var ev linux.EpollEvent
 	if op != linux.EPOLL_CTL_DEL {
-		var buf [16]byte
-		n := ev.SizeBytes()
-		if _, err := pc.CopyInBytes(hostarch.Addr(sqe.AddrOrSpliceOff), buf[:n]); err != nil {
+		buf := make([]byte, ev.SizeBytes())
+		if _, err := pc.CopyInBytes(hostarch.Addr(sqe.AddrOrSpliceOff), buf); err != nil {
 			return err
 		}
-		ev.UnmarshalBytes(buf[:n])
+		ev.UnmarshalBytes(buf)
 	}
 
 	req.SetArgs(&epollCtlArgs{
+		EpFD:   sqe.Fd,
 		Op:     op,
-		FD:     fd,
+		FD:     int32(sqe.OffOrAddrOrCmdOp),
 		Events: ev.Events,
 		Data:   ev.Data,
 	})
 	return nil
 }
 
-func issueIOUringEpollCtl(ic *iouring.IssueContext, req *iouring.Request) iouring.Result {
-	epfile := req.File()
-	if epfile == nil {
-		return iouring.Result{Err: linuxerr.EBADF}
+// ioUringTableFile returns the file of fd in the descriptor table of the
+// submitter, or nil. Like Linux fdget, it refuses an O_PATH file. The caller
+// calls release after it uses the file.
+func ioUringTableFile(ic *iouring.IssueContext, req *iouring.Request, fd int32) (file *vfs.FileDescription, release func()) {
+	if fdt := req.FDTable(); fdt != nil {
+		file, _ = fdt.Get(fd)
+	} else if ic.Task != nil {
+		file = ic.Task.GetFile(fd)
 	}
+	if file == nil {
+		return nil, func() {}
+	}
+	release = func() {
+		if ic.Task == nil {
+			req.DeferFileDrop(file)
+		} else {
+			file.DecRef(ic.Ctx)
+		}
+	}
+	if file.StatusFlags()&linux.O_PATH != 0 {
+		release()
+		return nil, func() {}
+	}
+	return file, release
+}
+
+// issueIOUringEpollCtl follows Linux v6.18 fs/eventpoll.c:do_epoll_ctl. Linux
+// takes the epoll descriptor from the descriptor table and ignores
+// IOSQE_FIXED_FILE, because the opcode has no needs_file.
+func issueIOUringEpollCtl(ic *iouring.IssueContext, req *iouring.Request) iouring.Result {
 	args, ok := req.Args().(*epollCtlArgs)
 	if !ok || args == nil {
 		return iouring.Result{Err: linuxerr.EINVAL}
 	}
-
-	var targetFile *vfs.FileDescription
-	if fdt := req.FDTable(); fdt != nil {
-		targetFile, _ = fdt.Get(args.FD)
-	} else if ic.Task != nil {
-		targetFile = ic.Task.GetFile(args.FD)
-	}
-	if targetFile == nil {
+	epfile, releaseEP := ioUringTableFile(ic, req, args.EpFD)
+	defer releaseEP()
+	if epfile == nil {
 		return iouring.Result{Err: linuxerr.EBADF}
 	}
-	if ic.Task == nil {
-		req.DeferFileDrop(targetFile)
-	} else {
-		defer targetFile.DecRef(ic.Ctx)
+	target, releaseTarget := ioUringTableFile(ic, req, args.FD)
+	defer releaseTarget()
+	if target == nil {
+		return iouring.Result{Err: linuxerr.EBADF}
 	}
 
-	if !targetFile.Epollable() {
+	if !target.Epollable() {
 		return iouring.Result{Err: linuxerr.EPERM}
 	}
 	ep, ok := epfile.Impl().(*vfs.EpollInstance)
-	if !ok || epfile == targetFile {
+	if !ok || epfile == target {
 		return iouring.Result{Err: linuxerr.EINVAL}
 	}
 
-	ev := linux.EpollEvent{
-		Events: args.Events,
-		Data:   args.Data,
-	}
-	var err error
+	ev := linux.EpollEvent{Events: args.Events, Data: args.Data}
 	switch args.Op {
 	case linux.EPOLL_CTL_ADD:
-		err = ep.AddInterest(targetFile, args.FD, ev)
+		return iouring.Result{Err: ep.AddInterest(target, args.FD, ev)}
 	case linux.EPOLL_CTL_DEL:
-		err = ep.DeleteInterest(targetFile, args.FD)
+		return iouring.Result{Err: ep.DeleteInterest(target, args.FD)}
 	case linux.EPOLL_CTL_MOD:
-		err = ep.ModifyInterest(targetFile, args.FD, ev)
+		return iouring.Result{Err: ep.ModifyInterest(target, args.FD, ev)}
 	default:
-		err = linuxerr.EINVAL
+		return iouring.Result{Err: linuxerr.EINVAL}
 	}
-	if err != nil {
-		return iouring.Result{Err: err}
-	}
-	return iouring.Result{Res: 0}
 }
 
-func prepIOUringEpollWait(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
+// prepIOUringEpollWait follows Linux v6.18 io_uring/epoll.c:io_epoll_wait_prep.
+func prepIOUringEpollWait(pc iouring.PrepContext, sqe *linux.IOUringSqe, req *iouring.Request) error {
 	if sqe.OffOrAddrOrCmdOp != 0 || sqe.OpFlags() != 0 || sqe.BufIndexOrGroup != 0 || sqe.SpliceFDOrFileIndex() != 0 {
 		return linuxerr.EINVAL
 	}
+	addr := hostarch.Addr(sqe.AddrOrSpliceOff)
 	req.SetArgs(&epollWaitArgs{
-		EventsAddr: hostarch.Addr(sqe.AddrOrSpliceOff),
+		EventsAddr: addr,
 		MaxEvents:  sqe.Len,
+		AccessOK:   pc.AccessOK(addr, uint64(sqe.Len)*uint64(sizeofEpollEvent)),
 	})
 	return nil
 }
 
+// epollWaitTarget checks the parameters of EPOLL_WAIT in the order of Linux
+// v6.18 fs/eventpoll.c:ep_check_params.
+func epollWaitTarget(file *vfs.FileDescription, args *epollWaitArgs) (*vfs.EpollInstance, error) {
+	maxEvents := uint32(math.MaxInt32 / sizeofEpollEvent) // EP_MAX_EVENTS
+	if args.MaxEvents == 0 || args.MaxEvents > maxEvents {
+		return nil, linuxerr.EINVAL
+	}
+	if !args.AccessOK {
+		return nil, linuxerr.EFAULT
+	}
+	ep, ok := file.Impl().(*vfs.EpollInstance)
+	if !ok {
+		return nil, linuxerr.EINVAL
+	}
+	return ep, nil
+}
+
 func issueIOUringEpollWait(ic *iouring.IssueContext, req *iouring.Request) iouring.Result {
-	epfile := req.File()
-	if epfile == nil {
+	file := req.File()
+	if file == nil {
 		return iouring.Result{Err: linuxerr.EBADF}
 	}
 	args, ok := req.Args().(*epollWaitArgs)
 	if !ok || args == nil {
 		return iouring.Result{Err: linuxerr.EINVAL}
 	}
-
-	maxCap := uint32(math.MaxInt32 / sizeofEpollEvent)
-	if args.MaxEvents == 0 || args.MaxEvents > maxCap {
-		return iouring.Result{Err: linuxerr.EINVAL}
+	ep, err := epollWaitTarget(file, args)
+	if err != nil {
+		return iouring.Result{Err: err}
 	}
-	ep, ok := epfile.Impl().(*vfs.EpollInstance)
-	if !ok {
-		return iouring.Result{Err: linuxerr.EINVAL}
+	uio, err := req.ActiveMM()
+	if err != nil {
+		return iouring.Result{Err: err}
 	}
 
 	var stackEvents [16]linux.EpollEvent
@@ -182,28 +218,14 @@ func issueIOUringEpollWait(ic *iouring.IssueContext, req *iouring.Request) iouri
 	if len(events) == 0 {
 		return iouring.Result{Err: linuxerr.ErrWouldBlock}
 	}
-
-	uio := req.DataIO()
-	if uio == nil {
-		return iouring.Result{Err: linuxerr.EFAULT}
-	}
-	totalBytes := len(events) * sizeofEpollEvent
-	var stackBuf [16 * 16]byte
-	var buf []byte
-	if totalBytes <= len(stackBuf) {
-		buf = stackBuf[:totalBytes]
-	} else {
-		buf = make([]byte, totalBytes)
-	}
+	buf := make([]byte, len(events)*sizeofEpollEvent)
 	rem := buf
 	for i := range events {
 		rem = events[i].MarshalBytes(rem)
 	}
-
-	copiedBytes, err := uio.CopyOut(ic.Ctx, args.EventsAddr, buf, usermem.IOOpts{})
-	copiedEvents := copiedBytes / sizeofEpollEvent
-	if copiedEvents != 0 {
-		return iouring.Result{Res: int32(copiedEvents)}
+	copied, err := uio.CopyOut(ic.Ctx, args.EventsAddr, buf, usermem.IOOpts{})
+	if n := copied / sizeofEpollEvent; n != 0 {
+		return iouring.Result{Res: int32(n)}
 	}
 	return iouring.Result{Err: err}
 }

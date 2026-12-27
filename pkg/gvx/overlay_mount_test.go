@@ -176,7 +176,7 @@ func TestOverlayMountVFS2BranchIsolationWhiteoutsLinksAndPersistence(t *testing.
 		if err := vfsObj.Init(sctx); err != nil {
 			t.Fatalf("vfs.Init: %v", err)
 		}
-		if err := registerKernelVFS(vfsObj, nil); err != nil {
+		if err := registerKernelVFS(vfsObj, nil, false); err != nil {
 			t.Fatalf("registerKernelVFS: %v", err)
 		}
 		mntns, err := vfsObj.NewMountNamespace(sctx, creds, "", "tmpfs", &vfs.MountOptions{}, nil)
@@ -717,7 +717,7 @@ func TestOverlayMountHostLowerVFSAndLockdown(t *testing.T) {
 		if err := vfsObj.Init(sctx); err != nil {
 			t.Fatalf("vfs.Init: %v", err)
 		}
-		if err := registerKernelVFS(vfsObj, nil); err != nil {
+		if err := registerKernelVFS(vfsObj, nil, false); err != nil {
 			t.Fatalf("registerKernelVFS: %v", err)
 		}
 		mntns, err := vfsObj.NewMountNamespace(sctx, creds, "", "tmpfs", &vfs.MountOptions{}, nil)

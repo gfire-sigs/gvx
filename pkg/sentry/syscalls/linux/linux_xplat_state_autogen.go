@@ -14,6 +14,7 @@ func (e *epollCtlArgs) StateTypeName() string {
 
 func (e *epollCtlArgs) StateFields() []string {
 	return []string{
+		"EpFD",
 		"Op",
 		"FD",
 		"Events",
@@ -26,20 +27,22 @@ func (e *epollCtlArgs) beforeSave() {}
 // +checklocksignore
 func (e *epollCtlArgs) StateSave(stateSinkObject state.Sink) {
 	e.beforeSave()
-	stateSinkObject.SaveInt32(0, &e.Op)
-	stateSinkObject.SaveInt32(1, &e.FD)
-	stateSinkObject.SaveUint32(2, &e.Events)
-	stateSinkObject.Save(3, &e.Data)
+	stateSinkObject.SaveInt32(0, &e.EpFD)
+	stateSinkObject.SaveInt32(1, &e.Op)
+	stateSinkObject.SaveInt32(2, &e.FD)
+	stateSinkObject.SaveUint32(3, &e.Events)
+	stateSinkObject.Save(4, &e.Data)
 }
 
 func (e *epollCtlArgs) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (e *epollCtlArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.LoadInt32(0, &e.Op)
-	stateSourceObject.LoadInt32(1, &e.FD)
-	stateSourceObject.LoadUint32(2, &e.Events)
-	stateSourceObject.Load(3, &e.Data)
+	stateSourceObject.LoadInt32(0, &e.EpFD)
+	stateSourceObject.LoadInt32(1, &e.Op)
+	stateSourceObject.LoadInt32(2, &e.FD)
+	stateSourceObject.LoadUint32(3, &e.Events)
+	stateSourceObject.Load(4, &e.Data)
 }
 
 func (e *epollWaitArgs) StateTypeName() string {
@@ -50,6 +53,7 @@ func (e *epollWaitArgs) StateFields() []string {
 	return []string{
 		"EventsAddr",
 		"MaxEvents",
+		"AccessOK",
 	}
 }
 
@@ -60,6 +64,7 @@ func (e *epollWaitArgs) StateSave(stateSinkObject state.Sink) {
 	e.beforeSave()
 	stateSinkObject.Save(0, &e.EventsAddr)
 	stateSinkObject.SaveUint32(1, &e.MaxEvents)
+	stateSinkObject.SaveBool(2, &e.AccessOK)
 }
 
 func (e *epollWaitArgs) afterLoad(context.Context) {}
@@ -68,6 +73,7 @@ func (e *epollWaitArgs) afterLoad(context.Context) {}
 func (e *epollWaitArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &e.EventsAddr)
 	stateSourceObject.LoadUint32(1, &e.MaxEvents)
+	stateSourceObject.LoadBool(2, &e.AccessOK)
 }
 
 func (c *closeArgs) StateTypeName() string {
@@ -386,11 +392,8 @@ func (f *fixedRWArgs) StateTypeName() string {
 
 func (f *fixedRWArgs) StateFields() []string {
 	return []string{
-		"Ranges",
-		"Addr",
-		"Len",
+		"Iovecs",
 		"IsVectored",
-		"BufIndex",
 		"Offset",
 		"RWFlags",
 	}
@@ -401,26 +404,51 @@ func (f *fixedRWArgs) beforeSave() {}
 // +checklocksignore
 func (f *fixedRWArgs) StateSave(stateSinkObject state.Sink) {
 	f.beforeSave()
-	stateSinkObject.Save(0, &f.Ranges)
-	stateSinkObject.Save(1, &f.Addr)
-	stateSinkObject.SaveUint64(2, &f.Len)
-	stateSinkObject.SaveBool(3, &f.IsVectored)
-	stateSinkObject.SaveUint16(4, &f.BufIndex)
-	stateSinkObject.SaveInt64(5, &f.Offset)
-	stateSinkObject.SaveUint32(6, &f.RWFlags)
+	stateSinkObject.Save(0, &f.Iovecs)
+	stateSinkObject.SaveBool(1, &f.IsVectored)
+	stateSinkObject.SaveInt64(2, &f.Offset)
+	stateSinkObject.SaveUint32(3, &f.RWFlags)
 }
 
 func (f *fixedRWArgs) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (f *fixedRWArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &f.Ranges)
-	stateSourceObject.Load(1, &f.Addr)
-	stateSourceObject.LoadUint64(2, &f.Len)
-	stateSourceObject.LoadBool(3, &f.IsVectored)
-	stateSourceObject.LoadUint16(4, &f.BufIndex)
-	stateSourceObject.LoadInt64(5, &f.Offset)
-	stateSourceObject.LoadUint32(6, &f.RWFlags)
+	stateSourceObject.Load(0, &f.Iovecs)
+	stateSourceObject.LoadBool(1, &f.IsVectored)
+	stateSourceObject.LoadInt64(2, &f.Offset)
+	stateSourceObject.LoadUint32(3, &f.RWFlags)
+}
+
+func (w *futexWord) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.futexWord"
+}
+
+func (w *futexWord) StateFields() []string {
+	return []string{
+		"Addr",
+		"Private",
+		"AccessOK",
+	}
+}
+
+func (w *futexWord) beforeSave() {}
+
+// +checklocksignore
+func (w *futexWord) StateSave(stateSinkObject state.Sink) {
+	w.beforeSave()
+	stateSinkObject.Save(0, &w.Addr)
+	stateSinkObject.SaveBool(1, &w.Private)
+	stateSinkObject.SaveBool(2, &w.AccessOK)
+}
+
+func (w *futexWord) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (w *futexWord) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &w.Addr)
+	stateSourceObject.LoadBool(1, &w.Private)
+	stateSourceObject.LoadBool(2, &w.AccessOK)
 }
 
 func (f *futexSingleArgs) StateTypeName() string {
@@ -429,10 +457,9 @@ func (f *futexSingleArgs) StateTypeName() string {
 
 func (f *futexSingleArgs) StateFields() []string {
 	return []string{
-		"Addr",
+		"Word",
 		"Val",
 		"Mask",
-		"Private",
 	}
 }
 
@@ -441,20 +468,18 @@ func (f *futexSingleArgs) beforeSave() {}
 // +checklocksignore
 func (f *futexSingleArgs) StateSave(stateSinkObject state.Sink) {
 	f.beforeSave()
-	stateSinkObject.Save(0, &f.Addr)
+	stateSinkObject.Save(0, &f.Word)
 	stateSinkObject.SaveUint32(1, &f.Val)
 	stateSinkObject.SaveUint32(2, &f.Mask)
-	stateSinkObject.SaveBool(3, &f.Private)
 }
 
 func (f *futexSingleArgs) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (f *futexSingleArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &f.Addr)
+	stateSourceObject.Load(0, &f.Word)
 	stateSourceObject.LoadUint32(1, &f.Val)
 	stateSourceObject.LoadUint32(2, &f.Mask)
-	stateSourceObject.LoadBool(3, &f.Private)
 }
 
 func (f *futexWaitvEntry) StateTypeName() string {
@@ -463,9 +488,8 @@ func (f *futexWaitvEntry) StateTypeName() string {
 
 func (f *futexWaitvEntry) StateFields() []string {
 	return []string{
-		"Addr",
+		"Word",
 		"Val",
-		"Private",
 	}
 }
 
@@ -474,18 +498,16 @@ func (f *futexWaitvEntry) beforeSave() {}
 // +checklocksignore
 func (f *futexWaitvEntry) StateSave(stateSinkObject state.Sink) {
 	f.beforeSave()
-	stateSinkObject.Save(0, &f.Addr)
+	stateSinkObject.Save(0, &f.Word)
 	stateSinkObject.SaveUint32(1, &f.Val)
-	stateSinkObject.SaveBool(2, &f.Private)
 }
 
 func (f *futexWaitvEntry) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (f *futexWaitvEntry) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &f.Addr)
+	stateSourceObject.Load(0, &f.Word)
 	stateSourceObject.LoadUint32(1, &f.Val)
-	stateSourceObject.LoadBool(2, &f.Private)
 }
 
 func (f *futexWaitvArgs) StateTypeName() string {
@@ -519,13 +541,12 @@ func (m *msgRingArgs) StateTypeName() string {
 
 func (m *msgRingArgs) StateFields() []string {
 	return []string{
-		"Cmd",
 		"UserData",
+		"Cmd",
 		"Len",
 		"Flags",
 		"SrcFD",
-		"DstFD",
-		"CQEFlags",
+		"FileIndex",
 	}
 }
 
@@ -534,26 +555,189 @@ func (m *msgRingArgs) beforeSave() {}
 // +checklocksignore
 func (m *msgRingArgs) StateSave(stateSinkObject state.Sink) {
 	m.beforeSave()
-	stateSinkObject.SaveUint64(0, &m.Cmd)
-	stateSinkObject.SaveUint64(1, &m.UserData)
+	stateSinkObject.SaveUint64(0, &m.UserData)
+	stateSinkObject.SaveUint32(1, &m.Cmd)
 	stateSinkObject.SaveUint32(2, &m.Len)
 	stateSinkObject.SaveUint32(3, &m.Flags)
-	stateSinkObject.SaveInt32(4, &m.SrcFD)
-	stateSinkObject.SaveUint32(5, &m.DstFD)
-	stateSinkObject.SaveUint32(6, &m.CQEFlags)
+	stateSinkObject.SaveUint32(4, &m.SrcFD)
+	stateSinkObject.SaveUint32(5, &m.FileIndex)
 }
 
 func (m *msgRingArgs) afterLoad(context.Context) {}
 
 // +checklocksignore
 func (m *msgRingArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.LoadUint64(0, &m.Cmd)
-	stateSourceObject.LoadUint64(1, &m.UserData)
+	stateSourceObject.LoadUint64(0, &m.UserData)
+	stateSourceObject.LoadUint32(1, &m.Cmd)
 	stateSourceObject.LoadUint32(2, &m.Len)
 	stateSourceObject.LoadUint32(3, &m.Flags)
-	stateSourceObject.LoadInt32(4, &m.SrcFD)
-	stateSourceObject.LoadUint32(5, &m.DstFD)
-	stateSourceObject.LoadUint32(6, &m.CQEFlags)
+	stateSourceObject.LoadUint32(4, &m.SrcFD)
+	stateSourceObject.LoadUint32(5, &m.FileIndex)
+}
+
+func (a *recvArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.recvArgs"
+}
+
+func (a *recvArgs) StateFields() []string {
+	return []string{
+		"Ranges",
+		"MsgFlags",
+		"Requested",
+		"Done",
+		"BufferSelect",
+		"Multishot",
+		"MaxLen",
+		"SelectedBufFlags",
+		"BufCommitted",
+		"PollFirst",
+		"Polled",
+	}
+}
+
+func (a *recvArgs) beforeSave() {}
+
+// +checklocksignore
+func (a *recvArgs) StateSave(stateSinkObject state.Sink) {
+	a.beforeSave()
+	stateSinkObject.Save(0, &a.Ranges)
+	stateSinkObject.SaveInt32(1, &a.MsgFlags)
+	stateSinkObject.SaveInt64(2, &a.Requested)
+	stateSinkObject.SaveInt64(3, &a.Done)
+	stateSinkObject.SaveBool(4, &a.BufferSelect)
+	stateSinkObject.SaveBool(5, &a.Multishot)
+	stateSinkObject.SaveUint32(6, &a.MaxLen)
+	stateSinkObject.SaveUint32(7, &a.SelectedBufFlags)
+	stateSinkObject.SaveBool(8, &a.BufCommitted)
+	stateSinkObject.SaveBool(9, &a.PollFirst)
+	stateSinkObject.SaveBool(10, &a.Polled)
+}
+
+func (a *recvArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (a *recvArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &a.Ranges)
+	stateSourceObject.LoadInt32(1, &a.MsgFlags)
+	stateSourceObject.LoadInt64(2, &a.Requested)
+	stateSourceObject.LoadInt64(3, &a.Done)
+	stateSourceObject.LoadBool(4, &a.BufferSelect)
+	stateSourceObject.LoadBool(5, &a.Multishot)
+	stateSourceObject.LoadUint32(6, &a.MaxLen)
+	stateSourceObject.LoadUint32(7, &a.SelectedBufFlags)
+	stateSourceObject.LoadBool(8, &a.BufCommitted)
+	stateSourceObject.LoadBool(9, &a.PollFirst)
+	stateSourceObject.LoadBool(10, &a.Polled)
+}
+
+func (a *recvMsgArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.recvMsgArgs"
+}
+
+func (a *recvMsgArgs) StateFields() []string {
+	return []string{
+		"Recv",
+		"MsgAddr",
+		"NameAddr",
+		"NameLen",
+		"ControlAddr",
+		"ControlLen",
+	}
+}
+
+func (a *recvMsgArgs) beforeSave() {}
+
+// +checklocksignore
+func (a *recvMsgArgs) StateSave(stateSinkObject state.Sink) {
+	a.beforeSave()
+	stateSinkObject.Save(0, &a.Recv)
+	stateSinkObject.Save(1, &a.MsgAddr)
+	stateSinkObject.Save(2, &a.NameAddr)
+	stateSinkObject.SaveUint32(3, &a.NameLen)
+	stateSinkObject.Save(4, &a.ControlAddr)
+	stateSinkObject.SaveUint64(5, &a.ControlLen)
+}
+
+func (a *recvMsgArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (a *recvMsgArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &a.Recv)
+	stateSourceObject.Load(1, &a.MsgAddr)
+	stateSourceObject.Load(2, &a.NameAddr)
+	stateSourceObject.LoadUint32(3, &a.NameLen)
+	stateSourceObject.Load(4, &a.ControlAddr)
+	stateSourceObject.LoadUint64(5, &a.ControlLen)
+}
+
+func (a *sendArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.sendArgs"
+}
+
+func (a *sendArgs) StateFields() []string {
+	return []string{
+		"Ranges",
+		"To",
+		"ControlAddr",
+		"ControlLen",
+		"MsgFlags",
+		"Requested",
+		"Done",
+		"ZeroCopy",
+		"FixedBuf",
+		"Imported",
+		"BufIndex",
+		"FixedAddr",
+		"FixedLen",
+		"ReportUsage",
+		"PollFirst",
+		"Polled",
+	}
+}
+
+func (a *sendArgs) beforeSave() {}
+
+// +checklocksignore
+func (a *sendArgs) StateSave(stateSinkObject state.Sink) {
+	a.beforeSave()
+	stateSinkObject.Save(0, &a.Ranges)
+	stateSinkObject.Save(1, &a.To)
+	stateSinkObject.Save(2, &a.ControlAddr)
+	stateSinkObject.SaveUint64(3, &a.ControlLen)
+	stateSinkObject.SaveInt32(4, &a.MsgFlags)
+	stateSinkObject.SaveInt64(5, &a.Requested)
+	stateSinkObject.SaveInt64(6, &a.Done)
+	stateSinkObject.SaveBool(7, &a.ZeroCopy)
+	stateSinkObject.SaveBool(8, &a.FixedBuf)
+	stateSinkObject.SaveBool(9, &a.Imported)
+	stateSinkObject.SaveUint16(10, &a.BufIndex)
+	stateSinkObject.Save(11, &a.FixedAddr)
+	stateSinkObject.SaveUint32(12, &a.FixedLen)
+	stateSinkObject.SaveBool(13, &a.ReportUsage)
+	stateSinkObject.SaveBool(14, &a.PollFirst)
+	stateSinkObject.SaveBool(15, &a.Polled)
+}
+
+func (a *sendArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (a *sendArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &a.Ranges)
+	stateSourceObject.Load(1, &a.To)
+	stateSourceObject.Load(2, &a.ControlAddr)
+	stateSourceObject.LoadUint64(3, &a.ControlLen)
+	stateSourceObject.LoadInt32(4, &a.MsgFlags)
+	stateSourceObject.LoadInt64(5, &a.Requested)
+	stateSourceObject.LoadInt64(6, &a.Done)
+	stateSourceObject.LoadBool(7, &a.ZeroCopy)
+	stateSourceObject.LoadBool(8, &a.FixedBuf)
+	stateSourceObject.LoadBool(9, &a.Imported)
+	stateSourceObject.LoadUint16(10, &a.BufIndex)
+	stateSourceObject.Load(11, &a.FixedAddr)
+	stateSourceObject.LoadUint32(12, &a.FixedLen)
+	stateSourceObject.LoadBool(13, &a.ReportUsage)
+	stateSourceObject.LoadBool(14, &a.PollFirst)
+	stateSourceObject.LoadBool(15, &a.Polled)
 }
 
 func (s *socketArgs) StateTypeName() string {
@@ -714,198 +898,6 @@ func (a *acceptArgs) StateLoad(ctx context.Context, stateSourceObject state.Sour
 	stateSourceObject.LoadBool(7, &a.Polled)
 }
 
-func (s *sendArgs) StateTypeName() string {
-	return "pkg/sentry/syscalls/linux.sendArgs"
-}
-
-func (s *sendArgs) StateFields() []string {
-	return []string{
-		"Ranges",
-		"To",
-		"ControlAddr",
-		"ControlLen",
-		"MsgFlags",
-		"Requested",
-		"Done",
-		"ControlSent",
-		"ZeroCopy",
-		"FixedBuf",
-		"BufIndex",
-		"ReportUsage",
-		"PollFirst",
-		"Polled",
-	}
-}
-
-func (s *sendArgs) beforeSave() {}
-
-// +checklocksignore
-func (s *sendArgs) StateSave(stateSinkObject state.Sink) {
-	s.beforeSave()
-	stateSinkObject.Save(0, &s.Ranges)
-	stateSinkObject.Save(1, &s.To)
-	stateSinkObject.Save(2, &s.ControlAddr)
-	stateSinkObject.SaveUint64(3, &s.ControlLen)
-	stateSinkObject.SaveInt32(4, &s.MsgFlags)
-	stateSinkObject.SaveInt64(5, &s.Requested)
-	stateSinkObject.SaveInt64(6, &s.Done)
-	stateSinkObject.SaveBool(7, &s.ControlSent)
-	stateSinkObject.SaveBool(8, &s.ZeroCopy)
-	stateSinkObject.SaveBool(9, &s.FixedBuf)
-	stateSinkObject.SaveUint16(10, &s.BufIndex)
-	stateSinkObject.SaveBool(11, &s.ReportUsage)
-	stateSinkObject.SaveBool(12, &s.PollFirst)
-	stateSinkObject.SaveBool(13, &s.Polled)
-}
-
-func (s *sendArgs) afterLoad(context.Context) {}
-
-// +checklocksignore
-func (s *sendArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &s.Ranges)
-	stateSourceObject.Load(1, &s.To)
-	stateSourceObject.Load(2, &s.ControlAddr)
-	stateSourceObject.LoadUint64(3, &s.ControlLen)
-	stateSourceObject.LoadInt32(4, &s.MsgFlags)
-	stateSourceObject.LoadInt64(5, &s.Requested)
-	stateSourceObject.LoadInt64(6, &s.Done)
-	stateSourceObject.LoadBool(7, &s.ControlSent)
-	stateSourceObject.LoadBool(8, &s.ZeroCopy)
-	stateSourceObject.LoadBool(9, &s.FixedBuf)
-	stateSourceObject.LoadUint16(10, &s.BufIndex)
-	stateSourceObject.LoadBool(11, &s.ReportUsage)
-	stateSourceObject.LoadBool(12, &s.PollFirst)
-	stateSourceObject.LoadBool(13, &s.Polled)
-}
-
-func (r *recvArgs) StateTypeName() string {
-	return "pkg/sentry/syscalls/linux.recvArgs"
-}
-
-func (r *recvArgs) StateFields() []string {
-	return []string{
-		"Ranges",
-		"MsgFlags",
-		"Requested",
-		"Done",
-		"BufferSelect",
-		"Multishot",
-		"MaxLen",
-		"SelectedBufFlags",
-		"BufCommitted",
-		"PollFirst",
-		"Polled",
-	}
-}
-
-func (r *recvArgs) beforeSave() {}
-
-// +checklocksignore
-func (r *recvArgs) StateSave(stateSinkObject state.Sink) {
-	r.beforeSave()
-	stateSinkObject.Save(0, &r.Ranges)
-	stateSinkObject.SaveInt32(1, &r.MsgFlags)
-	stateSinkObject.SaveInt64(2, &r.Requested)
-	stateSinkObject.SaveInt64(3, &r.Done)
-	stateSinkObject.SaveBool(4, &r.BufferSelect)
-	stateSinkObject.SaveBool(5, &r.Multishot)
-	stateSinkObject.SaveUint32(6, &r.MaxLen)
-	stateSinkObject.SaveUint32(7, &r.SelectedBufFlags)
-	stateSinkObject.SaveBool(8, &r.BufCommitted)
-	stateSinkObject.SaveBool(9, &r.PollFirst)
-	stateSinkObject.SaveBool(10, &r.Polled)
-}
-
-func (r *recvArgs) afterLoad(context.Context) {}
-
-// +checklocksignore
-func (r *recvArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &r.Ranges)
-	stateSourceObject.LoadInt32(1, &r.MsgFlags)
-	stateSourceObject.LoadInt64(2, &r.Requested)
-	stateSourceObject.LoadInt64(3, &r.Done)
-	stateSourceObject.LoadBool(4, &r.BufferSelect)
-	stateSourceObject.LoadBool(5, &r.Multishot)
-	stateSourceObject.LoadUint32(6, &r.MaxLen)
-	stateSourceObject.LoadUint32(7, &r.SelectedBufFlags)
-	stateSourceObject.LoadBool(8, &r.BufCommitted)
-	stateSourceObject.LoadBool(9, &r.PollFirst)
-	stateSourceObject.LoadBool(10, &r.Polled)
-}
-
-func (r *recvMsgArgs) StateTypeName() string {
-	return "pkg/sentry/syscalls/linux.recvMsgArgs"
-}
-
-func (r *recvMsgArgs) StateFields() []string {
-	return []string{
-		"MsgAddr",
-		"NameAddr",
-		"NameLen",
-		"ControlAddr",
-		"ControlLen",
-		"OrigMsgFlags",
-		"Ranges",
-		"MsgFlags",
-		"Requested",
-		"Done",
-		"BufferSelect",
-		"Multishot",
-		"MaxLen",
-		"SelectedBufFlags",
-		"BufCommitted",
-		"PollFirst",
-		"Polled",
-	}
-}
-
-func (r *recvMsgArgs) beforeSave() {}
-
-// +checklocksignore
-func (r *recvMsgArgs) StateSave(stateSinkObject state.Sink) {
-	r.beforeSave()
-	stateSinkObject.Save(0, &r.MsgAddr)
-	stateSinkObject.Save(1, &r.NameAddr)
-	stateSinkObject.SaveUint32(2, &r.NameLen)
-	stateSinkObject.Save(3, &r.ControlAddr)
-	stateSinkObject.SaveUint64(4, &r.ControlLen)
-	stateSinkObject.SaveInt32(5, &r.OrigMsgFlags)
-	stateSinkObject.Save(6, &r.Ranges)
-	stateSinkObject.SaveInt32(7, &r.MsgFlags)
-	stateSinkObject.SaveInt64(8, &r.Requested)
-	stateSinkObject.SaveInt64(9, &r.Done)
-	stateSinkObject.SaveBool(10, &r.BufferSelect)
-	stateSinkObject.SaveBool(11, &r.Multishot)
-	stateSinkObject.SaveUint32(12, &r.MaxLen)
-	stateSinkObject.SaveUint32(13, &r.SelectedBufFlags)
-	stateSinkObject.SaveBool(14, &r.BufCommitted)
-	stateSinkObject.SaveBool(15, &r.PollFirst)
-	stateSinkObject.SaveBool(16, &r.Polled)
-}
-
-func (r *recvMsgArgs) afterLoad(context.Context) {}
-
-// +checklocksignore
-func (r *recvMsgArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.Load(0, &r.MsgAddr)
-	stateSourceObject.Load(1, &r.NameAddr)
-	stateSourceObject.LoadUint32(2, &r.NameLen)
-	stateSourceObject.Load(3, &r.ControlAddr)
-	stateSourceObject.LoadUint64(4, &r.ControlLen)
-	stateSourceObject.LoadInt32(5, &r.OrigMsgFlags)
-	stateSourceObject.Load(6, &r.Ranges)
-	stateSourceObject.LoadInt32(7, &r.MsgFlags)
-	stateSourceObject.LoadInt64(8, &r.Requested)
-	stateSourceObject.LoadInt64(9, &r.Done)
-	stateSourceObject.LoadBool(10, &r.BufferSelect)
-	stateSourceObject.LoadBool(11, &r.Multishot)
-	stateSourceObject.LoadUint32(12, &r.MaxLen)
-	stateSourceObject.LoadUint32(13, &r.SelectedBufFlags)
-	stateSourceObject.LoadBool(14, &r.BufCommitted)
-	stateSourceObject.LoadBool(15, &r.PollFirst)
-	stateSourceObject.LoadBool(16, &r.Polled)
-}
-
 func (o *openatArgs) StateTypeName() string {
 	return "pkg/sentry/syscalls/linux.openatArgs"
 }
@@ -918,6 +910,7 @@ func (o *openatArgs) StateFields() []string {
 		"Mode",
 		"ResolveFlags",
 		"FileIndex",
+		"Openat2",
 	}
 }
 
@@ -928,10 +921,11 @@ func (o *openatArgs) StateSave(stateSinkObject state.Sink) {
 	o.beforeSave()
 	stateSinkObject.SaveInt32(0, &o.DirFD)
 	stateSinkObject.SaveString(1, &o.Path)
-	stateSinkObject.SaveUint32(2, &o.Flags)
-	stateSinkObject.SaveUint32(3, &o.Mode)
+	stateSinkObject.SaveUint64(2, &o.Flags)
+	stateSinkObject.SaveUint64(3, &o.Mode)
 	stateSinkObject.SaveUint64(4, &o.ResolveFlags)
 	stateSinkObject.SaveUint32(5, &o.FileIndex)
+	stateSinkObject.SaveBool(6, &o.Openat2)
 }
 
 func (o *openatArgs) afterLoad(context.Context) {}
@@ -940,10 +934,11 @@ func (o *openatArgs) afterLoad(context.Context) {}
 func (o *openatArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.LoadInt32(0, &o.DirFD)
 	stateSourceObject.LoadString(1, &o.Path)
-	stateSourceObject.LoadUint32(2, &o.Flags)
-	stateSourceObject.LoadUint32(3, &o.Mode)
+	stateSourceObject.LoadUint64(2, &o.Flags)
+	stateSourceObject.LoadUint64(3, &o.Mode)
 	stateSourceObject.LoadUint64(4, &o.ResolveFlags)
 	stateSourceObject.LoadUint32(5, &o.FileIndex)
+	stateSourceObject.LoadBool(6, &o.Openat2)
 }
 
 func (s *statxArgs) StateTypeName() string {
@@ -1215,6 +1210,34 @@ func (r *removeBuffersArgs) StateLoad(ctx context.Context, stateSourceObject sta
 	stateSourceObject.LoadUint16(1, &r.Bgid)
 }
 
+func (r *readMultishotArgs) StateTypeName() string {
+	return "pkg/sentry/syscalls/linux.readMultishotArgs"
+}
+
+func (r *readMultishotArgs) StateFields() []string {
+	return []string{
+		"Offset",
+		"RWFlags",
+	}
+}
+
+func (r *readMultishotArgs) beforeSave() {}
+
+// +checklocksignore
+func (r *readMultishotArgs) StateSave(stateSinkObject state.Sink) {
+	r.beforeSave()
+	stateSinkObject.SaveInt64(0, &r.Offset)
+	stateSinkObject.SaveUint32(1, &r.RWFlags)
+}
+
+func (r *readMultishotArgs) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (r *readMultishotArgs) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadInt64(0, &r.Offset)
+	stateSourceObject.LoadUint32(1, &r.RWFlags)
+}
+
 func (r *rwArgs) StateTypeName() string {
 	return "pkg/sentry/syscalls/linux.rwArgs"
 }
@@ -1287,6 +1310,7 @@ func (a *waitidArgs) StateFields() []string {
 		"ID",
 		"Options",
 		"InfoP",
+		"InfoAccessOK",
 		"TargetTG",
 		"PIDFDNonBlock",
 		"ResolvedPGID",
@@ -1303,10 +1327,11 @@ func (a *waitidArgs) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.SaveInt32(1, &a.ID)
 	stateSinkObject.SaveUint32(2, &a.Options)
 	stateSinkObject.Save(3, &a.InfoP)
-	stateSinkObject.Save(4, &a.TargetTG)
-	stateSinkObject.SaveBool(5, &a.PIDFDNonBlock)
-	stateSinkObject.Save(6, &a.ResolvedPGID)
-	stateSinkObject.SaveBool(7, &a.Initialized)
+	stateSinkObject.SaveBool(4, &a.InfoAccessOK)
+	stateSinkObject.Save(5, &a.TargetTG)
+	stateSinkObject.SaveBool(6, &a.PIDFDNonBlock)
+	stateSinkObject.Save(7, &a.ResolvedPGID)
+	stateSinkObject.SaveBool(8, &a.Initialized)
 }
 
 func (a *waitidArgs) afterLoad(context.Context) {}
@@ -1317,10 +1342,11 @@ func (a *waitidArgs) StateLoad(ctx context.Context, stateSourceObject state.Sour
 	stateSourceObject.LoadInt32(1, &a.ID)
 	stateSourceObject.LoadUint32(2, &a.Options)
 	stateSourceObject.Load(3, &a.InfoP)
-	stateSourceObject.Load(4, &a.TargetTG)
-	stateSourceObject.LoadBool(5, &a.PIDFDNonBlock)
-	stateSourceObject.Load(6, &a.ResolvedPGID)
-	stateSourceObject.LoadBool(7, &a.Initialized)
+	stateSourceObject.LoadBool(4, &a.InfoAccessOK)
+	stateSourceObject.Load(5, &a.TargetTG)
+	stateSourceObject.LoadBool(6, &a.PIDFDNonBlock)
+	stateSourceObject.Load(7, &a.ResolvedPGID)
+	stateSourceObject.LoadBool(8, &a.Initialized)
 }
 
 func (s *setxattrArgs) StateTypeName() string {
@@ -1442,18 +1468,19 @@ func init() {
 	state.RegisterNoHooks((*spliceArgs)(nil))
 	state.RegisterNoHooks((*pipeArgs)(nil))
 	state.RegisterNoHooks((*fixedRWArgs)(nil))
+	state.RegisterNoHooks((*futexWord)(nil))
 	state.RegisterNoHooks((*futexSingleArgs)(nil))
 	state.RegisterNoHooks((*futexWaitvEntry)(nil))
 	state.RegisterNoHooks((*futexWaitvArgs)(nil))
 	state.RegisterNoHooks((*msgRingArgs)(nil))
+	state.RegisterNoHooks((*recvArgs)(nil))
+	state.RegisterNoHooks((*recvMsgArgs)(nil))
+	state.RegisterNoHooks((*sendArgs)(nil))
 	state.RegisterNoHooks((*socketArgs)(nil))
 	state.RegisterNoHooks((*sockAddrArgs)(nil))
 	state.RegisterNoHooks((*listenArgs)(nil))
 	state.RegisterNoHooks((*shutdownArgs)(nil))
 	state.RegisterNoHooks((*acceptArgs)(nil))
-	state.RegisterNoHooks((*sendArgs)(nil))
-	state.RegisterNoHooks((*recvArgs)(nil))
-	state.RegisterNoHooks((*recvMsgArgs)(nil))
 	state.RegisterNoHooks((*openatArgs)(nil))
 	state.RegisterNoHooks((*statxArgs)(nil))
 	state.RegisterNoHooks((*renameatArgs)(nil))
@@ -1463,6 +1490,7 @@ func init() {
 	state.RegisterNoHooks((*linkatArgs)(nil))
 	state.RegisterNoHooks((*provideBuffersArgs)(nil))
 	state.RegisterNoHooks((*removeBuffersArgs)(nil))
+	state.RegisterNoHooks((*readMultishotArgs)(nil))
 	state.RegisterNoHooks((*rwArgs)(nil))
 	state.RegisterNoHooks((*fsyncArgs)(nil))
 	state.RegisterNoHooks((*waitidArgs)(nil))

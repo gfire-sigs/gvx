@@ -761,6 +761,9 @@ func Restore(ctx context.Context, cfg Config, opts RestoreOptions) (_ *Sandbox, 
 			}
 		}()
 	}
+	if err := traceOnce(); err != nil {
+		return nil, err
+	}
 	if opts.Dir == "" {
 		return nil, fmt.Errorf("%w: RestoreOptions.Dir is empty", ErrInvalidConfig)
 	}
@@ -769,11 +772,14 @@ func Restore(ctx context.Context, cfg Config, opts RestoreOptions) (_ *Sandbox, 
 	} else if profile != CPUProfileHost {
 		return nil, fmt.Errorf("%w: CPUProfile %q cannot apply to Restore: the bundle holds the CPU features of the saved guest", ErrInvalidConfig, profile)
 	}
-	if len(cfg.Extensions) > 0 {
+	// The built-in Android extension is not in cfg.Extensions, so the check also
+	// tests cfg.AndroidDevices. Both refuse the restore before manifest.json is
+	// read, when RestoreOptions.Dir is not empty.
+	if len(cfg.Extensions) > 0 || cfg.AndroidDevices {
 		if err := validateConfigExtensions(cfg, true); err != nil {
 			return nil, err
 		}
-		return nil, ErrCheckpointExtensionUnsupported
+		return nil, checkpointRefusal(cfg)
 	}
 	for _, cm := range cfg.Mounts {
 		if cm.Ephemeral {

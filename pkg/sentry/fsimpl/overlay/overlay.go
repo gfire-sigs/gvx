@@ -397,6 +397,12 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 				return nil, nil, linuxerr.EINVAL
 			}
 		}
+		// A read-only image has the name of a writable file system, so the name
+		// test cannot reject it. The file system implementation marks it instead.
+		if isReadOnlyImage(upperRoot.Mount().Filesystem().Impl()) {
+			upperRoot.DecRef(ctx)
+			return nil, nil, linuxerr.EROFS
+		}
 		if upperFSName == "9p" && !userXattr {
 			// Neither the gofer nor sentry processes have the capabilities to set
 			// trusted xattrs on the host filesystem. Setting `trusted.overlay.*`

@@ -137,6 +137,37 @@ func (k *fileKey) StateLoad(ctx context.Context, stateSourceObject state.Source)
 	stateSourceObject.LoadInt64(3, &k.btime)
 }
 
+func (i *inodeKey) StateTypeName() string {
+	return "pkg/sentry/fsimpl/hostfs.inodeKey"
+}
+
+func (i *inodeKey) StateFields() []string {
+	return []string{
+		"id",
+		"fid",
+		"fidOK",
+	}
+}
+
+func (i *inodeKey) beforeSave() {}
+
+// +checklocksignore
+func (i *inodeKey) StateSave(stateSinkObject state.Sink) {
+	i.beforeSave()
+	stateSinkObject.Save(0, &i.id)
+	stateSinkObject.Save(1, &i.fid)
+	stateSinkObject.SaveBool(2, &i.fidOK)
+}
+
+func (i *inodeKey) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (i *inodeKey) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &i.id)
+	stateSourceObject.Load(1, &i.fid)
+	stateSourceObject.LoadBool(2, &i.fidOK)
+}
+
 func (h *hostInfo) StateTypeName() string {
 	return "pkg/sentry/fsimpl/hostfs.hostInfo"
 }
@@ -583,6 +614,7 @@ func (i *inode) StateFields() []string {
 	return []string{
 		"fs",
 		"id",
+		"key",
 		"virtual",
 		"kind",
 		"ino",
@@ -608,21 +640,22 @@ func (i *inode) StateSave(stateSinkObject state.Sink) {
 	i.beforeSave()
 	stateSinkObject.Save(0, &i.fs)
 	stateSinkObject.Save(1, &i.id)
-	stateSinkObject.SaveBool(2, &i.virtual)
-	stateSinkObject.SaveUint8(3, (*uint8)(&i.kind))
-	stateSinkObject.SaveUint64(4, &i.ino)
-	stateSinkObject.SaveInt(5, &i.refs)
-	stateSinkObject.Save(6, &i.locks)
-	stateSinkObject.Save(7, &i.watches)
-	stateSinkObject.Save(8, &i.landlock)
-	stateSinkObject.Save(9, &i.cur)
-	stateSinkObject.Save(10, &i.data)
-	stateSinkObject.Save(11, &i.writeCount)
-	stateSinkObject.Save(12, &i.unlinked)
-	stateSinkObject.Save(13, &i.tmp)
-	stateSinkObject.SaveString(14, &i.savedRel)
-	stateSinkObject.SaveString(15, &i.savedTmpRel)
-	stateSinkObject.Save(16, &i.special)
+	stateSinkObject.Save(2, &i.key)
+	stateSinkObject.SaveBool(3, &i.virtual)
+	stateSinkObject.SaveUint8(4, (*uint8)(&i.kind))
+	stateSinkObject.SaveUint64(5, &i.ino)
+	stateSinkObject.SaveInt(6, &i.refs)
+	stateSinkObject.Save(7, &i.locks)
+	stateSinkObject.Save(8, &i.watches)
+	stateSinkObject.Save(9, &i.landlock)
+	stateSinkObject.Save(10, &i.cur)
+	stateSinkObject.Save(11, &i.data)
+	stateSinkObject.Save(12, &i.writeCount)
+	stateSinkObject.Save(13, &i.unlinked)
+	stateSinkObject.Save(14, &i.tmp)
+	stateSinkObject.SaveString(15, &i.savedRel)
+	stateSinkObject.SaveString(16, &i.savedTmpRel)
+	stateSinkObject.Save(17, &i.special)
 }
 
 func (i *inode) afterLoad(context.Context) {}
@@ -631,21 +664,22 @@ func (i *inode) afterLoad(context.Context) {}
 func (i *inode) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &i.fs)
 	stateSourceObject.Load(1, &i.id)
-	stateSourceObject.LoadBool(2, &i.virtual)
-	stateSourceObject.LoadUint8(3, (*uint8)(&i.kind))
-	stateSourceObject.LoadUint64(4, &i.ino)
-	stateSourceObject.LoadInt(5, &i.refs)
-	stateSourceObject.Load(6, &i.locks)
-	stateSourceObject.Load(7, &i.watches)
-	stateSourceObject.Load(8, &i.landlock)
-	stateSourceObject.Load(9, &i.cur)
-	stateSourceObject.Load(10, &i.data)
-	stateSourceObject.Load(11, &i.writeCount)
-	stateSourceObject.Load(12, &i.unlinked)
-	stateSourceObject.Load(13, &i.tmp)
-	stateSourceObject.LoadString(14, &i.savedRel)
-	stateSourceObject.LoadString(15, &i.savedTmpRel)
-	stateSourceObject.Load(16, &i.special)
+	stateSourceObject.Load(2, &i.key)
+	stateSourceObject.LoadBool(3, &i.virtual)
+	stateSourceObject.LoadUint8(4, (*uint8)(&i.kind))
+	stateSourceObject.LoadUint64(5, &i.ino)
+	stateSourceObject.LoadInt(6, &i.refs)
+	stateSourceObject.Load(7, &i.locks)
+	stateSourceObject.Load(8, &i.watches)
+	stateSourceObject.Load(9, &i.landlock)
+	stateSourceObject.Load(10, &i.cur)
+	stateSourceObject.Load(11, &i.data)
+	stateSourceObject.Load(12, &i.writeCount)
+	stateSourceObject.Load(13, &i.unlinked)
+	stateSourceObject.Load(14, &i.tmp)
+	stateSourceObject.LoadString(15, &i.savedRel)
+	stateSourceObject.LoadString(16, &i.savedTmpRel)
+	stateSourceObject.Load(17, &i.special)
 }
 
 func (d *dentry) StateTypeName() string {
@@ -702,6 +736,7 @@ func init() {
 	state.RegisterStruct((*dirFD)(nil))
 	state.RegisterNoHooks((*hostID)(nil))
 	state.RegisterNoHooks((*fileKey)(nil))
+	state.RegisterNoHooks((*inodeKey)(nil))
 	state.RegisterNoHooks((*hostInfo)(nil))
 	state.RegisterNoHooks((*POSIXAttr)(nil))
 	state.RegisterNoHooks((*entry)(nil))

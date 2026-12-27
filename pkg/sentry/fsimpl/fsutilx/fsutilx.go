@@ -88,15 +88,40 @@ var xattrPrefixes = []string{
 	linux.XATTR_SECURITY_PREFIX,
 }
 
-// CheckXattrPrefix accepts the user, trusted, and security extended attribute
-// namespaces and rejects all other prefixes with EOPNOTSUPP.
-func CheckXattrPrefix(name string) error {
+// XattrPolicy selects the extended attribute names that a file system accepts.
+// The zero value accepts the user, trusted, and security namespaces only, and
+// it rejects every other name with EOPNOTSUPP. A file system that implements
+// the POSIX ACL names opts in with POSIXACL. The caller then handles the value
+// of each ACL name itself.
+type XattrPolicy struct {
+	// POSIXACL accepts system.posix_acl_access and system.posix_acl_default.
+	POSIXACL bool
+}
+
+// IsPOSIXACLName reports whether name is one of the two POSIX ACL names.
+func IsPOSIXACLName(name string) bool {
+	return name == linux.XATTR_NAME_POSIX_ACL_ACCESS || name == linux.XATTR_NAME_POSIX_ACL_DEFAULT
+}
+
+// CheckPrefix accepts the names that the policy allows and rejects all other
+// names with EOPNOTSUPP.
+func (p XattrPolicy) CheckPrefix(name string) error {
 	for _, prefix := range xattrPrefixes {
 		if strings.HasPrefix(name, prefix) {
 			return nil
 		}
 	}
+	if p.POSIXACL && IsPOSIXACLName(name) {
+		return nil
+	}
 	return linuxerr.EOPNOTSUPP
+}
+
+// CheckXattrPrefix accepts the user, trusted, and security extended attribute
+// namespaces and rejects all other prefixes with EOPNOTSUPP. It is the policy
+// of hostfs, which refuses the POSIX ACL names.
+func CheckXattrPrefix(name string) error {
+	return XattrPolicy{}.CheckPrefix(name)
 }
 
 // CheckXattrName validates the length and namespace prefix of name.
@@ -167,14 +192,15 @@ func RemoveXattrMap(cur map[string][]byte, name string) (map[string][]byte, erro
 	return next, nil
 }
 
-// FilterXattrList filters extended attribute names for a caller with creds and
-// validates that the NUL-terminated list fits within size when size is non-zero.
-func FilterXattrList(all []string, creds *auth.Credentials, size uint64) ([]string, error) {
+// FilterList filters extended attribute names for a caller with creds under
+// the policy p, and it validates that the NUL-terminated list fits within size
+// when size is non-zero.
+func (p XattrPolicy) FilterList(all []string, creds *auth.Credentials, size uint64) ([]string, error) {
 	haveCap := creds.HasRootCapability(linux.CAP_SYS_ADMIN)
 	names := make([]string, 0, len(all))
 	listSize := 0
 	for _, name := range all {
-		if CheckXattrPrefix(name) != nil {
+		if p.CheckPrefix(name) != nil {
 			continue
 		}
 		if !haveCap && strings.HasPrefix(name, linux.XATTR_TRUSTED_PREFIX) {
@@ -189,15 +215,28 @@ func FilterXattrList(all []string, creds *auth.Credentials, size uint64) ([]stri
 	return names, nil
 }
 
+// FilterXattrList filters extended attribute names with the policy of hostfs,
+// which refuses the POSIX ACL names.
+func FilterXattrList(all []string, creds *auth.Credentials, size uint64) ([]string, error) {
+	return XattrPolicy{}.FilterList(all, creds, size)
+}
+
 // CheckGetXattr validates file read permissions, attribute prefix, and xattr
-// read permissions for getxattr.
+// read permissions for getxattr, with the policy of hostfs.
 func CheckGetXattr(creds *auth.Credentials, mode linux.FileMode, uid auth.KUID, gid auth.KGID, name string) error {
+	return XattrPolicy{}.CheckGet(creds, mode, uid, gid, nil, name)
+}
+
+// CheckGet validates file read permissions, attribute prefix, and xattr read
+// permissions for getxattr. acl is the access ACL of the file, or nil when the
+// file has none.
+func (p XattrPolicy) CheckGet(creds *auth.Credentials, mode linux.FileMode, uid auth.KUID, gid auth.KGID, acl *vfs.PosixACL, name string) error {
 	if vfs.XattrReadNeedsFilePermission(name) {
-		if err := vfs.GenericCheckPermissions(creds, vfs.MayRead, mode, nil, uid, gid); err != nil {
+		if err := vfs.GenericCheckPermissions(creds, vfs.MayRead, mode, acl, uid, gid); err != nil {
 			return err
 		}
 	}
-	if err := CheckXattrPrefix(name); err != nil {
+	if err := p.CheckPrefix(name); err != nil {
 		return err
 	}
 	return vfs.CheckXattrPermissions(creds, vfs.MayRead, mode, uid, name)
@@ -217,12 +256,20 @@ func FinishGetXattr(creds *auth.Credentials, opts *vfs.GetXattrOptions, raw []by
 }
 
 // CheckSetXattr validates the attribute prefix, file write permissions, and
-// xattr write permissions for setxattr and removexattr.
+// xattr write permissions for setxattr and removexattr, with the policy of
+// hostfs.
 func CheckSetXattr(creds *auth.Credentials, mode linux.FileMode, uid auth.KUID, gid auth.KGID, name string) error {
-	if err := CheckXattrPrefix(name); err != nil {
+	return XattrPolicy{}.CheckSet(creds, mode, uid, gid, nil, name)
+}
+
+// CheckSet validates the attribute prefix, file write permissions, and xattr
+// write permissions for setxattr. acl is the access ACL of the file, or nil
+// when the file has none.
+func (p XattrPolicy) CheckSet(creds *auth.Credentials, mode linux.FileMode, uid auth.KUID, gid auth.KGID, acl *vfs.PosixACL, name string) error {
+	if err := p.CheckPrefix(name); err != nil {
 		return err
 	}
-	if err := vfs.GenericCheckPermissions(creds, vfs.MayWrite, mode, nil, uid, gid); err != nil {
+	if err := vfs.GenericCheckPermissions(creds, vfs.MayWrite, mode, acl, uid, gid); err != nil {
 		return err
 	}
 	return vfs.CheckXattrPermissions(creds, vfs.MayWrite, mode, uid, name)
@@ -237,9 +284,15 @@ func PrepareSetXattrValue(creds *auth.Credentials, uid auth.KUID, gid auth.KGID,
 }
 
 // CheckRemoveXattr validates the attribute prefix, file write permissions, and
-// xattr write permissions for removexattr.
+// xattr write permissions for removexattr, with the policy of hostfs.
 func CheckRemoveXattr(creds *auth.Credentials, mode linux.FileMode, uid auth.KUID, gid auth.KGID, name string) error {
-	return CheckSetXattr(creds, mode, uid, gid, name)
+	return XattrPolicy{}.CheckRemove(creds, mode, uid, gid, nil, name)
+}
+
+// CheckRemove validates the attribute prefix, file write permissions, and xattr
+// write permissions for removexattr. acl is the access ACL of the file, or nil.
+func (p XattrPolicy) CheckRemove(creds *auth.Credentials, mode linux.FileMode, uid auth.KUID, gid auth.KGID, acl *vfs.PosixACL, name string) error {
+	return p.CheckSet(creds, mode, uid, gid, acl, name)
 }
 
 // StatxAttr holds the inode attributes used to populate a linux.Statx record.
@@ -308,12 +361,28 @@ func ResolveStatxTimestamp(ts, now linux.StatxTimestamp) linux.StatxTimestamp {
 	return ts
 }
 
-// CheckSetStat validates the SetStat mask and caller permissions.
+// CheckSetStat validates the SetStat mask and caller permissions for a file
+// without an access ACL.
 func CheckSetStat(ctx context.Context, creds *auth.Credentials, opts *vfs.SetStatOptions, mode linux.FileMode, uid auth.KUID, gid auth.KGID) error {
+	return CheckSetStatACL(ctx, creds, opts, FileAccess{Mode: mode, UID: uid, GID: gid})
+}
+
+// FileAccess holds the attributes of a file that decide the access to it.
+type FileAccess struct {
+	Mode linux.FileMode
+	// ACL is the access ACL of the file, or nil when the file has none.
+	ACL *vfs.PosixACL
+	UID auth.KUID
+	GID auth.KGID
+}
+
+// CheckSetStatACL validates the SetStat mask and caller permissions for a file
+// with the attributes of file.
+func CheckSetStatACL(ctx context.Context, creds *auth.Credentials, opts *vfs.SetStatOptions, file FileAccess) error {
 	if opts.Stat.Mask&^SupportedSetStatMask != 0 {
 		return linuxerr.EPERM
 	}
-	return vfs.CheckSetStat(ctx, creds, opts, mode, nil, uid, gid)
+	return vfs.CheckSetStat(ctx, creds, opts, file.Mode, file.ACL, file.UID, file.GID)
 }
 
 // CheckTruncateFileType validates that mode names a regular file for STATX_SIZE.

@@ -83,6 +83,12 @@ func (*partitionsData) Generate(ctx context.Context, buf *bytes.Buffer) error {
 func writePartitions(buf *bytes.Buffer, disks []*blockdev.Device) {
 	buf.WriteString("major minor  #blocks  name\n\n")
 	for _, d := range disks {
-		fmt.Fprintf(buf, "%4d  %7d %10d %s\n", d.Major, d.Minor, d.Sectors()/(1024/blockdev.SectorSize), d.Name)
+		sectors := d.Sectors()
+		// A named disk without capacity has no line. Linux omits a disk without
+		// capacity from /proc/partitions. The virtio disks keep their lines.
+		if d.Named() && sectors == 0 {
+			continue
+		}
+		fmt.Fprintf(buf, "%4d  %7d %10d %s\n", d.Major, d.Minor, sectors/(1024/blockdev.SectorSize), d.Name)
 	}
 }

@@ -21,9 +21,22 @@ import (
 
 	"z.gfire.dev/gvx/ext/extensions/gpu/gpuproto"
 	"z.gfire.dev/gvx/pkg/atomicbitops"
+	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/log"
+	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/ktime"
 	"z.gfire.dev/gvx/pkg/waiter"
 )
+
+// kernelMonotonicClock returns the CLOCK_MONOTONIC clock of the kernel of ctx.
+// It returns nil when ctx has no kernel with a timekeeper.
+func kernelMonotonicClock(ctx context.Context) ktime.Clock {
+	k := kernel.KernelFromContext(ctx)
+	if k == nil || k.Timekeeper() == nil {
+		return nil
+	}
+	return k.MonotonicClock()
+}
 
 var (
 	errContextDead   = errors.New("virtgpu: context dead")
@@ -32,27 +45,59 @@ var (
 
 // fence is one renderer fence. It signals once: when the renderer retires it
 // or a later fence of its ring, when its context ends, or on FenceTimeout.
+//
+// With FENCE_FD_OUT, the guest can reach f through its sync file before submit
+// assigns id and timer. So sync file code reads ctxID, ring, and clock, which
+// never change after construction, and the atomic fields and queue. It reads
+// id only after it saw committed set.
 type fence struct {
-	id       uint64
-	ring     uint32
+	ctxID uint32
+	ring  uint32
+	// clock gives the guest time of the signal. It is nil when the context
+	// of f has no guest clock.
+	clock ktime.Clock
+
+	// id is assigned under fileContext.submitMu before the renderer gets f.
+	id uint64
+	// committed is set after the renderer accepted the submit of f. Then id
+	// is final.
+	committed atomicbitops.Bool
+
+	// claimed is set by the first call of signal.
+	claimed atomicbitops.Bool
+	// signalNS is the guest time of the signal in nanoseconds. signal stores
+	// it before it sets signaled.
+	signalNS atomicbitops.Int64
 	signaled atomicbitops.Bool
 	queue    waiter.Queue
 	// timer fires fenceTimedOut if f stays pending past FenceTimeout.
 	// Assigned under fileContext.fenceMu before f is published to any list.
-	// With FENCE_FD_OUT, the guest can reach f through its sync file before
-	// submit assigns id and timer. Sync file code reads only signaled and queue.
 	timer *time.Timer
 }
 
-// signal marks f done, stops its timeout timer, and wakes its waiters. A
-// second call does nothing.
+// signal records the guest time, marks f done, stops its timeout timer, and
+// wakes its waiters. A second call does nothing.
 func (f *fence) signal() {
-	if f.signaled.CompareAndSwap(false, true) {
-		if f.timer != nil {
-			f.timer.Stop()
-		}
-		f.queue.Notify(waiter.ReadableEvents)
+	if !f.claimed.CompareAndSwap(false, true) {
+		return
 	}
+	if f.clock != nil {
+		f.signalNS.Store(f.clock.Now().Nanoseconds())
+	}
+	f.signaled.Store(true)
+	if f.timer != nil {
+		f.timer.Stop()
+	}
+	f.queue.Notify(waiter.ReadableEvents)
+}
+
+// signalTime returns the guest time of the signal of f in nanoseconds. It
+// returns false while f is active.
+func (f *fence) signalTime() (int64, bool) {
+	if !f.signaled.Load() {
+		return 0, false
+	}
+	return f.signalNS.Load(), true
 }
 
 // addPending arms f's timeout timer and appends f to the pending list of

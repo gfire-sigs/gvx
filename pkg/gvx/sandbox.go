@@ -42,6 +42,7 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/ext4lite"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/hostfs"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/sys"
+	"z.gfire.dev/gvx/pkg/sentry/inet"
 	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/pgalloc"
@@ -164,12 +165,14 @@ type Sandbox struct {
 	initWorkDir          string
 	initHomeDir          string
 	shmImporter          *shm.Importer
+	rootNetNS            *inet.Namespace
 	boundExts            []boundExtEntry
 	extHelpers           []*HelperProcess
 	extRecvMsgFDs        []int
 	extDevices           deviceGrants
 	extSysfsTopologies   []sys.TopologyAddition
 	extCheckpointBlocked bool
+	extCheckpointReason  string
 	extStopTimeout       time.Duration
 	streamAbort          atomic.Bool
 	stopping             bool          // protected by mu: terminal shutdown started; rejects new Pause
@@ -179,6 +182,10 @@ type Sandbox struct {
 	closed               bool
 	closeAttempt         *closeAttempt
 	closeErr             error
+
+	// inputTouch is the touch screen and the rate limit of input.touch. The
+	// zero value is ready for use.
+	inputTouch inputTouch
 }
 
 type closeAttempt struct {
@@ -1029,7 +1036,9 @@ func (s *Sandbox) Close() error {
 		// startup waiters on runDone before draining ServeControl.
 		s.closeRunDone()
 	}
-	if len(s.boundExts) > 0 {
+	// The built-in extensions hold no host resource and stop no kernel. A sandbox
+	// whose only bound extensions are built in keeps the legacy Close.
+	if hasUserExtension(s.boundExts) {
 		s.mu.Unlock()
 		return s.closeWithExtensions(attempt, stopTimeout)
 	}
@@ -1068,6 +1077,9 @@ func (s *Sandbox) Close() error {
 	errs := s.closeControlEndpoints()
 	s.closeRPCMounts()
 	s.closeUnixForwards()
+	if extErr := s.closeBoundExtensions(true); extErr != nil {
+		errs = append(errs, extErr)
+	}
 	s.mu.Lock()
 
 	if s.restoredKernel != nil {
@@ -1077,6 +1089,7 @@ func (s *Sandbox) Close() error {
 		}
 		s.restoredKernel = nil
 	}
+	s.rootNetNS = nil
 
 	if s.netStack != nil {
 		// Stack.Close leaves the link endpoints open. Close the links that

@@ -21,7 +21,7 @@ package iouring
 // Ring.mu. Every write of these fields after publication therefore holds
 // Ring.mu, through the helpers below or inside an existing Ring.mu section.
 // Only the goroutine that owns req's state (the issuer, the claim winner, or
-// the futex watcher after tryEnterIssuingFromWaiting) writes them, so that
+// the futex watcher after tryWinCompletionFromWaiting) writes them, so that
 // goroutine may read them without Ring.mu.
 
 // takeLinkTimeout detaches and returns req's LINK_TIMEOUT. The caller owns
@@ -70,7 +70,7 @@ func (r *Ring) setFutexWatch(req *Request, ws *futexWatchState, paused bool) {
 func (r *Ring) pauseFutexIfQuiescing(req *Request) (paused, waited bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	paused = r.registry.isQuiescing()
+	paused = r.registry != nil && (r.registry.isQuiescing() || r.registry.pool.isAbortingDrops())
 	req.futexWS, req.futexPaused = nil, paused
 	if paused {
 		waited = req.tryWaitFromIssuing()

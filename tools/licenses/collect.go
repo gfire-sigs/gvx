@@ -23,8 +23,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
+	"sync"
 )
 
 // Names of the components that do not come from a module path.
@@ -218,8 +220,44 @@ func goEnv(root string) (goroot, goVersion string, err error) {
 	return env.GOROOT, env.GOVERSION, nil
 }
 
-// collectInventory runs go list for each shipped target with CGO_ENABLED=0.
+type listJob struct {
+	dir, gowork, tags, goos, goarch string
+}
+
+// collectInventory runs go list for each shipped target with CGO_ENABLED=0
+// across both the core rungvx binary (./cmd/rungvx) and the extended binary
+// (./ext/cmd/rungvx with -tags ext_all and, on Linux, -tags ext_all,nvproxy).
 func collectInventory(root string) (inventory, error) {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return inventory{}, fmt.Errorf("resolve repository root: %w", err)
+	}
+	extDir := filepath.Join(absRoot, "ext")
+	extWork := filepath.Join(extDir, "go.work")
+
+	var jobs []listJob
+	for _, t := range shippedTargets {
+		jobs = append(jobs, listJob{dir: absRoot, gowork: "off", goos: t.goos, goarch: t.goarch})
+		for _, tags := range extBuildTags(t.goos) {
+			jobs = append(jobs, listJob{dir: extDir, gowork: extWork, tags: tags, goos: t.goos, goarch: t.goarch})
+		}
+	}
+
+	results := make([][]listedPackage, len(jobs))
+	errs := make([]error, len(jobs))
+	sem := make(chan struct{}, max(1, min(len(jobs), runtime.GOMAXPROCS(0))))
+	var wg sync.WaitGroup
+	for i, job := range jobs {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(idx int, j listJob) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			results[idx], errs[idx] = goList(j.dir, j.gowork, j.tags, j.goos, j.goarch)
+		}(i, job)
+	}
+	wg.Wait()
+
 	inv := inventory{
 		modules:     map[string]*listedModule{},
 		moduleDirs:  map[string]map[string]bool{},
@@ -227,30 +265,40 @@ func collectInventory(root string) (inventory, error) {
 		stdPackages: map[string]bool{},
 		embeds:      map[string]embedEntry{},
 	}
-	for _, t := range shippedTargets {
-		pkgs, err := goList(root, t.goos, t.goarch)
-		if err != nil {
-			return inventory{}, err
+	for i := range jobs {
+		if errs[i] != nil {
+			return inventory{}, errs[i]
 		}
-		for _, p := range pkgs {
-			if err := inv.add(p); err != nil {
-				return inventory{}, err
-			}
+		if err := inv.addAll(results[i]); err != nil {
+			return inventory{}, err
 		}
 	}
 	return inv, nil
 }
 
-// goList returns the packages that rungvx links for one target.
-func goList(root, goos, goarch string) ([]listedPackage, error) {
-	cmd := exec.Command("go", "list", "-deps", "-json", "./cmd/rungvx")
-	cmd.Dir = root
-	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS="+goos, "GOARCH="+goarch)
+// extBuildTags returns the build tag sets used for ./ext/cmd/rungvx on goos.
+func extBuildTags(goos string) []string {
+	if goos == "linux" {
+		return []string{"ext_all", "ext_all,nvproxy"}
+	}
+	return []string{"ext_all"}
+}
+
+// goList returns the packages that ./cmd/rungvx links in dir for one target.
+func goList(dir, gowork, tags, goos, goarch string) ([]listedPackage, error) {
+	args := []string{"list", "-deps", "-json"}
+	if tags != "" {
+		args = append(args, "-tags", tags)
+	}
+	args = append(args, "./cmd/rungvx")
+	cmd := exec.Command("go", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOWORK="+gowork, "GOOS="+goos, "GOARCH="+goarch)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("go list for %s/%s: %w: %s", goos, goarch, err, strings.TrimSpace(stderr.String()))
+		return nil, fmt.Errorf("go list (%s, tags=%q) for %s/%s: %w: %s", dir, tags, goos, goarch, err, strings.TrimSpace(stderr.String()))
 	}
 	dec := json.NewDecoder(&stdout)
 	var pkgs []listedPackage
@@ -260,11 +308,21 @@ func goList(root, goos, goarch string) ([]listedPackage, error) {
 			if errors.Is(err, io.EOF) {
 				break
 			}
-			return nil, fmt.Errorf("go list for %s/%s: %w", goos, goarch, err)
+			return nil, fmt.Errorf("go list (%s, tags=%q) for %s/%s: %w", dir, tags, goos, goarch, err)
 		}
 		pkgs = append(pkgs, p)
 	}
 	return pkgs, nil
+}
+
+// addAll merges pkgs into the inventory.
+func (inv *inventory) addAll(pkgs []listedPackage) error {
+	for _, p := range pkgs {
+		if err := inv.add(p); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // add merges one package into the inventory.
@@ -283,6 +341,9 @@ func (inv *inventory) add(p listedPackage) error {
 		owner = gvisorName
 	default:
 		owner = p.Module.Path
+		if prev, ok := inv.modules[owner]; ok && prev.Version != p.Module.Version {
+			return fmt.Errorf("module %s has mismatched versions %s and %s across rungvx builds", owner, prev.Version, p.Module.Version)
+		}
 		inv.modules[owner] = p.Module
 		if inv.moduleDirs[owner] == nil {
 			inv.moduleDirs[owner] = map[string]bool{}

@@ -81,10 +81,18 @@ func skipWhenFixedAddressRefused(t *testing.T, what string, err error) {
 // returns the exit code and the output, and the error of New or Run.
 func runHostProgram(t *testing.T, plat gvx.PlatformType, path string, argv, envv []string) (code int, stdout, stderr string, err error) {
 	t.Helper()
+	return runHostProgramConfig(t, plat, path, argv, envv, nil)
+}
+
+// runHostProgramConfig is runHostProgram with a change to the config. The
+// change runs after the defaults are set and before New. A nil change keeps
+// the defaults.
+func runHostProgramConfig(t *testing.T, plat gvx.PlatformType, path string, argv, envv []string, change func(*gvx.Config)) (code int, stdout, stderr string, err error) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	var outBuf, errBuf bytes.Buffer
-	sb, err := gvx.New(ctx, gvx.Config{
+	cfg := gvx.Config{
 		Platform:            plat,
 		NetworkMode:         gvx.NetModeNone,
 		OCICacheDir:         sharedCacheDir(t),
@@ -94,7 +102,11 @@ func runHostProgram(t *testing.T, plat gvx.PlatformType, path string, argv, envv
 		Stdout:              &outBuf,
 		Stderr:              &errBuf,
 		DisableHostLockdown: true,
-	})
+	}
+	if change != nil {
+		change(&cfg)
+	}
+	sb, err := gvx.New(ctx, cfg)
 	if err != nil {
 		return 0, "", "", err
 	}

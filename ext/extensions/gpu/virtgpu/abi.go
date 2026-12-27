@@ -346,3 +346,103 @@ var (
 	cmdVirtgpuResourceCreateBlob = linux.IOWR(drmIoctlBase, nrVirtgpuResourceCreateBlob, uint32(unsafe.Sizeof(virtgpuResourceCreateBlob{})))
 	cmdVirtgpuContextInit        = linux.IOWR(drmIoctlBase, nrVirtgpuContextInit, uint32(unsafe.Sizeof(virtgpuContextInit{})))
 )
+
+// drmPrimeHandle is struct drm_prime_handle.
+type drmPrimeHandle struct {
+	Handle uint32
+	Flags  uint32
+	FD     int32
+}
+
+// Flags of PRIME_HANDLE_TO_FD. They have the values of O_CLOEXEC and O_RDWR, and
+// they apply to the new descriptor and its file.
+const (
+	drmCloexec = 0x80000 // DRM_CLOEXEC
+	drmRdwr    = 0x2     // DRM_RDWR
+)
+
+// Values of DRM_CAP_PRIME.
+const (
+	drmPrimeCapImport = 1 // DRM_PRIME_CAP_IMPORT
+	drmPrimeCapExport = 2 // DRM_PRIME_CAP_EXPORT
+)
+
+// dmaBufIoctlType is the ioctl type of a DMA buffer file. Request 0 of that
+// type is DMA_BUF_IOCTL_SYNC.
+const dmaBufIoctlType = 'b'
+
+// dmaBufSync is struct dma_buf_sync, the argument of DMA_BUF_IOCTL_SYNC. Its one
+// member holds the access flags. The device reads it and uses no flag.
+type dmaBufSync struct {
+	Flags uint64
+}
+
+// cmdDMABufSync is DMA_BUF_IOCTL_SYNC: the argument goes to the device, and it
+// has the 8 bytes of dmaBufSync.
+var cmdDMABufSync = linux.IOW(dmaBufIoctlType, 0, uint32(unsafe.Sizeof(dmaBufSync{})))
+
+// Requests of the two PRIME calls. The sizes and numbers match drm_prime_handle.
+var (
+	cmdPrimeHandleToFD = linux.IOWR(drmIoctlBase, nrPrimeHandleToFD, uint32(unsafe.Sizeof(drmPrimeHandle{})))
+	cmdPrimeFDToHandle = linux.IOWR(drmIoctlBase, nrPrimeFDToHandle, uint32(unsafe.Sizeof(drmPrimeHandle{})))
+)
+
+// Sync file uAPI. The layouts come from the public documentation of the DMA
+// fence uABI. Each field is little-endian. The request numbers are the values
+// that the Android guest sends: 0xc0303e03 and 0xc0383e04.
+const (
+	// syncIoctlType is the ioctl type of a sync file.
+	syncIoctlType = '>'
+
+	nrSyncMerge    = 3 // SYNC_IOC_MERGE
+	nrSyncFileInfo = 4 // SYNC_IOC_FILE_INFO
+
+	// syncNameLen is the size of each name field. A name ends with a zero
+	// byte within these bytes.
+	syncNameLen = 32
+
+	// syncDriverName is the driver_name of each fence of the device.
+	syncDriverName = "virtio_gpu"
+
+	// Values of the status fields.
+	syncStatusActive   = 0
+	syncStatusSignaled = 1
+)
+
+// Layout of struct sync_merge_data.
+const (
+	syncMergeDataSize = 48
+	syncMergeNameOff  = 0  // char name[32], the name of the new file
+	syncMergeFD2Off   = 32 // __s32 fd2, the second sync file
+	syncMergeFenceOff = 36 // __s32 fence, the new descriptor (output)
+	syncMergeFlagsOff = 40 // __u32 flags, must be 0
+	syncMergePadOff   = 44 // __u32 pad, must be 0
+)
+
+// Layout of struct sync_file_info.
+const (
+	syncFileInfoSize         = 56
+	syncFileInfoNameOff      = 0  // char name[32]
+	syncFileInfoStatusOff    = 32 // __s32 status
+	syncFileInfoFlagsOff     = 36 // __u32 flags, must be 0
+	syncFileInfoNumFencesOff = 40 // __u32 num_fences
+	syncFileInfoPadOff       = 44 // __u32 pad, must be 0
+	syncFileInfoFencesOff    = 48 // __u64 sync_fence_info, the address of the records
+)
+
+// Layout of struct sync_fence_info, one record of SYNC_IOC_FILE_INFO.
+const (
+	syncFenceInfoSize          = 80
+	syncFenceInfoObjNameOff    = 0  // char obj_name[32]
+	syncFenceInfoDriverNameOff = 32 // char driver_name[32]
+	syncFenceInfoStatusOff     = 64 // __s32 status
+	syncFenceInfoFlagsOff      = 68 // __u32 flags
+	syncFenceInfoTimestampOff  = 72 // __u64 timestamp_ns
+)
+
+// Requests of a sync file. Every other request, also one with the number of
+// these and another size or direction, gives ENOTTY.
+var (
+	cmdSyncMerge    = linux.IOWR(syncIoctlType, nrSyncMerge, syncMergeDataSize)
+	cmdSyncFileInfo = linux.IOWR(syncIoctlType, nrSyncFileInfo, syncFileInfoSize)
+)

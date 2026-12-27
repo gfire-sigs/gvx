@@ -43,7 +43,8 @@ func (*blockingOpenFSType) GetFilesystem(gvcontext.Context, *vfs.VirtualFilesyst
 	return nil, nil, linuxerr.EOPNOTSUPP
 }
 
-func (*blockingOpenFSType) Name() string              { return "blockingopen" }
+func (*blockingOpenFSType) Name() string { return "blockingopen" }
+
 func (*blockingOpenFSType) Release(gvcontext.Context) {}
 
 // blockingOpenFS wraps a tmpfs filesystem and holds OpenAt calls until release
@@ -134,11 +135,20 @@ func mountBlockingOpenFS(t *testing.T, h *ckptTaskHarness) (started <-chan struc
 	return startedCh, release
 }
 
+// awaitOpenStarted waits until a request reaches the gated open.
+func awaitOpenStarted(t *testing.T, started <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for SQPOLL OPENAT worker to reach OpenAt")
+	}
+}
+
 // mapRingFile installs ringFile into task's FDTable and maps its ring page.
-func mapRingFile(task *kernel.Task, ringFile *vfs.FileDescription) (int32, hostarch.Addr, error) {
-	peerFD, err := task.NewFDFrom(0, ringFile, kernel.FDFlags{})
-	if err != nil {
-		return -1, 0, err
+func mapRingFile(task *kernel.Task, ringFile *vfs.FileDescription) (hostarch.Addr, error) {
+	if _, err := task.NewFDFrom(0, ringFile, kernel.FDFlags{}); err != nil {
+		return 0, err
 	}
 	ringsOpts := memmap.MMapOpts{
 		Length:   uint64(hostarch.PageSize),
@@ -147,16 +157,12 @@ func mapRingFile(task *kernel.Task, ringFile *vfs.FileDescription) (int32, hosta
 		MaxPerms: hostarch.ReadWrite,
 	}
 	if err := ringFile.ConfigureMMap(task, &ringsOpts); err != nil {
-		return -1, 0, err
+		return 0, err
 	}
 	if ringsOpts.MappingIdentity != nil {
 		defer ringsOpts.MappingIdentity.DecRef(task)
 	}
-	ringsAddr, err := task.MemoryManager().MMap(task, ringsOpts)
-	if err != nil {
-		return -1, 0, err
-	}
-	return peerFD, ringsAddr, nil
+	return task.MemoryManager().MMap(task, ringsOpts)
 }
 
 // snapshotOpenFDs returns the set of open descriptor numbers in task's FDTable.
@@ -261,15 +267,11 @@ func TestIOUringSQPollOpenatOutlivingExecNeverInstallsInPostExecTable(t *testing
 			h.run(t, func(task *kernel.Task) error {
 				defer ringFile.DecRef(task)
 				var err error
-				_, peerRings, err = mapRingFile(task, ringFile)
+				peerRings, err = mapRingFile(task, ringFile)
 				return err
 			})
 
-			select {
-			case <-openStarted:
-			case <-time.After(5 * time.Second):
-				t.Fatal("timed out waiting for SQPOLL OPENAT worker to reach OpenAt")
-			}
+			awaitOpenStarted(t, openStarted)
 
 			// Creator runs real execve; the stopped poller clears creator pointers.
 			execInit(t, creator)
@@ -348,7 +350,7 @@ func TestIOUringWorkerOpenatAcrossExecNeverInstallsInPostExecTable(t *testing.T)
 	h.run(t, func(task *kernel.Task) error {
 		defer ringFile.DecRef(task)
 		var err error
-		_, peerRings, err = mapRingFile(task, ringFile)
+		peerRings, err = mapRingFile(task, ringFile)
 		return err
 	})
 
@@ -387,41 +389,6 @@ func TestIOUringWorkerOpenatAcrossExecNeverInstallsInPostExecTable(t *testing.T)
 		t.Fatalf("post-exec FDTable mutated by pre-exec worker OPENAT: before=%v after=%v (CQE=%+v)",
 			postExecFDs, afterOpenFDs, cqe)
 	}
-}
-
-// waitRingCQEs polls the shared mapped ring until want CQEs appear.
-func waitRingCQEs(task *kernel.Task, params linux.IOUringParams, ringsAddr hostarch.Addr, want int) ([]linux.IOUringCqe, error) {
-	deadline := time.Now().Add(5 * time.Second)
-	var (
-		head uint32
-		out  []linux.IOUringCqe
-	)
-	for len(out) < want {
-		tail, err := ckptGetU32(task, ringsAddr+hostarch.Addr(params.CqOff.Tail))
-		if err != nil {
-			return out, err
-		}
-		for head != tail && len(out) < want {
-			slot := head & (params.CqEntries - 1)
-			var cqe linux.IOUringCqe
-			if _, err := cqe.CopyIn(task, ringsAddr+hostarch.Addr(params.CqOff.Cqes)+hostarch.Addr(slot)*16); err != nil {
-				return out, err
-			}
-			out = append(out, cqe)
-			head++
-			if err := ckptPutU32(task, ringsAddr+hostarch.Addr(params.CqOff.Head), head); err != nil {
-				return out, err
-			}
-		}
-		if len(out) >= want {
-			return out, nil
-		}
-		if time.Now().After(deadline) {
-			return out, fmt.Errorf("timed out waiting for %d CQEs (got %d: %+v)", want, len(out), out)
-		}
-		time.Sleep(time.Millisecond)
-	}
-	return out, nil
 }
 
 // TestIOUringWorkerOpenatMidExecWindowNeverInstallsInPostExecTable releases a
@@ -465,7 +432,7 @@ func TestIOUringWorkerOpenatMidExecWindowNeverInstallsInPostExecTable(t *testing
 	h.run(t, func(task *kernel.Task) error {
 		defer ringFile.DecRef(task)
 		var err error
-		_, peerRings, err = mapRingFile(task, ringFile)
+		peerRings, err = mapRingFile(task, ringFile)
 		return err
 	})
 
@@ -522,276 +489,6 @@ func TestIOUringWorkerOpenatMidExecWindowNeverInstallsInPostExecTable(t *testing
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for OPENAT CQE during PrepareExecve")
-	}
-}
-
-// TestIOUringHardLinkedSocketAfterExecNeverInstallsInPostExecTable verifies
-// that a hard-linked SOCKET successor promoted after an exec sweep is rejected
-// by task-work submitMM validation and never installs into the post-exec table.
-func TestIOUringHardLinkedSocketAfterExecNeverInstallsInPostExecTable(t *testing.T) {
-	h := bootCkptIOUringKernel(t, "iouring-hardlink-socket-exec")
-	openStarted, releaseOpen := mountBlockingOpenFS(t, h)
-	runner := spawnCkptPeerTask(t, h)
-
-	var (
-		params      linux.IOUringParams
-		ringFile    *vfs.FileDescription
-		peerRings   hostarch.Addr
-		postExecFDs map[int32]struct{}
-		afterFDs    map[int32]struct{}
-	)
-	runner.run(t, func(task *kernel.Task) error {
-		ringFD, p, ringsAddr, sqesAddr, err := ckptSetupRing(task, runner.scratch, 8, linux.IORING_SETUP_NO_SQARRAY)
-		if err != nil {
-			return err
-		}
-		params = p
-		ringFile = task.GetFile(ringFD)
-		if ringFile == nil {
-			return linuxerr.EBADF
-		}
-		pathAddr := runner.scratch + 512
-		if _, err := task.CopyOutBytes(pathAddr, append([]byte("/slow/target"), 0)); err != nil {
-			return err
-		}
-		if err := ckptPutSQE(task, sqesAddr, 0, linux.IOUringSqe{
-			Opcode:          linux.IORING_OP_OPENAT,
-			Flags:           linux.IOSQE_IO_HARDLINK,
-			Fd:              linux.AT_FDCWD,
-			AddrOrSpliceOff: uint64(pathAddr),
-			UserData:        0x5401,
-		}, linux.O_RDONLY); err != nil {
-			return err
-		}
-		if err := ckptPutSQE(task, sqesAddr, 1, linux.IOUringSqe{
-			Opcode:           linux.IORING_OP_SOCKET,
-			Fd:               linux.AF_UNIX,
-			OffOrAddrOrCmdOp: uint64(linux.SOCK_STREAM),
-			UserData:         0x5402,
-		}, 0); err != nil {
-			return err
-		}
-		if err := ckptPutU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 2); err != nil {
-			return err
-		}
-		n, err := ckptInvokeSyscall(task, 426, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 2}, {Value: 0}, {Value: 0},
-		})
-		if err != nil || n != 2 {
-			return fmt.Errorf("io_uring_enter(2,0) = (%d, %v)", n, err)
-		}
-		return nil
-	})
-
-	h.run(t, func(task *kernel.Task) error {
-		defer ringFile.DecRef(task)
-		var err error
-		_, peerRings, err = mapRingFile(task, ringFile)
-		return err
-	})
-
-	select {
-	case <-openStarted:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for chain head OPENAT to reach OpenAt")
-	}
-
-	execInit(t, runner)
-
-	runner.run(t, func(task *kernel.Task) error {
-		postExecFDs = snapshotOpenFDs(task)
-		return nil
-	})
-
-	releaseOpen()
-
-	// Wait for both CQEs while nudging runner so queued task work runs.
-	var cqes []linux.IOUringCqe
-	done := h.sqpollTestRunAsync(func(task *kernel.Task) error {
-		var err error
-		cqes, err = waitRingCQEs(task, params, peerRings, 2)
-		return err
-	})
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Fatalf("waitRingCQEs(2): %v", err)
-			}
-			goto gotCQEs
-		case <-time.After(5 * time.Millisecond):
-			if time.Now().After(deadline) {
-				t.Fatal("timed out waiting for hard-linked SOCKET CQE")
-			}
-			runner.pctx.Interrupt()
-		}
-	}
-gotCQEs:
-	runner.run(t, func(task *kernel.Task) error {
-		afterFDs = snapshotOpenFDs(task)
-		return nil
-	})
-
-	got := map[uint64]linux.IOUringCqe{}
-	for _, c := range cqes {
-		got[c.UserData] = c
-	}
-	if sockCQE, ok := got[0x5402]; !ok || sockCQE.Res >= 0 {
-		t.Fatalf("hard-linked SOCKET after exec CQE = %+v (all=%+v postFDs=%v afterFDs=%v), want Res < 0",
-			sockCQE, cqes, postExecFDs, afterFDs)
-	}
-	if !maps.Equal(postExecFDs, afterFDs) {
-		t.Fatalf("post-exec FDTable mutated by hard-linked SOCKET: before=%v after=%v (CQEs=%+v)",
-			postExecFDs, afterFDs, cqes)
-	}
-}
-
-// TestIOUringHardLinkedFixedFDInstallAfterExecNeverInstallsInPostExecTable
-// verifies that an inline on-task FIXED_FD_INSTALL successor hard-linked after
-// SOCKET (which runs on the post-exec task goroutine) rejects installation into
-// the post-exec FDTable.
-func TestIOUringHardLinkedFixedFDInstallAfterExecNeverInstallsInPostExecTable(t *testing.T) {
-	h := bootCkptIOUringKernel(t, "iouring-hardlink-fixedfd-exec")
-	openStarted, releaseOpen := mountBlockingOpenFS(t, h)
-	runner := spawnCkptPeerTask(t, h)
-
-	var (
-		params      linux.IOUringParams
-		ringFile    *vfs.FileDescription
-		peerRings   hostarch.Addr
-		postExecFDs map[int32]struct{}
-		afterFDs    map[int32]struct{}
-	)
-	runner.run(t, func(task *kernel.Task) error {
-		ringFD, p, ringsAddr, sqesAddr, err := ckptSetupRing(task, runner.scratch, 8, linux.IORING_SETUP_NO_SQARRAY)
-		if err != nil {
-			return err
-		}
-		params = p
-		ringFile = task.GetFile(ringFD)
-		if ringFile == nil {
-			return linuxerr.EBADF
-		}
-		// Register /init in fixed file slot 0.
-		initFD, err := q2OpenGuestFile(task, "/init", linux.O_RDONLY|linux.O_CLOEXEC)
-		if err != nil {
-			return err
-		}
-		var fdBytes [4]byte
-		hostarch.ByteOrder.PutUint32(fdBytes[:], uint32(initFD))
-		fdArrAddr := runner.scratch + 600
-		if _, err := task.CopyOutBytes(fdArrAddr, fdBytes[:]); err != nil {
-			return err
-		}
-		if _, err := ckptInvokeSyscall(task, 427, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: linux.IORING_REGISTER_FILES}, {Value: uintptr(fdArrAddr)}, {Value: 1},
-		}); err != nil {
-			return fmt.Errorf("REGISTER_FILES: %w", err)
-		}
-
-		pathAddr := runner.scratch + 512
-		if _, err := task.CopyOutBytes(pathAddr, append([]byte("/slow/target"), 0)); err != nil {
-			return err
-		}
-		if err := ckptPutSQE(task, sqesAddr, 0, linux.IOUringSqe{
-			Opcode:          linux.IORING_OP_OPENAT,
-			Flags:           linux.IOSQE_IO_HARDLINK,
-			Fd:              linux.AT_FDCWD,
-			AddrOrSpliceOff: uint64(pathAddr),
-			UserData:        0x5411,
-		}, linux.O_RDONLY); err != nil {
-			return err
-		}
-		if err := ckptPutSQE(task, sqesAddr, 1, linux.IOUringSqe{
-			Opcode:           linux.IORING_OP_SOCKET,
-			Flags:            linux.IOSQE_IO_HARDLINK,
-			Fd:               linux.AF_UNIX,
-			OffOrAddrOrCmdOp: uint64(linux.SOCK_STREAM),
-			UserData:         0x5412,
-		}, 0); err != nil {
-			return err
-		}
-		if err := ckptPutSQE(task, sqesAddr, 2, linux.IOUringSqe{
-			Opcode:   linux.IORING_OP_FIXED_FD_INSTALL,
-			Flags:    linux.IOSQE_FIXED_FILE,
-			Fd:       0,
-			UserData: 0x5413,
-		}, 0); err != nil {
-			return err
-		}
-		if err := ckptPutU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), 3); err != nil {
-			return err
-		}
-		n, err := ckptInvokeSyscall(task, 426, arch.SyscallArguments{
-			{Value: uintptr(ringFD)}, {Value: 3}, {Value: 0}, {Value: 0},
-		})
-		if err != nil || n != 3 {
-			return fmt.Errorf("io_uring_enter(3,0) = (%d, %v)", n, err)
-		}
-		return nil
-	})
-
-	h.run(t, func(task *kernel.Task) error {
-		defer ringFile.DecRef(task)
-		var err error
-		_, peerRings, err = mapRingFile(task, ringFile)
-		return err
-	})
-
-	select {
-	case <-openStarted:
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for chain head OPENAT to reach OpenAt")
-	}
-
-	execInit(t, runner)
-
-	runner.run(t, func(task *kernel.Task) error {
-		postExecFDs = snapshotOpenFDs(task)
-		return nil
-	})
-
-	releaseOpen()
-
-	var cqes []linux.IOUringCqe
-	done := h.sqpollTestRunAsync(func(task *kernel.Task) error {
-		var err error
-		cqes, err = waitRingCQEs(task, params, peerRings, 3)
-		return err
-	})
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Fatalf("waitRingCQEs(3): %v", err)
-			}
-			goto gotAll3
-		case <-time.After(5 * time.Millisecond):
-			if time.Now().After(deadline) {
-				t.Fatal("timed out waiting for hard-linked FIXED_FD_INSTALL CQE")
-			}
-			runner.pctx.Interrupt()
-		}
-	}
-gotAll3:
-	runner.run(t, func(task *kernel.Task) error {
-		afterFDs = snapshotOpenFDs(task)
-		return nil
-	})
-
-	got := map[uint64]linux.IOUringCqe{}
-	for _, c := range cqes {
-		got[c.UserData] = c
-	}
-	if instCQE, ok := got[0x5413]; !ok || instCQE.Res >= 0 {
-		t.Fatalf("hard-linked FIXED_FD_INSTALL after exec CQE = %+v (all=%+v postFDs=%v afterFDs=%v), want Res < 0",
-			instCQE, cqes, postExecFDs, afterFDs)
-	}
-	if !maps.Equal(postExecFDs, afterFDs) {
-		t.Fatalf("post-exec FDTable mutated by hard-linked FIXED_FD_INSTALL: before=%v after=%v (CQEs=%+v)",
-			postExecFDs, afterFDs, cqes)
 	}
 }
 

@@ -172,8 +172,11 @@ func testIOUringCheckpointRequeueVariant(t *testing.T, v requeueVariant) {
 			{Value: 0},
 			{Value: enterFlags},
 		})
-		if err != nil || n != toSubmit {
-			return fmt.Errorf("io_uring_enter = (%d, %v), want %d", n, err, toSubmit)
+		if err != nil {
+			return fmt.Errorf("io_uring_enter: %w", err)
+		}
+		if n != toSubmit {
+			return fmt.Errorf("io_uring_enter = %d, want %d", n, toSubmit)
 		}
 		return nil
 	})

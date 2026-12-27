@@ -17,15 +17,15 @@ package linux
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
-	"z.gfire.dev/gvx/pkg/sentry/kernel"
-
-	"sync"
-	"time"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
+	"z.gfire.dev/gvx/pkg/sentry/iouring"
+	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
 
 func TestIOUringRegisterSendMsgRing(t *testing.T) {
@@ -91,718 +91,572 @@ func TestIOUringRegisterSendMsgRing(t *testing.T) {
 	})
 }
 
-func TestIOUringMsgRingBidirectionalAndSQPoll(t *testing.T) {
-	h := bootIOUringTestTask(t, "iouring-msg-sqpoll")
-	sharedFDs := h.task.FDTable()
-	peer := spawnPeerTaskWithFDTable(t, h, h.task.Credentials(), sharedFDs)
-
-	var (
-		ringAFD, ringBFD int32
-		paramsA, paramsB linux.IOUringParams
-		ringsA, sqesA    hostarch.Addr
-		ringsB, sqesB    hostarch.Addr
-	)
-	h.run(t, func(task *kernel.Task) error {
-		var err error
-		ringAFD, paramsA, ringsA, sqesA, err = setupRingForTask(task, h.scratch, 16, linux.IORING_SETUP_NO_SQARRAY|linux.IORING_SETUP_CQSIZE, 32)
-		return err
-	})
-	peer.run(t, func(task *kernel.Task) error {
-		var err error
-		ringBFD, paramsB, ringsB, sqesB, err = setupRingForTask(task, peer.scratch, 16, linux.IORING_SETUP_NO_SQARRAY|linux.IORING_SETUP_CQSIZE, 32)
-		return err
-	})
-
-	// Bidirectional concurrent MSG_DATA between two live tasks.
-	const count = 40
-	errCh := make(chan error, 2)
-	var wg sync.WaitGroup
-	wg.Add(2)
-
-	runHalf := func(harness *ioUringTaskHarness, myFD, peerFD int32, params linux.IOUringParams, ringsAddr, sqesAddr hostarch.Addr, sendTag, recvTag uint64) {
-		defer wg.Done()
-		var runErr error
-		done := make(chan struct{})
-		harness.task.RegisterWork(ioUringTaskWork(func(task *kernel.Task) {
-			defer close(done)
-			var sq, cq uint32
-			var gotMsgs, gotSrc int
-			for i := range count {
-				if err := putUserMsgRingSQE(task, sqesAddr, sq&(params.SqEntries-1), linux.IOUringSqe{
-					Opcode:           linux.IORING_OP_MSG_RING,
-					Fd:               peerFD,
-					AddrOrSpliceOff:  linux.IORING_MSG_DATA,
-					OffOrAddrOrCmdOp: sendTag + uint64(i),
-					Len:              uint32(i),
-					UserData:         uint64(i + 1),
-				}, 0, 0, 0); err != nil {
-					runErr = err
-					return
-				}
-				sq++
-				if err := putUserU32(task, ringsAddr+hostarch.Addr(params.SqOff.Tail), sq); err != nil {
-					runErr = err
-					return
-				}
-				if _, _, err := ioUringEnterXplat(task, ioUringEnterNo, arch.SyscallArguments{
-					{Value: uintptr(myFD)}, {Value: 1}, {Value: 0}, {Value: 0},
-				}); err != nil {
-					runErr = err
-					return
-				}
-				// Drain any available CQEs each iteration so CQ never stays full.
-				tail, err := getUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Tail))
-				if err != nil {
-					runErr = err
-					return
-				}
-				for cq != tail {
-					c, err := getUserCQEByMask(task, ringsAddr, params, cq)
-					if err != nil {
-						runErr = err
-						return
-					}
-					cq++
-					if c.UserData >= recvTag && c.UserData < recvTag+count {
-						gotMsgs++
-					} else if c.UserData >= 1 && c.UserData <= count {
-						if c.Res != 0 {
-							runErr = fmt.Errorf("src cqe = %+v, want Res=0", c)
-							return
-						}
-						gotSrc++
-					}
-				}
-				if err := putUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Head), cq); err != nil {
-					runErr = err
-					return
-				}
-			}
-			// Drain remaining CQEs with timeout.
-			for gotMsgs < count || gotSrc < count {
-				if _, err := enterWithTimeout(task, myFD, harness.scratch+1024, 0, 1, 5*time.Second); err != nil {
-					runErr = fmt.Errorf("wait remaining (msgs=%d src=%d): %w", gotMsgs, gotSrc, err)
-					return
-				}
-				tail, err := getUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Tail))
-				if err != nil {
-					runErr = err
-					return
-				}
-				for cq != tail {
-					c, err := getUserCQEByMask(task, ringsAddr, params, cq)
-					if err != nil {
-						runErr = err
-						return
-					}
-					cq++
-					if c.UserData >= recvTag && c.UserData < recvTag+count {
-						gotMsgs++
-					} else if c.UserData >= 1 && c.UserData <= count {
-						if c.Res != 0 {
-							runErr = fmt.Errorf("src cqe = %+v, want Res=0", c)
-							return
-						}
-						gotSrc++
-					}
-				}
-				if err := putUserU32(task, ringsAddr+hostarch.Addr(params.CqOff.Head), cq); err != nil {
-					runErr = err
-					return
-				}
-			}
-		}))
-		harness.pctx.Interrupt()
-		select {
-		case <-done:
-		case <-time.After(10 * time.Second):
-			errCh <- fmt.Errorf("msg_ring peer worker timed out after 10s")
-			return
-		}
-		if runErr != nil {
-			errCh <- runErr
-		}
+func msgDataOp(target int32, userData uint64, res uint32, tag uint64) rawIOUringSQE {
+	return rawIOUringSQE{
+		opcode:   linux.IORING_OP_MSG_RING,
+		fd:       target,
+		addr:     linux.IORING_MSG_DATA,
+		off:      userData,
+		length:   res,
+		userData: tag,
 	}
-
-	go runHalf(h, ringAFD, ringBFD, paramsA, ringsA, sqesA, 0xA000, 0xB000)
-	go runHalf(peer, ringBFD, ringAFD, paramsB, ringsB, sqesB, 0xB000, 0xA000)
-
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("bidirectional syscall MSG_RING deadlocked")
-	}
-	close(errCh)
-	for err := range errCh {
-		t.Fatal(err)
-	}
-
-	// SQPOLL ring submits MSG_DATA without io_uring_enter.
-	h.run(t, func(task *kernel.Task) error {
-		sqFD, sqParams, sqRings, sqSQEs, err := setupSQPollRingForTask(task, h.scratch+2048, 8, linux.IOUringParams{
-			Flags:        linux.IORING_SETUP_SQPOLL | linux.IORING_SETUP_NO_SQARRAY,
-			SqThreadIdle: 200,
-		})
-		if err != nil {
-			return err
-		}
-		defer Close(task, 3, arch.SyscallArguments{{Value: uintptr(sqFD)}})
-
-		tgtFD, tgtParams, tgtRings, _, err := setupRingForTask(task, h.scratch+2304, 8, linux.IORING_SETUP_NO_SQARRAY, 0)
-		if err != nil {
-			return err
-		}
-		if err := putUserMsgRingSQE(task, sqSQEs, 0, linux.IOUringSqe{
-			Opcode:           linux.IORING_OP_MSG_RING,
-			Fd:               tgtFD,
-			AddrOrSpliceOff:  linux.IORING_MSG_DATA,
-			OffOrAddrOrCmdOp: 0x5099,
-			Len:              88,
-			UserData:         501,
-		}, 0, 0, 0); err != nil {
-			return err
-		}
-		if err := putUserU32(task, sqRings+hostarch.Addr(sqParams.SqOff.Tail), 1); err != nil {
-			return err
-		}
-		if err := waitUserCQTail(task, sqRings, sqParams, 1, 5*time.Second); err != nil {
-			return fmt.Errorf("SQPOLL source CQE: %w", err)
-		}
-		srcCQE, err := sqPollGetUserCQE(task, sqRings, sqParams, 0)
-		if err != nil {
-			return err
-		}
-		if srcCQE.UserData != 501 || srcCQE.Res != 0 {
-			return fmt.Errorf("SQPOLL MSG_DATA src cqe = %+v, want {UD=501 Res=0}", srcCQE)
-		}
-		tgtCQE, err := getUserCQEByMask(task, tgtRings, tgtParams, 0)
-		if err != nil {
-			return err
-		}
-		if tgtCQE.UserData != 0x5099 || tgtCQE.Res != 88 {
-			return fmt.Errorf("SQPOLL MSG_DATA target cqe = %+v, want {UD=0x5099 Res=88}", tgtCQE)
-		}
-		return nil
-	})
 }
 
-func putUserMsgRingSQE(task *kernel.Task, sqesAddr hostarch.Addr, idx uint32, sqe linux.IOUringSqe, opFlags uint32, fileIdx uint32, addr3 uint64) error {
-	var buf [64]byte
-	sqe.MarshalBytes(buf[:])
-	hostarch.ByteOrder.PutUint32(buf[28:32], opFlags)
-	hostarch.ByteOrder.PutUint32(buf[44:48], fileIdx)
-	hostarch.ByteOrder.PutUint64(buf[48:56], addr3)
-	_, err := task.CopyOutBytes(sqesAddr+hostarch.Addr(idx)*64, buf[:])
-	return err
+// sendFDOp sends slot src of the source ring to file_index dst of target.
+func sendFDOp(target int32, src, dst uint32, userData, tag uint64) rawIOUringSQE {
+	return rawIOUringSQE{
+		opcode:   linux.IORING_OP_MSG_RING,
+		fd:       target,
+		addr:     linux.IORING_MSG_SEND_FD,
+		off:      userData,
+		spliceFD: int32(dst),
+		addr3:    uint64(src),
+		userData: tag,
+	}
 }
 
-func TestIOUringMsgRingDataFlagsSelfAndErrors(t *testing.T) {
+// expectMsgCQE reaps one CQE of r and compares it with want.
+func expectMsgCQE(r *taskRingHelper, want linux.IOUringCqe) error {
+	got, err := r.waitOne()
+	if err != nil {
+		return err
+	}
+	if got != want {
+		return fmt.Errorf("CQE = %+v, want %+v", got, want)
+	}
+	return nil
+}
+
+func TestIOUringMsgRingData(t *testing.T) {
 	h := bootIOUringTestTask(t, "iouring-msg-data")
 	h.run(t, func(task *kernel.Task) error {
-		ringAFD, paramsA, ringsA, sqesA, err := setupRingForTask(task, h.scratch, 16, linux.IORING_SETUP_NO_SQARRAY, 32)
+		src, err := newTaskRingHelper(task, h.scratch, 16, 0)
 		if err != nil {
 			return err
 		}
-		ringBFD, paramsB, ringsB, _, err := setupRingForTask(task, h.scratch+256, 4, linux.IORING_SETUP_NO_SQARRAY|linux.IORING_SETUP_CQSIZE, 4)
+		dst, err := newTaskRingHelper(task, h.scratch, 4, 0)
 		if err != nil {
 			return err
 		}
-		disabledFD, _, _, _, err := setupRingForTask(task, h.scratch+512, 4, linux.IORING_SETUP_NO_SQARRAY|linux.IORING_SETUP_R_DISABLED, 0)
-		if err != nil {
-			return err
+		if err := submitWaitOps(src, map[uint64]int32{1: 0}, msgDataOp(dst.ringFD, 0xbeef01, 42, 1)); err != nil {
+			return fmt.Errorf("MSG_DATA: %w", err)
 		}
-		regFD, err := createTaskRegularFD(task, "/msg-non-ring.txt", []byte("x"))
-		if err != nil {
-			return err
+		if err := expectMsgCQE(dst, linux.IOUringCqe{UserData: 0xbeef01, Res: 42}); err != nil {
+			return fmt.Errorf("MSG_DATA target: %w", err)
 		}
+		pass := withSQE(msgDataOp(dst.ringFD, 0xbeef02, 99, 2), func(s *rawIOUringSQE) {
+			s.opFlags, s.spliceFD = linux.IORING_MSG_RING_FLAGS_PASS, 0x12340000
+		})
+		if err := submitWaitOps(src, map[uint64]int32{2: 0}, pass); err != nil {
+			return fmt.Errorf("FLAGS_PASS: %w", err)
+		}
+		if err := expectMsgCQE(dst, linux.IOUringCqe{UserData: 0xbeef02, Res: 99, Flags: 0x12340000}); err != nil {
+			return fmt.Errorf("FLAGS_PASS target: %w", err)
+		}
+		if err := submitWaitOps(src, map[uint64]int32{0x5e1f: 77, 3: 0}, msgDataOp(src.ringFD, 0x5e1f, 77, 3)); err != nil {
+			return fmt.Errorf("message to the own ring: %w", err)
+		}
+		return checkMsgRingOverflow(src, dst)
+	})
+}
 
-		var sqA, cqA, cqB uint32
-		submitA := func(sqe linux.IOUringSqe, opFlags uint32, fileIdx uint32, addr3 uint64) (linux.IOUringCqe, error) {
-			if err := putUserMsgRingSQE(task, sqesA, sqA&(paramsA.SqEntries-1), sqe, opFlags, fileIdx, addr3); err != nil {
-				return linux.IOUringCqe{}, err
-			}
-			sqA++
-			if err := putUserU32(task, ringsA+hostarch.Addr(paramsA.SqOff.Tail), sqA); err != nil {
-				return linux.IOUringCqe{}, err
-			}
-			if _, err := enterWithTimeout(task, ringAFD, h.scratch+1024, 1, 1, 5*time.Second); err != nil {
-				return linux.IOUringCqe{}, err
-			}
-			cqe, err := getUserCQEByMask(task, ringsA, paramsA, cqA)
-			if err != nil {
-				return linux.IOUringCqe{}, err
-			}
-			cqA++
-			if err := putUserU32(task, ringsA+hostarch.Addr(paramsA.CqOff.Head), cqA); err != nil {
-				return linux.IOUringCqe{}, err
-			}
-			return cqe, nil
+// checkMsgRingOverflow sends more messages than the CQ of dst holds and
+// verifies that dst receives them in order.
+func checkMsgRingOverflow(src, dst *taskRingHelper) error {
+	n := dst.params.CqEntries + 4
+	for i := range n {
+		if err := submitWaitOps(src, map[uint64]int32{1: 0}, msgDataOp(dst.ringFD, uint64(i), i+1, 1)); err != nil {
+			return fmt.Errorf("message %d: %w", i, err)
 		}
+	}
+	flags, err := getUserU32(dst.task, dst.ringsAddr+hostarch.Addr(dst.params.SqOff.Flags))
+	if err != nil {
+		return err
+	}
+	if flags&linux.IORING_SQ_CQ_OVERFLOW == 0 {
+		return fmt.Errorf("target SQ flags = %#x, want IORING_SQ_CQ_OVERFLOW", flags)
+	}
+	for i := range n {
+		if err := expectMsgCQE(dst, linux.IOUringCqe{UserData: uint64(i), Res: int32(i + 1)}); err != nil {
+			return fmt.Errorf("overflowed message %d: %w", i, err)
+		}
+	}
+	return nil
+}
 
-		// 1. MSG_DATA from A to B.
-		cqe, err := submitA(linux.IOUringSqe{
-			Opcode:           linux.IORING_OP_MSG_RING,
-			Fd:               ringBFD,
-			AddrOrSpliceOff:  linux.IORING_MSG_DATA,
-			OffOrAddrOrCmdOp: 0xbeef01,
-			Len:              42,
-			UserData:         1,
-		}, 0, 0, 0)
-		if err != nil || cqe.UserData != 1 || cqe.Res != 0 {
-			return fmt.Errorf("MSG_DATA source cqe = (%+v, %v), want Res=0", cqe, err)
-		}
-		bCQE, err := getUserCQEByMask(task, ringsB, paramsB, cqB)
+// msgRingFieldRig holds the descriptors of TestIOUringMsgRingFields.
+type msgRingFieldRig struct {
+	src, dst *taskRingHelper
+	// disabledFD is a ring with IORING_SETUP_R_DISABLED, noTableFD a ring
+	// without a fixed file table, regFD a regular file, and opathFD an O_PATH
+	// file.
+	disabledFD, noTableFD, regFD, opathFD int32
+	// personality is a registered personality of src.
+	personality uint16
+}
+
+func newMsgRingFieldRig(task *kernel.Task, scratch hostarch.Addr) (*msgRingFieldRig, error) {
+	rig := &msgRingFieldRig{}
+	var err error
+	if rig.src, err = newTaskRingHelper(task, scratch, 16, 0); err != nil {
+		return nil, err
+	}
+	if rig.dst, err = newTaskRingHelper(task, scratch, 16, 0); err != nil {
+		return nil, err
+	}
+	disabled, err := newTaskRingHelper(task, scratch, 4, linux.IORING_SETUP_R_DISABLED)
+	if err != nil {
+		return nil, err
+	}
+	noTable, err := newTaskRingHelper(task, scratch, 4, 0)
+	if err != nil {
+		return nil, err
+	}
+	rig.disabledFD, rig.noTableFD = disabled.ringFD, noTable.ringFD
+	id, _, err := ioUringRegisterXplat(task, ioUringRegisterNo, arch.SyscallArguments{
+		{Value: uintptr(rig.src.ringFD)}, {Value: linux.IORING_REGISTER_PERSONALITY},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("IORING_REGISTER_PERSONALITY: %w", err)
+	}
+	rig.personality = uint16(id)
+	if rig.regFD, err = createTaskRegularFD(task, "/msg-ring-regular", []byte("payload")); err != nil {
+		return nil, err
+	}
+	if rig.opathFD, err = openOPathFD(task, "/msg-ring-opath"); err != nil {
+		return nil, err
+	}
+	if err := registerFixedTable(rig.src, scratch+768, []int32{rig.regFD, -1}); err != nil {
+		return nil, err
+	}
+	return rig, registerFixedTable(rig.dst, scratch+768, []int32{-1, -1, -1, -1})
+}
+
+// TestIOUringMsgRingFields covers the checks of Linux v6.18
+// __io_msg_ring_prep and the checks that depend on the command, which run at
+// issue time after the lookup of the target.
+func TestIOUringMsgRingFields(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-msg-fields")
+	h.run(t, func(task *kernel.Task) error {
+		rig, err := newMsgRingFieldRig(task, h.scratch)
 		if err != nil {
 			return err
 		}
-		if bCQE.UserData != 0xbeef01 || bCQE.Res != 42 || bCQE.Flags != 0 {
-			return fmt.Errorf("MSG_DATA target cqe = %+v, want {UD=0xbeef01 Res=42 Flags=0}", bCQE)
+		if err := runWaitOpSteps(rig.src, rig.dataSteps()); err != nil {
+			return fmt.Errorf("MSG_DATA: %w", err)
 		}
-		cqB++
-		if err := putUserU32(task, ringsB+hostarch.Addr(paramsB.CqOff.Head), cqB); err != nil {
-			return err
-		}
-
-		// 2. MSG_DATA with IORING_MSG_RING_FLAGS_PASS.
-		cqe, err = submitA(linux.IOUringSqe{
-			Opcode:           linux.IORING_OP_MSG_RING,
-			Fd:               ringBFD,
-			AddrOrSpliceOff:  linux.IORING_MSG_DATA,
-			OffOrAddrOrCmdOp: 0xbeef02,
-			Len:              99,
-			UserData:         2,
-		}, linux.IORING_MSG_RING_FLAGS_PASS, 0x12340000, 0)
-		if err != nil || cqe.Res != 0 {
-			return fmt.Errorf("MSG_DATA FLAGS_PASS source cqe = (%+v, %v)", cqe, err)
-		}
-		bCQE, err = getUserCQEByMask(task, ringsB, paramsB, cqB)
-		if err != nil {
-			return err
-		}
-		if bCQE.UserData != 0xbeef02 || bCQE.Res != 99 || bCQE.Flags != 0x12340000 {
-			return fmt.Errorf("FLAGS_PASS target cqe = %+v, want Flags=0x12340000", bCQE)
-		}
-		cqB++
-		if err := putUserU32(task, ringsB+hostarch.Addr(paramsB.CqOff.Head), cqB); err != nil {
-			return err
-		}
-
-		// 3. Self-target MSG_DATA posts both target CQE and source CQE to A.
-		if err := putUserMsgRingSQE(task, sqesA, sqA&(paramsA.SqEntries-1), linux.IOUringSqe{
-			Opcode:           linux.IORING_OP_MSG_RING,
-			Fd:               ringAFD,
-			AddrOrSpliceOff:  linux.IORING_MSG_DATA,
-			OffOrAddrOrCmdOp: 0x5e1f01,
-			Len:              77,
-			UserData:         3,
-		}, 0, 0, 0); err != nil {
-			return err
-		}
-		sqA++
-		if err := putUserU32(task, ringsA+hostarch.Addr(paramsA.SqOff.Tail), sqA); err != nil {
-			return err
-		}
-		if _, err := enterWithTimeout(task, ringAFD, h.scratch+1024, 1, 2, 5*time.Second); err != nil {
-			return fmt.Errorf("self MSG_DATA enter: %w", err)
-		}
-		var sawSelfTarget, sawSelfSrc bool
-		for range 2 {
-			c, err := getUserCQEByMask(task, ringsA, paramsA, cqA)
-			if err != nil {
-				return err
-			}
-			cqA++
-			switch c.UserData {
-			case 0x5e1f01:
-				if c.Res != 77 {
-					return fmt.Errorf("self target cqe = %+v, want Res=77", c)
-				}
-				sawSelfTarget = true
-			case 3:
-				if c.Res != 0 {
-					return fmt.Errorf("self source cqe = %+v, want Res=0", c)
-				}
-				sawSelfSrc = true
-			default:
-				return fmt.Errorf("unexpected self cqe = %+v", c)
-			}
-		}
-		if !sawSelfTarget || !sawSelfSrc {
-			return fmt.Errorf("self MSG_DATA missing CQEs target=%v src=%v", sawSelfTarget, sawSelfSrc)
-		}
-		if err := putUserU32(task, ringsA+hostarch.Addr(paramsA.CqOff.Head), cqA); err != nil {
-			return err
-		}
-
-		// 4. Error cases.
-		errCases := []struct {
-			name    string
-			sqe     linux.IOUringSqe
-			opFlags uint32
-			fileIdx uint32
-			addr3   uint64
-			want    int32
-		}{
-			{
-				name: "non-ring fd",
-				sqe:  linux.IOUringSqe{Opcode: linux.IORING_OP_MSG_RING, Fd: regFD, AddrOrSpliceOff: linux.IORING_MSG_DATA, UserData: 10},
-				want: -int32(linuxerr.EBADFD.Errno()),
-			},
-			{
-				name: "bad fd",
-				sqe:  linux.IOUringSqe{Opcode: linux.IORING_OP_MSG_RING, Fd: 9999, AddrOrSpliceOff: linux.IORING_MSG_DATA, UserData: 11},
-				want: -int32(linuxerr.EBADF.Errno()),
-			},
-			{
-				name: "disabled target",
-				sqe:  linux.IOUringSqe{Opcode: linux.IORING_OP_MSG_RING, Fd: disabledFD, AddrOrSpliceOff: linux.IORING_MSG_DATA, UserData: 12},
-				want: -int32(linuxerr.EBADFD.Errno()),
-			},
-			{
-				name:    "CQE_SKIP invalid on MSG_DATA",
-				sqe:     linux.IOUringSqe{Opcode: linux.IORING_OP_MSG_RING, Fd: ringBFD, AddrOrSpliceOff: linux.IORING_MSG_DATA, UserData: 13},
-				opFlags: linux.IORING_MSG_RING_CQE_SKIP,
-				want:    -int32(linuxerr.EINVAL.Errno()),
-			},
-			{
-				name:    "file_index without FLAGS_PASS",
-				sqe:     linux.IOUringSqe{Opcode: linux.IORING_OP_MSG_RING, Fd: ringBFD, AddrOrSpliceOff: linux.IORING_MSG_DATA, UserData: 14},
-				fileIdx: 5,
-				want:    -int32(linuxerr.EINVAL.Errno()),
-			},
-			{
-				name: "unknown cmd",
-				sqe:  linux.IOUringSqe{Opcode: linux.IORING_OP_MSG_RING, Fd: ringBFD, AddrOrSpliceOff: 99, UserData: 15},
-				want: -int32(linuxerr.EINVAL.Errno()),
-			},
-		}
-		for _, tc := range errCases {
-			c, err := submitA(tc.sqe, tc.opFlags, tc.fileIdx, tc.addr3)
-			if err != nil {
-				return fmt.Errorf("%s: %w", tc.name, err)
-			}
-			if c.Res != tc.want {
-				return fmt.Errorf("%s: res = %d, want %d", tc.name, c.Res, tc.want)
-			}
-		}
-
-		// 5. Target CQ overflow: B has CQEntries=4; send 8 messages before B drains.
-		for i := range uint32(8) {
-			c, err := submitA(linux.IOUringSqe{
-				Opcode:           linux.IORING_OP_MSG_RING,
-				Fd:               ringBFD,
-				AddrOrSpliceOff:  linux.IORING_MSG_DATA,
-				OffOrAddrOrCmdOp: uint64(0x900 + i),
-				Len:              i + 1,
-				UserData:         uint64(20 + i),
-			}, 0, 0, 0)
-			if err != nil || c.Res != 0 {
-				return fmt.Errorf("overflow send %d = (%+v, %v)", i, c, err)
-			}
-		}
-		sqFlagsB, err := getUserU32(task, ringsB+hostarch.Addr(paramsB.SqOff.Flags))
-		if err != nil {
-			return err
-		}
-		if sqFlagsB&linux.IORING_SQ_CQ_OVERFLOW == 0 {
-			return fmt.Errorf("ringB sq.flags = %#x, want IORING_SQ_CQ_OVERFLOW", sqFlagsB)
-		}
-		for i := range uint32(8) {
-			if _, err := enterWithTimeout(task, ringBFD, h.scratch+1024, 0, 1, 5*time.Second); err != nil {
-				return fmt.Errorf("ringB drain[%d]: %w", i, err)
-			}
-			c, err := getUserCQEByMask(task, ringsB, paramsB, cqB)
-			if err != nil {
-				return err
-			}
-			if c.UserData != uint64(0x900+i) || c.Res != int32(i+1) {
-				return fmt.Errorf("ringB overflow cqe[%d] = %+v, want {UD=%#x Res=%d}", i, c, 0x900+i, i+1)
-			}
-			cqB++
-			if err := putUserU32(task, ringsB+hostarch.Addr(paramsB.CqOff.Head), cqB); err != nil {
-				return err
-			}
+		if err := runWaitOpSteps(rig.src, rig.sendFDSteps()); err != nil {
+			return fmt.Errorf("SEND_FD: %w", err)
 		}
 		return nil
 	})
 }
 
-func TestIOUringMsgRingDeferTaskrunAndSingleIssuer(t *testing.T) {
-	h := bootIOUringTestTask(t, "iouring-msg-defer")
-	sharedFDs := h.task.FDTable()
-	peer := spawnPeerTaskWithFDTable(t, h, h.task.Credentials(), sharedFDs)
+func (rig *msgRingFieldRig) dataSteps() []waitOpStep {
+	einval, ebadf, ebadfd := cqeErrno(linuxerr.EINVAL), cqeErrno(linuxerr.EBADF), cqeErrno(linuxerr.EBADFD)
+	op := msgDataOp(rig.dst.ringFD, 0, 0, 0)
+	return []waitOpStep{
+		{name: "buf_index", sqe: withSQE(op, func(s *rawIOUringSQE) { s.bufIndex = 1 }), want: einval, failsPrep: true},
+		{name: "personality", sqe: withSQE(op, func(s *rawIOUringSQE) { s.personality = rig.personality }), want: einval, failsPrep: true},
+		{name: "unknown msg_ring_flags", sqe: withSQE(op, func(s *rawIOUringSQE) { s.opFlags = 4 }), want: einval, failsPrep: true},
+		{name: "bad descriptor", sqe: withSQE(op, func(s *rawIOUringSQE) { s.fd = 9999 }), want: ebadf},
+		{name: "O_PATH descriptor", sqe: withSQE(op, func(s *rawIOUringSQE) { s.fd = rig.opathFD }), want: ebadf},
+		{name: "not a ring", sqe: withSQE(op, func(s *rawIOUringSQE) { s.fd = rig.regFD }), want: ebadfd},
+		{name: "unknown command after the target type", sqe: withSQE(op, func(s *rawIOUringSQE) { s.fd, s.addr = rig.regFD, 99 }), want: ebadfd},
+		{name: "disabled ring", sqe: withSQE(op, func(s *rawIOUringSQE) { s.fd = rig.disabledFD }), want: ebadfd},
+		{name: "CQE_SKIP", sqe: withSQE(op, func(s *rawIOUringSQE) { s.opFlags = linux.IORING_MSG_RING_CQE_SKIP }), want: einval},
+		{name: "CQE_SKIP before the disabled ring", sqe: withSQE(op, func(s *rawIOUringSQE) { s.fd, s.opFlags = rig.disabledFD, linux.IORING_MSG_RING_CQE_SKIP }), want: einval},
+		{name: "file_index without FLAGS_PASS", sqe: withSQE(op, func(s *rawIOUringSQE) { s.spliceFD = 5 }), want: einval},
+		{name: "addr3", sqe: withSQE(op, func(s *rawIOUringSQE) { s.addr3 = 1 }), want: einval},
+		{name: "unknown command", sqe: withSQE(op, func(s *rawIOUringSQE) { s.addr = 99 }), want: einval},
+		{name: "high half of addr is ignored", sqe: withSQE(op, func(s *rawIOUringSQE) { s.addr |= 1 << 32 })},
+		{name: "high half of addr3 is ignored", sqe: withSQE(op, func(s *rawIOUringSQE) { s.addr3 = 1 << 32 })},
+	}
+}
 
+func (rig *msgRingFieldRig) sendFDSteps() []waitOpStep {
+	einval, ebadf, ebadfd := cqeErrno(linuxerr.EINVAL), cqeErrno(linuxerr.EBADF), cqeErrno(linuxerr.EBADFD)
+	op := sendFDOp(rig.dst.ringFD, 0, 1, 0, 0)
+	const alloc = linux.IORING_FILE_INDEX_ALLOC
+	return []waitOpStep{
+		{name: "own ring", sqe: sendFDOp(rig.src.ringFD, 0, 1, 0, 0), want: einval},
+		{name: "len", sqe: withSQE(op, func(s *rawIOUringSQE) { s.length = 1 }), want: einval},
+		{name: "disabled ring", sqe: sendFDOp(rig.disabledFD, 0, 1, 0, 0), want: ebadfd},
+		{name: "empty source slot", sqe: sendFDOp(rig.dst.ringFD, 1, alloc, 0, 0), want: ebadf},
+		{name: "source slot outside of the table", sqe: sendFDOp(rig.dst.ringFD, 7, alloc, 0, 0), want: ebadf},
+		{name: "target slot outside of the table", sqe: sendFDOp(rig.dst.ringFD, 0, 5, 0, 0), want: einval},
+		{name: "file_index 0", sqe: sendFDOp(rig.dst.ringFD, 0, 0, 0, 0), want: einval},
+		{name: "target without a table", sqe: sendFDOp(rig.noTableFD, 0, 1, 0, 0), want: cqeErrno(linuxerr.ENXIO)},
+		{name: "target without a table, file_index 0", sqe: sendFDOp(rig.noTableFD, 0, 0, 0, 0), want: cqeErrno(linuxerr.ENXIO)},
+		{name: "target without a table, allocated slot", sqe: sendFDOp(rig.noTableFD, 0, alloc, 0, 0), want: cqeErrno(linuxerr.ENFILE)},
+		{name: "FLAGS_PASS is ignored", sqe: withSQE(op, func(s *rawIOUringSQE) { s.opFlags = linux.IORING_MSG_RING_FLAGS_PASS })},
+		{name: "high half of addr3 is ignored", sqe: withSQE(op, func(s *rawIOUringSQE) { s.addr3 |= 1 << 32 })},
+	}
+}
+
+func TestIOUringMsgRingSendFD(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-msg-sendfd")
+	h.run(t, func(task *kernel.Task) error {
+		rig, err := newMsgRingFieldRig(task, h.scratch)
+		if err != nil {
+			return err
+		}
+		const alloc = linux.IORING_FILE_INDEX_ALLOC
+		for _, tc := range []struct {
+			name     string
+			dstIndex uint32
+			flags    uint32
+			want     int32
+		}{
+			{name: "slot 2", dstIndex: 3},
+			{name: "allocated slot 0", dstIndex: alloc},
+			{name: "allocated slot 1 without a target CQE", dstIndex: alloc, flags: linux.IORING_MSG_RING_CQE_SKIP, want: 1},
+			{name: "allocated slot 3", dstIndex: alloc, want: 3},
+			{name: "full table", dstIndex: alloc, want: cqeErrno(linuxerr.ENFILE)},
+		} {
+			sqe := withSQE(sendFDOp(rig.dst.ringFD, 0, tc.dstIndex, 0x500, 1), func(s *rawIOUringSQE) { s.opFlags = tc.flags })
+			if err := submitWaitOps(rig.src, map[uint64]int32{1: tc.want}, sqe); err != nil {
+				return fmt.Errorf("%s: %w", tc.name, err)
+			}
+			if tc.flags == 0 && tc.want >= 0 {
+				if err := expectMsgCQE(rig.dst, linux.IOUringCqe{UserData: 0x500, Res: tc.want}); err != nil {
+					return fmt.Errorf("%s: target: %w", tc.name, err)
+				}
+			}
+			if err := expectNoWaitOpCQE(rig.dst); err != nil {
+				return fmt.Errorf("%s: target: %w", tc.name, err)
+			}
+		}
+		return readFixedPayload(rig.dst, h.scratch+2048, 2)
+	})
+}
+
+// readFixedPayload reads the file of slot through r and verifies its content.
+func readFixedPayload(r *taskRingHelper, bufAddr hostarch.Addr, slot int32) error {
+	const payload = "payload"
+	read := rawIOUringSQE{
+		opcode:   linux.IORING_OP_READ,
+		flags:    linux.IOSQE_FIXED_FILE,
+		fd:       slot,
+		addr:     uint64(bufAddr),
+		length:   uint32(len(payload)),
+		userData: 0xf1,
+	}
+	if err := submitWaitOps(r, map[uint64]int32{0xf1: int32(len(payload))}, read); err != nil {
+		return fmt.Errorf("READ of slot %d: %w", slot, err)
+	}
+	got := make([]byte, len(payload))
+	if _, err := r.task.CopyInBytes(bufAddr, got); err != nil {
+		return err
+	}
+	if string(got) != payload {
+		return fmt.Errorf("slot %d holds %q, want %q", slot, got, payload)
+	}
+	return nil
+}
+
+// TestIOUringMsgRingToExitedSubmitter sends to a DEFER_TASKRUN ring whose
+// submitter exited. Linux v6.18 installs a file from task work of the submitter,
+// so SEND_FD fails with EOWNERDEAD. A message needs no submitter.
+func TestIOUringMsgRingToExitedSubmitter(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-msg-ownerdead")
+	var dst *taskRingHelper
+	runExitingSibling(t, h, func(task *kernel.Task) error {
+		var err error
+		dst, err = newTaskRingHelper(task, h.scratch, 8, linux.IORING_SETUP_SINGLE_ISSUER|linux.IORING_SETUP_DEFER_TASKRUN)
+		if err != nil {
+			return err
+		}
+		return registerFixedTable(dst, h.scratch+768, []int32{-1, -1})
+	})
+	h.run(t, func(task *kernel.Task) error {
+		rig, err := newMsgRingFieldRig(task, h.scratch)
+		if err != nil {
+			return err
+		}
+		return submitWaitOps(rig.src, map[uint64]int32{1: cqeErrno(linuxerr.EOWNERDEAD), 2: 0},
+			sendFDOp(dst.ringFD, 0, linux.IORING_FILE_INDEX_ALLOC, 7, 1), msgDataOp(dst.ringFD, 9, 9, 2))
+	})
+}
+
+// TestIOUringMsgRingSendFDAllocOverflowKeepsInstalledSlot verifies that a
+// target CQE that fails with EOVERFLOW does not remove the installed file.
+func TestIOUringMsgRingSendFDAllocOverflowKeepsInstalledSlot(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-sendfd-no-rollback")
+	lim := iouring.DefaultLimits()
+	lim.MaxInflight = 2
+	if err := iouring.SetLimits(h.k, lim); err != nil {
+		t.Fatalf("SetLimits: %v", err)
+	}
+	h.run(t, func(task *kernel.Task) error {
+		src, err := newTaskRingHelper(task, h.scratch, 4, 0)
+		if err != nil {
+			return err
+		}
+		dst, err := newTaskRingHelper(task, h.scratch, 4, linux.IORING_SETUP_DEFER_TASKRUN|linux.IORING_SETUP_SINGLE_ISSUER)
+		if err != nil {
+			return err
+		}
+		regFD, err := createTaskRegularFD(task, "/sendfd-keep", []byte("payload"))
+		if err != nil {
+			return err
+		}
+		if err := registerFixedTable(src, h.scratch+512, []int32{regFD}); err != nil {
+			return err
+		}
+		if err := registerFixedTable(dst, h.scratch+512, []int32{-1, -1}); err != nil {
+			return err
+		}
+		// The message that dst did not receive yet holds one of the two
+		// reservations, and SEND_FD itself holds the other one.
+		if err := submitWaitOps(src, map[uint64]int32{1: 0}, msgDataOp(dst.ringFD, 0x10, 1, 1)); err != nil {
+			return err
+		}
+		send := sendFDOp(dst.ringFD, 0, linux.IORING_FILE_INDEX_ALLOC, 0x20, 2)
+		if err := submitWaitOps(src, map[uint64]int32{2: cqeErrno(linuxerr.EOVERFLOW)}, send); err != nil {
+			return fmt.Errorf("SEND_FD: %w", err)
+		}
+		if err := expectMsgCQE(dst, linux.IOUringCqe{UserData: 0x10, Res: 1}); err != nil {
+			return err
+		}
+		return readFixedPayload(dst, h.scratch+768, 0)
+	})
+}
+
+// TestIOUringMsgRingDeferTaskrun verifies that a message to a DEFER_TASKRUN
+// ring stays hidden until the owner of the ring asks for events.
+func TestIOUringMsgRingDeferTaskrun(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-msg-defer")
+	peer := spawnPeerTaskWithCreds(t, h, h.task.Credentials())
 	var (
-		ringBFD int32
-		paramsB linux.IOUringParams
-		ringsB  hostarch.Addr
+		dst     *taskRingHelper
+		dstFile *vfs.FileDescription
 	)
 	peer.run(t, func(task *kernel.Task) error {
 		var err error
-		flags := uint32(linux.IORING_SETUP_NO_SQARRAY | linux.IORING_SETUP_SINGLE_ISSUER |
-			linux.IORING_SETUP_DEFER_TASKRUN | linux.IORING_SETUP_TASKRUN_FLAG)
-		ringBFD, paramsB, ringsB, _, err = setupRingForTask(task, peer.scratch, 8, flags, 0)
-		return err
+		dst, err = newTaskRingHelper(task, peer.scratch, 8,
+			linux.IORING_SETUP_SINGLE_ISSUER|linux.IORING_SETUP_DEFER_TASKRUN|linux.IORING_SETUP_TASKRUN_FLAG)
+		if err != nil {
+			return err
+		}
+		dstFile = task.GetFile(dst.ringFD)
+		return nil
 	})
-
-	// Main task sends MSG_DATA to peer's DEFER_TASKRUN ring.
 	h.run(t, func(task *kernel.Task) error {
-		ringAFD, paramsA, ringsA, sqesA, err := setupRingForTask(task, h.scratch, 8, linux.IORING_SETUP_NO_SQARRAY, 0)
+		src, err := newTaskRingHelper(task, h.scratch, 8, 0)
 		if err != nil {
 			return err
 		}
-		if err := putUserMsgRingSQE(task, sqesA, 0, linux.IOUringSqe{
-			Opcode:           linux.IORING_OP_MSG_RING,
-			Fd:               ringBFD,
-			AddrOrSpliceOff:  linux.IORING_MSG_DATA,
-			OffOrAddrOrCmdOp: 0xdefe01,
-			Len:              55,
-			UserData:         1,
-		}, 0, 0, 0); err != nil {
-			return err
-		}
-		if err := putUserU32(task, ringsA+hostarch.Addr(paramsA.SqOff.Tail), 1); err != nil {
-			return err
-		}
-		if _, err := enterWithTimeout(task, ringAFD, h.scratch+1024, 1, 1, 5*time.Second); err != nil {
-			return fmt.Errorf("submit MSG_DATA to defer ring: %w", err)
-		}
-		cqe, err := getUserCQEByMask(task, ringsA, paramsA, 0)
+		target, err := adoptRingFile(task, dstFile, dst.params)
 		if err != nil {
 			return err
 		}
-		if cqe.Res != 0 {
-			return fmt.Errorf("MSG_DATA source cqe = %+v, want Res=0", cqe)
-		}
-		return nil
+		return submitWaitOps(src, map[uint64]int32{1: 0}, msgDataOp(target.ringFD, 0xdefe01, 55, 1))
 	})
-
-	// Peer verifies CQE stays hidden until GETEVENTS drains deferred messages.
 	peer.run(t, func(task *kernel.Task) error {
-		tailBefore, err := getUserU32(task, ringsB+hostarch.Addr(paramsB.CqOff.Tail))
+		if err := expectNoWaitOpCQE(dst); err != nil {
+			return err
+		}
+		flags, err := getUserU32(task, dst.ringsAddr+hostarch.Addr(dst.params.SqOff.Flags))
 		if err != nil {
 			return err
 		}
-		if tailBefore != 0 {
-			return fmt.Errorf("ringB cq.tail before GETEVENTS = %d, want 0", tailBefore)
+		if flags&linux.IORING_SQ_TASKRUN == 0 {
+			return fmt.Errorf("SQ flags = %#x, want IORING_SQ_TASKRUN", flags)
 		}
-		sqFlags, err := getUserU32(task, ringsB+hostarch.Addr(paramsB.SqOff.Flags))
-		if err != nil {
-			return err
-		}
-		if sqFlags&linux.IORING_SQ_TASKRUN == 0 {
-			return fmt.Errorf("ringB sq.flags = %#x, want IORING_SQ_TASKRUN", sqFlags)
-		}
-		if _, err := enterWithTimeout(task, ringBFD, peer.scratch+1024, 0, 1, 5*time.Second); err != nil {
-			return fmt.Errorf("ringB GETEVENTS: %w", err)
-		}
-		cqe, err := getUserCQEByMask(task, ringsB, paramsB, 0)
-		if err != nil {
-			return err
-		}
-		if cqe.UserData != 0xdefe01 || cqe.Res != 55 {
-			return fmt.Errorf("ringB cqe = %+v, want {UD=0xdefe01 Res=55}", cqe)
-		}
-		return nil
+		return expectMsgCQE(dst, linux.IOUringCqe{UserData: 0xdefe01, Res: 55})
 	})
 }
 
-func TestIOUringMsgRingSendFDAndReadFixed(t *testing.T) {
-	h := bootIOUringTestTask(t, "iouring-msg-sendfd")
+// TestIOUringMsgRingBidirectional lets two processes send messages to each
+// other at the same time.
+func TestIOUringMsgRingBidirectional(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-msg-bidirectional")
+	peer := spawnPeerTaskWithCreds(t, h, h.task.Credentials())
+	sides := []*ioUringTaskHarness{h, peer}
+	rings := make([]*taskRingHelper, 2)
+	files := make([]*vfs.FileDescription, 2)
+	for i, side := range sides {
+		side.run(t, func(task *kernel.Task) error {
+			var err error
+			if rings[i], err = newTaskRingHelper(task, side.scratch, 64, 0); err != nil {
+				return err
+			}
+			files[i] = task.GetFile(rings[i].ringFD)
+			return nil
+		})
+	}
+	errs := make(chan error, 2)
+	for i, side := range sides {
+		side.task.RegisterWork(ioUringTaskWork(func(task *kernel.Task) {
+			target, err := adoptRingFile(task, files[1-i], rings[1-i].params)
+			if err == nil {
+				err = exchangeMessages(rings[i], target.ringFD)
+			}
+			errs <- err
+		}))
+		side.pctx.Interrupt()
+	}
+	timeout := time.After(20 * time.Second)
+	for range sides {
+		select {
+		case err := <-errs:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-timeout:
+			t.Fatal("two rings that send to each other did not finish")
+		}
+	}
+}
+
+// exchangeMessages sends 40 messages to target and receives 40 on r. The tags
+// of its own requests start at 1000.
+func exchangeMessages(r *taskRingHelper, target int32) error {
+	const count, tag = 40, 1000
+	for i := range uint64(count) {
+		if err := r.submitOnly(msgDataOp(target, i, uint32(i), tag+i)); err != nil {
+			return err
+		}
+	}
+	cqes, err := r.waitN(2 * count)
+	if err != nil {
+		return err
+	}
+	seen := make(map[uint64]bool, len(cqes))
+	for _, cqe := range cqes {
+		want := int32(cqe.UserData)
+		if cqe.UserData >= tag {
+			want = 0
+		}
+		if cqe.Res != want || seen[cqe.UserData] {
+			return fmt.Errorf("unexpected or repeated CQE %+v", cqe)
+		}
+		seen[cqe.UserData] = true
+	}
+	return nil
+}
+
+func TestIOUringMsgRingFromSQPoll(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-msg-sqpoll")
 	h.run(t, func(task *kernel.Task) error {
-		ringAFD, paramsA, ringsA, sqesA, err := setupRingForTask(task, h.scratch, 16, linux.IORING_SETUP_NO_SQARRAY, 32)
+		src, err := newSQPollRingHelper(task, h.scratch, 8)
 		if err != nil {
 			return err
 		}
-		ringBFD, paramsB, ringsB, sqesB, err := setupRingForTask(task, h.scratch+256, 16, linux.IORING_SETUP_NO_SQARRAY, 32)
+		dst, err := newTaskRingHelper(task, h.scratch, 8, 0)
 		if err != nil {
 			return err
 		}
-		ringNoTableFD, _, _, _, err := setupRingForTask(task, h.scratch+512, 4, linux.IORING_SETUP_NO_SQARRAY, 0)
-		if err != nil {
+		if err := queueWaitOps(src, msgDataOp(dst.ringFD, 0x5099, 88, 1)); err != nil {
 			return err
 		}
+		if err := expectWaitOpCQEs(src, map[uint64]int32{1: 0}); err != nil {
+			return err
+		}
+		if err := expectMsgCQE(dst, linux.IOUringCqe{UserData: 0x5099, Res: 88}); err != nil {
+			return err
+		}
+		return closeRing(src)
+	})
+}
 
-		payload := []byte("hello-send-fd")
-		srcRegFD, err := createTaskRegularFD(task, "/sendfd-src.txt", payload)
-		if err != nil {
-			return err
-		}
-		fdsAddr := h.scratch + 768
-		if err := putInt32Slice(task, fdsAddr, []int32{srcRegFD, -1}); err != nil {
-			return err
-		}
-		if err := registerIOUringOp(task, ringAFD, linux.IORING_REGISTER_FILES, fdsAddr, 2); err != nil {
-			return fmt.Errorf("REGISTER_FILES(A): %w", err)
-		}
-		if err := putInt32Slice(task, fdsAddr, []int32{-1, -1, -1, -1}); err != nil {
-			return err
-		}
-		if err := registerIOUringOp(task, ringBFD, linux.IORING_REGISTER_FILES, fdsAddr, 4); err != nil {
-			return fmt.Errorf("REGISTER_FILES(B): %w", err)
-		}
-
-		var sqA, cqA, sqB, cqB uint32
-		submitA := func(sqe linux.IOUringSqe, opFlags uint32, fileIdx uint32, addr3 uint64) (linux.IOUringCqe, error) {
-			if err := putUserMsgRingSQE(task, sqesA, sqA&(paramsA.SqEntries-1), sqe, opFlags, fileIdx, addr3); err != nil {
-				return linux.IOUringCqe{}, err
+// TestIOUringMsgRingCrossSQPollLastRef drops the last references of two SQPOLL
+// rings while each poller sends messages to the other ring.
+func TestIOUringMsgRingCrossSQPollLastRef(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-msg-sqpoll-ref")
+	for i := range 3 {
+		h.run(t, func(task *kernel.Task) error {
+			if err := crossSendAndCloseRings(task, h.scratch); err != nil {
+				return fmt.Errorf("attempt %d: %w", i, err)
 			}
-			sqA++
-			if err := putUserU32(task, ringsA+hostarch.Addr(paramsA.SqOff.Tail), sqA); err != nil {
-				return linux.IOUringCqe{}, err
-			}
-			if _, err := enterWithTimeout(task, ringAFD, h.scratch+1024, 1, 1, 5*time.Second); err != nil {
-				return linux.IOUringCqe{}, err
-			}
-			cqe, err := getUserCQEByMask(task, ringsA, paramsA, cqA)
-			if err != nil {
-				return linux.IOUringCqe{}, err
-			}
-			cqA++
-			if err := putUserU32(task, ringsA+hostarch.Addr(paramsA.CqOff.Head), cqA); err != nil {
-				return linux.IOUringCqe{}, err
-			}
-			return cqe, nil
+			return nil
+		})
+		if err := waitNoRings(h.k); err != nil {
+			t.Fatalf("attempt %d: %v", i, err)
 		}
+	}
+}
 
-		// 1. Explicit target slot 2 (1-based file_index = 3).
-		cqe, err := submitA(linux.IOUringSqe{
-			Opcode:           linux.IORING_OP_MSG_RING,
-			Fd:               ringBFD,
-			AddrOrSpliceOff:  linux.IORING_MSG_SEND_FD,
-			OffOrAddrOrCmdOp: 0x501,
-			UserData:         1,
-		}, 0, 3, 0)
-		if err != nil || cqe.Res != 0 {
-			return fmt.Errorf("SEND_FD explicit src = (%+v, %v), want Res=0", cqe, err)
-		}
-		bCQE, err := getUserCQEByMask(task, ringsB, paramsB, cqB)
+func crossSendAndCloseRings(task *kernel.Task, scratch hostarch.Addr) error {
+	const n = 512
+	var rings [2]*taskRingHelper
+	for i := range rings {
+		r, err := newSQPollRingHelper(task, scratch, n)
 		if err != nil {
 			return err
 		}
-		if bCQE.UserData != 0x501 || bCQE.Res != 0 {
-			return fmt.Errorf("SEND_FD explicit target = %+v, want {UD=0x501 Res=0}", bCQE)
+		rings[i] = r
+	}
+	for i, r := range rings {
+		msgs := make([]rawIOUringSQE, n)
+		for j := range msgs {
+			msgs[j] = msgDataOp(rings[1-i].ringFD, uint64(j), 1, uint64(j))
 		}
-		cqB++
-		if err := putUserU32(task, ringsB+hostarch.Addr(paramsB.CqOff.Head), cqB); err != nil {
+		if err := queueWaitOps(r, msgs...); err != nil {
 			return err
 		}
-
-		// 2. Allocated slot via IORING_FILE_INDEX_ALLOC returns the allocated
-		// slot in both the source CQE and the target CQE (Linux io_uring/msg_ring.c).
-		cqe, err = submitA(linux.IOUringSqe{
-			Opcode:           linux.IORING_OP_MSG_RING,
-			Fd:               ringBFD,
-			AddrOrSpliceOff:  linux.IORING_MSG_SEND_FD,
-			OffOrAddrOrCmdOp: 0x502,
-			UserData:         2,
-		}, 0, linux.IORING_FILE_INDEX_ALLOC, 0)
-		if err != nil || cqe.Res < 0 || cqe.Res == 2 {
-			return fmt.Errorf("SEND_FD alloc src = (%+v, %v), want allocated slot != 2", cqe, err)
+	}
+	for _, r := range rings {
+		if err := waitFirstCQE(task, r.ringsAddr, r.params, "poller"); err != nil {
+			return err
 		}
-		bCQE, err = getUserCQEByMask(task, ringsB, paramsB, cqB)
+		// The first CQE is a source with 0 or a target with 1.
+		cqe, err := getUserCQE(task, r.ringsAddr, r.params, 0)
 		if err != nil {
 			return err
 		}
-		if bCQE.UserData != 0x502 || bCQE.Res != cqe.Res {
-			return fmt.Errorf("SEND_FD alloc target = %+v, want {UD=0x502 Res=%d}", bCQE, cqe.Res)
+		if cqe.Res != 0 && cqe.Res != 1 {
+			return fmt.Errorf("first CQE = %+v, want result 0 or 1", cqe)
 		}
-		cqB++
-		if err := putUserU32(task, ringsB+hostarch.Addr(paramsB.CqOff.Head), cqB); err != nil {
+	}
+	for _, r := range rings {
+		if err := closeRing(r); err != nil {
 			return err
 		}
+	}
+	return nil
+}
 
-		// 3. Allocated slot with IORING_MSG_RING_CQE_SKIP returns slot in source CQE and posts no target CQE.
-		cqe, err = submitA(linux.IOUringSqe{
-			Opcode:           linux.IORING_OP_MSG_RING,
-			Fd:               ringBFD,
-			AddrOrSpliceOff:  linux.IORING_MSG_SEND_FD,
-			OffOrAddrOrCmdOp: 0x503,
-			UserData:         3,
-		}, linux.IORING_MSG_RING_CQE_SKIP, linux.IORING_FILE_INDEX_ALLOC, 0)
-		if err != nil || cqe.Res < 0 || cqe.Res == 2 || cqe.Res == bCQE.Res {
-			return fmt.Errorf("SEND_FD CQE_SKIP src = (%+v, %v), want fresh slot", cqe, err)
-		}
-		tailB, err := getUserU32(task, ringsB+hostarch.Addr(paramsB.CqOff.Tail))
+// TestIOUringRegisterSendMsgRingFields covers the order of the checks in Linux
+// v6.18 io_uring_register_send_msg_ring and io_uring_sync_msg_ring.
+func TestIOUringRegisterSendMsgRingFields(t *testing.T) {
+	h := bootIOUringTestTask(t, "iouring-reg-msg-fields")
+	h.run(t, func(task *kernel.Task) error {
+		rig, err := newMsgRingFieldRig(task, h.scratch)
 		if err != nil {
 			return err
 		}
-		if tailB != cqB {
-			return fmt.Errorf("ringB cq.tail after CQE_SKIP = %d, want %d", tailB, cqB)
-		}
-
-		// 4. Read transferred fixed slot 2 from ring B using IOSQE_FIXED_FILE.
-		readBuf := h.scratch + 2048
-		if err := putUserSQE(task, sqesB, sqB&(paramsB.SqEntries-1), linux.IOUringSqe{
-			Opcode:           linux.IORING_OP_READ,
-			Flags:            linux.IOSQE_FIXED_FILE,
-			Fd:               2,
-			OffOrAddrOrCmdOp: 0,
-			AddrOrSpliceOff:  uint64(readBuf),
-			Len:              uint32(len(payload)),
-			UserData:         44,
-		}); err != nil {
-			return err
-		}
-		sqB++
-		if err := putUserU32(task, ringsB+hostarch.Addr(paramsB.SqOff.Tail), sqB); err != nil {
-			return err
-		}
-		if _, err := enterWithTimeout(task, ringBFD, h.scratch+1024, 1, 1, 5*time.Second); err != nil {
-			return fmt.Errorf("ringB fixed READ: %w", err)
-		}
-		bCQE, err = getUserCQEByMask(task, ringsB, paramsB, cqB)
-		if err != nil {
-			return err
-		}
-		if bCQE.UserData != 44 || bCQE.Res != int32(len(payload)) {
-			return fmt.Errorf("ringB fixed READ cqe = %+v, want Res=%d", bCQE, len(payload))
-		}
-		got := make([]byte, len(payload))
-		if _, err := task.CopyInBytes(readBuf, got); err != nil {
-			return err
-		}
-		if string(got) != string(payload) {
-			return fmt.Errorf("fixed slot read = %q, want %q", got, payload)
-		}
-
-		// 5. Error cases: self-target, empty src slot, target without fixed table.
-		errCases := []struct {
-			name    string
-			fd      int32
-			opFlags uint32
-			fileIdx uint32
-			addr3   uint64
-			length  uint32
-			want    int32
+		op := msgDataOp(rig.dst.ringFD, 0x77, 5, 0)
+		for _, tc := range []struct {
+			name string
+			edit func(*rawIOUringSQE)
+			want error
 		}{
-			{"self SEND_FD", ringAFD, 0, 1, 0, 0, -int32(linuxerr.EINVAL.Errno())},
-			{"empty src slot", ringBFD, 0, linux.IORING_FILE_INDEX_ALLOC, 1, 0, -int32(linuxerr.EBADF.Errno())},
-			{"no fixed table on target (alloc)", ringNoTableFD, 0, linux.IORING_FILE_INDEX_ALLOC, 0, 0, -int32(linuxerr.ENFILE.Errno())},
-			{"no fixed table on target (explicit)", ringNoTableFD, 0, 1, 0, 0, -int32(linuxerr.ENXIO.Errno())},
-			{"nonzero len", ringBFD, 0, 1, 0, 1, -int32(linuxerr.EINVAL.Errno())},
-			{"FLAGS_PASS invalid on SEND_FD", ringBFD, linux.IORING_MSG_RING_FLAGS_PASS, 1, 0, 0, -int32(linuxerr.EINVAL.Errno())},
-		}
-		for i, tc := range errCases {
-			c, err := submitA(linux.IOUringSqe{
-				Opcode:          linux.IORING_OP_MSG_RING,
-				Fd:              tc.fd,
-				AddrOrSpliceOff: linux.IORING_MSG_SEND_FD,
-				Len:             tc.length,
-				UserData:        uint64(60 + i),
-			}, tc.opFlags, tc.fileIdx, tc.addr3)
-			if err != nil {
-				return fmt.Errorf("%s: %w", tc.name, err)
+			{name: "sqe.flags", edit: func(s *rawIOUringSQE) { s.flags = linux.IOSQE_ASYNC }, want: linuxerr.EINVAL},
+			{name: "opcode 0", edit: func(s *rawIOUringSQE) { s.opcode = 0 }, want: linuxerr.EINVAL},
+			{name: "buf_index", edit: func(s *rawIOUringSQE) { s.bufIndex = 1 }, want: linuxerr.EINVAL},
+			{name: "personality", edit: func(s *rawIOUringSQE) { s.personality = 1 }, want: linuxerr.EINVAL},
+			{name: "unknown msg_ring_flags", edit: func(s *rawIOUringSQE) { s.opFlags = 4 }, want: linuxerr.EINVAL},
+			{name: "SEND_FD before the descriptor", edit: func(s *rawIOUringSQE) { s.addr, s.fd = linux.IORING_MSG_SEND_FD, 9999 }, want: linuxerr.EINVAL},
+			{name: "bad descriptor", edit: func(s *rawIOUringSQE) { s.fd = 9999 }, want: linuxerr.EBADF},
+			{name: "O_PATH descriptor", edit: func(s *rawIOUringSQE) { s.fd = rig.opathFD }, want: linuxerr.EBADF},
+			{name: "not a ring", edit: func(s *rawIOUringSQE) { s.fd = rig.regFD }, want: linuxerr.EBADFD},
+			{name: "CQE_SKIP after the ring check", edit: func(s *rawIOUringSQE) { s.fd, s.opFlags = rig.regFD, linux.IORING_MSG_RING_CQE_SKIP }, want: linuxerr.EBADFD},
+			{name: "CQE_SKIP", edit: func(s *rawIOUringSQE) { s.opFlags = linux.IORING_MSG_RING_CQE_SKIP }, want: linuxerr.EINVAL},
+			{name: "addr3", edit: func(s *rawIOUringSQE) { s.addr3 = 1 }, want: linuxerr.EINVAL},
+			{name: "file_index without FLAGS_PASS", edit: func(s *rawIOUringSQE) { s.spliceFD = 1 }, want: linuxerr.EINVAL},
+			{name: "ignored fields", edit: func(s *rawIOUringSQE) { s.ioPrio, s.pad2, s.addr3, s.addr = 1, 1, 1<<32, 1<<32|linux.IORING_MSG_DATA }},
+		} {
+			sqe := withSQE(op, tc.edit).marshal()
+			if _, err := task.CopyOutBytes(h.scratch+1024, sqe[:]); err != nil {
+				return err
 			}
-			if c.Res != tc.want {
-				return fmt.Errorf("%s: res = %d, want %d", tc.name, c.Res, tc.want)
+			err := registerIOUringOp(task, -1, linux.IORING_REGISTER_SEND_MSG_RING, h.scratch+1024, 1)
+			if cqeErrno(err) != cqeErrno(tc.want) {
+				return fmt.Errorf("%s: error = %w, want %w", tc.name, err, tc.want)
 			}
 		}
-		return nil
+		return expectMsgCQE(rig.dst, linux.IOUringCqe{UserData: 0x77, Res: 5})
 	})
 }

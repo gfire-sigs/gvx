@@ -69,33 +69,8 @@ func TestIOUringQuiesceProbeRacesNoCompletion(t *testing.T) {
 		return err
 	})
 
-	stop := make(chan struct{})
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		for {
-			select {
-			case <-stop:
-				return
-			default:
-				_ = iouring.SandboxStats(h.k)
-			}
-		}
-	}()
-	go func() {
-		defer wg.Done()
-		for {
-			select {
-			case <-stop:
-				return
-			default:
-				if err := iouring.PreQuiesceForSave(context.Background(), h.k, time.Second); err == nil {
-					iouring.ResumeAfterSave(h.k)
-				}
-			}
-		}
-	}()
+	stopProbes := startQuiesceProbes(h.k)
+	defer stopProbes()
 
 	var sqTail, cqHead uint32
 	h.run(t, func(task *kernel.Task) error {
@@ -107,22 +82,8 @@ func TestIOUringQuiesceProbeRacesNoCompletion(t *testing.T) {
 		if _, err := task.CopyOutBytes(bufAddr, []byte(fileData)); err != nil {
 			return err
 		}
-		for i := 0; i < rounds; i++ {
-			var (
-				sqe     linux.IOUringSqe
-				opFlags uint32
-			)
-			switch i % 3 {
-			case 0:
-				sqe = linux.IOUringSqe{Opcode: linux.IORING_OP_OPENAT, Fd: linux.AT_FDCWD, AddrOrSpliceOff: uint64(pathAddr)}
-				opFlags = linux.O_RDONLY
-			case 1:
-				sqe = linux.IOUringSqe{Opcode: linux.IORING_OP_WRITE, Fd: fileFD, AddrOrSpliceOff: uint64(bufAddr), Len: uint32(len(fileData))}
-			default:
-				sqe = linux.IOUringSqe{Opcode: linux.IORING_OP_READ, Fd: fileFD, AddrOrSpliceOff: uint64(bufAddr), Len: uint32(len(fileData))}
-			}
-			sqe.Flags = linux.IOSQE_ASYNC
-			sqe.UserData = uint64(i)
+		for i := range rounds {
+			sqe, opFlags := quiesceProbeRequest(i, fileFD, uint64(pathAddr), uint64(bufAddr), uint32(len(fileData)))
 			if err := newQ2RawRing(ringFD, params, ringsAddr, sqesAddr, &sqTail).submit(task, sqe, opFlags); err != nil {
 				return err
 			}
@@ -141,6 +102,47 @@ func TestIOUringQuiesceProbeRacesNoCompletion(t *testing.T) {
 		}
 		return nil
 	})
-	close(stop)
-	wg.Wait()
+}
+
+// startQuiesceProbes calls SandboxStats and PreQuiesceForSave in loops until the
+// caller runs the returned function.
+func startQuiesceProbes(k *kernel.Kernel) func() {
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	loop := func(probe func()) {
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					probe()
+				}
+			}
+		})
+	}
+	loop(func() { _ = iouring.SandboxStats(k) })
+	loop(func() {
+		if err := iouring.PreQuiesceForSave(context.Background(), k, time.Second); err == nil {
+			iouring.ResumeAfterSave(k)
+		}
+	})
+	return func() {
+		close(stop)
+		wg.Wait()
+	}
+}
+
+// quiesceProbeRequest returns the worker request of round i and its open flags.
+func quiesceProbeRequest(i int, fileFD int32, pathAddr, bufAddr uint64, n uint32) (linux.IOUringSqe, uint32) {
+	sqe := linux.IOUringSqe{Flags: linux.IOSQE_ASYNC, UserData: uint64(i), Fd: fileFD, AddrOrSpliceOff: bufAddr, Len: n}
+	switch i % 3 {
+	case 0:
+		sqe.Opcode, sqe.Fd, sqe.AddrOrSpliceOff, sqe.Len = linux.IORING_OP_OPENAT, linux.AT_FDCWD, pathAddr, 0
+	case 1:
+		sqe.Opcode = linux.IORING_OP_WRITE
+	default:
+		sqe.Opcode = linux.IORING_OP_READ
+	}
+	return sqe, linux.O_RDONLY
 }

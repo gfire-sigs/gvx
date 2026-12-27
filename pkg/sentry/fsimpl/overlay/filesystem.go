@@ -1770,6 +1770,10 @@ func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 	if err != nil {
 		return err
 	}
+	if err := parent.checkPermissions(rp.Credentials(), vfs.MayExec); err != nil {
+		return err
+	}
+	// The dot names give their errno before the read-only test, as rmdir(2) gives EINVAL.
 	name := rp.Component()
 	if name == "." {
 		return linuxerr.EINVAL
@@ -1781,9 +1785,6 @@ func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 		return err
 	}
 	defer rp.Mount().EndWrite()
-	if err := parent.checkPermissions(rp.Credentials(), vfs.MayWrite|vfs.MayExec); err != nil {
-		return err
-	}
 	vfsObj := rp.VirtualFilesystem()
 	mntns := vfs.MountNamespaceFromContext(ctx)
 	defer mntns.DecRef(ctx)
@@ -1799,6 +1800,9 @@ func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 		return err
 	}
 	if err := rp.CheckLandlock(ctx, &parent.vfsd, linux.LANDLOCK_ACCESS_FS_REMOVE_DIR); err != nil {
+		return err
+	}
+	if err := parent.checkPermissions(rp.Credentials(), vfs.MayWrite); err != nil {
 		return err
 	}
 	if err := parent.mayDelete(rp.Credentials(), child); err != nil {
@@ -2124,6 +2128,10 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 	if err != nil {
 		return err
 	}
+	if err := parent.checkPermissions(rp.Credentials(), vfs.MayExec); err != nil {
+		return err
+	}
+	// The dot names give EISDIR before the read-only test, as unlink(2) gives.
 	name := rp.Component()
 	if name == "." || name == ".." {
 		return linuxerr.EISDIR
@@ -2132,9 +2140,6 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 		return err
 	}
 	defer rp.Mount().EndWrite()
-	if err := parent.checkPermissions(rp.Credentials(), vfs.MayWrite|vfs.MayExec); err != nil {
-		return err
-	}
 	vfsObj := rp.VirtualFilesystem()
 	mntns := vfs.MountNamespaceFromContext(ctx)
 	defer mntns.DecRef(ctx)
@@ -2164,6 +2169,9 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 		return err
 	}
 	if err := rp.CheckLandlock(ctx, &parent.vfsd, linux.LANDLOCK_ACCESS_FS_REMOVE_FILE); err != nil {
+		return err
+	}
+	if err := parent.checkPermissions(rp.Credentials(), vfs.MayWrite); err != nil {
 		return err
 	}
 	if err := parent.mayDelete(rp.Credentials(), child); err != nil {

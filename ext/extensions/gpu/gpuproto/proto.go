@@ -30,6 +30,13 @@ const (
 	HeaderSize = 24
 	// SocketFD is the descriptor number of the socket in the renderer.
 	SocketFD = 3
+	// PipeRequests and PipeReplies are the positions of the two pipe handles
+	// in the handle list of a Windows renderer. The renderer reads requests
+	// from the first handle and writes replies to the second. PipeCount is the
+	// length of the list.
+	PipeRequests = 0
+	PipeReplies  = 1
+	PipeCount    = 2
 )
 
 const (
@@ -52,6 +59,46 @@ const (
 	HostBlobAlign = 0x4000
 	// MaxReplyPayload is the largest payload of any reply or event.
 	MaxReplyPayload = 64 << 10
+)
+
+// Features is the set of optional behaviors of one connection. A client asks
+// for features in its HELLO request, and the renderer grants a subset in its
+// HELLO reply. The C renderer of macOS knows none of them.
+type Features uint32
+
+const (
+	// FeatureCopyTransfer makes the renderer own no shared memory. The RES_CREATE
+	// reply has no FlagFD, and it keeps its FDType of FDTypeShm. Its HostSize
+	// must equal BackingSize(Size) of the request exactly, or the client loses
+	// the renderer. The reply ends with the Layout of level 0, so its payload is
+	// the ResCreateReply and the Layout. A TRANSFER to the host carries the rows
+	// of its box after the fixed part of the request. A TRANSFER from the host
+	// replies with those rows. Shape.TransferRows gives the rows. They are at
+	// most MaxTransferBytes in total.
+	FeatureCopyTransfer Features = 1 << 0
+
+	// FeatureAttachResource lets a resource outlive the context that made it
+	// and lets other contexts use it. It adds the requests RES_ATTACH and
+	// RES_DETACH. With it, a resource lives until RES_UNREF, and RES_UNREF
+	// must name the context that made the resource, which can be gone by then.
+	// RES_ATTACH makes a resource usable in one more context, and RES_DETACH
+	// ends that use. CTX_DESTROY and CTX_LOST end the use of the context, but
+	// they do not remove a resource. A renderer that grants this feature also
+	// grants FeatureCopyTransfer. The C renderer of macOS knows nothing of it.
+	FeatureAttachResource Features = 1 << 1
+
+	// KnownFeatures is the set of every defined feature.
+	KnownFeatures = FeatureCopyTransfer | FeatureAttachResource
+)
+
+const (
+	// MaxTransferBytes is the largest total of the rows of one TRANSFER with
+	// FeatureCopyTransfer.
+	MaxTransferBytes = 64 << 20
+
+	// helloFeatureBytes is the size of the optional features word at the end of
+	// a HELLO request and of a HELLO reply.
+	helloFeatureBytes = 4
 )
 
 const (
@@ -157,6 +204,7 @@ const (
 	ExitProtocol    = 5 // the Sentry broke the protocol
 	ExitSelftest    = 6 // --selftest found a failed check
 	ExitMemoryLimit = 7 // the memory watchdog found phys_footprint above the threshold
+	ExitDeviceLost  = 8 // the host removed or reset the GPU device; after one device opened, the renderer opens no other device
 )
 
 // Command-line contract of the renderer.
@@ -201,6 +249,14 @@ const (
 	OpTransfer    Op = 12 // request and reply
 )
 
+// The two requests of FeatureAttachResource. A connection that did not
+// negotiate the feature refuses them. They are not part of allOps, so the
+// generated C header names neither of them.
+const (
+	OpResAttach Op = 13 // request and reply
+	OpResDetach Op = 14 // request and reply
+)
+
 type opEntry struct {
 	op   Op
 	name string
@@ -221,9 +277,20 @@ var allOps = []opEntry{
 	{OpTransfer, "TRANSFER"},
 }
 
+// featureOps names the requests of FeatureAttachResource.
+var featureOps = []opEntry{
+	{OpResAttach, "RES_ATTACH"},
+	{OpResDetach, "RES_DETACH"},
+}
+
 // String returns the protocol name of o, such as "BLOB_CREATE", or "OP(n)".
 func (o Op) String() string {
 	for _, entry := range allOps {
+		if entry.op == o {
+			return entry.name
+		}
+	}
+	for _, entry := range featureOps {
 		if entry.op == o {
 			return entry.name
 		}
@@ -232,9 +299,14 @@ func (o Op) String() string {
 }
 
 // IsRequest reports whether o is a request operation: OpHello to OpSubmit,
-// OpTestConfine, OpResCreate, or OpTransfer.
+// OpTestConfine, OpResCreate, OpTransfer, OpResAttach, or OpResDetach.
 func (o Op) IsRequest() bool {
-	return (o >= OpHello && o <= OpSubmit) || o == OpTestConfine || o == OpResCreate || o == OpTransfer
+	return (o >= OpHello && o <= OpSubmit) || o == OpTestConfine || o == OpResCreate || o == OpTransfer || o.isAttachOp()
+}
+
+// isAttachOp reports whether o is a request of FeatureAttachResource.
+func (o Op) isAttachOp() bool {
+	return o == OpResAttach || o == OpResDetach
 }
 
 // IsEvent reports whether o is an event operation.
@@ -351,11 +423,16 @@ func AppendHeader(dst []byte, h Header) []byte {
 }
 
 // MaxRequestPayload returns the largest payload of a request with op, or 0
-// for an op that is not a request.
+// for an op that is not a request. The HELLO request may end with the features
+// word, so its largest payload is 4 bytes above HelloRequest.
 func MaxRequestPayload(op Op) uint32 {
+	return maxRequestPayload(op, 0)
+}
+
+func maxRequestPayload(op Op, f Features) uint32 {
 	switch op {
 	case OpHello:
-		return uint32(PayloadSize[HelloRequest]())
+		return uint32(PayloadSize[HelloRequest]() + helloFeatureBytes)
 	case OpGetCapset:
 		return uint32(PayloadSize[GetCapsetRequest]())
 	case OpCtxCreate:
@@ -366,15 +443,30 @@ func MaxRequestPayload(op Op) uint32 {
 		return uint32(PayloadSize[BlobCreateRequest]())
 	case OpResUnref:
 		return uint32(PayloadSize[ResUnrefRequest]())
+	case OpResAttach, OpResDetach:
+		return uint32(PayloadSize[ResAttachRequest]())
 	case OpSubmit:
 		return uint32(PayloadSize[SubmitRequest]() + MaxSubmitBytes)
 	case OpResCreate:
 		return uint32(PayloadSize[ResCreateRequest]())
 	case OpTransfer:
-		return uint32(PayloadSize[TransferRequest]())
+		size := uint32(PayloadSize[TransferRequest]())
+		if f&FeatureCopyTransfer != 0 {
+			size += MaxTransferBytes
+		}
+		return size
 	default:
 		return 0
 	}
+}
+
+// maxReplyPayload returns the largest payload of a reply to op on a connection
+// with the granted features f.
+func maxReplyPayload(op Op, f Features) uint32 {
+	if f&FeatureCopyTransfer != 0 && op == OpTransfer {
+		return MaxTransferBytes
+	}
+	return MaxReplyPayload
 }
 
 func eventPayloadSize(op Op) int {
@@ -391,6 +483,15 @@ func eventPayloadSize(op Op) int {
 // ParseHeader decodes b, which must be exactly HeaderSize bytes, and
 // validates it for dir. Every error wraps ErrMalformed.
 func ParseHeader(b []byte, dir Direction) (Header, error) {
+	return ParseHeaderWith(b, dir, 0)
+}
+
+// ParseHeaderWith is ParseHeader for a connection with the granted features f.
+// With FeatureCopyTransfer, a TRANSFER request may carry MaxTransferBytes of
+// data, a TRANSFER reply may be MaxTransferBytes long, and a RES_CREATE reply
+// carries no descriptor flag. Without a feature, the rules are those of
+// ParseHeader. The HELLO exchange has no features.
+func ParseHeaderWith(b []byte, dir Direction, f Features) (Header, error) {
 	if len(b) != HeaderSize {
 		return Header{}, fmt.Errorf("%w: header length %d, want %d", ErrMalformed, len(b), HeaderSize)
 	}
@@ -407,20 +508,23 @@ func ParseHeader(b []byte, dir Direction) (Header, error) {
 
 	switch dir {
 	case ToRenderer:
-		return validateToRenderer(h)
+		return validateToRenderer(h, f)
 	case FromRenderer:
-		return validateFromRenderer(h)
+		return validateFromRenderer(h, f)
 	default:
 		return Header{}, fmt.Errorf("%w: unknown direction %d", ErrMalformed, dir)
 	}
 }
 
-func validateToRenderer(h Header) (Header, error) {
+func validateToRenderer(h Header, f Features) (Header, error) {
 	if h.Flags != 0 || h.Status != StatusOK {
 		return Header{}, fmt.Errorf("%w: request has flags %#x and status %s", ErrMalformed, h.Flags, h.Status)
 	}
 	if !h.Op.IsRequest() {
 		return Header{}, fmt.Errorf("%w: op %s is not a request", ErrMalformed, h.Op)
+	}
+	if h.Op.isAttachOp() && f&FeatureAttachResource == 0 {
+		return Header{}, fmt.Errorf("%w: request %s needs the attach feature", ErrMalformed, h.Op)
 	}
 	if h.Seq == 0 {
 		return Header{}, fmt.Errorf("%w: request %s has seq 0", ErrMalformed, h.Op)
@@ -432,13 +536,13 @@ func validateToRenderer(h Header) (Header, error) {
 	} else if h.CtxID == 0 {
 		return Header{}, fmt.Errorf("%w: request %s has ctx_id 0", ErrMalformed, h.Op)
 	}
-	if maxLen := MaxRequestPayload(h.Op); h.PayloadLen > maxLen {
+	if maxLen := maxRequestPayload(h.Op, f); h.PayloadLen > maxLen {
 		return Header{}, fmt.Errorf("%w: request %s payload_len %d exceeds max %d", ErrMalformed, h.Op, h.PayloadLen, maxLen)
 	}
 	return h, nil
 }
 
-func validateFromRenderer(h Header) (Header, error) {
+func validateFromRenderer(h Header, f Features) (Header, error) {
 	isReply := h.Flags&FlagReply != 0
 	isEvent := h.Flags&FlagEvent != 0
 	if isReply == isEvent {
@@ -466,9 +570,17 @@ func validateFromRenderer(h Header) (Header, error) {
 		}
 		return h, nil
 	}
+	return validateReply(h, f)
+}
 
+// validateReply validates the header of a reply on a connection with the
+// granted features f.
+func validateReply(h Header, f Features) (Header, error) {
 	if !h.Op.IsRequest() {
 		return Header{}, fmt.Errorf("%w: reply op %s is not a request op", ErrMalformed, h.Op)
+	}
+	if err := validateAttachReply(h, f); err != nil {
+		return Header{}, err
 	}
 	if h.Seq == 0 {
 		return Header{}, fmt.Errorf("%w: reply %s has seq 0", ErrMalformed, h.Op)
@@ -476,8 +588,8 @@ func validateFromRenderer(h Header) (Header, error) {
 	if !h.Status.Known() {
 		return Header{}, fmt.Errorf("%w: reply %s has unknown status %d", ErrMalformed, h.Op, h.Status)
 	}
-	if h.PayloadLen > MaxReplyPayload {
-		return Header{}, fmt.Errorf("%w: reply %s payload_len %d exceeds max %d", ErrMalformed, h.Op, h.PayloadLen, MaxReplyPayload)
+	if maxReply := maxReplyPayload(h.Op, f); h.PayloadLen > maxReply {
+		return Header{}, fmt.Errorf("%w: reply %s payload_len %d exceeds max %d", ErrMalformed, h.Op, h.PayloadLen, maxReply)
 	}
 	if h.Status != StatusOK {
 		if h.PayloadLen != 0 {
@@ -490,5 +602,23 @@ func validateFromRenderer(h Header) (Header, error) {
 	if h.Flags&FlagFD != 0 && h.Op != OpBlobCreate && h.Op != OpResCreate {
 		return Header{}, fmt.Errorf("%w: reply %s has FlagFD set", ErrMalformed, h.Op)
 	}
+	if h.Flags&FlagFD != 0 && h.Op == OpResCreate && f&FeatureCopyTransfer != 0 {
+		return Header{}, fmt.Errorf("%w: reply %s has FlagFD set, and the connection copies transfers", ErrMalformed, h.Op)
+	}
 	return h, nil
+}
+
+// validateAttachReply validates the rules that only the replies of
+// FeatureAttachResource have. It accepts every other reply.
+func validateAttachReply(h Header, f Features) error {
+	if !h.Op.isAttachOp() {
+		return nil
+	}
+	if f&FeatureAttachResource == 0 {
+		return fmt.Errorf("%w: reply %s needs the attach feature", ErrMalformed, h.Op)
+	}
+	if h.PayloadLen != 0 {
+		return fmt.Errorf("%w: reply %s has payload_len %d, want 0", ErrMalformed, h.Op, h.PayloadLen)
+	}
+	return nil
 }

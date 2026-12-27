@@ -20,6 +20,7 @@ import (
 	"strings"
 
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
+	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
 
 // Extended attributes live in two places. The system.data attribute of an
@@ -52,6 +53,10 @@ type xattrEntry struct {
 	// inBody reports that the entry lives in the inode. Otherwise the entry
 	// lives in the xattr block.
 	inBody bool
+	// damaged reports that the value of the entry is out of bounds, or that the
+	// entry names an inode. The entry has no value. A block with such an entry
+	// is never written again, so that the entry is not lost.
+	damaged bool
 }
 
 // xattrData holds the attributes of a node other than system.data.
@@ -62,6 +67,28 @@ type xattrData struct {
 	// as a share. The node must not change that block in place. It gives up its
 	// name through releaseShareLocked before it moves away from the block.
 	shared bool
+	// damaged reports that the loaded block holds a damaged entry. Such a block
+	// is read, but a write never changes it.
+	damaged bool
+	// loadErr is the outcome of a load that failed on the structure of the
+	// block. The next call returns it, so the block is not read again.
+	loadErr error
+	// acl caches the decoded POSIX ACLs of entries. A permission check reads it
+	// under the read lock of the node. Only a writer under the write lock
+	// refreshes it, together with entries.
+	acl aclCache
+}
+
+// aclCache holds the decoded POSIX ACLs of a node. It is valid when ready is
+// set. The fields are immutable after a refresh, because a refresh builds a
+// new value. err is the outcome of a failed load of the block.
+type aclCache struct {
+	ready     bool
+	err       error
+	access    *vfs.PosixACL
+	accessErr error
+	def       *vfs.PosixACL
+	defErr    error
 }
 
 // xattrShare is a xattr block that more than one inode names. The volume keeps
@@ -117,6 +144,22 @@ func sortXattrs(es []xattrEntry) {
 // parseXattrEntries decodes the entries that start at region[start]. Offsets
 // of the values are relative to valueBase. A violation of the bounds is damage.
 func parseXattrEntries(region []byte, start, valueBase int) ([]xattrEntry, error) {
+	return parseXattrList(region, start, valueBase, false)
+}
+
+// parseBlockEntries decodes the attributes of an xattr block. A value that is
+// out of bounds, or an entry that names an inode, damages only its own entry.
+// That entry stays in the list with damaged set. Damage to the list, to an
+// entry header, or to an entry name gives an error, because the walk cannot
+// go on past it.
+func parseBlockEntries(region []byte, start, valueBase int) ([]xattrEntry, error) {
+	return parseXattrList(region, start, valueBase, true)
+}
+
+// parseXattrList decodes the entries that start at region[start]. With lenient
+// set, a damaged value keeps its entry, as parseBlockEntries describes.
+// Otherwise any damage gives an error.
+func parseXattrList(region []byte, start, valueBase int, lenient bool) ([]xattrEntry, error) {
 	var out []xattrEntry
 	off := start
 	for {
@@ -134,21 +177,36 @@ func parseXattrEntries(region []byte, start, valueBase int) ([]xattrEntry, error
 		voff := int(le.Uint16(region[off+2:]))
 		inum := le.Uint32(region[off+4:])
 		vsize := int(le.Uint32(region[off+8:]))
-		if inum != 0 {
-			return nil, errXattrCorrupt("value in an inode is not supported")
-		}
 		end := off + xattrEntryLen(nameLen)
 		if end > len(region) {
 			return nil, errXattrCorrupt("entry name runs past the region")
 		}
-		if vsize > maxXattrValue || valueBase+voff < 0 || valueBase+voff+vsize > len(region) {
-			return nil, errXattrCorrupt("value runs past the region")
+		ent := xattrEntry{index: index, name: string(region[off+xattrEntryHeader : off+xattrEntryHeader+nameLen])}
+		switch {
+		case inum != 0 && !lenient:
+			return nil, errXattrCorrupt("value in an inode is not supported")
+		case inum != 0 || vsize > maxXattrValue || valueBase+voff < 0 || valueBase+voff+vsize > len(region):
+			if !lenient {
+				return nil, errXattrCorrupt("value runs past the region")
+			}
+			ent.damaged = true
+		default:
+			ent.value = make([]byte, vsize)
+			copy(ent.value, region[valueBase+voff:])
 		}
-		val := make([]byte, vsize)
-		copy(val, region[valueBase+voff:])
-		out = append(out, xattrEntry{index: index, name: string(region[off+xattrEntryHeader : off+xattrEntryHeader+nameLen]), value: val})
+		out = append(out, ent)
 		off = end
 	}
+}
+
+// hasDamagedEntry reports whether one of es is damaged.
+func hasDamagedEntry(es []xattrEntry) bool {
+	for _, e := range es {
+		if e.damaged {
+			return true
+		}
+	}
+	return false
 }
 
 type xattrCorrupt string
@@ -232,9 +290,10 @@ func encodeXattrBlock(es []xattrEntry) []byte {
 // has one. A block that is not loaded has no change to write. A shared block
 // has none either: the node writes it only after it moved to a private block.
 // A failed flush marks the attributes dirty again, and that must not rewrite
-// the block of another inode with a count of one.
+// the block of another inode with a count of one. A damaged block is never
+// rewritten, because encoding it would drop the damaged entry.
 func (n *node) xattrBlockImageLocked() (blockWrite, bool) {
-	if n.fileACL == 0 || n.xa == nil || !n.xa.blockLoaded || n.xa.shared {
+	if n.fileACL == 0 || n.xa == nil || !n.xa.blockLoaded || n.xa.shared || n.xa.damaged {
 		return blockWrite{}, false
 	}
 	return blockWrite{n.fileACL, encodeXattrBlock(blockEntries(n.xa.entries))}, true
@@ -333,31 +392,51 @@ func (n *node) xattrsLocked() (*xattrData, error) {
 		n.xa.blockLoaded = true
 	}
 	if n.xa.blockLoaded {
+		if !n.xa.acl.ready {
+			n.xa.refreshACL()
+		}
 		return n.xa, nil
 	}
+	// A load that failed on the structure of the block gives the same outcome
+	// again, without a read of the block.
+	if n.xa.loadErr != nil {
+		return nil, n.xa.loadErr
+	}
 	if !isValidDataBlock(n.fileACL, n.v.blocksCountSnapshot()) {
-		return nil, corrupt("inode %d xattr block %d is not valid", n.ino, n.fileACL)
+		return nil, n.cacheLoadErrLocked(corrupt("inode %d xattr block %d is not valid", n.ino, n.fileACL))
 	}
 	var buf [blockSize]byte
 	if _, err := n.v.hf.ReadAt(buf[:], int64(n.fileACL)*blockSize); err != nil {
+		// A host error can be transient, so its outcome is not cached.
 		return nil, hostError(err)
 	}
 	if le.Uint32(buf[0:]) != xattrMagic || le.Uint32(buf[4:]) == 0 {
-		return nil, corrupt("inode %d xattr block %d has a bad header", n.ino, n.fileACL)
+		return nil, n.cacheLoadErrLocked(corrupt("inode %d xattr block %d has a bad header", n.ino, n.fileACL))
 	}
-	es, err := parseXattrEntries(buf[:], xattrHeaderSize, 0)
+	es, err := parseBlockEntries(buf[:], xattrHeaderSize, 0)
 	if err != nil {
-		return nil, corrupt("inode %d: %v", n.ino, err)
+		return nil, n.cacheLoadErrLocked(corrupt("inode %d: %v", n.ino, err))
 	}
 	// The parser bounds each value alone, so two entries of a damaged block
 	// can name the same bytes. Such entries need more than one block, and
 	// encodeXattrBlock cannot write them.
 	if xattrBlockSize(es) > blockSize {
-		return nil, corrupt("inode %d: the attributes in xattr block %d do not fit", n.ino, n.fileACL)
+		return nil, n.cacheLoadErrLocked(corrupt("inode %d: the attributes in xattr block %d do not fit", n.ino, n.fileACL))
 	}
 	n.xa.entries = append(n.xa.entries, es...)
+	n.xa.damaged = hasDamagedEntry(es)
 	n.xa.blockLoaded = true
+	n.xa.refreshACL()
 	return n.xa, nil
+}
+
+// cacheLoadErrLocked records the structural failure of the load of the xattr
+// block. Later calls return err without a read. It returns err. The caller
+// holds the write lock of the node.
+func (n *node) cacheLoadErrLocked(err error) error {
+	n.xa.loadErr = err
+	n.xa.acl = aclCache{ready: true, err: err}
+	return err
 }
 
 // splitXattrName maps a name such as user.foo to its index and its suffix.
@@ -412,6 +491,9 @@ func (n *node) getXattr(full string) ([]byte, error) {
 	}
 	for _, e := range xa.entries {
 		if e.index == idx && e.name == name {
+			if e.damaged {
+				return nil, corrupt("inode %d: the value of %q is out of bounds", n.ino, full)
+			}
 			return bytes.Clone(e.value), nil
 		}
 	}
@@ -427,6 +509,11 @@ func (n *node) listXattr() ([]string, error) {
 	}
 	var out []string
 	for _, e := range xa.entries {
+		// An entry with an empty name has no attribute name, such as "user.". The two POSIX
+		// ACL names have no suffix, so their entries keep an empty name.
+		if e.name == "" && e.index != xattrIndexPosixAcc && e.index != xattrIndexPosixDef {
+			continue
+		}
 		if name := joinXattrName(e.index, e.name); name != "" {
 			out = append(out, name)
 		}
@@ -454,14 +541,24 @@ func (n *node) setXattrPolicy(full string, value []byte, create, replace bool, p
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	return n.setEntryLocked(idx, name, value, create, replace, policy)
+}
+
+// setEntryLocked stores value under the name index idx and name. With create,
+// it fails with EEXIST when the attribute exists. With replace, it fails with
+// ENODATA when the attribute is absent. The caller holds n.mu.
+func (n *node) setEntryLocked(idx uint8, name string, value []byte, create, replace bool, policy allocPolicy) error {
 	xa, err := n.xattrsLocked()
 	if err != nil {
 		return err
 	}
+	// The first entry of the name is the one that a get and a remove use, so
+	// the set uses it too.
 	pos := -1
 	for i, e := range xa.entries {
 		if e.index == idx && e.name == name {
 			pos = i
+			break
 		}
 	}
 	switch {
@@ -496,6 +593,12 @@ func (n *node) removeXattrPolicy(full string, policy allocPolicy) error {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	return n.removeEntryLocked(idx, name, policy)
+}
+
+// removeEntryLocked deletes the attribute with the name index idx and name. It
+// gives ENODATA when the attribute is absent. The caller holds n.mu.
+func (n *node) removeEntryLocked(idx uint8, name string, policy allocPolicy) error {
 	xa, err := n.xattrsLocked()
 	if err != nil {
 		return err
@@ -514,6 +617,10 @@ func (n *node) removeXattrPolicy(full string, policy allocPolicy) error {
 // its block entries, and then it gives up its name of the shared block. The
 // private block is allocated first, so a failure leaves the node as it was.
 func (n *node) installXattrsLocked(next []xattrEntry, policy allocPolicy) error {
+	if n.xa.damaged {
+		// Rewriting the block would drop its damaged entry, so the write fails.
+		return corrupt("inode %d: xattr block %d holds a damaged attribute and is not changed", n.ino, n.fileACL)
+	}
 	inBlock := len(blockEntries(next)) > 0
 	switch {
 	case n.xa.shared:
@@ -551,6 +658,7 @@ func (n *node) installXattrsLocked(next []xattrEntry, policy allocPolicy) error 
 		n.nblocks--
 	}
 	n.xa.entries = next
+	n.xa.refreshACL()
 	n.dirtyXattr = true
 	n.markDirtyLocked()
 	return nil

@@ -22,10 +22,23 @@ import (
 	"strings"
 )
 
+// rendererName is the file name of the renderer executable in a bundle, without the suffix of the host.
+const rendererName = "gvx-gpu-renderer"
+
+// rendererFile returns the file name of the renderer executable on this host. On Windows the name has
+// the suffix ".exe".
+func rendererFile() string {
+	if runtime.GOOS == "windows" {
+		return rendererName + ".exe"
+	}
+	return rendererName
+}
+
 // Locate returns the absolute path of the renderer executable. explicit
 // (Config.GPU.RendererPath) wins; then the EnvRenderer variable; then
 // <dir of os.Executable>/gvx-gpu-renderer/bin/gvx-gpu-renderer; then
-// <dir>/../libexec/gvx-gpu-renderer/bin/gvx-gpu-renderer. When explicit or
+// <dir>/../libexec/gvx-gpu-renderer/bin/gvx-gpu-renderer. On Windows the file
+// name of the two bundle paths ends with ".exe". When explicit or
 // the variable is set, Locate searches only that path. The error wraps
 // ErrNotFound and names every searched path.
 func Locate(explicit string) (string, error) {
@@ -35,13 +48,13 @@ func Locate(explicit string) (string, error) {
 			exe = resolved
 		}
 	}
-	found, _, err := locate(explicit, os.Getenv(EnvRenderer), exe, isRegularExecutable)
+	found, _, err := locateFile(explicit, os.Getenv(EnvRenderer), exe, rendererFile(), isRegularExecutable)
 	return found, err
 }
 
-// locate is Locate with its inputs. isRenderer reports whether a path is a
-// regular file with an execute bit.
-func locate(explicit, envValue, exePath string, isRenderer func(string) bool) (string, []string, error) {
+// locateFile is Locate with its inputs. file is the file name of the renderer in a bundle. isRenderer
+// reports whether a path is a regular file with an execute bit.
+func locateFile(explicit, envValue, exePath, file string, isRenderer func(string) bool) (string, []string, error) {
 	if explicit != "" {
 		return locateSingle(explicit, isRenderer)
 	}
@@ -53,8 +66,8 @@ func locate(explicit, envValue, exePath string, isRenderer func(string) bool) (s
 	}
 	dir := filepath.Dir(exePath)
 	candidates := []string{
-		filepath.Join(dir, "gvx-gpu-renderer", "bin", "gvx-gpu-renderer"),
-		filepath.Join(dir, "..", "libexec", "gvx-gpu-renderer", "bin", "gvx-gpu-renderer"),
+		filepath.Join(dir, rendererName, "bin", file),
+		filepath.Join(dir, "..", "libexec", rendererName, "bin", file),
 	}
 	searched := make([]string, 0, len(candidates))
 	for _, cand := range candidates {
