@@ -70,7 +70,10 @@ type pollArgs struct {
 	edgeTriggered bool
 	exclusive     bool
 	armed         bool
-	targetRing    *Ring
+	// readyMask holds the events that a multishot request found when it armed
+	// or changed its events, until its task work posts them (queueReadyPoll).
+	readyMask  waiter.EventMask
+	targetRing *Ring
 }
 
 func (a *pollArgs) Release(context.Context) {
@@ -221,6 +224,60 @@ func parkPollRequest(ctx context.Context, req *Request) Result {
 	return Result{Parked: true}
 }
 
+// queueReadyPoll posts a multishot request that found events while it armed or
+// changed its events. As Linux __io_arm_poll_handler does through
+// __io_poll_execute (io_uring/poll.c), it leaves the CQE to task work, so CQEs
+// of the same submission come first and later events join the CQE.
+//
+// The SQPOLL poller posts at once instead. Its Linux thread runs task work after
+// each batch, so there the CQE follows the CQEs of a batch that one tail store
+// publishes. Task work of the engine would run on the owner task and interrupt
+// it, which Linux never does here (docs/components/io-uring.md, Section 11.7).
+//
+// Invariant P-1: a multishot request with a nonzero readyMask is in reqQueued or
+// on its way there, so its task work runs once without a further wake. req.woken
+// is cleared before the readiness test that found the events. A later wake sets
+// it, and issuePollAddWake then reads the readiness again.
+//
+// Callers: issuePollAddInitial and applyPollUpdate.
+//
+// Precondition: caller owns req in reqIssuing state, and req.waitEntry is
+// registered on its target queue.
+func queueReadyPoll(ic *IssueContext, req *Request, pa *pollArgs, revents waiter.EventMask) Result {
+	if ic.FromSQPoll {
+		posted, full := req.ring.postMultishotCQE(pollMoreCQE(req, revents))
+		if full {
+			return Result{Res: int32(revents.ToLinux())}
+		}
+		if posted {
+			ic.WroteToCQ = true
+		}
+		return parkPollRequest(ic.Ctx, req)
+	}
+	tc := req.ownerTaskCtx
+	if tc == nil {
+		return Result{Err: linuxerr.EAGAIN}
+	}
+	if req.cancelled.Load() != 0 {
+		return Result{Err: linuxerr.ECANCELED}
+	}
+	pa.readyMask = revents
+	if req.tryEnqueueFromIssuing() {
+		// A signal of the ring's own eventfd here would wake this request.
+		ownEventFD := req.waitEventFD != nil && req.waitEventFD == req.ring.eventFDAtomic.Load()
+		tc.enqueueWithWakeSource(req, isOnTaskContext(ic.Ctx, tc), ownEventFD)
+	}
+	return Result{Parked: true}
+}
+
+func pollMoreCQE(req *Request, revents waiter.EventMask) linux.IOUringCqe {
+	return linux.IOUringCqe{
+		UserData: req.SQE.UserData,
+		Res:      int32(revents.ToLinux()),
+		Flags:    linux.IORING_CQE_F_MORE,
+	}
+}
+
 // issuePollAdd runs on initial submit (siteWait) and on each task-work wake for
 // an armed POLL_ADD request.
 func issuePollAdd(ic *IssueContext, req *Request) Result {
@@ -307,24 +364,20 @@ func issuePollAddInitial(ic *IssueContext, req *Request, pa *pollArgs) Result {
 		if !pa.multishot || targetClosed {
 			return Result{Res: int32(revents.ToLinux())}
 		}
-		cqe := linux.IOUringCqe{
-			UserData: req.SQE.UserData,
-			Res:      int32(revents.ToLinux()),
-			Flags:    linux.IORING_CQE_F_MORE,
-		}
-		posted, full := req.ring.postMultishotCQE(cqe)
-		if full {
-			return Result{Res: int32(revents.ToLinux())}
-		}
-		if posted {
-			ic.WroteToCQ = true
-		}
+		return queueReadyPoll(ic, req, pa, revents)
 	}
 	return parkPollRequest(ic.Ctx, req)
 }
 
 func issuePollAddWake(ic *IssueContext, req *Request, pa *pollArgs) Result {
 	revents, targetClosed := pollTargetReadiness(req.file, pa.targetRing, pa.pollMask)
+	if !ic.Woken {
+		// No wake followed the test that found readyMask. Linux
+		// io_poll_check_events then posts the events of that test, even if
+		// another thread has consumed them.
+		revents |= pa.readyMask
+	}
+	pa.readyMask = 0
 	if revents == 0 && !targetClosed {
 		return parkPollRequest(ic.Ctx, req)
 	}
@@ -332,12 +385,7 @@ func issuePollAddWake(ic *IssueContext, req *Request, pa *pollArgs) Result {
 		return Result{Res: int32(revents.ToLinux())}
 	}
 
-	cqe := linux.IOUringCqe{
-		UserData: req.SQE.UserData,
-		Res:      int32(revents.ToLinux()),
-		Flags:    linux.IORING_CQE_F_MORE,
-	}
-	posted, full := req.ring.postMultishotCQE(cqe)
+	posted, full := req.ring.postMultishotCQE(pollMoreCQE(req, revents))
 	if full {
 		return Result{Res: int32(revents.ToLinux())}
 	}
@@ -348,8 +396,19 @@ func issuePollAddWake(ic *IssueContext, req *Request, pa *pollArgs) Result {
 	return parkPollRequest(ic.Ctx, req)
 }
 
+// noteBusyPoll makes the queued task work of req read the readiness of its file
+// again. A failed io_poll_disarm raises poll_refs, so Linux io_poll_check_events
+// drops the events of the arming and polls the file.
+func noteBusyPoll(req *Request, state uint32) {
+	if state == reqQueued {
+		req.woken.Store(1)
+	}
+}
+
 // claimPollForRemove locates an in-flight POLL_ADD request matching userData
-// and attempts to win reqCompleting from reqArmed or reqQueued.
+// and attempts to win reqCompleting from reqDeferred or reqArmed. A request
+// with queued task work fails with EALREADY and keeps running, because Linux
+// io_poll_disarm cannot take its ownership (io_uring/poll.c). See noteBusyPoll.
 //
 // +checklocksexclude:r.mu
 func (r *Ring) claimPollForRemove(userData uint64) (target *Request, err error) {
@@ -364,7 +423,7 @@ func (r *Ring) claimPollForRemove(userData uint64) (target *Request, err error) 
 			}
 			cur := cand.state.Load()
 			switch cur {
-			case reqDeferred, reqArmed, reqQueued:
+			case reqDeferred, reqArmed:
 				if cand.state.CompareAndSwap(cur, reqCompleting) {
 					target = cand
 				} else {
@@ -373,6 +432,7 @@ func (r *Ring) claimPollForRemove(userData uint64) (target *Request, err error) 
 			case reqEnqueueing:
 				sawEnqueueing = true
 			default:
+				noteBusyPoll(cand, cur)
 				foundBusy = true
 			}
 			if target != nil {
@@ -420,6 +480,7 @@ func (r *Ring) claimPollForUpdate(userData uint64) (target *Request, err error) 
 			case reqEnqueueing:
 				sawEnqueueing = true
 			default:
+				noteBusyPoll(cand, cur)
 				foundBusy = true
 			}
 			if target != nil {
@@ -556,24 +617,10 @@ func applyPollUpdate(ic *IssueContext, target *Request, args *pollRemoveArgs, as
 			finishTarget(Result{Res: int32(revents.ToLinux())})
 			return Result{Res: 0}
 		}
-		cqe := linux.IOUringCqe{
-			UserData: target.SQE.UserData,
-			Res:      int32(revents.ToLinux()),
-			Flags:    linux.IORING_CQE_F_MORE,
+		if res := queueReadyPoll(ic, target, pa, revents); !res.Parked {
+			finishTarget(res)
 		}
-		posted, full := r.postMultishotCQE(cqe)
-		if full {
-			finishTarget(Result{Res: int32(revents.ToLinux())})
-			return Result{Res: 0}
-		}
-		if posted {
-			if async {
-				r.wakeCQWaiters()
-				r.flushEventFDSignal(ic.Ctx, true)
-			} else {
-				ic.WroteToCQ = true
-			}
-		}
+		return Result{Res: 0}
 	}
 
 	if res := parkPollRequest(ic.Ctx, target); !res.Parked {

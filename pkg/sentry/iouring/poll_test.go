@@ -18,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
@@ -496,5 +497,68 @@ func TestPollConcurrencySingleWinnerAndNoCQEAfterFinal(t *testing.T) {
 	fd.DecRef(ctx)
 	if got := ring.registry.ringCount(); got != 0 {
 		t.Fatalf("ringCount after DecRef = %d, want 0", got)
+	}
+}
+
+// TestPollReadyMultishotReportsWakeDroppedByQuiesce verifies the CQE of a
+// multishot request whose first task work waits across a checkpoint quiesce. The
+// quiesce gate drops the wake of a later event without setting req.woken. The
+// task work must still report that event, because the request then stays armed
+// and gets no second wake.
+func TestPollReadyMultishotReportsWakeDroppedByQuiesce(t *testing.T) {
+	ctx, k, _, _ := newTestEnv(t, "iouring-poll-ready-quiesce")
+	params := linux.IOUringParams{Flags: linux.IORING_SETUP_NO_SQARRAY}
+	fd, err := New(ctx, 8, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	r, _ := FromFile(fd)
+	view := mapGuestRingView(t, ctx, fd, params)
+	efdFile := newTestEventFD(t, ctx, k.VFS())
+
+	spec := parsePollEvents(linux.POLLIN|linux.POLLOUT, linux.IORING_POLL_ADD_MULTI)
+	efdFile.IncRef()
+	req := &Request{
+		SQE:          linux.IOUringSqe{Opcode: linux.IORING_OP_POLL_ADD, UserData: 1},
+		ring:         r,
+		file:         efdFile,
+		ownerTaskCtx: newTaskCtx(nil, r.registry),
+		desc:         opTable[linux.IORING_OP_POLL_ADD],
+	}
+	req.SetArgs(&pollArgs{rawEvents: spec.rawEvents, pollMask: spec.pollMask, multishot: true, edgeTriggered: true})
+	req.state.Store(reqIssuing)
+	req.seqAccounted.Store(1)
+	if err := r.registry.tryReserveInflight(); err != nil {
+		t.Fatalf("tryReserveInflight: %v", err)
+	}
+	if !r.registerInflight(req) {
+		t.Fatal("registerInflight failed")
+	}
+
+	ic := &IssueContext{Ctx: ctx, Ring: r}
+	if res := issuePollAdd(ic, req); !res.Parked || ic.WroteToCQ || req.state.Load() != reqQueued {
+		t.Fatalf("ready poll = %+v, WroteToCQ = %v, state = %d, want a parked request in reqQueued", res, ic.WroteToCQ, req.state.Load())
+	}
+	if err := r.registry.beginQuiesceCallbacksUntil(ctx, time.Now().Add(time.Second)); err != nil {
+		t.Fatalf("beginQuiesceCallbacksUntil: %v", err)
+	}
+	if err := efdFile.Impl().(*eventfd.EventFileDescription).Signal(1); err != nil {
+		t.Fatalf("Signal: %v", err)
+	}
+	r.registry.endQuiesceCallbacks()
+	if req.woken.Load() != 0 {
+		t.Fatal("the quiesce gate let the wake through")
+	}
+
+	if !req.tryEnterIssuingFromQueued() {
+		t.Fatalf("state = %d, want reqQueued", req.state.Load())
+	}
+	if res := issuePollAdd(&IssueContext{Ctx: ctx, Ring: r}, req); !res.Parked || req.state.Load() != reqArmed {
+		t.Fatalf("task work = %+v, state = %d, want an armed request", res, req.state.Load())
+	}
+	want := linux.IOUringCqe{UserData: 1, Res: linux.POLLIN | linux.POLLOUT, Flags: linux.IORING_CQE_F_MORE}
+	if got := waitForCQEs(t, r, view, 1, 2*time.Second)[0]; got != want {
+		t.Fatalf("CQE = %+v, want %+v", got, want)
 	}
 }

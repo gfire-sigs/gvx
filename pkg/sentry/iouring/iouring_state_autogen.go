@@ -652,6 +652,7 @@ func (a *pollArgs) StateFields() []string {
 		"edgeTriggered",
 		"exclusive",
 		"armed",
+		"readyMask",
 		"targetRing",
 	}
 }
@@ -667,7 +668,8 @@ func (a *pollArgs) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.SaveBool(3, &a.edgeTriggered)
 	stateSinkObject.SaveBool(4, &a.exclusive)
 	stateSinkObject.SaveBool(5, &a.armed)
-	stateSinkObject.Save(6, &a.targetRing)
+	stateSinkObject.Save(6, &a.readyMask)
+	stateSinkObject.Save(7, &a.targetRing)
 }
 
 func (a *pollArgs) afterLoad(context.Context) {}
@@ -680,7 +682,8 @@ func (a *pollArgs) StateLoad(ctx context.Context, stateSourceObject state.Source
 	stateSourceObject.LoadBool(3, &a.edgeTriggered)
 	stateSourceObject.LoadBool(4, &a.exclusive)
 	stateSourceObject.LoadBool(5, &a.armed)
-	stateSourceObject.Load(6, &a.targetRing)
+	stateSourceObject.Load(6, &a.readyMask)
+	stateSourceObject.Load(7, &a.targetRing)
 }
 
 func (p *pollRemoveArgs) StateTypeName() string {
