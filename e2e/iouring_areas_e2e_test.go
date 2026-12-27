@@ -54,7 +54,7 @@ func TestE2EIOUringFile(t *testing.T) {
 
 func TestE2EIOUringBuffers(t *testing.T) {
 	checkIOUringArea(t, "buffers",
-		"fixed-rw", "fixed-rw-errors", "readv-fixed", "clone-buffers",
+		"fixed-rw", "fixed-rw-errors", "readv-fixed", "clone-buffers", "clone-buffers-offsets",
 		"fixed-after-munmap-efault", "memlock-enomem", "rsrc-tags-buffers",
 		"fixed-fork-sharer", "fixed-sqpoll", "fixed-exit-inflight")
 }

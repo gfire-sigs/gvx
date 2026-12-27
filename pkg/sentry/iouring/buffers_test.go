@@ -227,6 +227,16 @@ func TestFixedBufferCloneSharesAccountingAndLocalTags(t *testing.T) {
 		t.Errorf("fixedBufferCount after clone = %d, want 4", got)
 	}
 
+	// A clone that fails at the install step returns its references. A buffer
+	// registration after the first EBUSY check has the same effect.
+	cloned, err = r1.snapshotFixedBuffers(0, 0, 0)
+	if err != nil {
+		t.Fatalf("snapshotFixedBuffers(2): %v", err)
+	}
+	if err := r2.installClonedBuffers(nil, cloned, 0, false); !linuxerr.Equals(linuxerr.EBUSY, err) {
+		t.Fatalf("installClonedBuffers on a table = %v, want EBUSY", err)
+	}
+
 	// Unregister r1: posts r1's tag CQE, keeps byte charge alive while r2 holds fb.
 	if _, err := r1.unregisterBuffers(nil, 0, 0); err != nil {
 		t.Fatalf("r1.unregisterBuffers: %v", err)
@@ -341,5 +351,47 @@ func TestConcurrentFixedBufferLookupCloneAndRelease(t *testing.T) {
 	}
 	if got := r1.registry.registeredBufferBytesCount(); got != 0 {
 		t.Errorf("registeredBufferBytes after clearBuffers = %d, want 0", got)
+	}
+}
+
+// TestCloneOwnBuffersRacesUnregister verifies that a clone from a ring to the
+// same ring and UNREGISTER_BUFFERS run one after the other. In both orders the
+// ring ends without a table and without charged slots.
+func TestCloneOwnBuffersRacesUnregister(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "iouring-fbuf-self-race")
+	var params linux.IOUringParams
+	fd, err := New(ctx, 4, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	r, _ := FromFile(fd)
+	const nr = 64
+	clone := &linux.IOUringCloneBuffers{Flags: linux.IORING_REGISTER_DST_REPLACE, DstOff: nr, Nr: nr}
+	for round := range 2000 {
+		if err := r.registry.tryReserveFixedBuffers(nr); err != nil {
+			t.Fatalf("tryReserveFixedBuffers: %v", err)
+		}
+		r.tableMu.Lock()
+		r.bufs = bufTable{registered: true, slots: make([]*rsrcNode, nr)}
+		r.tableMu.Unlock()
+
+		var wg sync.WaitGroup
+		var cloneErr, unregisterErr error
+		wg.Go(func() { cloneErr = r.cloneOwnBuffers(nil, clone) })
+		wg.Go(func() { _, unregisterErr = r.unregisterBuffers(nil, 0, 0) })
+		wg.Wait()
+		if cloneErr != nil && !linuxerr.Equals(linuxerr.ENXIO, cloneErr) {
+			t.Fatalf("round %d: clone = %v, want nil or ENXIO", round, cloneErr)
+		}
+		if unregisterErr != nil {
+			t.Fatalf("round %d: unregister = %v, want nil", round, unregisterErr)
+		}
+		r.tableMu.RLock()
+		registered := r.bufs.registered
+		r.tableMu.RUnlock()
+		if count := r.registry.fixedBufferCount(); registered || count != 0 {
+			t.Fatalf("round %d: table = %t with %d charged slots after the unregister, want none", round, registered, count)
+		}
 	}
 }

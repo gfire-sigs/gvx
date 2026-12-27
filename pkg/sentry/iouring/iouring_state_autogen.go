@@ -76,32 +76,32 @@ func (b *fixedBuf) StateLoad(ctx context.Context, stateSourceObject state.Source
 	stateSourceObject.Load(6, &b.refs)
 }
 
-func (b *bufTable) StateTypeName() string {
+func (t *bufTable) StateTypeName() string {
 	return "pkg/sentry/iouring.bufTable"
 }
 
-func (b *bufTable) StateFields() []string {
+func (t *bufTable) StateFields() []string {
 	return []string{
 		"registered",
 		"slots",
 	}
 }
 
-func (b *bufTable) beforeSave() {}
+func (t *bufTable) beforeSave() {}
 
 // +checklocksignore
-func (b *bufTable) StateSave(stateSinkObject state.Sink) {
-	b.beforeSave()
-	stateSinkObject.SaveBool(0, &b.registered)
-	stateSinkObject.Save(1, &b.slots)
+func (t *bufTable) StateSave(stateSinkObject state.Sink) {
+	t.beforeSave()
+	stateSinkObject.SaveBool(0, &t.registered)
+	stateSinkObject.Save(1, &t.slots)
 }
 
-func (b *bufTable) afterLoad(context.Context) {}
+func (t *bufTable) afterLoad(context.Context) {}
 
 // +checklocksignore
-func (b *bufTable) StateLoad(ctx context.Context, stateSourceObject state.Source) {
-	stateSourceObject.LoadBool(0, &b.registered)
-	stateSourceObject.Load(1, &b.slots)
+func (t *bufTable) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.LoadBool(0, &t.registered)
+	stateSourceObject.Load(1, &t.slots)
 }
 
 func (c *cancelArgs) StateTypeName() string {

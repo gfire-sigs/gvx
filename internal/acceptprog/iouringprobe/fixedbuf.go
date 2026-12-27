@@ -117,6 +117,7 @@ var buffersSubtests = []subtest{
 	{"fixed-rw-errors", withOpRig(ioUringParams{}, testBuffersErrors)},
 	{"readv-fixed", withOpRig(ioUringParams{}, testBuffersReadvFixed)},
 	{"clone-buffers", withOpRig(ioUringParams{}, testBuffersClone)},
+	{"clone-buffers-offsets", withOpRig(ioUringParams{}, testBuffersCloneOffsets)},
 	{"fixed-after-munmap-efault", withOpRig(ioUringParams{}, testBuffersAfterMunmap)},
 	{"memlock-enomem", testBuffersMemlock},
 	{"rsrc-tags-buffers", withOpRig(ioUringParams{}, testBuffersTags)},
@@ -258,6 +259,48 @@ func testBuffersClone(g *opRig) error {
 		return err
 	}
 	return expectRead("clone of slot 1", rfd, "clone-1")
+}
+
+// testBuffersCloneOffsets clones ranges of a table of two buffers into a ring
+// without buffers, and then grows the new table.
+func testBuffersCloneOffsets(g *opRig) error {
+	b0, addr0 := g.allocPage()
+	b1, addr1 := g.allocPage()
+	if err := g.registerBuffers(iovecOf(b0), iovecOf(b1)); err != nil {
+		return err
+	}
+	dst, err := newOpRig(ioUringParams{})
+	if err != nil {
+		return err
+	}
+	defer dst.close()
+	fd, err := dst.file("")
+	if err != nil {
+		return err
+	}
+	src := uint32(g.fd)
+	for _, c := range []struct {
+		step string
+		arg  cloneBuffers
+		want unix.Errno
+	}{
+		{"source range past the end", cloneBuffers{SrcFD: src, SrcOff: 1, Nr: 2}, unix.EOVERFLOW},
+		{"count above the source table", cloneBuffers{SrcFD: src, Nr: 3}, unix.EINVAL},
+		{"new table with an empty slot", cloneBuffers{SrcFD: src, DstOff: 1, Nr: 1}, 0},
+		{"growth", cloneBuffers{SrcFD: src, Flags: ioRingRegisterDstReplace, DstOff: 2, Nr: 2}, 0},
+	} {
+		if _, errno := dst.register(ioRingRegisterCloneBuffers, unsafe.Pointer(&c.arg), 1); errno != c.want {
+			return fmt.Errorf("%s: errno = %d, want %d", c.step, int(errno), int(c.want))
+		}
+	}
+	efault := -int32(unix.EFAULT)
+	return dst.steps([]opStep{
+		{"empty leading slot", fixedOp(ioRingOpWriteFixed, fd, addr0, 4, 0), efault},
+		{"slot below the growth", fixedOp(ioRingOpWriteFixed, fd, addr0, 4, 1), 4},
+		{"first new slot", fixedOp(ioRingOpWriteFixed, fd, addr0, 4, 2), 4},
+		{"last new slot", fixedOp(ioRingOpWriteFixed, fd, addr1, 4, 3), 4},
+		{"slot after the table", fixedOp(ioRingOpWriteFixed, fd, addr1, 4, 4), efault},
+	})
 }
 
 func testBuffersAfterMunmap(g *opRig) error {
