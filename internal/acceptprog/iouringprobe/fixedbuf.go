@@ -484,10 +484,28 @@ func runBuffersForkChild(args []string) error {
 	}
 	g := &opRig{probeRing: r}
 	defer g.Close()
+	if err := expectCloneRefused(3); err != nil {
+		return err
+	}
 	return g.steps([]opStep{
 		{"WRITE_FIXED of the child", fixedOp(ioRingOpWriteFixed, 5, addr, 16, 0), 16},
 		{"READ_FIXED of the child", fixedOp(ioRingOpReadFixed, 4, addr+64, 16, 0), 16},
 	})
+}
+
+// expectCloneRefused verifies that a ring of this process takes no buffers from
+// the ring srcFD of another process.
+func expectCloneRefused(srcFD uint32) error {
+	own, err := newOpRig(ioUringParams{})
+	if err != nil {
+		return err
+	}
+	defer own.close()
+	arg := cloneBuffers{SrcFD: srcFD}
+	if _, errno := own.register(ioRingRegisterCloneBuffers, unsafe.Pointer(&arg), 1); errno != unix.EINVAL {
+		return fmt.Errorf("clone from a ring of the parent: errno = %d, want EINVAL", int(errno))
+	}
+	return nil
 }
 
 func testBuffersExitInflight(g *opRig) error {

@@ -842,6 +842,9 @@ func (r *Ring) registerCloneBuffers(t *kernel.Task, arg hostarch.Addr, nrArgs ui
 	if err := srcRing.CheckSingleIssuer(t); err != nil {
 		return 0, err
 	}
+	if srcRing.account != r.account {
+		return 0, linuxerr.EINVAL
+	}
 	cloned, err := srcRing.snapshotFixedBuffers(cb.SrcOff, cb.DstOff, cb.Nr)
 	if err != nil {
 		return 0, err

@@ -66,6 +66,7 @@ type Ring struct {
 	coopTaskrun  bool
 	taskrunFlag  bool
 	deferTaskrun bool
+	account      ringAccount
 
 	// eventFDAtomic mirrors eventFD for lock-free self-wakeup detection inside
 	// NotifyEvent without violating Lock Invariant I7. eventFDHostBacked
@@ -425,6 +426,7 @@ func New(ctx gvisorctx.Context, entries uint32, params *linux.IOUringParams) (*v
 		deferTaskrun: params.Flags&linux.IORING_SETUP_DEFER_TASKRUN != 0,
 		disabled:     disabled,
 		issuerTask:   issuerTask,
+		account:      newRingAccount(ctx),
 		sqPoll:       sqPollState,
 		sqPollIdleMS: params.SqThreadIdle,
 		sqPollCPU:    params.SqThreadCPU,

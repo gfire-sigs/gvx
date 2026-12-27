@@ -24,6 +24,8 @@ import (
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
+	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
 
 const (
@@ -513,4 +515,113 @@ func TestIOUringCloneBuffersSlotLimit(t *testing.T) {
 		}
 		return c.expectClones(c.dst, cloneStep{"second sandbox", args{DstOff: 20, Nr: 4}, nil})
 	})
+}
+
+// TestIOUringCloneBuffersOtherUser verifies that rings of one process share
+// buffers only when the same real user created them. A creator with
+// CAP_IPC_LOCK has no user in this comparison, as in Linux v6.18
+// io_ring_ctx_alloc, so root without the capability is another user.
+func TestIOUringCloneBuffersOtherUser(t *testing.T) {
+	type args = linux.IOUringCloneBuffers
+	runCloneTest(t, "iouring-clone-user", 1, func(c *cloneRig) error {
+		ring := func() (*ringRig, error) {
+			r, err := newTaskRingHelper(c.task, c.h.scratch+2*hostarch.Addr(hostarch.PageSize), 8, 0)
+			return &ringRig{taskRingHelper: r}, err
+		}
+		all := c.task.Credentials().PermittedCaps
+		if err := c.task.SetCapabilitySets(all, 0, all&^auth.CapabilitySetOf(linux.CAP_IPC_LOCK)); err != nil {
+			return err
+		}
+		limited, err := ring()
+		if err != nil {
+			return err
+		}
+		if err := c.expectClones(limited, cloneStep{"root to root without CAP_IPC_LOCK", args{}, linuxerr.EINVAL}); err != nil {
+			return err
+		}
+		if err := c.task.SetRESUID(1000, 1000, 2000); err != nil {
+			return err
+		}
+		first, err := ring()
+		if err != nil {
+			return err
+		}
+		// The second ring has the same real user and another effective user.
+		if err := c.task.SetREUID(auth.NoID, 2000); err != nil {
+			return err
+		}
+		second, err := ring()
+		if err != nil {
+			return err
+		}
+		if err := c.expectClones(first, cloneStep{"root to user", args{}, linuxerr.EINVAL}); err != nil {
+			return err
+		}
+		if err := registerIOUringOp(c.task, first.ringFD, linux.IORING_REGISTER_BUFFERS, hostarch.Addr(c.iovecs(pageIovec(c.pages, 0))), 1); err != nil {
+			return err
+		}
+		fromFirst := args{SrcFD: uint32(first.ringFD)}
+		if err := c.expectClones(second, cloneStep{"same user", fromFirst, nil}); err != nil {
+			return err
+		}
+		return c.expectClones(c.dst, cloneStep{"user to root", fromFirst, linuxerr.EINVAL})
+	})
+}
+
+// TestIOUringCloneBuffersOtherProcess verifies that rings share buffers only
+// when one process created them. The process that clones does not matter.
+func TestIOUringCloneBuffersOtherProcess(t *testing.T) {
+	type args = linux.IOUringCloneBuffers
+	h := bootIOUringTestTask(t, "iouring-clone-process")
+	var c *cloneRig
+	var issuer *taskRingHelper
+	h.run(t, func(task *kernel.Task) error {
+		r, err := newRingRig(h, task, 0)
+		if err != nil {
+			return err
+		}
+		if c, err = newCloneRig(r, 1); err != nil {
+			return err
+		}
+		if issuer, err = newTaskRingHelper(task, h.scratch+2*hostarch.Addr(hostarch.PageSize), 8, linux.IORING_SETUP_SINGLE_ISSUER); err != nil {
+			return err
+		}
+		return c.registerTagged(0, 1, 0)
+	})
+	var files []*vfs.FileDescription
+	for _, r := range []*taskRingHelper{c.taskRingHelper, c.dst.taskRingHelper, issuer} {
+		files = append(files, shareRing(t, h, r))
+	}
+	defer func() {
+		for _, file := range files {
+			file.DecRef(h.k.SupervisorContext())
+		}
+	}()
+	peer := spawnPeerTaskWithCreds(t, h, h.task.Credentials())
+	peer.run(t, func(task *kernel.Task) error {
+		var fds []int32
+		for _, file := range files {
+			fd, err := task.NewFDFrom(3, file, kernel.FDFlags{})
+			if err != nil {
+				return err
+			}
+			fds = append(fds, fd)
+		}
+		own, err := newRingRig(peer, task, 0)
+		if err != nil {
+			return err
+		}
+		clone := &cloneRig{ringRig: own, arg: hostarch.Addr(own.arena.reserve(32))}
+		inherited := &ringRig{taskRingHelper: &taskRingHelper{task: task, ringFD: fds[1]}}
+		if err := clone.expectClones(
+			own,
+			cloneStep{"ring of another process", args{SrcFD: uint32(fds[0])}, linuxerr.EINVAL},
+			cloneStep{"process before the empty source", args{SrcFD: uint32(fds[1])}, linuxerr.EINVAL},
+			cloneStep{"SINGLE_ISSUER before the process", args{SrcFD: uint32(fds[2])}, linuxerr.EEXIST},
+		); err != nil {
+			return err
+		}
+		return clone.expectClones(inherited, cloneStep{"two rings of the other process", args{SrcFD: uint32(fds[0])}, nil})
+	})
+	h.run(t, func(*kernel.Task) error { return c.expectSlots("clone of the peer", c.dst, 0) })
 }
