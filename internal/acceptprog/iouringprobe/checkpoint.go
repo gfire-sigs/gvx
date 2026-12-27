@@ -88,20 +88,30 @@ func runCheckpointDeferTaskrun() error {
 	return err
 }
 
-// queueDeferredPoll arms a POLL_ADD on readFD and makes it ready by writing
-// to writeFD without GETEVENTS, so its completion waits as deferred task work
-// and IORING_SQ_TASKRUN is set.
+// queueDeferredPoll queues the task work of two requests on a pipe without
+// GETEVENTS, so IORING_SQ_TASKRUN is set. The multishot poll 300 finds data
+// when it arms, and a read then consumes that data. The poll 301 gets its event
+// from a write after it arms.
 func queueDeferredPoll(r *probeRing, readFD, writeFD int) error {
-	r.pushSQE(ioUringSQE{
-		Opcode:   ioRingOpPollAdd,
-		FD:       int32(readFD),
-		OpFlags:  pollIn,
-		UserData: 301,
-	})
+	if _, err := unix.Write(writeFD, []byte("V")); err != nil {
+		return fmt.Errorf("write pipe: %w", err)
+	}
+	r.pushSQE(pollOp(readFD, pollIn, pollAddMulti, 300))
+	if n, errno := r.enter(1, 0, 0, nil, 0); errno != 0 || n != 1 {
+		return fmt.Errorf("submit multishot POLL_ADD = (%d, %w)", n, errno)
+	}
+	if err := expectRead("pipe", readFD, "V"); err != nil {
+		return err
+	}
+	var other [2]int
+	if err := unix.Pipe2(other[:], unix.O_CLOEXEC); err != nil {
+		return fmt.Errorf("pipe2: %w", err)
+	}
+	r.pushSQE(pollOp(other[0], pollIn, 0, 301))
 	if n, errno := r.enter(1, 0, 0, nil, 0); errno != 0 || n != 1 {
 		return fmt.Errorf("submit POLL_ADD = (%d, %w)", n, errno)
 	}
-	if _, err := unix.Write(writeFD, []byte("W")); err != nil {
+	if _, err := unix.Write(other[1], []byte("W")); err != nil {
 		return fmt.Errorf("write pipe: %w", err)
 	}
 	if r.sqFlags()&ioRingSQTaskrun == 0 {
@@ -113,24 +123,28 @@ func queueDeferredPoll(r *probeRing, readFD, writeFD int) error {
 	return nil
 }
 
-// drainDeferredPoll verifies after restore that the deferred POLL_ADD of
-// queueDeferredPoll still waits behind IORING_SQ_TASKRUN, then completes it
-// with GETEVENTS.
+// drainDeferredPoll verifies after restore that the task work of
+// queueDeferredPoll still waits behind IORING_SQ_TASKRUN, then runs it with
+// GETEVENTS. The CQE of the multishot poll reports the consumed event.
 func drainDeferredPoll(r *probeRing) error {
 	if r.sqFlags()&ioRingSQTaskrun == 0 {
 		return fmt.Errorf("IORING_SQ_TASKRUN cleared across restore (flags=%#x)", r.sqFlags())
 	}
-	if _, errno := r.enter(0, 1, ioRingEnterGetEvents, nil, 0); errno != 0 {
+	if _, errno := r.enter(0, 2, ioRingEnterGetEvents, nil, 0); errno != 0 {
 		return fmt.Errorf("post-restore GETEVENTS errno = %w", errno)
 	}
-	if r.cqTail() != 1 {
-		return fmt.Errorf("cqTail after GETEVENTS = %d, want 1", r.cqTail())
+	if r.cqTail() != 2 {
+		return fmt.Errorf("cqTail after GETEVENTS = %d, want 2", r.cqTail())
 	}
-	cqe := r.readCQE(0)
-	if cqe.UserData != 301 || cqe.Res < 0 || uint32(cqe.Res)&pollIn == 0 {
-		return fmt.Errorf("deferred POLL_ADD cqe = %+v", cqe)
+	for i, want := range []ioUringCQE{
+		{UserData: 300, Res: pollIn, Flags: ioRingCQEFMore},
+		{UserData: 301, Res: pollIn},
+	} {
+		if cqe := r.readCQE(uint32(i)); cqe != want {
+			return fmt.Errorf("deferred POLL_ADD cqe[%d] = %+v, want %+v", i, cqe, want)
+		}
 	}
-	r.setCQHead(1)
+	r.setCQHead(2)
 	if r.sqFlags()&ioRingSQTaskrun != 0 {
 		return fmt.Errorf("IORING_SQ_TASKRUN still set after draining all deferred work (flags=%#x)", r.sqFlags())
 	}

@@ -67,7 +67,8 @@ func TestE2EIOUringProvidedBuffers(t *testing.T) {
 
 func TestE2EIOUringPoll(t *testing.T) {
 	checkIOUringArea(t, "poll",
-		"poll-oneshot", "poll-multishot", "poll-level", "poll-update", "poll-remove",
+		"poll-oneshot", "poll-multishot", "poll-ready-order", "poll-ready-defer", "poll-ready-sqpoll",
+		"poll-level", "poll-update", "poll-remove",
 		"poll-32bits", "poll-ring-fd-close", "epoll-ctl", "epoll-wait")
 }
 
