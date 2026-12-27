@@ -271,6 +271,17 @@ On a pollable file without either flag, Linux also clears `REQ_F_APOLL_MULTISHOT
 
 Once armed, a pollable request keeps its `waiter.Entry` registered across task-work retries until finalization. Before each retry `Issue`, the engine clears its woken flag. On `ErrWouldBlock`, it republishes `Armed` and re-reads that flag without re-testing level `Readiness`.
 
+A multishot `POLL_ADD` can find its file ready while it arms or while `POLL_REMOVE` updates its events. `queueReadyPoll` then queues task work instead of posting the CQE, as Linux `__io_arm_poll_handler` does through `__io_poll_execute`. The CQE therefore follows the CQEs of its submission. On a `DEFER_TASKRUN` ring it appears only after `GETEVENTS`. The queued work sets `IORING_SQ_TASKRUN` and signals the registered eventfd at once.
+
+| State When Task Work Runs | Events in the CQE |
+| :--- | :--- |
+| No wake since the request armed | The events of the arming, plus any that the file reports now. |
+| A wake since the request armed | The events that the file reports now. Without one, the request posts no CQE and stays armed. |
+
+Until its task work runs, `POLL_REMOVE` for that request fails with `EALREADY`, as in `io_poll_disarm`. `ASYNC_CANCEL` completes it with `ECANCELED` and drops the pending CQE. A one-shot request that is ready completes during the submission.
+
+The SQPOLL poller posts the CQE while it arms. The Linux thread runs task work after each batch, and the guest cannot see where a batch ends.
+
 ### 3.3 Task Work Delivery Modes
 
 A readiness callback appends the request to the owner's `taskCtx.pending` list and registers one `kernel.TaskWorker` per task with `Task.RegisterWork`. The kernel runs that worker before the task returns to user space, as it does for Linux `task_work`. The setup flags choose whether the engine also interrupts the owner.
@@ -611,6 +622,7 @@ The lifecycle invariants below bound every wait that a guest task, callback, pol
 | LC-12 | Queued and running `laneDrop` jobs count against `MaxInflight`. A full count makes `tryReserveInflight` return `EBUSY` and parks SQPOLL pollers, and each finished job wakes parked pollers. | `TestLaneDropJobsCountAgainstMaxInflight`; review of `hasInflightRoomLocked` callers. |
 | LC-7 | Off-task drops send memory managers and descriptor tables to `lanePin` and other drops to `laneDrop`. A `laneCont` worker drops no guest file inline. A `lanePin` worker that runs `Ring.Release` inline queues SQPOLL creator references on `laneDrop`. | Review of `execcap.go` and `releaseSQPollResources`. |
 | LC-8 | Every engine goroutine starts through `goroutineTracker.spawn` or `spawnWorker`. Every foreign callback registers through a wrapper in `callbacks.go` or `wait.go`. | `checkquiesce` rejects other `go` statements, timer constructors, and direct registrations. |
+| P-1 | A multishot `POLL_ADD` with a nonzero `pollArgs.readyMask` is in `reqQueued` or on its way there, so its task work runs once without a further wake. `queueReadyPoll` is the only writer of a nonzero mask, and `issuePollAddWake` clears it (Section 3.2). | Audit of `readyMask` writes; `TestIOUringPollReadyMultishotDeferred`. |
 | T-1 | `releaseResources` runs once, after the last teardown reference drops (Section 3.8). | Audit of `teardownRefs` increments and `decTeardownRef` calls. |
 | M-7 | Creator pointers of an SQPOLL ring clear only when the poller is stopped and `pollerActive == 0`. Readers use an `sqIdentity` snapshot (Section 7). | `checklocks` on `sqPoll.mu`. |
 
@@ -1101,7 +1113,8 @@ The tables below record each item moved between "implement" and "refuse", and ea
 | `ASYNC_CANCEL` and `REGISTER_SYNC_CANCEL` with `CANCEL_ALL` or `CANCEL_ANY` | Returns the exact count `N` of cancelled requests across poll, timeout, futex, waitid, and worker targets. | Linux v6.12 `__io_async_cancel` counts `io_try_cancel` calls rather than individual requests and returns `1` for `N` cancelled futex or waitid waiters. It also adds one for each other task whose io-wq worker runs a match. |
 | Cross-process fixed-buffer borrow across registering group exit | An active fixed-buffer request in a live thread group retains a transient `MemoryManager` reference (`bufMM`) on the exiting registering group until that request completes, preserving `CLONE_BUFFERS` semantics. | Pinned physical pages outlive the registering `mm_struct` without holding an `mm_users` reference. |
 | Multishot `POLL_ADD` on an `epoll` fd watching the ring's own `eventfd` | `vfs.EpollInstance` drops `eventUringWake`, so multishot re-fires until `cq_entries` fills and stops; the guest consumes only its own CPU. | Linux forwards `EPOLL_URING_WAKE` through `ep_poll_callback` and switches the poll to one-shot on the first self-wakeup. |
-| `POLL_ADD` event consumed before its task work runs | The task work reads the readiness of the file again. If another thread consumed the event first, the poll posts no CQE and stays armed. | `io_poll_check_events` posts the mask of the wakeup, and reads the state again only without one. |
+| `POLL_ADD` event consumed before its task work runs | After a wake, the task work reads the readiness of the file again. If another thread consumed the event first, the poll posts no CQE and stays armed. | `io_poll_check_events` posts the mask of the wakeup, and reads the state again only without one. |
+| `POLL_REMOVE` update of a ready multishot `POLL_ADD` under `SQPOLL` | The poller posts the CQE of the poll before the CQE of the update. | Task work posts the CQE of the poll after the CQE of the update. |
 | Checkpoint with a blocked worker | Quiesce soft-interrupts a running worker only in the three cases of Section 9.2. These are an idempotent request, an `rpcfs` read or write, and an `O_CREAT` or `O_TRUNC` open that waits in a FIFO. For the FIFO open, `-EINTR` has the effects of a signal on the task path. The first two are requeued, or complete with their count before the save. The FIFO open completes with `-EINTR`, because a requeue would resolve its path again. Every other body runs on; if it still runs after the 5 s timeout, checkpoint fails with `ErrCheckpointIOUringBusy` and the guest resumes. A guest `fuse` daemon keeps this window open until it replies to a non-idempotent request or to the `FUSE_FLUSH` of a `CLOSE`. Otherwise only a stalled `rpcfs` peer or host call opens it (Section 9.2.5). An `OPENAT` without `O_CREAT`, `O_TRUNC`, and `O_TMPFILE` on `fuse` is requeued as in upstream, although its `FUSE_OPEN` can allocate a daemon handle (Invariant S-2). | CRIU freezes user threads and cannot checkpoint active `io_uring` instances natively. |
 | Interrupted blocking FIFO open (pre-existing upstream gVisor behavior) | `pipe.VFSPipe.Open` drops the new file description on interruption, so inotify reports `IN_CLOSE_WRITE` (`IN_CLOSE_NOWRITE` for a reader) without `IN_OPEN`. A guest `open(2)` and an `OPENAT` that quiesce completes with `-EINTR` report the same event. | `fifo_open` fails before `do_dentry_open` sets `FMODE_OPENED`, so `__fput` reports no close event. |
 | Off-task write to `/proc/[pid]/comm` | `commData.Write` requires a calling task in the same thread group, so `WRITE`, `WRITEV`, `WRITE_FIXED`, and `WRITEV_FIXED` fail with `EINVAL` on SQPOLL and `IOSQE_ASYNC` paths. | `io-wq` and SQPOLL threads belong to the submitting process, so the write succeeds. |
@@ -1430,7 +1443,9 @@ M6 adds explicit polling and the two `epoll` opcodes.
 
 | Test | Proves |
 | :--- | :--- |
-| `TestE2EIOUringPoll` | Subtests `poll-oneshot`, `poll-multishot`, `poll-level`, `poll-update`, `poll-remove`, `poll-32bits`, `poll-ring-fd-close`, `epoll-ctl`, `epoll-wait` pass. |
+| `TestE2EIOUringPoll` | Subtests `poll-oneshot`, `poll-multishot`, `poll-ready-order`, `poll-ready-defer`, `poll-ready-sqpoll`, `poll-level`, `poll-update`, `poll-remove`, `poll-32bits`, `poll-ring-fd-close`, `epoll-ctl`, `epoll-wait` pass. |
+| `TestIOUringPollReadyMultishotFollowsSubmission`, `TestIOUringPollReadyMultishotDeferred`, `TestIOUringPollReadyMultishotCancel` | The first CQE of a multishot `POLL_ADD` on a ready file waits for task work (Section 3.2). It follows its submission, reports later events, and keeps an event that no wake follows. `POLL_REMOVE` fails with `EALREADY` until then. |
+| `TestPollReadyMultishotReportsWakeDroppedByQuiesce` | Quiesce drops a wake while the task work waits. The CQE still reports the event. |
 | `TestIOUringEpollCtlFields`, `TestIOUringEpollWaitFields` | The epoll opcodes refuse a request at the same stage as Linux v6.18, so `io_uring_enter` returns the same submission count. |
 
 #### M7a: Fixed Files and Direct Descriptors
