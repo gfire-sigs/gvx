@@ -1,0 +1,100 @@
+<!doctype html>
+<!--
+  The page of the control panel, see ../server.go. The value of a button is its name there. The
+  user can use the controls of a fieldset when the view has the name of the fieldset.
+
+  The universe is in the cube of gvx. The fabric of space lifts the cube into the hexagon, so the
+  logo is complete while Android runs. A pause lowers the cube.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<meta name="theme-color" content="#09090b">
+<meta name="google" content="notranslate"> <!-- else Edge covers the panel with an offer -->
+<title>Android controls</title>
+<link rel="icon" href="icon.svg">
+<link rel="stylesheet" href="panel.css">
+<script type="module" src="panel.js"></script>
+</head>
+<body class="hidden">
+<main>
+
+<div class="sky">
+  <canvas></canvas>
+  <h1></h1>
+  <div class="rail"></div>
+  <fieldset name="sandbox">
+    <legend>Sandbox</legend>
+    <button type="button" value="Sandbox" class="lever"></button>
+  </fieldset>
+  <div class="lines">
+    <p class="reason"></p>
+    <p class="status" role="status"></p>
+  </div>
+</div>
+
+<div class="top">
+  <fieldset name="keys" class="honeycomb">
+    <legend>Keys</legend>
+    <button type="button" value="Back"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 5 6 12l10 7z"/></svg>Back</button>
+    <button type="button" value="Home"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="6.5"/></svg>Home</button>
+    <button type="button" value="Overview"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6h12v12H6z"/></svg>Overview</button>
+    <button type="button" value="Power"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5v8M7 6.6a7.5 7.5 0 1 0 10 0"/></svg>Power</button>
+    <button type="button" value="Volume up"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 9.5v5H7l4.5 4v-13L7 9.5zM15 12h6M18 9v6"/></svg>Volume up</button>
+    <button type="button" value="Volume down"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 9.5v5H7l4.5 4v-13L7 9.5zM15 12h6"/></svg>Volume down</button>
+  </fieldset>
+  <fieldset name="screenshot">
+    <legend>Screenshot</legend>
+    <button type="button" value="Screenshot"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8V4h4M16 4h4v4M20 16v4h-4M8 20H4v-4M9 12h6M12 9v6"/></svg>Screenshot</button>
+  </fieldset>
+  <fieldset name="record">
+    <legend>Recording</legend>
+    <button type="button" value="Record"><svg viewBox="0 0 24 24" aria-hidden="true"><circle class="start" cx="12" cy="12" r="6"/><path class="stop" d="M7 7h10v10H7z"/><path class="save" d="M12 4v10M8 10l4 4 4-4M5 16v4h14v-4"/></svg><span><span></span><span aria-hidden="true"></span></span></button>
+  </fieldset>
+</div>
+
+<fieldset name="rotation">
+  <legend>Rotation</legend>
+  <button type="button" value="Rotate left"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 10h7v11H9zM3.5 11a9.5 9.5 0 0 1 14.5-6M3 6v5h5"/></svg>Rotate left</button>
+  <button type="button" value="Automatic"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9.5 8h5v8h-5zM3 12a9 9 0 0 1 15.5-6.2M21 12a9 9 0 0 1-15.5 6.2M19 2v4.2h-4.2M5 22v-4.2h4.2"/></svg>Automatic</button>
+  <button type="button" value="Rotate right"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 10h7v11H8zM20.5 11A9.5 9.5 0 0 0 6 5M21 6v5h-5"/></svg>Rotate right</button>
+</fieldset>
+
+<!-- Each screen has 1 px for 32 dp. The size of the first one is not known. -->
+<fieldset name="profile">
+  <legend>Profile</legend>
+  <button type="button" value="Profile Default"><svg viewBox="0 0 34 42" aria-hidden="true"><rect class="unknown" x="9.5" y="10" width="15" height="31" rx="1.5"/></svg>Default</button>
+  <button type="button" value="Profile Phone"><svg viewBox="0 0 34 42" aria-hidden="true"><rect x="10.57" y="12.43" width="12.86" height="28.57" rx="1.5"/></svg>Phone</button>
+  <button type="button" value="Profile Small phone"><svg viewBox="0 0 34 42" aria-hidden="true"><rect x="11.375" y="21" width="11.25" height="20" rx="1.5"/></svg>Small phone</button>
+  <button type="button" value="Profile Tablet"><svg viewBox="0 0 34 42" aria-hidden="true"><rect x="4.5" y="1" width="25" height="40" rx="1.5"/></svg>Tablet</button>
+  <button type="button" value="Profile Foldable open"><svg viewBox="0 0 34 42" aria-hidden="true"><rect x="3.86" y="19.1" width="26.29" height="21.9" rx="1.5"/></svg>Foldable open</button>
+</fieldset>
+
+<form>
+  <fieldset name="location">
+    <legend>Location</legend>
+    <label>Latitude<input name="latitude" inputmode="decimal" placeholder="±90" autocomplete="off"></label>
+    <label>Longitude<input name="longitude" inputmode="decimal" placeholder="±180" autocomplete="off"></label>
+    <button value="Set the location" aria-label="Set the location">Set</button>
+    <button type="button" value="Clear the location" aria-label="Clear the location" class="undo">Clear</button>
+  </fieldset>
+</form>
+
+<form>
+  <fieldset name="battery">
+    <legend>Battery</legend>
+    <label class="level">Battery<input type="range" name="level" min="1" max="100" value="80"><output></output></label>
+    <div class="charge" role="radiogroup" aria-label="Status of the battery">
+      <label><input type="radio" name="charge" value="Charging" checked><span>Charging</span></label>
+      <label><input type="radio" name="charge" value="Discharging"><span>Discharging</span></label>
+      <label><input type="radio" name="charge" value="Full"><span>Full</span></label>
+    </div>
+    <button value="Set the battery" aria-label="Set the battery">Set</button>
+    <button type="button" value="Reset the battery" aria-label="Reset the battery" class="undo">Reset</button>
+  </fieldset>
+</form>
+
+</main>
+</body>
+</html>
