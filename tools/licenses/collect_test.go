@@ -15,10 +15,57 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 )
+
+func TestStandaloneSPDXNotice(t *testing.T) {
+	for _, suffix := range []string{"", "\nAttribution"} {
+		scan := repoScan{others: []sourceNotice{{text: "SPDX-License-Identifier: Apache-2.0" + suffix, paths: []string{"source.go"}}}}
+		notices, warnings := noticeDocuments(scan, nil)
+		if len(warnings) != 0 || len(notices) != 1 || notices[0].spdx != "Apache-2.0" {
+			t.Errorf("got notices %v and warnings %v, want one Apache-2.0 notice", notices, warnings)
+		}
+	}
+}
+
+func TestViewerFontRequiresEmbeddedLicense(t *testing.T) {
+	root := t.TempDir()
+	page := filepath.Join(root, "panel", "page")
+	if err := os.MkdirAll(page, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const license = "SIL OPEN FONT LICENSE Version 1.1\n"
+	if err := os.WriteFile(filepath.Join(page, "OFL.txt"), []byte(license), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	inv := inventory{embeds: make(map[string]embedEntry)}
+	p := listedPackage{ImportPath: viewerModule + "/panel", Module: &listedModule{Main: true, Path: viewerModule}, EmbedFiles: []string{"page/B612-Regular.woff2"}}
+	if err := inv.add(p); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := viewerFont(root, inv); err == nil {
+		t.Fatal("an unembedded OFL file cannot cover a distributed font")
+	}
+	p.EmbedFiles = []string{"page/OFL.txt"}
+	if err := inv.add(p); err != nil {
+		t.Fatal(err)
+	}
+	font, err := viewerFont(root, inv)
+	if err != nil || font.body != license || font.spdx != "OFL-1.1" {
+		t.Fatalf("font notice: %+v, %v", font, err)
+	}
+	p.EmbedFiles = []string{"page/unrelated.woff2"}
+	if err := inv.add(p); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := viewerFont(root, inv); err == nil {
+		t.Fatal("unreviewed font inherited B612's license")
+	}
+}
 
 func TestExtBuildTags(t *testing.T) {
 	if got := extBuildTags("linux"); !slices.Equal(got, []string{"ext_all", "ext_all,nvproxy"}) {

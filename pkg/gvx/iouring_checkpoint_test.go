@@ -193,7 +193,56 @@ func TestCheckpointIOUringRollbackAndSecondCheckpointSucceeds(t *testing.T) {
 		t.Fatalf("Close original sandbox: %v", err)
 	}
 
-	verifyIOUringBundleRestores(t, cacheDir, ckptDir)
+	verifyIOUringBundleRestores(t, cacheDir, ckptDir, true)
+}
+
+// TestRestoreV1BundleIOUringDisabled exercises a v1 manifest with this
+// binary's state schema. Older binaries' schemas are rejected separately.
+func TestRestoreV1BundleIOUringDisabled(t *testing.T) {
+	cacheDir := t.TempDir()
+	cfg := newCheckpointTestConfig(t, cacheDir)
+	cfg.OCILayerTars = [][]byte{buildTestCatLayer(t)}
+	cfg.CheckpointDir = filepath.Join(t.TempDir(), "bundle-v1")
+	cfg.Argv = []string{"/bin/cat", "/proc/self/fd/0"}
+	stdin, writer := net.Pipe()
+	defer stdin.Close()
+	defer writer.Close()
+	stdout := newNotifyBuffer()
+	cfg.Stdin, cfg.Stdout = stdin, stdout
+	sb, err := New(t.Context(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sb.Close()
+	done := make(chan error, 1)
+	go func() {
+		_, err := sb.Run(t.Context())
+		done <- err
+	}()
+	go func() { _, _ = io.WriteString(writer, "v1-live\n") }()
+	stdout.waitForSubstring(t, "v1-live\n", 15*time.Second)
+	if err := sb.Checkpoint(t.Context(), CheckpointOptions{LeaveRunning: false}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("stop original sandbox: %v", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("original sandbox did not stop after checkpoint")
+	}
+	if err := sb.Close(); err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := readAndParseManifest(cfg.CheckpointDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if manifest.Version != CheckpointManifestVersion || manifest.IOUring {
+		t.Fatalf("manifest version=%d io_uring=%t, want v1 with io_uring disabled", manifest.Version, manifest.IOUring)
+	}
+	verifyIOUringBundleRestores(t, cacheDir, cfg.CheckpointDir, false)
 }
 
 // injectIOUringCheckpointFailures fails one checkpoint in Kernel.SaveTo and
@@ -226,26 +275,23 @@ func injectIOUringCheckpointFailures(t *testing.T, sb *Sandbox, stdinW io.Writer
 	sb.ckptFiles.afterSave = nil
 }
 
-// verifyIOUringBundleRestores verifies that the io_uring bundle in ckptDir
-// refuses a restore with io_uring disabled and restores with it enabled.
-func verifyIOUringBundleRestores(t *testing.T, cacheDir, ckptDir string) {
+// verifyIOUringBundleRestores checks that the restore configuration must
+// match the saved io_uring setting and that the restored guest still runs.
+func verifyIOUringBundleRestores(t *testing.T, cacheDir, ckptDir string, enabled bool) {
 	t.Helper()
 	type runResult struct {
 		code int
 		err  error
 	}
-	// Restoring with IOUring disabled must fail preflight with ErrInvalidConfig.
 	badCfg := newCheckpointTestConfig(t, cacheDir)
-	badCfg.NetworkMode = NetModeNone
-	badCfg.IOUring = IOUringConfig{Enabled: false}
+	badCfg.IOUring.Enabled = !enabled
 	if badSB, err := Restore(context.Background(), badCfg, RestoreOptions{Dir: ckptDir}); !errors.Is(err, ErrInvalidConfig) {
 		if badSB != nil {
 			_ = badSB.Close()
 		}
-		t.Fatalf("Restore(IOUring=false on v4 bundle) = %v, want ErrInvalidConfig", err)
+		t.Fatalf("Restore(IOUring=%t) = %v, want ErrInvalidConfig", !enabled, err)
 	}
 
-	// Restoring with IOUring enabled must succeed and finish cleanly.
 	rStdinR, rStdinW := net.Pipe()
 	defer rStdinR.Close()
 	defer rStdinW.Close()
@@ -253,15 +299,14 @@ func verifyIOUringBundleRestores(t *testing.T, cacheDir, ckptDir string) {
 	var rStderr syncBuffer
 
 	rCfg := newCheckpointTestConfig(t, cacheDir)
-	rCfg.NetworkMode = NetModeNone
-	rCfg.IOUring = IOUringConfig{Enabled: true}
+	rCfg.IOUring.Enabled = enabled
 	rCfg.Stdin = rStdinR
 	rCfg.Stdout = rStdout
 	rCfg.Stderr = &rStderr
 
 	rsb, err := Restore(context.Background(), rCfg, RestoreOptions{Dir: ckptDir})
 	if err != nil {
-		t.Fatalf("Restore(IOUring=true): %v", err)
+		t.Fatalf("Restore(IOUring=%t): %v", enabled, err)
 	}
 	defer rsb.Close()
 

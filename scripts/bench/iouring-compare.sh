@@ -15,7 +15,7 @@
 #   scripts/bench/iouring-compare.sh -f log     report from a saved log
 #
 # GVX_E2E_BENCH_REPEAT and GVX_E2E_BENCH_ONLY select the runs and the cases.
-# Section 12.5 of docs/components/io-uring.md describes the cases.
+# Section 12.3 of docs/components/io-uring.md describes the cases.
 set -eu
 
 usage() {

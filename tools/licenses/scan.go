@@ -103,7 +103,7 @@ func repoSourceFiles(root string) ([]sourceFile, error) {
 			}
 			if rel, err := filepath.Rel(root, p); err == nil {
 				switch filepath.ToSlash(rel) {
-				case "internal/xsys", "build", "ext/workers/gpu-renderer":
+				case "internal/xsys", "build", "ext/workers/gpu-renderer", viewerDir:
 					return filepath.SkipDir
 				}
 			}
@@ -263,6 +263,9 @@ func noticeDocuments(scan repoScan, refs []reference) ([]notice, []string) {
 	var warnings []string
 	for _, n := range scan.others {
 		id := spdxExpression(n.text, refs)
+		if first, _, _ := strings.Cut(n.text, "\n"); id == noAssertion && first == "SPDX-License-Identifier: Apache-2.0" {
+			id = "Apache-2.0"
+		}
 		if id == noAssertion {
 			warnings = append(warnings, "no SPDX text matches the notice of "+n.paths[0]+"; its identifier is "+noAssertion)
 		}

@@ -253,7 +253,7 @@ flowchart LR
     merge["2. git merge --no-commit<br/>upstream/go + gostateify"]
     retag["3. tools/upstream -mode=retag<br/>Rewrite //go:build linux || windows || darwin"]
     audit["4. tools/upstream -mode=audit<br/>Verify modified upstream code &lt; 5.0%"]
-    verify["5. Update UPSTREAM_COMMIT<br/>Build & test all 5 OS/Arch targets"]
+    verify["5. Update UPSTREAM_COMMIT<br/>Build for five host targets and Android arm64"]
 
     upstream -->|"git fetch"| merge
     merge -->|"retag"| retag
@@ -263,31 +263,16 @@ flowchart LR
 
 ### 2.3 Upstream Diff and Synchronization Procedure
 
-Run `scripts/sync-upstream.sh` or the steps below to merge new commits from `google/gvisor`.
+Run `scripts/sync-upstream.sh` from a clean checkout to synchronize with `google/gvisor`.
 
 > [!WARNING]
 > Do not hand-edit `*_linux.go` or unrecorded Tier 3 files. Unregistered edits cause merge conflicts and fail the CI audit gate. Register every Tier 3 rule in `tools/upstream/buildtag_allowlist.txt`.
 
-1. Verify the `upstream` remote targets `https://github.com/google/gvisor.git` and fetch `upstream go`.
-2. Merge `upstream/go` with `--no-commit`, or run `go run ./tools/upstream -mode=sync`.
-3. Regenerate state files with `./scripts/gostateify.sh`.
-4. Re-apply Tier 3 tags with `go run ./tools/upstream -mode=retag`.
-5. Run `./scripts/gostateify.sh -check` and `go run ./tools/upstream -mode=audit` to verify compliance.
-6. Update `UPSTREAM_COMMIT` and `tools/upstream/sync_manifest.json`, then compile all targets.
-
 ```bash
-git remote add upstream https://github.com/google/gvisor.git 2>/dev/null || true
-git fetch upstream go
-git merge --no-commit upstream/go
-./scripts/gostateify.sh
-go run ./tools/upstream -mode=retag
-./scripts/gostateify.sh -check
-go run ./tools/upstream -mode=audit -max-ratio=0.05
-git rev-parse upstream/go > UPSTREAM_COMMIT
-for t in windows/amd64 windows/arm64 darwin/arm64 linux/amd64 linux/arm64; do
-  GOOS=${t%/*} GOARCH=${t#*/} go build ./...
-done
+./scripts/sync-upstream.sh -release=latest
 ```
+
+The script updates `UPSTREAM_COMMIT` and `tools/upstream/sync_manifest.json`, regenerates state files, notices and the Tier 2 index, then checks the audit budget and builds the five host targets and Android arm64. To pin a release, replace `latest` with its tag, for example `release-20261226.0`.
 
 `tools/upstream` provides these modes:
 
@@ -396,7 +381,7 @@ Sentry write notifications refresh composite copies selectively. Executable comp
 #### Linux Stub Wake-Up, Idle Pool, and `membarrier`
 
 - **Seccomp listener fallback**: Linux permits one `seccomp` user-notify listener per filter chain. On `EBUSY`, `systrap` logs one warning and switches new stubs to the futex wake loop.
-- **Process-wide idle stub pool (`globalPool`)**: Retains idle stubs up to compile-time caps (`2` on Android; `GOMAXPROCS` clamped to `4..32` elsewhere). Excess stubs kill, stop readers, `wait4`, close listeners, and release memory.
+- The process-wide `globalPool` keeps up to two idle stubs on Android. Elsewhere its limit is `GOMAXPROCS` clamped to 4 through 32. When the pool is full, the engine kills and reaps the extra stub, stops its readers, closes its listeners and frees its memory.
 - **Windows `systrap` `membarrier`**: `GlobalMemoryBarrier` suspends running stub threads under per-thread locks and calls `GetThreadContext`. After resuming them, it calls `FlushProcessWriteBuffers` for Sentry threads.
 
 ### 3.4 Register Preservation and Two-Tier Synchronization
@@ -773,7 +758,7 @@ Integration evidence covers commit `f3b7ef4` (post-upstream `90a2f3f7`) across f
 
 ### 4.7 Third-Party License Collector (`tools/licenses`)
 
-`tools/licenses` walks the transitive Go module graph across shipped targets and generates `pkg/rungvx/licenses/THIRD_PARTY_LICENSES.txt`. Run `go run ./tools/licenses -check` to verify both that embedded file and the license table in `README.md`.
+`go run ./tools/licenses -check` verifies the separate notices and README tables for `rungvx` and `gvx-viewer`. The runtime inventory includes extension builds. The viewer inventory covers the five desktop targets and the B612 fonts embedded in the control panel. Use `-viewer` with `-o` or `-markdown` to regenerate just the viewer notice or table.
 
 ### 4.8 Reproducible Builds
 
