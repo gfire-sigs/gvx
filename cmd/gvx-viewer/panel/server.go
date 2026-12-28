@@ -304,6 +304,10 @@ func (s *site) serveView(w http.ResponseWriter, req *http.Request) {
 			next.Key = ""
 		}
 	}
+	s.streamView(req.Context(), next, send)
+}
+
+func (s *site) streamView(ctx context.Context, next line, send func(line) bool) {
 	for sent := (View{}); ; {
 		s.mu.Lock()
 		changes := s.changes
@@ -317,7 +321,7 @@ func (s *site) serveView(w http.ResponseWriter, req *http.Request) {
 		select {
 		case <-changes:
 		case <-s.r.Done():
-		case <-req.Context().Done():
+		case <-ctx.Done():
 			return
 		}
 	}

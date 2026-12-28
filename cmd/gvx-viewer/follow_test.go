@@ -152,6 +152,11 @@ func (c *fakeConn) Exec(ctx context.Context, req ctrl.ExecRequest) (ctrl.ExecRes
 	case !slices.Contains([]string{"find", "sh"}, name):
 		return ctrl.ExecResult{}, fmt.Errorf("the command %q is not known", req.Argv)
 	}
+	return c.waitForAnswer(ctx, name, req.Stdout, answer)
+}
+
+func (c *fakeConn) waitForAnswer(ctx context.Context, name string, stdout io.Writer, answer func() (string, error)) (ctrl.ExecResult, error) {
+	g := c.g
 	type result struct {
 		out string
 		err error
@@ -164,7 +169,7 @@ func (c *fakeConn) Exec(ctx context.Context, req ctrl.ExecRequest) (ctrl.ExecRes
 	select {
 	case r := <-done:
 		if r.err == nil && r.out != "" {
-			_, r.err = io.WriteString(req.Stdout, r.out)
+			_, r.err = io.WriteString(stdout, r.out)
 		}
 		if name == "logcat" {
 			return ctrl.ExecResult{}, r.err
