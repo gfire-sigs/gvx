@@ -475,29 +475,39 @@ func bpfObjInfoXplat(t *kernel.Task, attr []byte, attrAddr hostarch.Addr, size u
 	} else {
 		info = bpfProgInfo(o)
 	}
+	return 0, bpfCopyInfo(t, attr, attrAddr, size, info)
+}
+
+// bpfCopyInfo answers BPF_OBJ_GET_INFO_BY_FD with info.
+func bpfCopyInfo(t *kernel.Task, attr []byte, attrAddr hostarch.Addr, size uint64, info []byte) error {
+	length := bpfAttrU32(attr, bpfAttrInfoLen)
 	buf := bpfAttrAddr(attr, bpfAttrInfoPtr)
 	if int(length) > len(info) {
 		// The tail starts after the info struct. A wrapped tail gives EFAULT before
 		// any read.
 		tail, err := bpfAddr(buf, uint64(len(info)))
 		if err != nil {
-			return 0, err
+			return err
 		}
 		if err := bpfCheckZeroTail(t, tail, int(length)-len(info)); err != nil {
-			return 0, err
+			return err
 		}
 	}
 	copied := min(int(length), len(info))
 	if err := bpfCopyOut(t, buf, info[:copied]); err != nil {
-		return 0, err
+		return err
 	}
-	return 0, bpfCopyOutU32(t, attrAddr, size, bpfAttrInfoLen, uint32(copied))
+	return bpfCopyOutU32(t, attrAddr, size, bpfAttrInfoLen, uint32(copied))
 }
 
 // bpfXplat is the bpf(2) system call. An Android guest gets the map, info, and program
-// commands of this file. Another guest gets the upstream Bpf unchanged.
+// commands of this file. Another guest gets the upstream Bpf with the
+// commands of bpfDeviceCommand.
 func bpfXplat(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *kernel.SyscallControl, error) {
 	if !t.Kernel().AndroidGuest() {
+		if ret, done, err := bpfDeviceCommand(t, args[0].Int(), args[1].Pointer(), uint64(args[2].Uint())); done {
+			return ret, nil, err
+		}
 		return Bpf(t, sysno, args)
 	}
 	cmd := args[0].Int()

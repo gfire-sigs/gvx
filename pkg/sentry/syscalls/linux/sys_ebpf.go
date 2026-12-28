@@ -100,14 +100,12 @@ func bpfProgLoad(t *kernel.Task, attr *linux.BPFAttrProgLoad) (uintptr, error) {
 
 	unverifiedProg := ebpf.NewUnverifiedProgram(instructions)
 
-	// TODO: assign each eBPF program an independent ID.
-	//
-	// The ID must be recycled when an eBPF program is destroyed, so this will
-	// require programs to be refcounted.
-	prog, err := unverifiedProg.Validate(0, progType)
+	programs := deviceProgramsOf(t.Kernel())
+	prog, err := unverifiedProg.Validate(programs.nextID(), progType)
 	if err != nil {
 		return 0, err
 	}
+	programs.add(&prog)
 
 	// Make a file descriptor referring to the newly-loaded program
 	file, err := ebpffd.New(t, t.Kernel().VFS(), uint32(linux.O_RDWR), &prog)
