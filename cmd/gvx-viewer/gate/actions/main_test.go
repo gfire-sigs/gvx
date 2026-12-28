@@ -120,6 +120,7 @@ func TestReportFile(t *testing.T) {
 // guest is a sandbox with Android.
 type guest struct {
 	fails string // the program that fails
+	folds bool   // the device folds
 	video []byte // the recording, or the bug report
 
 	mu     sync.Mutex
@@ -166,6 +167,10 @@ func (g *guest) Exec(ctx context.Context, req ctrl.ExecRequest) (ctrl.ExecResult
 		out = "1\n"
 	case "dumpsys":
 		out = "    mRotation=1 a\n"
+	case "sh":
+		if g.folds {
+			out = "{identifier=6, name='OPENED'}, {identifier=7, name='CLOSED'}, {identifier=8, name='HALF_OPENED'}\n7\n"
+		}
 	case "screencap":
 		out = "\x89PNG\r\n\x1a\n"
 	case "bugreportz":
@@ -211,6 +216,7 @@ func TestRun(t *testing.T) {
 		{action: "rotate automatic", calls: "cmd window fixed-to-user-rotation default, cmd window user-rotation free", out: "Automatic: done"},
 		{action: "profile Small phone", calls: "wm size 720x1280, wm density 320", out: "Profile: done"},
 		{action: "profile Default", calls: "wm size reset, wm density reset", out: "Profile: done"},
+		{action: "posture Half open", guest: &guest{folds: true}, calls: "cmd device_state state 8, wm size reset, wm density reset", out: "Posture: done"},
 		{action: "location 37.5 127.25", calls: provider("gps") + ", " + provider("network"), out: "Location: done"},
 		{action: "location clear", calls: "cmd location providers remove-test-provider gps, cmd location providers remove-test-provider network", out: "Location: done"},
 		{action: "battery 37 Discharging", calls: "cmd battery set level 37, cmd battery set status 3, cmd battery unplug, cmd battery set present 1", out: "Battery: done"},
@@ -229,6 +235,7 @@ func TestRun(t *testing.T) {
 		{action: "start"},
 
 		{action: "key Home", guest: &guest{fails: "input"}, calls: "input keyevent 3", code: 1, out: "Home: no such thing"},
+		{action: "posture Closed", code: 1, out: "no posture in 1m0s"},
 		{action: "location 37.5 200", calls: "", code: 1, out: "the longitude must be"},
 		{action: "route main.go 1", code: 1, out: "Route: the file is not a GPX file"},
 		{action: "route absent.gpx 1", code: 1, out: "absent.gpx"},
@@ -247,6 +254,7 @@ func TestRun(t *testing.T) {
 		{action: "key Enter", code: 2, out: "usage"},
 		{action: "rotate", code: 2, out: "usage"},
 		{action: "profile Watch", code: 2, out: "usage"},
+		{action: "posture Flat", code: 2, out: "usage"},
 		{action: "location 37.5", code: 2, out: "usage"},
 		{action: "battery 37 Broken", code: 2, out: "usage"},
 		{action: "route " + places, code: 2, out: "usage"},
@@ -275,6 +283,9 @@ func TestRun(t *testing.T) {
 				for _, c := range g.calls {
 					if strings.HasPrefix(c, "find ") {
 						cleaned = true
+						continue
+					}
+					if strings.HasPrefix(c, "sh -c cmd device_state ") {
 						continue
 					}
 					if i := strings.Index(c, "/data/local/tmp/"); i >= 0 {

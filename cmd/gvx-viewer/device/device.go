@@ -44,6 +44,7 @@ type Device struct {
 	Density  int    `json:"density,omitempty"`  // the density of the screen in DPI, or 0
 	GPU      bool   `json:"gpu,omitempty"`      // Android draws with the GPU of this computer
 	ADB      bool   `json:"adb,omitempty"`      // adb of this computer can connect
+	Fold     bool   `json:"fold,omitempty"`     // the device folds, and the screen is the one of the open device
 	CacheDir string `json:"cacheDir,omitempty"` // the folder for the image and the data, or empty for the folder of rungvx
 }
 
@@ -87,7 +88,8 @@ func (d Device) Validate() error {
 	return nil
 }
 
-// Store is the folder with the definitions. It also has the control socket and the log of each device.
+// Store is the folder with the definitions. It also has the control socket, the log, and the
+// device states of each device.
 type Store struct{ Dir string }
 
 // Folder returns the folder of the devices of the user. It is beside the folder of the volumes of rungvx.

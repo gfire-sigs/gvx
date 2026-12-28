@@ -50,7 +50,7 @@ These variables configure or trace a running sandbox.
 | `GVX_GPU_ALLOW_LANDLOCK_V4` | `1` or `true` accepts `--gpus` under a host lockdown with Landlock ABI v4, which lacks `IOCTL_DEV`, and warns on each run that nvproxy's ioctls can also reach device nodes inside mounted host directories. Needs `--gpus`. | Empty: Landlock ABI v5 or later is required | `ext/extensions/nvproxy/driver.go`, `ext/extensions/nvproxy/plugin.go` |
 | `GVX_GPU_RENDERER` | Path to `gvx-gpu-renderer`; restricts lookup to this path when set. | `gvx-gpu-renderer/bin/gvx-gpu-renderer` beside `rungvx`, then `../libexec/gvx-gpu-renderer/bin/gvx-gpu-renderer` | `ext/extensions/gpu/client/options.go`, `ext/extensions/gpu/client/locate.go`, `ext/e2e/gate_gpu_test.go`, `ext/e2e/gate_gpu_webglcts_test.go`, `ext/extensions/gpu/client/gpurendertest/gpurendertest.go`, `ext/extensions/gpu/plugin_darwin_test.go`, `cmd/gvx-viewer/gate/android.sh` |
 | `GVX_RUNGVX` | Path to the `rungvx` executable for `gvx-viewer device` and the `gvx-viewer` Android tests. | `gvx-viewer device`: next to its own executable, then `PATH`. Tests: required. | `cmd/gvx-viewer/gate/android.sh`, `cmd/gvx-viewer/device/sandbox.go` |
-| `GVX_DEVICE_DIR` | Folder for the definitions, control sockets and logs of `gvx-viewer device`. | `gvx/devices` in the user's data folder | `cmd/gvx-viewer/device/device.go` |
+| `GVX_DEVICE_DIR` | Folder for the definitions and other files of `gvx-viewer device`, such as logs. | `gvx/devices` in the user's data folder | `cmd/gvx-viewer/device/device.go` |
 
 ---
 

@@ -457,5 +457,8 @@ func buttons(r *Runner) map[string]func(f fields) {
 	for _, p := range android.Profiles {
 		list["Profile "+p.Name] = func(fields) { r.SetProfile(p) }
 	}
+	for _, p := range android.Postures {
+		list["Posture "+p.Name] = func(fields) { r.SetPosture(p) }
+	}
 	return list
 }

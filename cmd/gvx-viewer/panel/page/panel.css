@@ -245,7 +245,8 @@ button.lever:focus-visible { outline: 0; text-decoration: underline 2px; text-un
   border-top: 1px solid var(--line);
 }
 
-[name=profile] { grid-template-columns: repeat(5, 1fr); gap: 0; }
+[name=profile] div:not([hidden]) { display: grid; grid-template-columns: repeat(5, 1fr); }
+[name=profile] .postures:not([hidden]) { grid-template-columns: repeat(3, 1fr); }
 
 [name=profile] button {
   flex-direction: column;
@@ -259,7 +260,7 @@ button.lever:focus-visible { outline: 0; text-decoration: underline 2px; text-un
 [name=profile] .unknown { stroke-dasharray: 2.5; }
 [name=profile] button:enabled:hover { color: var(--ink); }
 [name=profile] [aria-pressed=true]:enabled { color: var(--sky); }
-[name=profile] [aria-pressed=true]:enabled rect { fill: #2563eb66; }
+[name=profile] [aria-pressed=true]:enabled :is(rect, path) { fill: #2563eb66; }
 [name=profile] button:disabled { color: var(--off); }
 
 [name=location] { grid-template-columns: 1fr 1fr 54px 54px; align-items: end; margin-bottom: 8px; }

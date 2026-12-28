@@ -18,16 +18,20 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"z.gfire.dev/gvx/cmd/gvx-viewer/android"
 )
 
 // TestMain is the program rungvx when a test starts the test program with FAKE_RUNGVX set. The value is the
@@ -289,6 +293,60 @@ func TestLife(t *testing.T) {
 	}
 	if files, err := os.ReadDir(b.h.Dir); err != nil || len(files) != 0 {
 		t.Errorf("after delete, the folder has %v, %v", files, err)
+	}
+}
+
+// A device that folds starts open. Android reads its states from a file of the device, and delete removes this
+// file too.
+func TestFoldable(t *testing.T) {
+	b := newBench(t, both)
+	b.main(0, nil, "create", "Fold", "-screen", "foldable", "-gpu=false")
+	path := b.h.file("Fold", foldSuffix)
+	for range 2 { // each start writes the file
+		if err := os.WriteFile(path, []byte("old"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		b.main(0, nil, "start", "-window=false", "Fold")
+		args := " -v android-Fold:/data -v " + path + ":/data/system/devicestate/device_state_configuration.xml:ro -p "
+		if got := b.calls(); len(got) != 1 || !strings.Contains(got[0], args) ||
+			!strings.HasSuffix(got[0], " androidboot.redroid_width=2208 androidboot.redroid_height=1840 androidboot.redroid_dpi=420") {
+			t.Errorf("the calls of the start are %q, want one with %q and the open screen", got, args)
+		}
+		text, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(text, foldStates) {
+			t.Errorf("Android reads the states %q, %v", text, err)
+		}
+		if info, err := os.Stat(path); err != nil {
+			t.Error(err)
+		} else if mode := info.Mode().Perm(); runtime.GOOS != "windows" && mode != 0o644 {
+			t.Errorf("the mode of the file is %o, want 644, because the reader in Android is not root", mode)
+		}
+		b.main(0, nil, "stop", "Fold")
+		b.calls()
+	}
+	b.main(0, nil, "delete", "Fold")
+	if files, err := os.ReadDir(b.h.Dir); err != nil || len(files) != 0 {
+		t.Errorf("after delete, the folder has %v, %v", files, err)
+	}
+}
+
+// The file for Android has the three states of the control panel, and the first one is open.
+func TestFoldStates(t *testing.T) {
+	var file struct {
+		States []struct {
+			ID   int    `xml:"identifier"`
+			Name string `xml:"name"`
+		} `xml:"device-state"`
+	}
+	if err := xml.Unmarshal(foldStates, &file); err != nil {
+		t.Fatal(err)
+	}
+	var out string
+	for _, s := range file.States {
+		out += fmt.Sprintf("  DeviceState{identifier=%d, name='%s', app_accessible=true},\n", s.ID, s.Name)
+	}
+	if _, now, _ := android.ParseFold(out); now.Name != "Open" || len(file.States) != len(android.Postures) || file.States[0].Name != "OPENED" {
+		t.Errorf("the control panel does not accept the states %q", out)
 	}
 }
 
@@ -601,7 +659,7 @@ func TestWrongCommands(t *testing.T) {
 		{"create", "name of the device is missing", 2},
 		{"create B C", "unexpected argument", 2},
 		{"create B -no", "flag provided but not defined", 2},
-		{"create B -screen big", "tablet", 2},
+		{"create B -screen big", "phone, small-phone, tablet, foldable, or WIDTHxHEIGHT@DPI", 2},
 		{"create A", "exists already", 1},
 		{"create ../B", "is not 1 to 40", 1},
 		{"create B -memory 4x", "not a size", 1},

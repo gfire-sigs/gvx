@@ -197,7 +197,7 @@ func (p *panelBench) ends(d time.Duration, want string) {
 
 // shown is one line of the view as the page reads it.
 type shown struct {
-	Mode, State, Status, File, Record, Sandbox, Profile, Route, Key, Title string
+	Mode, State, Status, File, Record, Sandbox, Profile, Posture, Route, Key, Title string
 
 	On            []string
 	Began, Report time.Time

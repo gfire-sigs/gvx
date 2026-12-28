@@ -194,9 +194,12 @@ start_linux() {
 }
 
 # start_android starts Android with its screen server on the host port. It has no
-# volume, so each run starts with empty data.
+# volume for its data, so each run starts with empty data. In the stage panel, the device folds.
 start_android() {
 	guest=Android
+	if [ "$stage" = panel ]; then
+		args+=(-v "$(native "$mod")/device/foldable.xml:/data/system/devicestate/device_state_configuration.xml:ro")
+	fi
 	"$GVX_RUNGVX" "${args[@]}" -android-devices -gpu virgl \
 		-p "127.0.0.1:$port:5900" "$android_image" androidboot.use_memfd=true \
 		androidboot.redroid_gpu_mode=host androidboot.redroid_gpu_node=/dev/dri/renderD128 \
@@ -684,6 +687,26 @@ panel_profiles() {
 	expect_profile Default 720x1280 "$device"
 }
 
+# expect_posture gives the device the posture $1. Android must then have the device state $2 and a
+# screen with the size $3.
+expect_posture() {
+	action posture "$1"
+	expect "the posture $1" "^$2\$" /system/bin/cmd device_state print-state
+	expect "the posture $1" "cur=$3( |\$)" /system/bin/dumpsys window displays
+}
+
+# panel_postures folds the device and opens it. After a restart of Android, a closed device has its
+# size but not its state, and the start of the panel gives the state back.
+panel_postures() {
+	expect "the start" '^0$' /system/bin/cmd device_state print-state
+	expect_posture "Half open" 1 720x1280
+	expect_posture Closed 2 1080x2092
+	in_guest /system/bin/cmd device_state state 0 || fail "cmd device_state failed"
+	action start
+	expect "the start with a closed device" '^2$' /system/bin/cmd device_state print-state
+	expect_posture Open 0 720x1280
+}
+
 # panel_location tests the location. The mark [mock] must first be there, so its absence
 # after Clear has a meaning.
 panel_location() {
@@ -872,6 +895,7 @@ panel_stage() {
 	panel_keys
 	panel_rotation
 	panel_profiles
+	panel_postures
 	panel_location
 	panel_route
 	panel_battery

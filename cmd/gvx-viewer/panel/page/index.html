@@ -65,14 +65,22 @@
   <button type="button" value="Rotate right"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 10h7v11H8zM20.5 11A9.5 9.5 0 0 0 6 5M21 6v5h-5"/></svg>Rotate right</button>
 </fieldset>
 
-<!-- Each screen has 1 px for 32 dp. The size of the first one is not known. -->
+<!-- Each screen has 1 px for 32 dp. The size of the first one is not known. A device that folds has the
+postures in place of the sizes. -->
 <fieldset name="profile">
-  <legend>Profile</legend>
-  <button type="button" value="Profile Default"><svg viewBox="0 0 34 42" aria-hidden="true"><rect class="unknown" x="9.5" y="10" width="15" height="31" rx="1.5"/></svg>Default</button>
-  <button type="button" value="Profile Phone"><svg viewBox="0 0 34 42" aria-hidden="true"><rect x="10.57" y="12.43" width="12.86" height="28.57" rx="1.5"/></svg>Phone</button>
-  <button type="button" value="Profile Small phone"><svg viewBox="0 0 34 42" aria-hidden="true"><rect x="11.375" y="21" width="11.25" height="20" rx="1.5"/></svg>Small phone</button>
-  <button type="button" value="Profile Tablet"><svg viewBox="0 0 34 42" aria-hidden="true"><rect x="4.5" y="1" width="25" height="40" rx="1.5"/></svg>Tablet</button>
-  <button type="button" value="Profile Foldable open"><svg viewBox="0 0 34 42" aria-hidden="true"><rect x="3.86" y="19.1" width="26.29" height="21.9" rx="1.5"/></svg>Foldable open</button>
+  <legend>Screen</legend>
+  <div class="sizes">
+    <button type="button" value="Profile Default"><svg viewBox="0 0 34 42" aria-hidden="true"><rect class="unknown" x="9.5" y="10" width="15" height="31" rx="1.5"/></svg>Default</button>
+    <button type="button" value="Profile Phone"><svg viewBox="0 0 34 42" aria-hidden="true"><rect x="10.57" y="12.43" width="12.86" height="28.57" rx="1.5"/></svg>Phone</button>
+    <button type="button" value="Profile Small phone"><svg viewBox="0 0 34 42" aria-hidden="true"><rect x="11.375" y="21" width="11.25" height="20" rx="1.5"/></svg>Small phone</button>
+    <button type="button" value="Profile Tablet"><svg viewBox="0 0 34 42" aria-hidden="true"><rect x="4.5" y="1" width="25" height="40" rx="1.5"/></svg>Tablet</button>
+    <button type="button" value="Profile Foldable open"><svg viewBox="0 0 34 42" aria-hidden="true"><rect x="3.86" y="19.1" width="26.29" height="21.9" rx="1.5"/></svg>Foldable open</button>
+  </div>
+  <div class="postures" hidden>
+    <button type="button" value="Posture Closed"><svg viewBox="0 0 34 42" aria-hidden="true"><rect x="10.57" y="16.1" width="12.86" height="24.9" rx="1.5"/></svg>Closed</button>
+    <button type="button" value="Posture Half open"><svg viewBox="0 0 34 42" aria-hidden="true"><path d="M17 22 6.5 18v19L17 41l10.500-4V18zM17 22v19"/></svg>Half open</button>
+    <button type="button" value="Posture Open"><svg viewBox="0 0 34 42" aria-hidden="true"><rect x="3.86" y="19.1" width="26.29" height="21.9" rx="1.5"/><path d="M17 19.1V41"/></svg>Open</button>
+  </div>
 </fieldset>
 
 <form>

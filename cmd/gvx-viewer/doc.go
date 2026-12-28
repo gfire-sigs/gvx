@@ -50,7 +50,8 @@
 // settings, play a route, and capture screenshots, recordings and bug reports.
 // Pause requires lifecycle.pause. The browser may open a tab instead of a
 // separate window or refuse to move it next to the viewer. Closing the panel
-// leaves the viewer running.
+// leaves the viewer running. For a foldable device, the panel shows postures
+// instead of screen profiles.
 //
 // A route is a GPX or KML file. The location follows its places at 1, 2, 5 or
 // 10 times the recorded speed, or one place a second if the file has no usable
@@ -95,7 +96,7 @@
 // opens its window again. A stop shuts Android down first. If Android doesn't
 // end within 20 seconds, rungvx stop ends the sandbox.
 //
-// Definitions, control sockets and logs are in gvx/devices in the user's data
+// Definitions and the other device files are in gvx/devices in the user's data
 // folder, or in GVX_DEVICE_DIR. The viewer looks for rungvx in GVX_RUNGVX, next
 // to its own executable, and in PATH.
 //

@@ -63,8 +63,10 @@ function show(next) {
   write(routeWord, view.route);
   write(part, view.route === 'Stop' ? ` ${view.played}%` : '');
   for (const b of document.querySelectorAll('[name=profile] button')) {
-    b.ariaPressed = b.value === `Profile ${view.profile}`;
+    b.ariaPressed = [`Profile ${view.profile}`, `Posture ${view.posture}`].includes(b.value);
   }
+  find('.sizes').hidden = view.posture;
+  find('.postures').hidden = !view.posture;
   count();
   for (const group of groups) turn(group, view.on.includes(group.name));
   const usable = view.on.includes('sandbox');
@@ -188,7 +190,7 @@ async function run() {
     else break;
   }
   document.body.classList.remove('hidden');
-  show({ mode: 'ended', status: 'You can close this window.', file: '', on: [], record: 'Record', route: 'Play a route', sandbox: 'Pause' });
+  show({ mode: 'ended', posture: view.posture, status: 'You can close this window.', file: '', on: [], record: 'Record', route: 'Play a route', sandbox: 'Pause' });
   close(); // a browser can refuse this
 }
 

@@ -96,6 +96,7 @@ type View struct {
 	Began   time.Time `json:"began,omitzero"`  // the start of the recording that runs, or zero
 	Sandbox string    `json:"sandbox"`         // the text of the pause button
 	Profile string    `json:"profile"`         // the last profile that the panel set, or empty
+	Posture string    `json:"posture"`         // the posture of a device that folds, or empty
 	Route   string    `json:"route"`           // the text of the route button
 	Played  int       `json:"played"`          // the part of the route that is over, in percent
 	Report  time.Time `json:"report,omitzero"` // the start of the bug report that runs, or zero
@@ -149,8 +150,10 @@ type Runner struct {
 	rec     recording
 	route   playing
 	reports time.Time // the start of the bug report that runs, or zero
-	// cleaned tells that the removal of the old recordings started.
-	cleaned bool
+	posture string    // the name of the posture, or empty for a guest that does not fold
+	fold    android.Fold
+	// cleaned tells that the removal of the old recordings started, and asked that readFold started.
+	cleaned, asked bool
 }
 
 // Start returns a runner and starts its reads of the state. dial connects to the control
@@ -169,7 +172,7 @@ func (r *Runner) View() View {
 	defer r.mu.Unlock()
 	v := View{
 		Mode: "lost", State: r.lost, Status: r.status, File: r.file,
-		Record: r.rec.text(), Began: r.rec.began, Sandbox: "Pause", Profile: r.profile,
+		Record: r.rec.text(), Began: r.rec.began, Sandbox: "Pause", Profile: r.profile, Posture: r.posture,
 		Route: r.route.text(), Played: r.route.played, Report: r.reports,
 	}
 	if v.State == "" {
@@ -199,8 +202,8 @@ func (r *Runner) on(c Control) bool {
 	return r.state == android.Ready
 }
 
-// follow reads the state of the guest each stateRetry until Android is ready. After
-// that, it waits for lookNow.
+// follow reads the state of the guest each stateRetry until Android is ready and readFold
+// runs. After that, it waits for lookNow.
 func (r *Runner) follow() {
 	t := time.NewTimer(0)
 	defer t.Stop()
@@ -213,9 +216,11 @@ func (r *Runner) follow() {
 		}
 		t.Stop()
 		r.readState()
-		if r.View().State != "" {
+		r.mu.Lock()
+		if r.state != android.Ready || !r.asked {
 			t.Reset(stateRetry)
 		}
+		r.mu.Unlock()
 	}
 }
 
@@ -269,6 +274,13 @@ func (r *Runner) readState() android.State {
 	if state == android.Ready && !r.cleaned {
 		r.cleaned = true
 		r.jobs.Go(r.removeOld)
+	}
+	if state == android.Starting {
+		r.asked = false // Android can have another posture after a restart
+	}
+	if state == android.Ready && !r.asked && !r.busy[ControlProfile] {
+		r.asked, r.busy[ControlProfile] = true, true
+		r.jobs.Go(r.readFold)
 	}
 	r.mu.Unlock()
 	r.changed()

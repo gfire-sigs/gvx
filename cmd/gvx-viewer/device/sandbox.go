@@ -18,6 +18,7 @@ import (
 	"bufio"
 	"cmp"
 	"context"
+	_ "embed" // for the device states
 	"errors"
 	"fmt"
 	"io"
@@ -50,6 +51,19 @@ const (
 	fileLimit = 10 * time.Second
 	// maxLog is the part of the log that a look reads.
 	maxLog = 1 << 20
+)
+
+// foldStates is the file with the device states for an Android that folds. Android starts in the state with the
+// lowest number.
+//
+//go:embed foldable.xml
+var foldStates []byte
+
+const (
+	// foldSuffix ends the name of the copy of foldStates for a device.
+	foldSuffix = ".fold.xml"
+	// guestStates is the place of the file in Android.
+	guestStates = "/data/system/devicestate/device_state_configuration.xml"
 )
 
 // The states of a device that has no address.
@@ -107,7 +121,11 @@ func volume(name string) string { return "android-" + name }
 // arguments returns the arguments of rungvx that start the device.
 func (s Store) arguments(name string, d Device) []string {
 	args := append([]string{"run", "--name", "android-" + name, "-S", s.Socket(name)}, d.cache()...)
-	args = append(args, "-android-devices", "-v", volume(name)+":/data", "-p", free(screenPort))
+	args = append(args, "-android-devices", "-v", volume(name)+":/data")
+	if d.Fold {
+		args = append(args, "-v", s.file(name, foldSuffix)+":"+guestStates+":ro")
+	}
+	args = append(args, "-p", free(screenPort))
 	if d.ADB {
 		args = append(args, "-p", free(adbPort))
 	}
@@ -224,17 +242,9 @@ func (h Host) Start(ctx context.Context, name string, out io.Writer) (Address, e
 	if err := h.idle(name); err != nil {
 		return Address{}, err
 	}
-	log, err := os.OpenFile(h.Log(name), os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	cmd, err := h.launch(name, d)
 	if err != nil {
 		return Address{}, err
-	}
-	cmd := exec.Command(h.Rungvx, h.arguments(name, d)...)
-	cmd.Stderr = log
-	cmd.SysProcAttr = OwnSession()
-	err = cmd.Start()
-	_ = log.Close() // only rungvx writes to the log
-	if err != nil {
-		return Address{}, fmt.Errorf("start rungvx: %w", err)
 	}
 	ended := make(chan error, 1)
 	go func() { ended <- cmd.Wait() }()
@@ -260,6 +270,30 @@ func (h Host) Start(ctx context.Context, name string, out io.Writer) (Address, e
 			return at, nil
 		}
 	}
+}
+
+// launch writes the files that the sandbox of a device needs and starts rungvx.
+func (h Host) launch(name string, d Device) (*exec.Cmd, error) {
+	if d.Fold {
+		// Android does not read the file as root, and a strict umask must not change its mode.
+		path := h.file(name, foldSuffix)
+		if err := errors.Join(os.WriteFile(path, foldStates, 0o644), os.Chmod(path, 0o644)); err != nil {
+			return nil, err
+		}
+	}
+	log, err := os.OpenFile(h.Log(name), os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.Command(h.Rungvx, h.arguments(name, d)...)
+	cmd.Stderr = log
+	cmd.SysProcAttr = OwnSession()
+	err = cmd.Start()
+	_ = log.Close() // only rungvx writes to the log
+	if err != nil {
+		return nil, fmt.Errorf("start rungvx: %w", err)
+	}
+	return cmd, nil
 }
 
 // started returns the address of a device after rungvx has published all its ports.
@@ -371,7 +405,7 @@ func (h Host) Delete(ctx context.Context, name string) error {
 	if err := h.idle(name); err != nil {
 		return err
 	}
-	for _, path := range []string{h.Socket(name), h.Socket(name) + ".token", h.Log(name)} {
+	for _, path := range []string{h.Socket(name), h.Socket(name) + ".token", h.file(name, foldSuffix), h.Log(name)} {
 		if err := remove(ctx, path); err != nil {
 			return err
 		}

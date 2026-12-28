@@ -144,6 +144,7 @@ func (c *command) create(_ context.Context, fs *flag.FlagSet, args []string) (in
 	if d.Width, d.Height, d.Density, err = parseScreen(screen); err != nil {
 		return 0, fmt.Errorf("%w: %w", errUse, err)
 	}
+	d.Fold = screen == foldable
 	if d.CacheDir != "" { // a later command can run in another folder
 		if d.CacheDir, err = filepath.Abs(d.CacheDir); err != nil {
 			return 0, err
@@ -156,6 +157,9 @@ func (c *command) create(_ context.Context, fs *flag.FlagSet, args []string) (in
 	return 0, err
 }
 
+// foldable is the name of the screen of a device that folds.
+const foldable = "foldable"
+
 // screens returns the names of the screens for a new device.
 func screens() []string {
 	var all []string
@@ -167,6 +171,9 @@ func screens() []string {
 
 // screenName returns the name of a profile for the command line.
 func screenName(p android.Profile) string {
+	if p.Name == "Foldable open" {
+		return foldable
+	}
 	return strings.ReplaceAll(strings.ToLower(p.Name), " ", "-")
 }
 

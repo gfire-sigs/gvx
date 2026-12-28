@@ -25,6 +25,7 @@
 //	rotate right             the button "Rotate right"
 //	rotate automatic         the button "Automatic"
 //	profile NAME             applies a profile, for example "profile Small phone"
+//	posture NAME             folds or unfolds the device, for example "posture Half open"
 //	location LAT LON         sets the location
 //	location clear           clears the location
 //	route FILE SPEED         plays a GPX file or a KML file to its end, for example "route a.gpx 2"
@@ -303,6 +304,8 @@ func find(words []string) action {
 		return rotate(text)
 	case "profile":
 		return profile(text)
+	case "posture":
+		return posture(text)
 	case "location":
 		return location(words)
 	case "route":
@@ -358,6 +361,23 @@ func profile(name string) action {
 	for _, p := range android.Profiles {
 		if p.Name == name {
 			return button(panel.ControlProfile, "Profile", func(r *panel.Runner) { r.SetProfile(p) })
+		}
+	}
+	return nil
+}
+
+// posture returns the action for the posture name, or nil. It first waits until the panel knows that the
+// device folds.
+func posture(name string) action {
+	for _, p := range android.Postures {
+		if p.Name == name {
+			press := button(panel.ControlProfile, "Posture", func(r *panel.Runner) { r.SetPosture(p) })
+			return func(s session) error {
+				if _, err := s.wait("posture", func(v panel.View) bool { return v.Posture != "" }); err != nil {
+					return err
+				}
+				return press(s)
+			}
 		}
 	}
 	return nil

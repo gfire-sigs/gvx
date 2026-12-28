@@ -89,24 +89,29 @@ func TestNamesInPage(t *testing.T) {
 // The page draws the screen of each profile with 1 pixel for 32 dp.
 func TestScreensInPage(t *testing.T) {
 	html := readPage(t, "index.html")
+	fold, _, _ := android.ParseFold(foldStates)
+	screens := map[string][]android.Command{"Posture Closed": fold.Commands(android.Postures[0])[1:]}
 	for _, p := range android.Profiles[1:] {
+		screens["Profile "+p.Name] = p.Commands()
+	}
+	for name, commands := range screens {
 		var width, height, density float64
 		var command string
-		for _, c := range p.Commands() {
+		for _, c := range commands {
 			command += strings.Join(c.Argv, " ") + " "
 		}
 		if _, err := fmt.Sscanf(command, "wm size %fx%f wm density %f", &width, &height, &density); err != nil {
-			t.Fatalf("%s: %q: %v", p.Name, command, err)
+			t.Fatalf("%s: %q: %v", name, command, err)
 		}
-		rect := regexp.MustCompile(`value="Profile ` + p.Name + `"><svg[^>]*><rect [^>]*width="([^"]*)" height="([^"]*)"`).FindStringSubmatch(html)
+		rect := regexp.MustCompile(`value="` + name + `"><svg[^>]*><rect [^>]*width="([^"]*)" height="([^"]*)"`).FindStringSubmatch(html)
 		if rect == nil {
-			t.Errorf("%s: the page draws no screen", p.Name)
+			t.Errorf("%s: the page draws no screen", name)
 			continue
 		}
 		for i, pixels := range []float64{width, height} {
 			got, err := strconv.ParseFloat(rect[i+1], 64)
 			if want := pixels / density * 160 / 32; err != nil || math.Abs(got-want) > .01 {
-				t.Errorf("%s: a side is %s, want %.2f", p.Name, rect[i+1], want)
+				t.Errorf("%s: a side is %s, want %.2f", name, rect[i+1], want)
 			}
 		}
 	}
@@ -149,19 +154,19 @@ type panelPage struct {
 	viewer io.Closer // the other end of stdin
 }
 
-// showPanel starts a panel and shows its page in a browser with settings. place moves the window,
+// showPanel starts a panel for s and shows its page in a browser with settings. place moves the window,
 // see site. script runs in the window before the page, and hidden first minimizes the window.
-func showPanel(t *testing.T, at Rect, place func(context.Context, string), settings, script string, hidden bool) *panelPage {
+func showPanel(t *testing.T, s *fakeServer, at Rect, place func(context.Context, string), settings, script string, hidden bool) *panelPage {
 	program := chrome(t)
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	stdin, viewer := io.Pipe()
-	p := &panelPage{s: newServer(), l: &webListener{Listener: l, opened: make(chan struct{})}, viewer: viewer}
-	p.s.commands["cmd"] = func(c *process) (int, string) { c.sleep(20 * time.Millisecond); return 0, "" } // the page sees each group go off
+	p := &panelPage{s: s, l: &webListener{Listener: l, opened: make(chan struct{})}, viewer: viewer}
+	s.commands["cmd"] = func(c *process) (int, string) { c.sleep(20 * time.Millisecond); return 0, "" } // the page sees each group go off
 	w := newSite(at, place)
-	w.use(Start(p.s.dial, t.TempDir(), w.changed))
+	w.use(Start(s.dial, t.TempDir(), w.changed))
 	result := make(chan error, 1)
 	address := make(chan string, 1)
 	go func() {
@@ -253,7 +258,7 @@ func (p *panelPage) lever(lift float64) {
 // does not move a window that the server moved.
 func TestPage(t *testing.T) {
 	titles, moved := make(chan string, 1), make(chan struct{})
-	p := showPanel(t, testPlace, func(ctx context.Context, title string) {
+	p := showPanel(t, newServer(), testPlace, func(ctx context.Context, title string) {
 		titles <- title
 		select {
 		case <-moved:
@@ -478,6 +483,29 @@ func TestPage(t *testing.T) {
 	}
 }
 
+// For a device that folds, the page shows the postures in place of the sizes of the screen, and it stays as high.
+func TestFoldPage(t *testing.T) {
+	p := showPanel(t, folding("0\n"), testPlace, nil, noStorage, "resizeBy = moveTo = () => {}", false)
+	p.text("h1", "Running")
+	p.metrics(panelWidth, panelHeight, 1)
+	p.until("document.body.className", "")
+	const shown = "[...document.querySelectorAll('[name=profile] button')].filter(b => b.checkVisibility()).map(b => b.textContent + b.ariaPressed).join()"
+	p.until(shown, "Closedfalse,Half openfalse,Opentrue")
+	p.until("document.documentElement.scrollHeight <= innerHeight", true)
+	p.s.take()
+	p.click("[value='Posture Closed']")
+	p.status("Posture: done")
+	p.until(shown, "Closedtrue,Half openfalse,Openfalse")
+	p.asked("cmd device_state state 2", "wm size 1080x2092", "wm density 420")
+	p.eval("window.close = () => {}")
+	p.viewer.Close()
+	p.text("h1", "Closed")
+	p.until(shown, "Closedtrue,Half openfalse,Openfalse")
+	if len(p.faults) != 0 {
+		t.Errorf("the page has these faults: %q", p.faults)
+	}
+}
+
 // late gives each step of a window its effect 150 ms late, and it notes the steps of a covered page.
 const late = "steps = []; for (const name of ['moveTo', 'resizeBy']) { const f = window[name]; window[name] = (x, y) => { if (document.hidden) steps.push(name + ' ' + x + ' ' + y); setTimeout(f, 150, x, y); }; }"
 
@@ -491,7 +519,7 @@ func (p *panelPage) inPlace(zoom string) {
 // each step has its effect late, and when the browser has a zoom. The page connects again after the
 // end of its connections. After a crash of the panel, it closes the window.
 func TestWindow(t *testing.T) {
-	p := showPanel(t, Rect{X: 1200, Y: 40, W: panelWidth, H: 640}, nil, halfSize, late, false)
+	p := showPanel(t, newServer(), Rect{X: 1200, Y: 40, W: panelWidth, H: 640}, nil, halfSize, late, false)
 	p.text("h1", "Running")
 	p.inPlace("50")
 	p.l.cut()
@@ -505,7 +533,7 @@ func TestWindow(t *testing.T) {
 // When another window covers the page at first, the page only moves its window. It gives the window
 // the size when the page is visible.
 func TestCoveredWindow(t *testing.T) {
-	p := showPanel(t, Rect{X: 1200, Y: 40, W: panelWidth, H: 640}, nil, noStorage, late, true)
+	p := showPanel(t, newServer(), Rect{X: 1200, Y: 40, W: panelWidth, H: 640}, nil, noStorage, late, true)
 	p.text("h1", "Running")
 	p.eval("document.querySelector('[value=Back]').click()")
 	p.text(".status", "Back: done")

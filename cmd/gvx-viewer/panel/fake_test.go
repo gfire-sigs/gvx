@@ -30,6 +30,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"z.gfire.dev/gvx/cmd/gvx-viewer/android"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/ctrl"
 )
 
@@ -174,6 +175,9 @@ func (s *fakeServer) set(name string, f fakeCommand) {
 	s.commands[name] = f
 }
 
+// foldCall asks the guest whether it folds.
+var foldCall = strings.Join(android.FoldCommand(), " ")
+
 // take returns the requests since the last take without the reads of the state. The name
 // of each recording file is FILE.
 func (s *fakeServer) take() []string {
@@ -184,7 +188,7 @@ func (s *fakeServer) take() []string {
 		if i := strings.Index(c, "/data/local/tmp/gvx-record-"); i >= 0 {
 			c = c[:i] + "FILE"
 		}
-		if c != stateCall && !strings.HasPrefix(c, "find ") {
+		if c != stateCall && c != foldCall && !strings.HasPrefix(c, "find ") {
 			calls = append(calls, c)
 		}
 	}

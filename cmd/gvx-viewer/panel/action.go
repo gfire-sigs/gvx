@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"time"
 
 	"z.gfire.dev/gvx/cmd/gvx-viewer/android"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/ctrl"
@@ -104,6 +105,62 @@ func (r *Runner) SetProfile(p android.Profile) {
 		}
 		return "", err
 	})
+}
+
+// SetPosture gives a device that folds the posture p. It has no effect on another device.
+func (r *Runner) SetPosture(p android.Posture) {
+	r.mu.Lock()
+	fold, folds := r.fold, r.posture != ""
+	r.mu.Unlock()
+	if !folds {
+		return
+	}
+	r.act(ControlProfile, "Posture", func(c Conn) (string, error) {
+		_, err := r.sequence(fold.Commands(p))(c)
+		if err == nil {
+			r.mu.Lock()
+			r.posture = p.Name
+			r.mu.Unlock()
+		}
+		return "", err
+	})
+}
+
+// readFold asks the guest whether it folds. After a restart of a closed device, it also gives Android the
+// state again. The controls for the size of the screen are busy in this time. After a failure, a read of the
+// state starts readFold again.
+func (r *Runner) readFold() {
+	var (
+		fold android.Fold
+		now  android.Posture
+	)
+	_, err := r.connect(ctrl.CapExec, func(c Conn) (string, error) {
+		out, err := r.command(c, android.FoldCommand())
+		if err != nil {
+			return "", err
+		}
+		var again []android.Command
+		fold, now, again = android.ParseFold(out)
+		return r.sequence(again)(c)
+	})
+	r.mu.Lock()
+	r.busy[ControlProfile] = false
+	if err == nil || now.Name != "" {
+		r.fold, r.posture = fold, now.Name
+	}
+	r.mu.Unlock()
+	r.changed()
+	if err == nil {
+		return
+	}
+	select {
+	case <-r.actions.Done():
+	case <-time.After(stateRetry):
+	}
+	r.mu.Lock()
+	r.asked = false
+	r.lookNow()
+	r.mu.Unlock()
 }
 
 // SetLocation puts the guest at a place. A text that is not a number of the correct

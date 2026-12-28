@@ -675,7 +675,7 @@ Android rotates the image inside a fixed-size framebuffer. `-android` applies th
 
 Ctrl+Alt sends the wheel and the left button to the viewer instead of the guest. They scale the picture up to 8 times and move it. Drawing and input share one matrix, so clicks and touches still reach the displayed point. A rotation resets the scale.
 
-`gvx-viewer device` runs `rungvx` as a separate process in its own session, so the sandbox survives a viewer crash and the module doesn't import the runtime. The viewer reads the published ports from the first lines of the log, before the guest can write there. It validates each value of a definition before passing it to `rungvx`.
+`gvx-viewer device` runs `rungvx` as a separate process in its own session, so the sandbox survives a viewer crash and the module doesn't import the runtime. The viewer reads the published ports from the first lines of the log, before the guest can write there. It validates each value of a definition before passing it to `rungvx`. The image defines one device state, so a foldable device gets a file with three states at each start.
 
 The viewer waits up to 180 seconds for the screen server during boot. It polls `sys.boot_completed` once a second and holds back the first touch list until boot completes. Sending it earlier can change the order in which Android registers input devices. Once Android is ready, the viewer starts `logcat` before querying `dumpsys window displays` so it can't miss a rotation between the query and subscription. An event that arrives during the query takes precedence. Closing the command's standard input stops `logcat`; killing the shell alone would leave its child running.
 
