@@ -189,9 +189,7 @@ func (g *opRig) registerFiles(fds ...int) error {
 
 // submit submits sqes without waiting. An SQPOLL ring consumes them itself.
 func (g *opRig) submit(sqes ...ioUringSQE) error {
-	for _, sqe := range sqes {
-		g.pushSQE(sqe)
-	}
+	g.pushSQE(sqes...)
 	var flags uint32
 	if g.params.Flags&ioRingSetupSQPoll != 0 {
 		flags = ioRingEnterSQWakeup
