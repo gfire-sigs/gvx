@@ -833,14 +833,18 @@ func reportFailures(t benchReporter, b benchConfig, failures int) {
 // time for each operation. On failure, detail holds the head of the guest
 // error output.
 func runBenchOnce(b benchConfig, bin, name string) (sample benchSample, detail string, err error) {
-	ctx, cancel := context.WithTimeout(context.Background(), benchTimeout)
+	var memLimit int64
+	limit := benchTimeout
+	if name == "shm_sparse_idle" {
+		// Faulting 4096 sparse pages can take a minute on a debug-event
+		// backend. Budget setup separately from the two-second idle sample.
+		memLimit = 1 << 30
+		limit += time.Minute
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 	var outTap benchOutputTap
 	var errBuf bytes.Buffer
-	var memLimit int64
-	if name == "shm_sparse_idle" {
-		memLimit = 1 << 30
-	}
 	cfg := b.sandboxConfig()
 	cfg.OCICacheDir = os.TempDir()
 	cfg.BinaryPath = bin
@@ -870,8 +874,8 @@ func runBenchOnce(b benchConfig, bin, name string) (sample benchSample, detail s
 	var rr runResult
 	select {
 	case rr = <-done:
-	case <-time.After(benchTimeout + 10*time.Second):
-		return benchSample{}, "", fmt.Errorf("hung: no result within %v", benchTimeout)
+	case <-time.After(limit + 10*time.Second):
+		return benchSample{}, "", fmt.Errorf("hung: no result within %v plus cleanup", limit)
 	}
 	endWall := time.Now()
 	endUser, endSys, _ := hostProcessCPUTime()
