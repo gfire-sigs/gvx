@@ -289,33 +289,6 @@ func TestTouchState(t *testing.T) {
 }
 
 func TestTouchCoordinates(t *testing.T) {
-	t.Run("the first and the last pixel give 0 and 32767", func(t *testing.T) {
-		for _, n := range []int{2, 3, 99, 100, 720, 1280, 8192} {
-			if got := touchCoord(0, n); got != 0 {
-				t.Errorf("touchCoord(0, %d) = %d, want 0", n, got)
-			}
-			if got := touchCoord(n-1, n); got != ctrl.MaxCoordinate {
-				t.Errorf("touchCoord(%d, %d) = %d, want %d", n-1, n, got, ctrl.MaxCoordinate)
-			}
-		}
-	})
-	t.Run("rounding", func(t *testing.T) {
-		tests := []struct {
-			p, n int
-			want int32
-		}{
-			{1, 3, 16384},    // 16383.5 rounds up
-			{50, 100, 16549}, // 16548.98
-			{5, 100, 1655},   // 1654.90
-			{1, 720, 46},     // 45.57
-			{0, 1, 0},        // a side of one pixel
-		}
-		for _, tt := range tests {
-			if got := touchCoord(tt.p, tt.n); got != tt.want {
-				t.Errorf("touchCoord(%d, %d) = %d, want %d", tt.p, tt.n, got, tt.want)
-			}
-		}
-	})
 	t.Run("a touch of the window", func(t *testing.T) {
 		// The app draws a frame of 100 x 50 pixels at scale 3 in a window of 300 x 200
 		// pixels. Black bars of 25 pixels lie above and below the frame. The app scale

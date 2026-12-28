@@ -15,23 +15,71 @@
 // Binary gvx-viewer shows and controls the screen of a guest over RFB (VNC).
 // It draws with ggfx in a ggwd window.
 //
-// The flag -control PATH names the Unix control socket of the sandbox. PATH can
-// start with unix:// or unix:, and the viewer removes that prefix. The viewer
-// reads the token from the file with the path of the socket and the suffix
-// .token, when that file exists. The viewer exits with the code 1 when it
-// cannot connect, or when the socket does not allow input.touch. With the flag,
-// the window asks ggwd for touch events, and a touch makes no mouse event. Each
-// change of the touches sends the full list of contacts to the touch screen of
-// the sandbox, through the request input.touch on the socket. A touch never goes
-// over RFB. The mouse and the keys still go over RFB. A touch that starts on the
-// black border around the frame has no effect. When the window loses the focus
-// or closes, the viewer lifts every touch. Without the flag, the viewer asks for
-// no touch events.
+// Mouse and keyboard input use RFB. For Windows multi-touch, pass -control PATH
+// to connect to the sandbox's Unix socket. PATH may start with unix:// or unix:.
+// The viewer reads PATH.token if present. It exits with status 1 if it can't
+// connect or the server doesn't advertise input.touch.
 //
-// The viewer sends a list again while the sandbox replies BUSY or LIMIT_EXCEEDED,
-// for at most 10 seconds, and then drops that list. After any other error, the
-// touch input stops: the viewer logs one line, and touches then have no effect
-// for the rest of the session. The mouse and the keys still work.
+// Each touch update sends all active contacts over the control socket. It
+// doesn't generate mouse events. Touches that begin outside the picture are
+// ignored. Losing focus or closing the window releases all contacts.
+//
+// The viewer retries BUSY and LIMIT_EXCEEDED for up to 10 seconds before
+// dropping an update. Any other error disables touch for the session without
+// interrupting mouse or keyboard input.
+//
+// # Android guests
+//
+// Use -android with -control and a socket that allows exec and input.touch.
+// The viewer can start during boot. It retries the screen connection once a
+// second for up to 180 seconds and ignores touches until Android is ready.
+// If the sandbox is paused at startup, the viewer exits with status 1.
+//
+// The viewer uses getprop, dumpsys and logcat to follow rotation. Switching
+// between portrait and landscape swaps the window dimensions if necessary.
+// A maximized, minimized or full-screen window keeps its size until restored.
+// After eleven consecutive logcat failures, the picture keeps its last
+// orientation. A minute of uninterrupted logging resets the failure count.
+//
+// The control panel opens once in a browser. It can send keys, rotate the
+// display, set a screen profile, change location and battery settings, and
+// capture screenshots and recordings. Pause requires lifecycle.pause.
+// The browser may open a tab instead of a separate window or refuse to move
+// it next to the viewer. Closing the panel leaves the viewer running.
+//
+// The panel saves screenshots and recordings in the gvx subfolder of Pictures.
+// On Windows, OneDrive may sync this folder. On Linux the panel also writes
+// a temporary start page with a one-use ticket to ~/Pictures/gvx/panel-N.html
+// so sandboxed browsers can open it. Don't share this file. The panel removes
+// it after the browser connects. Other programs running as the same user and
+// extensions with access to the page can operate the controls.
+//
+// The panel can outlive the viewer while it saves a recording and resumes a
+// sandbox it paused. Saving can take over a minute. If the panel crashes during
+// a pause, run rungvx unpause. The next panel session removes guest recordings
+// older than a day.
+//
+// # File drops
+//
+// Dropping files requires -android and fs.import. Android installs .apk files.
+// Other files appear in Download with the transfer timestamp. A name collision
+// adds a number, for example note-2.txt. Drop up to 100 files at once, without
+// folders. One more drop can wait while the first runs.
+//
+// The title shows the transfer count and first failure. A broken connection
+// stops the transfer. During a pause, file data can still reach the sandbox,
+// but installation and placement wait for Continue. Closing the viewer stops
+// further transfers and reports cleanup errors on standard error without
+// changing the exit status. A later drop removes temporary files older than a
+// day. Android may finish installing a package it already received.
+//
+// # Snapshots
+//
+// -snapshot FILE saves a PNG and exits without opening the panel or accepting
+// drops. With -android, the viewer queries the rotation after -snapshot-after
+// and saves the picture as displayed. Exit status 3 means no pixels arrived
+// within 60 seconds or Android didn't report an orientation by the later of
+// 60 seconds after connection and 10 seconds after the requested delay.
 //
 // Known limits:
 //
@@ -43,7 +91,13 @@
 //   - On X11, AltGr sends a short Alt press.
 //   - At most 1024 runes of one text event are sent. The rest of the event is dropped.
 //   - Touch events come only on Windows.
-//   - While the sandbox is slow, the moves of one set of contacts merge into the
-//     newest list. When 32 lists wait, each new list takes the place of the
-//     newest waiting list, so a short tap can then be lost.
+//   - On Linux, the viewer does not see that the window manager made the window full
+//     screen. A change between portrait and landscape can then change the size at once,
+//     or it can have no effect on the window. On Wayland, the viewer also does not see
+//     that the window is minimized, and it changes the size at once.
+//   - Android records screen changes rather than elapsed time. A static screen
+//     produces a single frame with zero duration. Recording stops after 180
+//     seconds and the panel saves the file.
+//   - On a slow connection, the viewer coalesces moves for the same contacts.
+//     Once the queue fills, a later update can replace a brief tap.
 package main

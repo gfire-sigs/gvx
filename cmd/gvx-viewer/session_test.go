@@ -163,7 +163,7 @@ func connect(t *testing.T, w, h int) (*session, net.Conn, *countConn) {
 	client, server := net.Pipe()
 	cc := &countConn{Conn: client}
 	go fakeHandshake(t, server, w, h)
-	s, err := handshake(cc)
+	s, err := handshake(cc, time.Now().Add(dialTimeout))
 	if err != nil {
 		t.Fatalf("handshake: %v", err)
 	}
@@ -603,12 +603,26 @@ func TestSessionCloseTwice(t *testing.T) {
 }
 
 func TestHandshakeDeadline(t *testing.T) {
+	t.Run("connection consumes most of the budget", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			client, server := net.Pipe()
+			defer server.Close()
+			start := time.Now()
+			_, err := dial(func(_, _ string, limit time.Duration) (net.Conn, error) {
+				time.Sleep(limit - time.Second)
+				return client, nil
+			}, testLocal, start.Add(dialTimeout))
+			if err == nil || time.Since(start) != dialTimeout {
+				t.Fatalf("dial took %v, error %v; want timeout at %v", time.Since(start), err, dialTimeout)
+			}
+		})
+	})
 	t.Run("silent server", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			client, server := net.Pipe()
 			defer server.Close()
 			start := time.Now()
-			if _, err := handshake(client); err == nil {
+			if _, err := handshake(client, time.Now().Add(dialTimeout)); err == nil {
 				t.Fatal("handshake with a silent server succeeded")
 			}
 			if d := time.Since(start); d != dialTimeout {
@@ -625,7 +639,7 @@ func TestHandshakeDeadline(t *testing.T) {
 				time.Sleep(time.Minute)
 				writeAll(t, server, []byte{2}) // Bell, one minute after the handshake
 			}()
-			s, err := handshake(client)
+			s, err := handshake(client, time.Now().Add(dialTimeout))
 			if err != nil {
 				t.Fatalf("handshake: %v", err)
 			}
@@ -638,6 +652,42 @@ func TestHandshakeDeadline(t *testing.T) {
 			}
 			client.Close()
 		})
+	})
+}
+
+// TestSnapshotDuringUpdate asks for the pixels of a snapshot while an update arrives. The
+// session gives them only after the end of the update, and the wake comes after that.
+func TestSnapshotDuringUpdate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, server, _ := connect(t, 2, 2)
+		var ready atomic.Bool // the last wake of the reader found painted pixels
+		s.start(func() { ready.Store(s.paintedNow()) }, nil)
+		expectBytes(t, server, requestBytes(false, 2, 2))
+
+		b := update(append(rectHeader(0, 0, 2, 2, 0), bytes.Repeat([]byte{10, 20, 30, 0}, 4)...))
+		writeAll(t, server, b[:len(b)-8]) // the second row stays away
+		synctest.Wait()
+		if s.paintedNow() {
+			t.Error("paintedNow = true before the end of the update, want false")
+		}
+		if _, _, _, ok := s.snapshotFrame(); ok {
+			t.Error("the snapshot came before the end of the update")
+		}
+
+		writeAll(t, server, b[len(b)-8:])
+		expectBytes(t, server, requestBytes(true, 2, 2))
+		if !s.paintedNow() {
+			t.Error("paintedNow = false after the update, want true")
+		}
+		if !ready.Load() {
+			t.Error("the wake came before the pixels were painted")
+		}
+		want := bytes.Repeat([]byte{10, 20, 30, 255}, 4)
+		if pix, w, h, ok := s.snapshotFrame(); !ok || w != 2 || h != 2 || !bytes.Equal(pix, want) {
+			t.Errorf("snapshotFrame after the update = %v, %d x %d, %t; want %v, 2 x 2, true", pix, w, h, ok, want)
+		}
+		s.close()
+		s.wg.Wait()
 	})
 }
 

@@ -198,7 +198,7 @@ Strict top-down import directionality keeps host OS bindings out of the pure-Go 
 | `pkg/gvx/shm` | Cross-OS imported shared-memory regions and byte quotas. | `pkg/context`, `pkg/errors/linuxerr`, `pkg/hostarch`, `pkg/safemem`, `pkg/sentry/memmap`, OS syscalls | `pkg/gvx`, `pkg/sentry/{kernel,vfs,platform}/*`, `cmd/*`, `ext/*` |
 | `pkg/gvx/exttest` | Narrow shared test helpers for `ext/e2e`. | `pkg/gvx`, `internal/{hvtest,systraptest,testimage}` | Production packages (`cmd/*`, `pkg/gvx`, `ext/*` production files) |
 | `pkg/gvx/control` | `gvx-ctrl/2` wire framing, auth, and capability policy. | `pkg/gvx/tuning`, `internal/xsys/unix`, `windows`, `zstd` | `pkg/gvx`, `pkg/sentry/*`, `cmd/*`, `pkg/hostlockdown` |
-| `pkg/oci` | Multi-arch OCI registry client, cache, and Tar-to-EROFS compiler. | `pkg/abi/linux`, `pkg/erofs`, `pkg/gvx/tuning` | `pkg/sentry/*`, `pkg/gvx/*`, `pkg/hostlockdown` |
+| `pkg/oci` | Multi-arch OCI registry client, cache, and Tar-to-EROFS compiler. | `pkg/abi/linux`, `pkg/erofs` | `pkg/sentry/*`, `pkg/gvx/*`, `pkg/hostlockdown` |
 | `pkg/netbackend` | Bridges Netstack to NAT forwarders or `wireguard-go`. | `pkg/state`, `pkg/tcpip/*`, `pkg/gvx/tuning` | `pkg/sentry/*`, `pkg/hostlockdown`, `WinHvPlatform.dll` |
 | `pkg/hostlockdown` | Host self-lockdown across Windows, macOS, Linux, and Android. | `golang.org/x/sys/windows`, `internal/xsys/unix` | `pkg/sentry/*`, `pkg/tcpip/*`, `pkg/gvx/*` |
 | `pkg/sentry/kernel` | OS-agnostic Linux tasks, signals, and syscalls (`amd64`, `arm64`). | `pkg/abi/linux`, `pkg/sentry/platform`, `pkg/sentry/vfs`, `pkg/sync`, `internal/weakmap` | `golang.org/x/sys/windows`, `pkg/hostlockdown` |
@@ -529,7 +529,7 @@ Endpoint paths hash owner, normalized containerd address, namespace, ID, and bun
 
 ### 3.12 State Shared Across Sandboxes in One Process
 
-Because `pkg/gvx`, `e2e/`, and shims run multiple sandboxes inside one process, guest-visible limits and counters belong strictly to one sandbox. `internal/weakmap.Map` attaches per-sandbox state (`kernelExtState`, `stackExtState`) to upstream structs via a 16-shard `weak.Pointer` table evicted by `runtime.AddCleanup` and serialized via `saveExt`/`loadExt`.
+An embedder can run several sandboxes in one process, so each sandbox needs its own guest-visible limits and counters. `internal/weakmap.Map` attaches per-sandbox state (`kernelExtState`, `stackExtState`) to upstream structs via a 16-shard `weak.Pointer` table evicted by `runtime.AddCleanup` and serialized via `saveExt`/`loadExt`.
 
 | Intentional Process-Wide State | Owner | Justification |
 | :--- | :--- | :--- |
@@ -667,16 +667,48 @@ Linux does not copy the buffer map on `fork`. The Sentry copies the map. Only th
 
 ### 3.17 Guest Screen Viewer (`cmd/gvx-viewer`)
 
-`gvx-viewer` is an optional host program that shows the screen of a guest VNC server. It reads the screen from a published port, and it needs no access to the Sentry. With `-control PATH`, it also connects to the control socket of the sandbox, and it sends the touches of the window through the request `input.touch`. The module has its own `go.mod`, and it imports no root package.
+`gvx-viewer` connects to the guest's VNC server on a published port. RFB carries pixels, mouse events and keystrokes. Touch and Android controls use a separate Unix socket (`-control PATH`). The viewer is a standalone Go module. It doesn't import the Sentry or link the root control client.
 
 | Package | Responsibility |
-| :--- | :--- |
-| `cmd/gvx-viewer/rfb` | Implements the client side of RFB with the standard library only. It validates every size and rectangle that the server sends. |
-| `cmd/gvx-viewer/screen` | Holds the frame, the damaged regions, the geometry, and the key map. It opens no window. |
-| `cmd/gvx-viewer/ctrl` | Holds its own copy of the `gvx-ctrl/2` frames, for `input.touch` only. It reads the token file, sends `HELLO`, and fails when the server does not list `input.touch`. Each frame has a payload limit of 64 KiB. The handshake and each request with its reply have a deadline of 10 s. |
-| `cmd/gvx-viewer` | Owns the window, the connection, the input queue, and the snapshot. It draws with `ggfx` in a `ggwd` window. The package `ggui/wdfx` connects the two. |
+| --- | --- |
+| `cmd/gvx-viewer/rfb` | Decode RFB updates, bound rectangle sizes and send input. |
+| `cmd/gvx-viewer/screen` | Track damaged pixels and map between window and framebuffer coordinates. |
+| `cmd/gvx-viewer/ctrl` | Negotiate `gvx-ctrl/2` capabilities and enforce frame sizes and stream credit. |
+| `cmd/gvx-viewer/android` | Build guest commands and parse Android responses. |
+| `cmd/gvx-viewer/request` | Bound command output, deadlines and time without progress. |
+| `cmd/gvx-viewer/panel` | Serve the browser controls and run each action on its own connection. |
+| `cmd/gvx-viewer/drop` | Validate dropped files and transfer them one at a time. |
+| `cmd/gvx-viewer` | Draw the frame with `ggfx` in a `ggwd` window via `ggui/wdfx`. Handle input and save snapshots. |
 
-The viewer accepts only a loopback address, unless the user sets `-allow-remote`. It shares the clipboard only with `-clipboard`, because the guest is not trusted. It removes control and format characters from the desktop name before the name becomes a window title. Run `cmd/gvx-viewer/gate/run.sh` after a change; [its README](../cmd/gvx-viewer/gate/README.md) lists the requirements.
+The viewer accepts loopback addresses unless the user sets `-allow-remote`. Clipboard sharing requires `-clipboard`. Guest text goes through a filter for control and formatting characters before it appears in a window title or the panel.
+
+#### Rotation and startup
+
+Android rotates the image inside a fixed-size framebuffer. `-android` applies the reverse rotation when drawing. Input uses the inverse of the transform from the last drawn frame, even if another rotation has arrived since then. Touches that begin in the black border don't reach the guest.
+
+The viewer waits up to 180 seconds for the screen server during boot. It polls `sys.boot_completed` once a second and holds back the first touch list until boot completes. Sending it earlier can change the order in which Android registers input devices. Once Android is ready, the viewer starts `logcat` before querying `dumpsys window displays` so it can't miss a rotation between the query and subscription. An event that arrives during the query takes precedence. Closing the command's standard input stops `logcat`; killing the shell alone would leave its child running.
+
+The window can report a size change and a state change separately. The viewer waits for 300 ms of quiet before swapping width and height, and defers the swap while the window is minimized, maximized or full screen. See [the viewer's platform limits](../cmd/gvx-viewer/doc.go) for states the window system doesn't report.
+
+A snapshot doesn't start `logcat`. The viewer queries the rotation after `-snapshot-after` and saves a complete framebuffer update in that orientation. It reads pixels from the session, not the GPU.
+
+#### Browser controls
+
+The viewer starts `gvx-viewer panel` once, after the window settles. It waits up to five seconds for an initial rotation if Android is ready. The browser may refuse to move the panel beside the viewer. The panel doesn't follow later window moves.
+
+The panel serves static files on `127.0.0.1` and checks the HTTP `Host`. The browser opens a private local file containing a one-use ticket, keeping the ticket out of the command line. The first view request exchanges it for a bearer key. The panel then removes the file. View updates stream as newline-delimited JSON. Button presses select predefined actions, never arbitrary shell commands. Programs running as the same user and browser extensions with page access are still inside this trust boundary.
+
+A page reload has three seconds to reconnect. Closing the viewer closes the panel's standard input. The panel runs in its own process so it can finish saving a recording and resume a sandbox it paused, even if the viewer exits first. If the panel itself crashes, use `rungvx unpause`. Failed recording transfers leave the guest copy available for another attempt. The panel cleans up recordings older than a day at startup.
+
+#### File drops
+
+The viewer accepts up to 100 files per drop and queues one additional drop. APKs stream to the package installer. Other files go through `fs.import` into `/data/local/tmp` before a guest command moves them into `/sdcard/Download`. The command receives the file name as an argument, not shell source. The final rename publishes a complete file without overwriting an existing download.
+
+Import can continue while the sandbox is paused, but installation and placement need a running guest. After five seconds without progress the viewer checks for a pause, then repeats the check every five seconds. The inactivity limit is five minutes. Placement gets another second per 4 MiB because its copy step reports no progress. A pause at the deadline restarts the timer.
+
+A failed file doesn't stop the rest of the drop unless the connection breaks. Closing the window cancels the transfer and allows up to 4.5 seconds for cleanup. Android can still complete an install if it already received the data. A later drop removes stale temporary files older than a day.
+
+The [viewer gates](../cmd/gvx-viewer/gate/README.md) cover the VNC display, control protocol, rotation, early startup, panel actions and file transfers.
 
 ---
 
