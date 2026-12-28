@@ -155,6 +155,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/kernel/seccomp_vsyscall_other_xplat.go` | emulateVsyscall emulates the vsyscall sysno at addr. |
 | `pkg/sentry/kernel/seccomp_vsyscall_xplat.go` | emulateVsyscall emulates the vsyscall sysno at addr, and it replaces doVsyscall. |
 | `pkg/sentry/kernel/shm/rmid_xplat.go` | RmidForced returns kernel.shm_rmid_forced of the registry. |
+| `pkg/sentry/kernel/signal_order_xplat.go` | synchronousSignals are the signals that an instruction or a system call of the task itself can cause. |
 | `pkg/sentry/kernel/syslog_xplat.go` | This file implements the kernel log ring of the guest that printk populates in Linux. |
 | `pkg/sentry/kernel/task_activity_xplat.go` | IdleTaskActivityChan reports whether no task is running and returns the channel that closes when the next task becomes runnable. |
 | `pkg/sentry/kernel/task_cpu_bandwidth_xplat.go` | CPUBandwidthProvider is the optional interface of a Cgroup2 node that has a CPU budget. |
