@@ -76,6 +76,29 @@
 // a pause, run rungvx unpause. The next panel session removes guest recordings
 // older than a day.
 //
+// # Saved devices
+//
+// The device command keeps Android devices for later starts:
+//
+//	gvx-viewer device create Phone -screen phone
+//	gvx-viewer device start Phone
+//	gvx-viewer device list
+//	gvx-viewer device delete Phone
+//
+// A device has a name, an image, a screen size, and limits for memory and
+// processors. Its data stays in its own volume. device start runs the sandbox
+// with rungvx and opens the viewer and its panel. The first start downloads the
+// image. The screen and adb use free loopback ports.
+//
+// Closing the window waits for the panel and stops the device. Ctrl+C in the
+// terminal does the same. With -keep the device keeps running, and device show
+// opens its window again. A stop shuts Android down first. If Android doesn't
+// end within 20 seconds, rungvx stop ends the sandbox.
+//
+// Definitions, control sockets and logs are in gvx/devices in the user's data
+// folder, or in GVX_DEVICE_DIR. The viewer looks for rungvx in GVX_RUNGVX, next
+// to its own executable, and in PATH.
+//
 // # File drops
 //
 // Dropping files requires -android and fs.import. Android installs .apk files.

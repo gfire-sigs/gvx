@@ -4,7 +4,7 @@
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
-//     http://www.apache.org/licenses/LICENSE-2.0
+//	http://www.apache.org/licenses/LICENSE-2.0
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -12,13 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build !windows
+package device
 
-package main
+import (
+	"syscall"
 
-import "syscall"
+	"golang.org/x/sys/windows"
+)
 
-// ownSession gives the control panel its own session, which has no terminal.
-func ownSession() *syscall.SysProcAttr {
-	return &syscall.SysProcAttr{Setsid: true}
+// OwnSession gives a program its own console, which has no window. So Ctrl+C in the terminal of this
+// program does not reach it.
+func OwnSession() *syscall.SysProcAttr {
+	return &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
 }

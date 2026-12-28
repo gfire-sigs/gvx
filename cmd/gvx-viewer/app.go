@@ -176,6 +176,7 @@ type app struct {
 	updateDeadline time.Time     // bounds the wait for a partial update to finish
 	snapped        bool          // the snapshot is taken one time
 	closing        bool          // the window is closing
+	stopped        atomic.Bool   // the program must end, so the window closes at the next wake
 	saved          bool          // the snapshot file was written
 	snapErr        error         // the snapshot file or its PNG failed
 	timedOut       bool          // no pixels came in time
@@ -252,7 +253,16 @@ func (a *app) onStart() error {
 		a.awaitControls()
 	}
 	win.RequestFrame()
+	if a.stopped.Load() {
+		a.closeWindow()
+	}
 	return nil
+}
+
+// interrupt closes the window from another goroutine.
+func (a *app) interrupt() {
+	a.stopped.Store(true)
+	a.wake()
 }
 
 // windowSize returns the size of the window for a frame of fw x fh pixels. The
@@ -312,9 +322,12 @@ func (a *app) clearWake() {
 // calls the host.
 func (a *app) onWake() {
 	if !a.closing {
-		a.clearWake()
+		a.clearWake() // first, so an interrupt after the next lines gives one more wake
 		if a.cfg.clipboard {
 			a.applyPendingClipboard()
+		}
+		if a.stopped.Load() {
+			a.closeWindow()
 		}
 	}
 	if err := a.s.ended(); err != nil && !a.dead && !a.closing {

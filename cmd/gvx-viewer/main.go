@@ -39,10 +39,14 @@ func main() {
 
 // run starts the viewer with the command line arguments args and returns the exit
 // code. Each error goes to stderr in one line that starts with "gvx-viewer: ". With the
-// first argument "panel", it runs the control panel, which the viewer starts.
+// first argument "panel", it runs the control panel, which the viewer starts. With the first
+// argument "device", it runs a command for the saved devices.
 func run(args []string, stderr io.Writer) int {
-	if len(args) > 0 && args[0] == panelCommand {
+	switch {
+	case len(args) > 0 && args[0] == panelCommand:
 		return panel.Main(args[1:], os.Stdin, stderr)
+	case len(args) > 0 && args[0] == deviceCommand:
+		return runDevice(args[1:], os.Stdout, stderr)
 	}
 	return newViewer().run(args, stderr)
 }
@@ -55,10 +59,12 @@ type viewer struct {
 	loop    func(h ggwd.Handler, o *ggwd.RunOptions) error
 	host    host
 	panel   startFunc // starts the control panel
+	panels  *panels   // the control panels that run
 }
 
 // newViewer returns the viewer of the program.
 func newViewer() viewer {
+	started := new(panels)
 	return viewer{
 		connect: net.DialTimeout,
 		control: func(ctx context.Context, path string, capabilities ...string) (control, error) {
@@ -68,9 +74,10 @@ func newViewer() viewer {
 			}
 			return c, nil
 		},
-		loop:  func(h ggwd.Handler, o *ggwd.RunOptions) error { return wdfx.Run(h, o, nil) },
-		host:  ggwdHost{},
-		panel: startPanel,
+		loop:   func(h ggwd.Handler, o *ggwd.RunOptions) error { return wdfx.Run(h, o, nil) },
+		host:   ggwdHost{},
+		panel:  started.start,
+		panels: started,
 	}
 }
 
@@ -83,6 +90,11 @@ type control interface {
 
 // run is the function run with the calls of v.
 func (v viewer) run(args []string, stderr io.Writer) int {
+	return v.runUntil(context.Background(), args, stderr)
+}
+
+// runUntil is run with a window that also closes at the end of ctx.
+func (v viewer) runUntil(ctx context.Context, args []string, stderr io.Writer) int {
 	stderr, touchLog := outputs(stderr)
 	cfg, err := parseFlags(args, stderr)
 	if errors.Is(err, flag.ErrHelp) {
@@ -98,10 +110,11 @@ func (v viewer) run(args []string, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "gvx-viewer: %s\n", line)
 		}
 	}()
-	if err := v.open(a, stderr); err != nil {
+	if err := v.open(ctx, a, stderr); err != nil {
 		fmt.Fprintf(stderr, "gvx-viewer: %v\n", err)
 		return 1
 	}
+	defer context.AfterFunc(ctx, a.interrupt)()
 	if err := v.loop(a, runOptions(cfg)); err != nil {
 		fmt.Fprintf(stderr, "gvx-viewer: %v\n", err)
 		return 1
@@ -120,13 +133,13 @@ func (v viewer) run(args []string, stderr io.Writer) int {
 // that comes before Android made its own input device leaves Android without a touch
 // screen. So the app starts the sender later. The state of the guest comes before
 // the screen, because a paused sandbox gives no answer to a new screen connection.
-func (v viewer) open(a *app, stderr io.Writer) error {
+func (v viewer) open(ctx context.Context, a *app, stderr io.Writer) error {
 	if a.cfg.android {
 		if err := v.dialTouch(a); err != nil {
 			return err
 		}
 		g := guest{dial: func(ctx context.Context) (control, error) { return v.control(ctx, a.cfg.control, ctrl.CapExec) }}
-		s, state, err := v.waitScreen(a.cfg.addr, g, stderr)
+		s, state, err := v.waitScreen(ctx, a.cfg.addr, g, stderr)
 		if err != nil {
 			return err
 		}
@@ -178,10 +191,12 @@ var errPaused = errors.New("The sandbox is paused. Continue it with `rungvx unpa
 // tries again each guestRetry for at most screenLimit, and it asks for the state
 // before each try. It writes one line to stderr after the first failed try. In any
 // other state, a failed try is the last one.
-func (v viewer) waitScreen(addr string, g guest, stderr io.Writer) (*session, android.State, error) {
+func (v viewer) waitScreen(ctx context.Context, addr string, g guest, stderr io.Writer) (*session, android.State, error) {
 	end := time.Now().Add(screenLimit)
-	ctx, cancel := context.WithDeadline(context.Background(), end)
+	ctx, cancel := context.WithDeadline(ctx, end)
 	defer cancel()
+	retry := time.NewTimer(guestRetry)
+	defer retry.Stop()
 	for first := true; ; first = false {
 		state, err := g.state(ctx)
 		if err != nil {
@@ -201,7 +216,14 @@ func (v viewer) waitScreen(addr string, g guest, stderr io.Writer) (*session, an
 		if first {
 			fmt.Fprintf(stderr, "gvx-viewer: Android starts, and the viewer waits for its screen: %v\n", err)
 		}
-		time.Sleep(min(guestRetry, time.Until(end)))
+		retry.Reset(guestRetry)
+		select {
+		case <-ctx.Done():
+		case <-retry.C:
+		}
+		if err := ctx.Err(); errors.Is(err, context.Canceled) {
+			return nil, state, context.Cause(ctx)
+		}
 		if time.Until(end) <= 0 {
 			return nil, state, fmt.Errorf("no screen of Android in %ds: %w", int(screenLimit/time.Second), err)
 		}

@@ -12,15 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package main
+//go:build !windows
 
-import (
-	"syscall"
+package device
 
-	"golang.org/x/sys/windows"
-)
+import "syscall"
 
-// ownSession gives the control panel its own console, which has no window.
-func ownSession() *syscall.SysProcAttr {
-	return &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
+// OwnSession gives a program its own session, which has no terminal. So Ctrl+C in the terminal of this
+// program does not reach it.
+func OwnSession() *syscall.SysProcAttr {
+	return &syscall.SysProcAttr{Setsid: true}
 }
