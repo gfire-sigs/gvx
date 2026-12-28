@@ -18,11 +18,18 @@ import (
 	"net/netip"
 
 	"z.gfire.dev/gvx/pkg/tcpip"
+	"z.gfire.dev/gvx/pkg/tcpip/header"
 )
 
 // OriginalDst returns the destination that a connection had before NAT changed
 // it. nftables tracks its connections apart from iptables, so both are asked.
+// An IPv6 socket that accepts IPv4 connections has them in the IPv4 table.
 func (s *Stack) OriginalDst(id TransportEndpointID, netProto tcpip.NetworkProtocolNumber, transProto tcpip.TransportProtocolNumber) (netip.Addr, uint16, tcpip.Error) {
+	if local := id.Local.Addr().Unmap(); local.Is4() {
+		netProto = header.IPv4ProtocolNumber
+		id.Local = netip.AddrPortFrom(local, id.Local.Port())
+		id.Remote = netip.AddrPortFrom(id.Remote.Addr().Unmap(), id.Remote.Port())
+	}
 	addr, port, err := s.IPTables().OriginalDst(id, netProto, transProto)
 	if err == nil {
 		return addr, port, nil
