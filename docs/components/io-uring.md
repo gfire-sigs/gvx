@@ -55,7 +55,7 @@ Three layouts were compared against the 5.0% audit gate (`touched=102/2544`, 4.0
 | (b) | New Tier 1 package `pkg/sentry/iouring`; syscalls rebound in `table_xplat.go`; opcode bodies in `pkg/sentry/syscalls/linux/iouring_ops_*_xplat.go`. | 0 | Selected. |
 | (c) | Whole engine in `pkg/sentry/syscalls/linux/*_xplat.go`. | 0 | Rejected. One upstream package would hold about 13,000 `gvx` lines, and its Tier 2 rule would admit nearly every Sentry package. |
 
-The only Tier 3 edit is a two-line seam in `pkg/sentry/kernel/task_run.go` (milestone M4). `tools/upstream/buildtag_allowlist.txt` already registers that file (`seam pkg/sentry/kernel/task_run.go`), so the audit count stays at 102. `iouringfs.go`, `sys_iouring.go`, `linux64.go`, and `pkg/abi/linux/iouring.go` stay pristine. The upstream `iouringfs` package and `IOUringSetup`/`IOUringEnter` remain compiled because `linux64.go` names them; no `gvx` path calls them after M1.
+Two Tier 3 files supply hooks outside the engine: `pkg/sentry/kernel/task_run.go` for task exit and exec, and `pkg/sentry/socket/control/control.go` for `DenySCMRights`. The upstream `iouringfs` package, `IOUringSetup` and `IOUringEnter` still compile because `linux64.go` references them. The gvx syscall table dispatches to the new engine.
 
 ### 2.2 File Map
 
@@ -316,7 +316,7 @@ Each request captures an identity at submit time, which also satisfies `IORING_F
 
 The worker context implements `context.Context` and `context.Blocker`. `Value` returns the captured credentials, root, working directory, mount namespace, PID, UTS, IPC, and network namespaces, and limits, and delegates kernel-wide keys to `Kernel.SupervisorContext()`. `CtxCanTrace` returns `false` off-task, so `/proc/[pid]` files that require a ptrace decision fail on SQPOLL and `IOSQE_ASYNC` paths. It never reads the owner task, so a worker survives owner exit. `Block`, `BlockOn`, and `BlockWithTimeout` return `linuxerr.ErrInterrupted` when the request is cancelled, so a FIFO open or a blocked `rpcfs` call stops on cancellation. They also return it after a checkpoint quiesce interrupts the worker softly (Section 9.2).
 
-A held memory manager keeps the address space alive after the owner exits or calls `execve`. Task work compares the request's memory manager with `Task.MemoryManager()` and completes a mismatched request with `ECANCELED`, which covers `execve` without a kernel seam.
+A held memory manager keeps the address space alive after the owner exits or calls `execve`. Task work compares the request's memory manager with `Task.MemoryManager()` and completes a mismatched request with `ECANCELED`. The exec hooks in Section 3.6 also revoke requests before the descriptor table changes.
 
 ### 3.5 Worker Pool
 
@@ -1180,7 +1180,7 @@ The tables below record each item moved between "implement" and "refuse", and ea
 
 ## 12. Test Strategy
 
-Tests obey the AGENTS.md rule "Real producers in tests". Cross-boundary data comes from a guest program or from liburing, never from fixtures built with the engine's own layout. This section lists the test layers and the guest probe. Section 12.5 describes the benchmarks. The liburing gate and the off-task matrix land with the opcode groups (Section 1.1).
+A guest program or liburing produces the data that crosses the syscall boundary. Building fixtures from the engine's own layout would let a matching mistake on both sides pass unnoticed.
 
 ### 12.1 Test Layers
 
@@ -1198,7 +1198,7 @@ The probe transcribes layouts independently from `pkg/abi/linux` on purpose. A s
 
 `iouringprobe` uses raw `syscall.Syscall6`, maps the three regions from the returned `io_uring_params`, and accesses ring words with `sync/atomic` on the mapped memory. Each area file registers named subtests from `init`. The program prints `PASS <name>`, `FAIL <name>: <detail>`, and a final `DONE`. Every wait in the probe carries a timeout, so a hang becomes a `FAIL` line. `acceptprog.BuildIOUringProbe(tb, goarch)` builds it, and a helper `runIOUringProbe` in `e2e/iouring_core_e2e_test.go` runs it with `Config.IOUring.Enabled` set.
 
-### 12.5 Performance Measurement
+### 12.3 Performance Measurement
 
 Two harnesses compare `io_uring` with plain system calls. The engine benchmarks run inside one test process and count Sentry work only. The guest benchmarks run in a sandbox and also count guest traps.
 
@@ -1742,7 +1742,7 @@ func Shutdown(ctx context.Context, k *kernel.Kernel)
 
 #### M14: Conformance Gate and Documentation
 
-M14 adds the opt-in liburing conformance gate and the benchmarks of Section 12.5, and makes the documentation edits of Section 14. The gate needs the opcode groups, so it lands with them (Section 1.1). This change already makes the `README.md`, `docs/compatibility.md`, and `docs/architecture.md` edits.
+M14 adds the opt-in liburing conformance gate and the benchmarks of Section 12.3, and makes the documentation edits of Section 14. The gate needs the opcode groups, so it lands with them (Section 1.1). This change already makes the `README.md`, `docs/compatibility.md`, and `docs/architecture.md` edits.
 
 ### 13.3 Acceptance Procedure
 
@@ -1785,7 +1785,7 @@ The remaining edits land with Wave 3 and release steps. `docs/cli.md` already do
 | `docs/architecture.md` | Done | Records `pkg/sentry/iouring` in Tier 1, per-`Kernel` `Registry`, list of task exit hooks, and checkpoint quiesce. |
 | `AGENTS.md` | Pending Wave 3 | Add `GVX_E2E_LIBURING`, `GVX_E2E_LIBURING_VERSION`, and `GVX_E2E_LIBURING_TESTS` when the liburing gate lands. |
 | `CHANGELOG.md` | Release-time | Add feature summary entry on release. |
-| `docs/components/io-uring.md` | Pending Wave 3 | Remove the milestone plan after all opcode groups land. |
+| `docs/components/io-uring.md` | Historical | The milestone plan records the original opcode groups and their test coverage. |
 
 ---
 

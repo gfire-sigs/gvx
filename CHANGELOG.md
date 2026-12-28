@@ -2,6 +2,16 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [Unreleased]
+
+Checkpoints from earlier builds won't load in this release. The saved state of `io_uring` rings and poll requests changed. Finish or restart those workloads before upgrading.
+
+- `gvx-viewer` displays a guest VNC screen and supports Windows multi-touch through the sandbox control socket. With `-android`, you can start the viewer during boot, follow display rotation, open a browser control panel and drop files or APKs into the guest.
+- `IORING_REGISTER_CLONE_BUFFERS` accepts destination offsets and replacement ranges as in Linux 6.18.14. A ready multishot poll posts its first completion through task work unless it runs directly on the SQPOLL thread. Worker `OPENAT` requests can open `/dev/pts/N` without acquiring a controlling terminal.
+- The engine and guest benchmarks can measure `io_uring` separately or compare it with ordinary system calls. The comparison is opt-in.
+- Windows `systrap` on amd64 preserves AVX and AVX-512 registers across interrupts and signal returns. Forced stops no longer carry the single-step flag into a syscall trampoline's register save.
+- The viewer has its own third-party notices, including the B612 fonts under the SIL Open Font License 1.1. `rungvx license` continues to list runtime dependencies only.
+
 ## [v0.44.10022026122600] - 2026-12-27
 
 - Linux backing memfds are now created with `MFD_CLOEXEC`. SDK helpers and other children no longer inherit them across `exec`.

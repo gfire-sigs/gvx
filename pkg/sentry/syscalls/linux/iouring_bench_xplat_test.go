@@ -23,7 +23,7 @@ package linux
 // One op is one SQE, or one system call for a baseline. For a pipe or an
 // eventfd, one op is one round trip: one write and one read.
 //
-// Section 12.5 of docs/components/io-uring.md has the measurement procedure.
+// Section 12.3 of docs/components/io-uring.md has the measurement procedure.
 
 import (
 	"errors"
