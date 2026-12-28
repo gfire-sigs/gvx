@@ -128,6 +128,8 @@ type app struct {
 	pw, ph   int     // size of the screen in pixels
 	scale    float64 // pixels for each DIP
 	rotation int     // rotation of the picture, 0 to 3
+	zoom     screen.Zoom
+	drag     *ggwd.MouseMoveEvent // the last position of the mouse while it moves the zoomed picture, or nil
 	in       input
 	mouse    *ggwd.MouseMoveEvent // the last position of the mouse on the window, or nil
 	woken    atomic.Bool
@@ -282,8 +284,8 @@ func frameFits(fw, fh, limit int) error {
 	return fmt.Errorf("the frame of %d x %d pixels is above the GPU limit of %d pixels", fw, fh, limit)
 }
 
-// scrollLines returns the lines of a scroll event. A precise event counts points,
-// so the values are divided by ggwd.PreciseLine.
+// scrollLines returns the scroll of an event in notches of a wheel. A precise event counts parts of
+// ggwd.PreciseLine points, which is 10. A notch moves 100 points on Windows, so it has 10 of them.
 func scrollLines(ev ggwd.ScrollEvent) (dx, dy float64) {
 	if !ev.Precise {
 		return ev.X, ev.Y
@@ -347,6 +349,7 @@ const (
 	fromGuest noteSource = iota
 	fromPanel
 	fromDrop
+	fromZoom
 )
 
 // showMessage replaces the message of n.from, and an empty text removes it. The title shows
@@ -483,7 +486,11 @@ func (a *app) layout(pw, ph int, scale float64) {
 		scale = 1
 	}
 	a.pw, a.ph, a.scale = pw, ph, scale
-	a.rotation = a.guest.rotation
+	if a.rotation != a.guest.rotation {
+		a.rotation = a.guest.rotation
+		a.drag = nil
+		a.setZoom(screen.Zoom{}) // its center belongs to the old picture
+	}
 }
 
 // present uploads the changed parts of the frame and calls draw when it is not nil.
@@ -555,8 +562,13 @@ func (a *app) onText(ev ggwd.TextEvent) {
 	a.s.send(a.in.text(ev.Text))
 }
 
-// onMove sends the pointer position to the server.
+// onMove sends the pointer position to the server, or it moves the zoomed picture.
 func (a *app) onMove(ev ggwd.MouseMoveEvent) {
+	if a.drag != nil {
+		a.setZoom(a.view().Pan(ev.X-a.drag.X, ev.Y-a.drag.Y))
+		a.drag, a.mouse = &ev, &ev
+		return
+	}
 	fx, fy, ok := a.framePos(ev.X, ev.Y)
 	if !ok {
 		return
@@ -565,10 +577,19 @@ func (a *app) onMove(ev ggwd.MouseMoveEvent) {
 	a.s.send(a.in.move(fx, fy))
 }
 
-// onButton sends a mouse button press or release to the server.
+// onButton sends a mouse button press or release to the server. The left button with the keys of the
+// viewer moves the zoomed picture.
 func (a *app) onButton(ev ggwd.MouseButtonEvent) {
+	if a.drag != nil && ev.Button == ggwd.MouseButtonLeft && !ev.Pressed {
+		a.drag = nil // also after the end of the connection
+		return
+	}
 	fx, fy, ok := a.framePos(ev.X, ev.Y)
 	if !ok {
+		return
+	}
+	if ev.Button == ggwd.MouseButtonLeft && ev.Pressed && ownKeys(ev.Modifiers) && a.zoom != (screen.Zoom{}) && a.in.mask == 0 {
+		a.drag = &ggwd.MouseMoveEvent{X: ev.X, Y: ev.Y}
 		return
 	}
 	a.mouse = &ggwd.MouseMoveEvent{X: ev.X, Y: ev.Y}
@@ -587,13 +608,46 @@ func (a *app) aim() {
 	}
 }
 
-// onScroll sends the wheel lines of a scroll event to the server.
+// ownKeys reports whether the keys Ctrl and Alt are down. The wheel then belongs to the viewer and not
+// to the guest. The left button also belongs to the viewer while the picture is larger.
+func ownKeys(m ggwd.Mods) bool { return m.Ctrl && m.Alt }
+
+// zoomStep is the change of the size of the picture for one notch of the wheel.
+const zoomStep = 1.25
+
+// setZoom changes the zoom. The title gives it.
+func (a *app) setZoom(z screen.Zoom) {
+	if z == a.zoom {
+		return
+	}
+	news := z.Factor != a.zoom.Factor
+	a.zoom = z
+	if news && !a.dead {
+		text := ""
+		if z.Factor != 0 {
+			text = fmt.Sprintf("zoom %.0f %%", 100*z.Factor)
+		}
+		a.showMessage(note{fromZoom, text})
+	}
+	a.win.RequestFrame()
+}
+
+// onScroll sends the wheel lines of a scroll event to the server. With the keys of the viewer, it
+// changes the zoom at the position of the mouse.
 func (a *app) onScroll(ev ggwd.ScrollEvent) {
 	if !a.mouseReady() {
 		return
 	}
-	a.aim()
 	dx, dy := scrollLines(ev)
+	if ownKeys(ev.Modifiers) {
+		x, y := float64(a.pw)/a.scale/2, float64(a.ph)/a.scale/2
+		if a.mouse != nil {
+			x, y = a.mouse.X, a.mouse.Y
+		}
+		a.setZoom(a.view().ZoomAt(x, y, math.Pow(zoomStep, finite(dy))))
+		return
+	}
+	a.aim()
 	a.s.send(a.in.scroll(dx, dy, ev.Modifiers))
 }
 
@@ -644,6 +698,7 @@ func (a *app) liftTouches() {
 func (a *app) onFocus(ev ggwd.FocusEvent) {
 	if !ev.Focused {
 		a.liftTouches()
+		a.drag = nil
 	}
 	if a.dead {
 		return
@@ -730,7 +785,7 @@ func (a *app) mouseReady() bool {
 
 // view returns the geometry of the picture that the window shows.
 func (a *app) view() screen.View {
-	return screen.View{FrameW: a.iw, FrameH: a.ih, WindowW: a.pw, WindowH: a.ph, Scale: a.scale, Rotation: a.rotation}
+	return screen.View{FrameW: a.iw, FrameH: a.ih, WindowW: a.pw, WindowH: a.ph, Scale: a.scale, Rotation: a.rotation, Zoom: a.zoom}
 }
 
 // framePos converts a position in DIP of the window to a pixel of the frame. It

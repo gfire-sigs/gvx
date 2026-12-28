@@ -28,6 +28,10 @@
 // dropping an update. Any other error disables touch for the session without
 // interrupting mouse or keyboard input.
 //
+// Hold Ctrl and Alt to zoom. The wheel then scales the picture at the pointer,
+// up to 8 times the fitted size, and the left button moves it. The title shows
+// the scale. Rotating the screen resets it.
+//
 // # Android guests
 //
 // Use -android with -control and a socket that allows exec and input.touch.

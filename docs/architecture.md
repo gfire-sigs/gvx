@@ -672,6 +672,8 @@ The viewer accepts loopback addresses unless the user sets `-allow-remote`. Clip
 
 Android rotates the image inside a fixed-size framebuffer. `-android` applies the reverse rotation when drawing. Input uses the inverse of the transform from the last drawn frame, even if another rotation has arrived since then. Touches that begin in the black border don't reach the guest.
 
+Ctrl+Alt sends the wheel and the left button to the viewer instead of the guest. They scale the picture up to 8 times and move it. Drawing and input share one matrix, so clicks and touches still reach the displayed point. A rotation resets the scale.
+
 The viewer waits up to 180 seconds for the screen server during boot. It polls `sys.boot_completed` once a second and holds back the first touch list until boot completes. Sending it earlier can change the order in which Android registers input devices. Once Android is ready, the viewer starts `logcat` before querying `dumpsys window displays` so it can't miss a rotation between the query and subscription. An event that arrives during the query takes precedence. Closing the command's standard input stops `logcat`; killing the shell alone would leave its child running.
 
 The window can report a size change and a state change separately. The viewer waits for 300 ms of quiet before swapping width and height, and defers the swap while the window is minimized, maximized or full screen. See [the viewer's platform limits](../cmd/gvx-viewer/doc.go) for states the window system doesn't report.
