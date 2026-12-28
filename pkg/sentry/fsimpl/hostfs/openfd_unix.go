@@ -30,7 +30,9 @@ import (
 // When singleFileName is empty, dirFD is mounted as a directory workspace.
 // When singleFileName is non-empty, dirFD is the parent directory and
 // singleFileName must name a single regular-file leaf entry inside it.
-func OpenWorkspaceFromDirFD(dirFD int, label, singleFileName string, readOnly bool) (*Workspace, error) {
+//
+// An empty perm selects PermVirtual.
+func OpenWorkspaceFromDirFD(dirFD int, label, singleFileName string, readOnly bool, perm PermMode) (*Workspace, error) {
 	if dirFD < 0 {
 		return nil, fmt.Errorf("hostfs: invalid directory descriptor %d", dirFD)
 	}
@@ -73,5 +75,5 @@ func OpenWorkspaceFromDirFD(dirFD int, label, singleFileName string, readOnly bo
 			return nil, fmt.Errorf("hostfs: single-file target %q is not a regular file", singleFileName)
 		}
 	}
-	return initWorkspace(label, nil, backend, singleFileName, readOnly, workspaceOptions{coalesce: defaultCoalesceWindow})
+	return initWorkspace(label, nil, backend, singleFileName, readOnly, workspaceOptions{coalesce: defaultCoalesceWindow, permMode: perm})
 }

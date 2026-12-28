@@ -59,7 +59,7 @@ func TestOpenWorkspaceFromDirFDDirectoryAndSingleFile(t *testing.T) {
 	}
 
 	// 1. Directory workspace from FD.
-	ws, err := OpenWorkspaceFromDirFD(openDirFDForTest(t, dir), dir, "", false)
+	ws, err := OpenWorkspaceFromDirFD(openDirFDForTest(t, dir), dir, "", false, "")
 	if err != nil {
 		t.Fatalf("OpenWorkspaceFromDirFD(dir): %v", err)
 	}
@@ -81,7 +81,7 @@ func TestOpenWorkspaceFromDirFDDirectoryAndSingleFile(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "sibling.txt"), []byte("hidden"), 0o600); err != nil {
 		t.Fatalf("WriteFile sibling: %v", err)
 	}
-	sfWS, err := OpenWorkspaceFromDirFD(openDirFDForTest(t, dir), filepath.Join(dir, "seed.txt"), "seed.txt", true)
+	sfWS, err := OpenWorkspaceFromDirFD(openDirFDForTest(t, dir), filepath.Join(dir, "seed.txt"), "seed.txt", true, "")
 	if err != nil {
 		t.Fatalf("OpenWorkspaceFromDirFD(single file): %v", err)
 	}
@@ -107,18 +107,18 @@ func TestOpenWorkspaceFromDirFDDirectoryAndSingleFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dupFDCloexec: %v", err)
 	}
-	if badWS, err := OpenWorkspaceFromDirFD(regFD, "reg", "", true); err == nil {
+	if badWS, err := OpenWorkspaceFromDirFD(regFD, "reg", "", true, ""); err == nil {
 		_ = badWS.Close()
 		t.Fatal("OpenWorkspaceFromDirFD accepted regular file FD")
 	}
-	if badWS, err := OpenWorkspaceFromDirFD(openDirFDForTest(t, dir), "bad-leaf", "../seed.txt", true); err == nil {
+	if badWS, err := OpenWorkspaceFromDirFD(openDirFDForTest(t, dir), "bad-leaf", "../seed.txt", true, ""); err == nil {
 		_ = badWS.Close()
 		t.Fatal("OpenWorkspaceFromDirFD accepted traversal leaf")
 	}
 	if err := os.Symlink("seed.txt", filepath.Join(dir, "link.txt")); err != nil {
 		t.Fatalf("Symlink: %v", err)
 	}
-	if badWS, err := OpenWorkspaceFromDirFD(openDirFDForTest(t, dir), "symlink-leaf", "link.txt", true); err == nil {
+	if badWS, err := OpenWorkspaceFromDirFD(openDirFDForTest(t, dir), "symlink-leaf", "link.txt", true, ""); err == nil {
 		_ = badWS.Close()
 		t.Fatal("OpenWorkspaceFromDirFD accepted symlink single-file leaf")
 	}
@@ -130,7 +130,7 @@ func TestOpenWorkspaceFromDirFDHostInotify(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EvalSymlinks: %v", err)
 	}
-	ws, err := OpenWorkspaceFromDirFD(openDirFDForTest(t, dir), dir, "", false)
+	ws, err := OpenWorkspaceFromDirFD(openDirFDForTest(t, dir), dir, "", false, "")
 	if err != nil {
 		t.Fatalf("OpenWorkspaceFromDirFD: %v", err)
 	}

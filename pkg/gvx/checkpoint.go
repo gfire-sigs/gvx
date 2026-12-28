@@ -383,8 +383,8 @@ func sandboxManifestMounts(mounts []sandboxMount) []ManifestMount {
 			}
 		}
 		var permMode HostPermMode
-		if sm.PermMode == HostPermHost {
-			permMode = HostPermHost
+		if sm.PermMode.onHost() {
+			permMode = sm.PermMode
 		}
 		var symlinkMode SymlinkMode
 		if sm.SymlinkMode == SymlinkHost {

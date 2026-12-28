@@ -457,10 +457,15 @@ func (s *Sandbox) applyMountAdd(req control.MountAddRequest, target, kind string
 				}
 			}
 
+			permMode, permErr := parseHostPermMode(HostPermMode(req.PermMode))
+			if permErr != nil {
+				releaseExt()
+				return control.MountInfo{}, control.NewError(control.CodeInvalidArgument, permErr.Error())
+			}
 			dirFD := (*fds)[0]
 			*fds = nil // ownership transferred to OpenWorkspaceFromDirFD below
 			label := cmp.Or(strings.TrimSpace(req.Source), target)
-			ws, wsErr := hostfs.OpenWorkspaceFromDirFD(dirFD, label, req.SingleFileName, req.ReadOnly)
+			ws, wsErr := hostfs.OpenWorkspaceFromDirFD(dirFD, label, req.SingleFileName, req.ReadOnly, hostfsPermMode(permMode))
 			if wsErr != nil {
 				releaseExt()
 				return control.MountInfo{}, control.NewErrorf(control.CodeInvalidArgument, "open attached hostfs bind %q: %v%s", label, wsErr, unwritableMetaHint(wsErr, controlBindUnwritableMetaHint))
@@ -499,7 +504,7 @@ func (s *Sandbox) applyMountAdd(req control.MountAddRequest, target, kind string
 				releaseExt()
 				return control.MountInfo{}, control.NewErrorf(control.CodeInternal, "mount hostfs at %q: %v", target, err)
 			}
-			m := Mount{Kind: MountBind, HostPath: label, GuestPath: target, ReadOnly: req.ReadOnly}
+			m := Mount{Kind: MountBind, HostPath: label, GuestPath: target, ReadOnly: req.ReadOnly, PermMode: HostPermMode(req.PermMode)}
 			s.mu.Lock()
 			s.workspaces = append(s.workspaces, ws)
 			if hasExt {

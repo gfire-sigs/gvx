@@ -136,7 +136,7 @@ func mountAddSubcommand(ctx context.Context, args []string, stdout, stderr io.Wr
 	fs := newImageFlagSet(cmdName, stderr)
 	target := addControlFlags(fs, 10*time.Second)
 
-	var mountType, src, dst, sizeStr, cacheDir, volumeDir string
+	var mountType, src, dst, perms, sizeStr, cacheDir, volumeDir string
 	var readOnly, noAtime bool
 	fs.StringVar(&mountType, "type", "", "Mount type: tmpfs, volume, or bind")
 	registerAlias([]string{"src", "source"}, func(n string) {
@@ -148,6 +148,7 @@ func mountAddSubcommand(ctx context.Context, args []string, stdout, stderr io.Wr
 	registerAlias([]string{"ro", "readonly"}, func(n string) {
 		fs.BoolVar(&readOnly, n, false, "Mount read-only")
 	})
+	fs.StringVar(&perms, "perms", "", "Permissions of a bind: virtual (default), host, or caller (each guest user owns every file)")
 	fs.BoolVar(&noAtime, "noatime", false, "Mount an ext4lite volume with MS_NOATIME")
 	registerAlias([]string{"size", "tmpfs-size"}, func(n string) {
 		fs.StringVar(&sizeStr, n, "", "Maximum tmpfs size (e.g. 64m)")
@@ -168,6 +169,9 @@ func mountAddSubcommand(ctx context.Context, args []string, stdout, stderr io.Wr
 	if kind == "" || dst == "" {
 		return controlUsageError(stderr, cmdName, "specify --type=<tmpfs|volume|bind> and --dst=<guest-path>")
 	}
+	if perms != "" && kind != "bind" {
+		return controlUsageError(stderr, cmdName, "--perms requires --type=bind")
+	}
 	if noAtime && kind != "volume" {
 		return controlUsageError(stderr, cmdName, "--noatime requires --type=volume")
 	}
@@ -178,6 +182,7 @@ func mountAddSubcommand(ctx context.Context, args []string, stdout, stderr io.Wr
 		Target:   dst,
 		ReadOnly: readOnly,
 		NoAtime:  noAtime,
+		PermMode: perms,
 	}
 	if strings.TrimSpace(sizeStr) != "" {
 		tmpMnt, err := gvx.ParseTmpfs("/x:size=" + strings.TrimSpace(sizeStr))

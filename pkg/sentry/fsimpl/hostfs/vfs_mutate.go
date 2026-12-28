@@ -109,7 +109,8 @@ func (fs *filesystem) LinkAt(ctx context.Context, rp *vfs.ResolvingPath, vd vfs.
 			return linuxerr.EPERM
 		}
 		e := src.inode.snapshot()
-		if err := vfs.MayLink(rp.Credentials(), linux.FileMode(e.attr.Mode), nil, auth.KUID(e.attr.UID), auth.KGID(e.attr.GID)); err != nil {
+		uid, gid := src.inode.owner(rp.Credentials(), e)
+		if err := vfs.MayLink(rp.Credentials(), linux.FileMode(e.attr.Mode), nil, uid, gid); err != nil {
 			return err
 		}
 		if err := fs.ws.link(src.relPath, rel); err != nil {
@@ -158,7 +159,9 @@ func mayDelete(creds *auth.Credentials, parent, child *inode) error {
 		return err
 	}
 	pe, ce := parent.snapshot(), child.snapshot()
-	return vfs.CheckDeleteSticky(creds, linux.FileMode(pe.attr.Mode), auth.KUID(pe.attr.UID), auth.KUID(ce.attr.UID), auth.KGID(ce.attr.GID))
+	parentUID, _ := parent.owner(creds, pe)
+	uid, gid := child.owner(creds, ce)
+	return vfs.CheckDeleteSticky(creds, linux.FileMode(pe.attr.Mode), parentUID, uid, gid)
 }
 
 // isAncestorLocked reports whether anc is d or an ancestor of d. The caller

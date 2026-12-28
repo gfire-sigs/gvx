@@ -389,7 +389,8 @@ func (fs *filesystem) linkTmpLocked(creds *auth.Credentials, src, parent *dentry
 		return linuxerr.ENOENT
 	}
 	e := ino.snapshot()
-	if err := vfs.MayLink(creds, linux.FileMode(e.attr.Mode), nil, auth.KUID(e.attr.UID), auth.KGID(e.attr.GID)); err != nil {
+	uid, gid := ino.owner(creds, e)
+	if err := vfs.MayLink(creds, linux.FileMode(e.attr.Mode), nil, uid, gid); err != nil {
 		return err
 	}
 	var curPerm uint32

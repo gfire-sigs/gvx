@@ -8,6 +8,7 @@ This file records the observable changes of each `gvx` release. The release work
 
 - `-nftables` (and `Config.NFTables`) serves `nftables` beside legacy `iptables`, including the `redir` and `reject` expressions. `SO_ORIGINAL_DST` reports connections that an `nftables` rule redirected. A sandbox with this option refuses checkpoints.
 - `-protect-init` (and `Config.ProtectInit`) protects the first process of each PID namespace from signals of its own namespace, as Linux does. `runsc` can then start its sandboxes inside a `gvx` guest.
+- `perms=caller` for host directory mounts (`HostPermCaller`) makes each guest user the owner of all files, while host files keep the owner of the sandbox process. `rungvx mount add --type bind` has `--perms` to select a mode for a mount in a running sandbox.
 
 ### Fixes
 

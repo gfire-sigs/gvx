@@ -303,6 +303,9 @@ type Workspace struct {
 	// .gvx_meta (PermVirtual) or directly on the host filesystem (PermHost).
 	// Never changes after initWorkspace returns.
 	permMode PermMode
+
+	// callerOwns makes each guest user the owner of all files (PermCaller).
+	callerOwns bool
 }
 
 type workspaceOptions struct {
@@ -772,6 +775,7 @@ func initWorkspace(absPath string, root *os.Root, backend *hostRoot, single stri
 		single:           single,
 		symlinkMode:      symlinkMode,
 		permMode:         permMode,
+		callerOwns:       opts.permMode == PermCaller,
 		orphans:          orphanCollector{dirsPerStep: opts.orphanDirsPerStep},
 	}
 	w.directMmap.Store(directMmapHostSupported() && !w.caps.NoExec)
@@ -897,6 +901,9 @@ func (w *Workspace) SymlinkMode() SymlinkMode {
 
 // PermMode returns the effective permission storage mode of the workspace.
 func (w *Workspace) PermMode() PermMode {
+	if w.callerOwns {
+		return PermCaller
+	}
 	return w.permMode
 }
 

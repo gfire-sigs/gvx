@@ -645,6 +645,7 @@ type MountAddRequest struct {
 	TmpfsSizeBytes int64  `json:"tmpfs_size_bytes,omitempty"`
 	SingleFileName string `json:"single_file_name,omitempty"`
 	SandboxToken   string `json:"sandbox_token,omitempty"`
+	PermMode       string `json:"perm_mode,omitempty"` // of a bind: "virtual" (default), "host", or "caller"
 }
 
 // MountRemountRequest toggles read-only status on an existing mount.
