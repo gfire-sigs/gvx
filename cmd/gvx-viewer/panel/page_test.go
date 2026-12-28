@@ -168,16 +168,23 @@ func showPanel(t *testing.T, at Rect, place func(context.Context, string), setti
 	})
 	p.webPage = openPage(t, program, <-address, settings)
 	p.call("Page.enable", nil, nil)
+	if hidden {
+		// Chrome animates the initial viewport. A resize during minimization
+		// can make the document visible again without restoring focus.
+		script += `;window.lastResize = performance.now();
+			addEventListener('resize', () => { window.lastResize = performance.now(); });`
+	}
 	p.call("Page.addScriptToEvaluateOnNewDocument", object{"source": script}, nil)
 	if !hidden {
 		close(p.l.opened)
 		return p
 	}
-	// Chrome can restore a minimized window on the initial navigation.
-	// Hold the view request until the actual panel document is minimized.
+	// Deliver the first view only after the loaded window has settled and
+	// the browser confirms it is hidden.
 	p.call("Fetch.enable", object{"patterns": []object{{"urlPattern": "*/view"}}}, nil)
 	close(p.l.opened)
-	p.until("document.readyState === 'complete' && !!document.querySelector('.lever')", true)
+	p.until(`document.readyState === 'complete' && !!document.querySelector('.lever') &&
+		!document.hidden && performance.now() - window.lastResize >= 200`, true)
 	p.window(object{"windowState": "minimized"})
 	p.until("document.hidden", true)
 	p.call("Fetch.disable", nil, nil)
