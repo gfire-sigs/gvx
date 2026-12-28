@@ -212,6 +212,8 @@ These flags configure execution backends, volumes, host lockdown, networking lim
 | `-platform BACKEND` | Legacy alias for `--backend` without a slash; values with a slash select image platform. |
 | `-allow-unconfined-systrap` | Allow Windows `--backend=auto` fallback to `systrap` when `whpx` is unavailable (trusted workloads only). |
 | `-io-uring` | Enable the experimental in-Sentry `io_uring` engine (default off). |
+| `-nftables` | Serve `nftables` beside legacy `iptables` (default off). It needs `--privileged` and refuses checkpoints. |
+| `-protect-init` | Protect the first process of each PID namespace from signals of its own namespace, as Linux does (default off). `runsc` inside the guest needs it. |
 | `-gpu MODE` | Enable optional virtio-gpu (`off`, `venus`, or `virgl`; requires a `-tags ext_gpu` build on macOS 26+ `arm64`, or `virgl` on Windows with `whpx`, Section 4.15). |
 | `-gpu-renderer PATH` | Select the `gvx-gpu-renderer` binary for `-gpu=venus` or `-gpu=virgl` (overrides `GVX_GPU_RENDERER`). |
 | `-gpu-memory-limit SIZE` | Cap imported GPU shared memory per sandbox (for example `512m` or `2g`; requires `-gpu`). |
@@ -314,7 +316,7 @@ With `--auto-publish`, `rungvx` polls guest TCP listeners and `iptables` NAT `DN
 
 ### 4.8 Raw Sockets, Netfilter, and `conntrack`
 
-`--privileged` is enabled by default because its capabilities remain strictly inside the sandbox. The guest stack implements legacy `iptables` (`filter`, `nat`, `mangle`, `raw`; `nftables` is unavailable) plus `conntrack` netlink and `ipset` (`hash:*`, `bitmap:port`, `list:set`).
+`--privileged` is enabled by default because its capabilities remain strictly inside the sandbox. The guest stack implements legacy `iptables` (`filter`, `nat`, `mangle`, `raw`; `nftables` needs `-nftables`) plus `conntrack` netlink and `ipset` (`hash:*`, `bitmap:port`, `list:set`).
 
 Supported matches include `addrtype`, `comment`, `conntrack`, `icmp`, `icmp6`, `limit`, `mark`, `multiport`, `owner`, `physdev`, `recent`, `set`, `statistic`, `tcp`, and `udp`. Targets include `DNAT`, `LOG` (to `/dev/kmsg`), `NFLOG` (no-op), and `SET`; `conntrack` obeys `/proc/sys/net/netfilter/*` timeouts and `nf_conntrack_max` (default `262,144`).
 

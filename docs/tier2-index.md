@@ -20,6 +20,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/abi/linux/iouring_xplat.go` | Additional io_uring_setup(2) flags beyond iouring.go. |
 | `pkg/abi/linux/mm_tasksize_xplat.go` | The upstream initializer of TaskSize takes the first size that makes mmap return EINVAL. |
 | `pkg/abi/linux/netlink_xplat.go` | Netlink ACK flags from uapi/linux/netlink.h that gvx adds alongside netlink.go without modifying the upstream file. |
+| `pkg/abi/linux/nf_tables_xplat.go` | Netlink attributes of the redir expression, from include/uapi/linux/netfilter/nf_tables.h. |
 | `pkg/abi/linux/prctl_xplat.go` | Lock bits of PR_SET_SECUREBITS. |
 | `pkg/cpuid/cntfrq_xplat_arm64.s` | No file comment. |
 | `pkg/cpuid/cpuinfo_darwin_arm64.go` | platformMIDR returns the MIDR_EL1 value of the guest on this host. |
@@ -85,6 +86,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/fsimpl/erofs/immutable_xplat.go` | ImmutableReadOnly reports that an EROFS image mapping is read-only and immutable for the lifetime of the filesystem instance. |
 | `pkg/sentry/fsimpl/erofs/xattr_xplat.go` | listXattr returns the extended attribute names visible to creds. |
 | `pkg/sentry/fsimpl/eventfd/eventfd_xplat.go` | IsHostBacked reports whether efd is backed by a host eventfd descriptor. |
+| `pkg/sentry/fsimpl/kernfs/fd_xattr_xplat.go` | xattrs returns the inode of fd if it supports extended attributes and the caller may access the attribute name. |
 | `pkg/sentry/fsimpl/overlay/dentry_cache_xplat.go` | defaultMaxUnusedDentries is the default number of unreferenced dentries that a filesystem keeps for later lookups. |
 | `pkg/sentry/fsimpl/overlay/dir_rwmutex_xplat.go` | dirRWMutex is a read-write lock replacing dirMutex so concurrent cached path-component lookups share d.dirMu while mutations take an exclusive write lock. |
 | `pkg/sentry/fsimpl/overlay/dirdev_xplat.go` | dirDevice returns the device numbers of the directories of an overlay. |
@@ -133,6 +135,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/inet/namespace_restore_xplat.go` | StackCreatorProvider is an optional interface implemented by Stack values that supply a NetworkStackCreator during namespace creation or restore. |
 | `pkg/sentry/kernel/addrhole_xplat.go` | UserAddressHoles implements platform.AddressHolePlatform. |
 | `pkg/sentry/kernel/android_xplat.go` | androidGuests holds the kernels that run an Android guest. |
+| `pkg/sentry/kernel/auth/keyset_xplat.go` | Remove removes keys from the set. |
 | `pkg/sentry/kernel/copyunit_xplat.go` | CopyUnit implements platform.CopyUnitPlatform. |
 | `pkg/sentry/kernel/cpu_bandwidth_xplat.go` | This file holds the budget of the CPU bandwidth control of cgroup v2 (cpu.max). |
 | `pkg/sentry/kernel/cpu_meter_xplat.go` | cpuMeter measures the wall time in which a task goroutine runs, in the state RunningApp or RunningSys. |
@@ -157,6 +160,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/kernel/task_exit_hook_xplat.go` | TaskHook runs on the goroutine of the task t that it is called for. |
 | `pkg/sentry/kernel/task_exit_xplat.go` | ignoreParentNoticeLocked acknowledges the parent notice of t, whose tracer detached, when the parent ignores SIGCHLD. |
 | `pkg/sentry/kernel/task_interrupt_xplat.go` | ClearSpuriousInterrupt clears a pending interrupt on t when no signal, stop, freeze, kill, exit, or CPU-bandwidth throttle requires t to leave a blocking wait. |
+| `pkg/sentry/kernel/task_key_xplat.go` | maxRootKeys is the default of /proc/sys/kernel/keys/root_maxkeys in Linux. |
 | `pkg/sentry/kernel/task_pull_state_xplat.go` | PullFullStateChecked captures full platform register and floating-point state for all tasks and returns any platform errors. |
 | `pkg/sentry/kernel/thread_group_events_xplat.go` | SupervisorInfraValue returns the value for sandbox-global non-identity infrastructure keys from k.SupervisorContext(), and nil for every task-identity key (credentials, filesystem root/cwd, ... |
 | `pkg/sentry/kernel/timekeeper_s2idle_xplat.go` | Timekeeper refreshes VDSO parameters after clock resets detected during GetTime so post-suspend reads do not wait for the next updater tick. |
@@ -298,6 +302,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/socket/netfilter/zz_extensions_xplat.go` | revisionMatchMaker stamps the match revision byte into the marshalled XTEntryMatch header when the underlying matchMaker leaves it at zero. |
 | `pkg/sentry/socket/netlink/ack_xplat.go` | Bitmask flags stored in Socket.nlFlags for SOL_NETLINK boolean options. |
 | `pkg/sentry/socket/netlink/android_xplat.go` | androidRouteGroupMax is the highest multicast group of NETLINK_ROUTE in Linux 6.12, the kernel of Android 16 (RTNLGRP_STATS). |
+| `pkg/sentry/socket/netlink/batch_xplat.go` | SendResponseEach sends every message of ms in a datagram of its own. |
 | `pkg/sentry/socket/netlink/dump_xplat.go` | This file implements the resumable dump of a netlink socket. |
 | `pkg/sentry/socket/netlink/groups_xplat.go` | silentGroups holds the rtnetlink groups that a socket may join although the sentry sends them no message. |
 | `pkg/sentry/socket/netlink/kernel_datagram_xplat.go` | SendKernelDatagram queues payload for the reader of s as one datagram from the kernel. |
@@ -411,6 +416,9 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/tcpip/network/ipv4/local_delivery_xplat.go` | deliverForOtherNIC delivers a packet to the transport layer when its destination address belongs to another NIC of the stack. |
 | `pkg/tcpip/network/ipv4/martian_xplat.go` | martianLoopbackState tracks per-NIC route_localnet settings inside the owning stack's extension state so endpoint and ipv4_state_autogen.go stay free of gvx-only fields while preserving ... |
 | `pkg/tcpip/network/ipv6/local_delivery_xplat.go` | ownerOfOtherNICAddress returns the endpoint of another NIC that owns addr, or nil. |
+| `pkg/tcpip/nftables/nft_redir_xplat.go` | redirOp corresponds to the redir expression. |
+| `pkg/tcpip/nftables/nft_reject_xplat.go` | rejectOp corresponds to the reject expression. |
+| `pkg/tcpip/nftables/original_dst_xplat.go` | OriginalDst returns the destination that a connection had before a rule changed it, for SO_ORIGINAL_DST. |
 | `pkg/tcpip/route_xplat.go` | Routing table identifiers. |
 | `pkg/tcpip/stack/addrtype_xplat.go` | This file holds the NIC lookups for the iptables "addrtype" match. |
 | `pkg/tcpip/stack/bridge_forward_xplat.go` | This file holds the forwarding decisions of a bridge. |
@@ -430,6 +438,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/tcpip/stack/neighbor_xplat.go` | NeighborLookup returns the entry for addr in the neighbor table of a NIC. |
 | `pkg/tcpip/stack/nic_linkinfo_xplat.go` | Lightweight, allocation-free NIC link-layer metadata lookups for AF_PACKET getsockname(2), recvfrom(2), sendto(2), and PACKET_RX_RING framing. |
 | `pkg/tcpip/stack/nic_mtu_xplat.go` | Linux stops IPv6 on a link whose MTU is below IPV6_MIN_MTU (1280): the notifier addrconf_notify removes the IPv6 addresses and the IPv6 routes of the link, and the link accepts no IPv6 address until ... |
+| `pkg/tcpip/stack/original_dst_xplat.go` | OriginalDst returns the destination that a connection had before NAT changed it. |
 | `pkg/tcpip/stack/preserve_restore_xplat.go` | PauseLinkEndpoints pauses background workers of link endpoints that implement PausableLinkEndpoint. |
 | `pkg/tcpip/stack/proxyarp_xplat.go` | ProxyARPPolicy tells whether a NIC answers ARP requests for addresses that the host routes to another NIC. |
 | `pkg/tcpip/stack/route_xplat.go` | weakHostRouteRLocked finds the route for a reply of a forwarding stack, when the NIC that FindRoute got does not own localAddr. |

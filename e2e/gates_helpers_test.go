@@ -197,6 +197,10 @@ type guestSpec struct {
 	readOnlyRoot  bool
 	publishAll    bool
 	netRaw        bool
+	// nftables and protectInit turn on gvx.Config.NFTables and
+	// gvx.Config.ProtectInit.
+	nftables    bool
+	protectInit bool
 	// hostCACerts turns on gvx.Config.HostCACerts.
 	hostCACerts bool
 	// androidDevices turns on gvx.Config.AndroidDevices.
@@ -237,6 +241,8 @@ func (g guestSpec) config(cache string, stdout, stderr io.Writer) gvx.Config {
 		HostCACerts:            g.hostCACerts,
 		AndroidDevices:         g.androidDevices,
 		NetRaw:                 g.netRaw,
+		NFTables:               g.nftables,
+		ProtectInit:            g.protectInit,
 		AllowPacketSocketWrite: g.packetWrite,
 		AllowSUID:              g.allowSUID,
 		Tuning:                 g.tuning,

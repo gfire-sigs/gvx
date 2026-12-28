@@ -593,3 +593,8 @@ seam pkg/sentry/devices/tundev/tundev.go
 seam pkg/sentry/socket/netstack/tun.go
 seam pkg/tcpip/link/tun/device.go
 seam pkg/tcpip/link/tun/tun_state_autogen.go
+
+# nftables gains the redir and reject expressions (pkg/tcpip/nftables/nft_redir_xplat.go and
+# nft_reject_xplat.go). The seams are two entries of the expression names and two parser cases.
+seam pkg/tcpip/nftables/nftables.go
+seam pkg/tcpip/nftables/nftables_types.go

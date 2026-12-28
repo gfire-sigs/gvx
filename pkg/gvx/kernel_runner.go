@@ -534,6 +534,7 @@ func (s *Sandbox) initKernelInstance(k *kernel.Kernel, tk *kernel.Timekeeper, cr
 		RootIPCNamespace:     kernel.NewIPCNamespace(creds.UserNamespace),
 		RootPIDNamespace:     kernel.NewRootPIDNamespace(creds.UserNamespace),
 		MaxFDLimit:           kernel.MaxFdLimit,
+		SignalUnkillable:     s.signalPolicy(),
 		Cgroup2FSInit: cgroup2fs.NewFilesystemWithMemoryOptions(cgroup2fs.MemoryEnforcerOptions{
 			PollInterval:     s.cfg.Tuning.Duration(tuning.MemoryCgroupPollInterval),
 			IdlePollInterval: s.cfg.Tuning.Duration(tuning.MemoryCgroupIdlePollInterval),
@@ -550,6 +551,14 @@ func (s *Sandbox) initKernelInstance(k *kernel.Kernel, tk *kernel.Timekeeper, cr
 		return err
 	}
 	return nil
+}
+
+// signalPolicy returns the signal protection of Config.ProtectInit.
+func (s *Sandbox) signalPolicy() kernel.SignalUnkillablePolicy {
+	if s.cfg.ProtectInit {
+		return kernel.SignalUnkillableLinux
+	}
+	return kernel.SignalUnkillableNone
 }
 
 func (s *Sandbox) applyInitialKernelLimits(k *kernel.Kernel) error {

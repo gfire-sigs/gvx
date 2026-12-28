@@ -367,7 +367,9 @@ type guestNetnsCreator struct {
 	rawSockets        bool
 	packetSocketWrite bool
 	memoryBytes       uint64
-	createStackHook   NetnsStackHook `state:"nosave"`
+	// A sandbox with nftables refuses checkpoints, so a restored one has none.
+	nftables        bool           `state:"nosave"`
+	createStackHook NetnsStackHook `state:"nosave"`
 }
 
 var _ inet.NetworkStackCreator = (*guestNetnsCreator)(nil)
@@ -378,6 +380,7 @@ func newGuestNetnsCreator(k *kernel.Kernel, opts netbackend.StackOptions) *guest
 		rawSockets:        opts.RawSockets,
 		packetSocketWrite: opts.PacketSocketWrite,
 		memoryBytes:       opts.MemoryBytes,
+		nftables:          opts.NFTables,
 	}
 }
 
@@ -387,6 +390,7 @@ func (c *guestNetnsCreator) stackOptions() netbackend.StackOptions {
 		IPTables:          netfilter.DefaultLinuxTables,
 		PacketSocketWrite: c.packetSocketWrite,
 		MemoryBytes:       c.memoryBytes,
+		NFTables:          c.nftables,
 	}
 }
 

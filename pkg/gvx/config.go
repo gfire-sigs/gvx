@@ -417,6 +417,18 @@ type Config struct {
 	// rungvx CLI turns it on through --privileged.
 	AllowPacketSocketWrite bool
 
+	// NFTables serves nftables beside the legacy iptables. It needs NetRaw.
+	// A program that finds nftables may prefer it, so keep it off for images
+	// that select their iptables variant by probing. The sandbox refuses
+	// checkpoint and restore, because the rules are not saved.
+	NFTables bool
+
+	// ProtectInit gives the first process of every PID namespace the
+	// protection that Linux gives it: a signal from its own namespace that
+	// it does not catch has no effect, SIGKILL and SIGSTOP included. The host
+	// and parent namespaces still end it. runsc inside the guest needs this.
+	ProtectInit bool
+
 	// PortForwards lists inbound host-to-guest port forwardings (-p host:guest).
 	PortForwards []PortForward
 
@@ -1181,6 +1193,12 @@ func (c *Config) normalizeWithMode(hasManifestLayers bool) error {
 	}
 	if c.AllowPacketSocketWrite && !c.NetRaw {
 		return fmt.Errorf("%w: packet socket writes need NetRaw", ErrInvalidConfig)
+	}
+	if c.NFTables && !c.NetRaw {
+		return fmt.Errorf("%w: nftables needs NetRaw", ErrInvalidConfig)
+	}
+	if c.NFTables && c.CheckpointDir != "" {
+		return fmt.Errorf("%w: nftables does not support checkpoints", ErrInvalidConfig)
 	}
 	if c.PublishAll && c.NetworkMode != NetModeNAT {
 		return fmt.Errorf("%w: publishing the exposed ports needs network mode %q, got %q", ErrInvalidConfig, NetModeNAT, c.NetworkMode)

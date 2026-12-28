@@ -2,6 +2,20 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [Unreleased]
+
+### Features
+
+- `-nftables` (and `Config.NFTables`) serves `nftables` beside legacy `iptables`, including the `redir` and `reject` expressions. `SO_ORIGINAL_DST` reports connections that an `nftables` rule redirected. A sandbox with this option refuses checkpoints.
+- `-protect-init` (and `Config.ProtectInit`) protects the first process of each PID namespace from signals of its own namespace, as Linux does. `runsc` can then start its sandboxes inside a `gvx` guest.
+
+### Fixes
+
+- A netfilter batch gets one datagram for each acknowledgement, as on Linux. Clients that use `github.com/google/nftables` no longer wait forever.
+- Session keyrings that no task uses are freed when their set is full, and root may hold as many as on Linux. A guest no longer refuses containers with `Quota exceeded` after 200 containers or commands in them.
+- Extended attributes work through an open directory of `cgroup2`, not only by path. `runsc` stores its device rules there.
+- `nftables` messages apply to the network namespace in which the netlink socket was opened, not to the namespace of the sending task.
+
 ## [v0.44.10022026122600] - 2026-12-27
 
 - Linux backing memfds are now created with `MFD_CLOEXEC`. SDK helpers and other children no longer inherit them across `exec`.

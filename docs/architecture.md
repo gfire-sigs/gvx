@@ -541,7 +541,8 @@ Because `pkg/gvx`, `e2e/`, and shims run multiple sandboxes inside one process, 
 | `io_uring` test hooks (`test*Hook` `atomic.Pointer` variables) and `quiesceMaxPasses` (`atomic.Int32`) | `pkg/sentry/iouring` | Only package tests set them; production code leaves each hook nil and the pass bound at 16. They hold no guest-visible state. |
 | `GVX_STRACE` trace bits (`traceOnce`) | `pkg/gvx`, `pkg/sentry/strace` | The syscall tables are process-wide. The variable is read once, at the first kernel start, and applies to every later sandbox. A value that is not a list of known call names traces every call. It never fails a sandbox. |
 | Identity map of ext4lite ACL IDs (`initialUserNS`) | `fsimpl/ext4lite` | Maps each ID to itself and never changes, so no sandbox needs its own copy. |
-| Unused `runsc`-only globals (`seccheck.Global`, `nftables`, `gofer.globalDentryCache`, `time.tscOffset`) | Upstream Sentry | Never initialized by `gvx`. |
+| Switch of `nftables` | `pkg/tcpip/nftables` | The first sandbox with `Config.NFTables` turns it on. A stack without an `NFTables` object ignores it. |
+| Unused `runsc`-only globals (`seccheck.Global`, `gofer.globalDentryCache`, `time.tscOffset`) | Upstream Sentry | Never initialized by `gvx`. |
 
 | Per-Sandbox Owned State | Owning Key |
 | :--- | :--- |

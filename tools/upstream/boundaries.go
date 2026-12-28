@@ -861,6 +861,12 @@ var boundaryRules = []importRule{
 		forbidden: lowLevelTier2Bans,
 	},
 	{
+		pkg:       "pkg/tcpip/nftables",
+		tier:      Tier2Sibling,
+		allowed:   []string{"pkg/abi/linux", "pkg/syserr", "pkg/tcpip", "pkg/tcpip/*", "pkg/sentry/socket/netlink/nlmsg"},
+		forbidden: append([]string{xSysWindows}, tier2UpperBans...),
+	},
+	{
 		pkg:       "pkg/tcpip/transport/tcp",
 		tier:      Tier2Sibling,
 		allowed:   []string{"internal/weakmap", "pkg/state", "pkg/sync", "pkg/tcpip/*", "pkg/waiter"},
@@ -907,6 +913,13 @@ var boundaryRules = []importRule{
 		pkg:           "pkg/sentry/fsimpl/cgroup2fs",
 		tier:          Tier2Sibling,
 		allowed:       []string{"pkg/abi/linux", "pkg/atomicbitops", "pkg/context", "pkg/errors/linuxerr", "pkg/sentry/blockdev", "pkg/sentry/kernel", "pkg/sentry/usage", "pkg/sentry/vfs", "pkg/usermem"},
+		forbidden:     append([]string{xSysWindows}, append(slices.Clone(platformSiblings), tier2UpperBans...)...),
+		forbiddenProd: []string{"pkg/sentry/platform/*"},
+	},
+	{
+		pkg:           "pkg/sentry/fsimpl/kernfs",
+		tier:          Tier2Sibling,
+		allowed:       []string{"pkg/context", "pkg/errors/linuxerr", "pkg/sentry/kernel/auth", "pkg/sentry/vfs"},
 		forbidden:     append([]string{xSysWindows}, append(slices.Clone(platformSiblings), tier2UpperBans...)...),
 		forbiddenProd: []string{"pkg/sentry/platform/*"},
 	},
@@ -971,6 +984,11 @@ var boundaryRules = []importRule{
 		tier:      Tier2Sibling,
 		subtree:   true,
 		allowed:   []string{"internal/weakmap", "pkg/abi/linux", "pkg/atomicbitops", "pkg/context", "pkg/sentry/platform", "pkg/sentry/vfs", "pkg/state", "pkg/sync"},
+		forbidden: append([]string{xSysWindows}, tier2UpperBans...),
+	},
+	{
+		pkg:       "pkg/sentry/kernel/auth",
+		tier:      Tier2Sibling,
 		forbidden: append([]string{xSysWindows}, tier2UpperBans...),
 	},
 	{

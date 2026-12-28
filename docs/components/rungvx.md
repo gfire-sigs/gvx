@@ -145,6 +145,8 @@ This table maps every registered subcommand to its implementing function and fil
 | `--cpu-profile` | `CPUProfile`. Only `run` registers it. | `run_flags.go` |
 | `--allow-unconfined-systrap` | `AllowUnconfinedSystrap` | `run_flags.go` |
 | `-io-uring` | `IOUring.Enabled` | `run_flags.go` |
+| `-nftables` | `NFTables` | `run_flags.go` |
+| `-protect-init` | `ProtectInit` | `run_flags.go` |
 | `-net`, `--network` | `NetworkMode`, `IsolateLAN`, `NetworkPolicy`, `NetworkBandwidth`, `WireGuardConfigPath`, and `LinkConn` (via `run.go` and `restore.go` for `link,layer=l3,socket=PATH`) | `run_flags.go` |
 | `--link-nic` | `ExtraLinks` (via `run.go` and `restore.go` for `name=NAME,socket=PATH[,mtu=N]`) | `run_flags.go` |
 | `-isolate-lan` | `IsolateLAN` (deprecated; use `-net=nat,isolate-lan`) | `run_flags.go` |

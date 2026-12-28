@@ -380,6 +380,8 @@ type sandboxFlagValues struct {
 	allowVolumeAttach      bool
 	allowBindAttach        bool
 	ioUring                bool
+	nftables               bool
+	protectInit            bool
 }
 
 func registerAlias(names []string, define func(name string)) {
@@ -403,6 +405,8 @@ func (f *sandboxFlagValues) registerPlatformAndNetFlags(fs *flag.FlagSet, defs f
 	fs.StringVar(&f.backend, "backend", "", "Execution backend: auto, whpx, hvf, kvm, or systrap")
 	fs.BoolVar(&f.allowUnconfinedSystrap, "allow-unconfined-systrap", false, "Allow -platform=auto on Windows to fall back to systrap when whpx is unavailable")
 	fs.BoolVar(&f.ioUring, "io-uring", false, "Enable the experimental in-Sentry io_uring engine (default off)")
+	fs.BoolVar(&f.nftables, "nftables", false, "Serve nftables beside legacy iptables; needs --privileged and refuses checkpoints (default off)")
+	fs.BoolVar(&f.protectInit, "protect-init", false, "Protect the first process of each PID namespace from signals of its own namespace, as Linux does (default off)")
 	fs.StringVar(&f.arch, "arch", defs.archDefault, "Guest Linux architecture: amd64 or arm64")
 	if defs.includeCPUProfile {
 		fs.StringVar(&f.cpuProfile, "cpu-profile", string(gvx.CPUProfileHost), "CPU features that the guest sees: host, portable, x86-64-v2 or x86-64-v3 (amd64), armv8.0, armv8.1, or armv8.2 (arm64)")
@@ -908,6 +912,8 @@ func (f *sandboxFlagValues) buildBaseConfig(fs *flag.FlagSet, stdin io.Reader, s
 		Platform:               backend,
 		AllowUnconfinedSystrap: f.allowUnconfinedSystrap,
 		IOUring:                gvx.IOUringConfig{Enabled: f.ioUring},
+		NFTables:               f.nftables,
+		ProtectInit:            f.protectInit,
 		Architecture:           arch,
 		CPUProfile:             cpuProfile,
 		NetworkMode:            netMode,
