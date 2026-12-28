@@ -241,16 +241,8 @@ func runReportGuestGroup(group []benchConfig, series []map[string]*guestSeries, 
 // setting in a group before failing, so a failure on one setting does not hide
 // the comparison lines of the other.
 func TestMicroBenchReportGuestGroup(t *testing.T) {
-	off := benchConfig{
-		gateBackend: gateBackend{name: "hvf"},
-		iouring:     false,
-		names:       []string{"getpid", "pread4k"},
-	}
-	on := benchConfig{
-		gateBackend: gateBackend{name: "hvf+uring"},
-		iouring:     true,
-		names:       []string{"getpid", "pread4k", "uring_nop_b1"},
-	}
+	off := benchConfig{gateBackend{name: "hvf"}, false, []string{"getpid", "pread4k"}}
+	on := benchConfig{gateBackend{name: "hvf+uring"}, true, []string{"getpid", "pread4k", "uring_nop_b1"}}
 	group := []benchConfig{off, on}
 
 	t.Run("first_setting_fails_second_still_reports", func(t *testing.T) {
