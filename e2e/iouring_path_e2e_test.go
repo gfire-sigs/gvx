@@ -76,6 +76,8 @@ func TestE2EIOUringPath(t *testing.T) {
 		"path-personality",
 		"path-sharer-cwd-root",
 		"path-cancel-close-sqpoll",
+		"openat-pty",
+		"pty-background-read",
 	}
 
 	modes := []struct {

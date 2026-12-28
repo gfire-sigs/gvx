@@ -561,6 +561,10 @@ seam pkg/sentry/kernel/shm/shm_state_autogen.go
 seam pkg/sentry/fsimpl/devpts/master.go
 seam pkg/sentry/fsimpl/devpts/replica.go
 
+# Content seam: Terminal.OpenTTY opens a replica from a context without a task,
+# such as an io_uring worker, and takes the credentials from that context.
+seam pkg/sentry/fsimpl/devpts/terminal.go
+
 # Host NVIDIA GPU proxy code is unused by gvx sandboxes on all platforms.
 # Gate it behind linux && nvproxy with Tier 2 xplat helpers in proc, nvconf,
 # and runsc/boot/filter/config (nvproxy_stub_xplat.go, hostdriver_stub_xplat.go,

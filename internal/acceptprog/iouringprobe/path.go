@@ -68,6 +68,8 @@ var pathSubtests = []subtest{
 	{"path-personality", testPathPersonality},
 	{"path-sharer-cwd-root", testPathSharerCwdRoot},
 	{"path-cancel-close-sqpoll", testPathCancelCloseSQPoll},
+	{"openat-pty", testPathOpenatPTY},
+	{"pty-background-read", testPathPTYBackgroundRead},
 }
 
 func pathBaseDir(prefix string) (string, func(), error) {
