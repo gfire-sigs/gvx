@@ -107,15 +107,9 @@ func TestViewerCtrlLiveInterop(t *testing.T) {
 		Handler:      &testHandler{},
 	})
 
-	cmd := exec.Command(goBin, "test", "-count=1", "-v", "-run", "^TestLiveControlInterop$", "./ctrl")
+	cmd := exec.Command(goBin, "test", "-count=1", "-v", "-run", "^TestLiveControlInterop$", "./ctrl", "-args", "-interop-dir", dir)
 	cmd.Dir = viewerDir
-	cmd.Env = append(
-		os.Environ(),
-		"GOWORK=off",
-		"GVX_TEST_CONTROL_SOCKET=unix://"+touchSock,
-		"GVX_TEST_CONTROL_NOCAPS_SOCKET="+nocapSock,
-		"GVX_TEST_CONTROL_NOAUTH_SOCKET="+noauthSock,
-	)
+	cmd.Env = append(os.Environ(), "GOWORK=off")
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("cmd/gvx-viewer/ctrl live interop test failed: %v\n%s", err, out)

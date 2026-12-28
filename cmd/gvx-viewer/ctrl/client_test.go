@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"net"
@@ -528,16 +529,16 @@ func TestWireErrorText(t *testing.T) {
 	}
 }
 
-// TestLiveControlInterop exercises Client against live pkg/gvx/control servers
-// started by pkg/gvx/control/viewer_interop_test.go. It skips when the test
-// socket environment variable is unset.
-func TestLiveControlInterop(t *testing.T) {
-	sock := os.Getenv("GVX_TEST_CONTROL_SOCKET")
-	if sock == "" {
-		t.Skip("GVX_TEST_CONTROL_SOCKET is not set")
-	}
+var interopDir = flag.String("interop-dir", "", "directory of live control test sockets")
 
+// TestLiveControlInterop connects to the servers started by pkg/gvx/control.
+func TestLiveControlInterop(t *testing.T) {
+	if *interopDir == "" {
+		t.Skip("requires the control server test harness")
+	}
+	t.Chdir(*interopDir)
 	t.Run("authenticated input.touch exchange", func(t *testing.T) {
+		const sock = "unix://t.sock"
 		c, err := Dial(sock)
 		if err != nil {
 			t.Fatalf("Dial(%q): %v", sock, err)
@@ -555,23 +556,18 @@ func TestLiveControlInterop(t *testing.T) {
 		wantCode(t, c.Touch([]Contact{{ID: 4, X: 500, Y: 600}}), "INVALID_ARGUMENT", false)
 	})
 
-	if nocap := os.Getenv("GVX_TEST_CONTROL_NOCAPS_SOCKET"); nocap != "" {
-		t.Run("socket without input.touch is refused", func(t *testing.T) {
-			c, err := Dial(nocap)
-			if err == nil {
-				c.Close()
-			}
-			wantFailure(t, err, "does not allow input.touch")
-		})
-	}
-
-	if noauth := os.Getenv("GVX_TEST_CONTROL_NOAUTH_SOCKET"); noauth != "" {
-		t.Run("missing token fails with UNAUTHORIZED", func(t *testing.T) {
-			c, err := Dial(noauth)
-			if err == nil {
-				c.Close()
-			}
-			wantCode(t, err, "UNAUTHORIZED", false)
-		})
-	}
+	t.Run("socket without input.touch is refused", func(t *testing.T) {
+		c, err := Dial("n.sock")
+		if err == nil {
+			c.Close()
+		}
+		wantFailure(t, err, "does not allow input.touch")
+	})
+	t.Run("missing token fails with UNAUTHORIZED", func(t *testing.T) {
+		c, err := Dial("a.sock")
+		if err == nil {
+			c.Close()
+		}
+		wantCode(t, err, "UNAUTHORIZED", false)
+	})
 }

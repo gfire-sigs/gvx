@@ -641,10 +641,7 @@ func TestHandshakeDeadline(t *testing.T) {
 	})
 }
 
-// TestSessionPainted verifies that painted becomes true only when a complete update
-// finishes after a non-empty draw, that empty draws and failed calls do not paint,
-// and that Resize clears both painted and pending mid-update draws.
-func TestSessionPainted(t *testing.T) {
+func TestSessionEmptyDraws(t *testing.T) {
 	s, _, _ := connect(t, 320, 240)
 	defer s.close()
 	sink := lockedSink{s: s}
@@ -670,8 +667,12 @@ func TestSessionPainted(t *testing.T) {
 	if s.paintedNow() {
 		t.Error("painted = true after empty SetRow/Fill/Copy, want false")
 	}
+}
 
-	// Mid-update SetRow must not expose painted before finishUpdate.
+func TestSessionPainted(t *testing.T) {
+	s, _, _ := connect(t, 320, 240)
+	defer s.close()
+	sink := lockedSink{s: s}
 	if err := sink.SetRow(0, 0, []byte{1, 2, 3, 255}); err != nil {
 		t.Fatal(err)
 	}
@@ -707,7 +708,12 @@ func TestSessionPainted(t *testing.T) {
 	if s.paintedNow() {
 		t.Error("painted = true after SetRow then Resize in the same update, want false")
 	}
+}
 
+func TestSessionPaintAfterResize(t *testing.T) {
+	s, _, _ := connect(t, 160, 120)
+	defer s.close()
+	sink := lockedSink{s: s}
 	if err := sink.Fill(image.Rect(0, 0, 2, 2), [4]byte{9, 9, 9, 255}); err != nil {
 		t.Fatal(err)
 	}

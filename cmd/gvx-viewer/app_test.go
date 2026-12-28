@@ -260,8 +260,10 @@ func TestAppSnapshotOnce(t *testing.T) {
 		s.finishUpdate()
 		paint(2)
 		path := filepath.Join(t.TempDir(), "frame.png")
-		a := &app{cfg: config{snapshot: path, snapshotAfter: time.Minute}, s: s,
-			win: &fakeWindow{}, host: &fakeHost{}, started: time.Now().Add(-61 * time.Second)}
+		a := &app{
+			cfg: config{snapshot: path, snapshotAfter: time.Minute}, s: s,
+			win: &fakeWindow{}, host: &fakeHost{}, started: time.Now().Add(-61 * time.Second),
+		}
 		a.onWake()
 		if a.closing || a.snapped || a.timedOut {
 			t.Fatal("snapshot ended during a partial update")
@@ -532,8 +534,10 @@ func TestAppEndStates(t *testing.T) {
 		if err := (lockedSink{s: s}).SetRow(0, 0, []byte{4, 5, 6, 255}); err != nil {
 			t.Fatal(err)
 		}
-		a := &app{cfg: config{snapshot: filepath.Join(t.TempDir(), "frame.png")}, s: s,
-			win: &fakeWindow{}, host: &fakeHost{}, started: time.Now().Add(-time.Minute)}
+		a := &app{
+			cfg: config{snapshot: filepath.Join(t.TempDir(), "frame.png")}, s: s,
+			win: &fakeWindow{}, host: &fakeHost{}, started: time.Now().Add(-time.Minute),
+		}
 		a.onWake()
 		if a.updateDeadline.IsZero() || a.closing {
 			t.Fatal("expected a bounded wait for a complete update")
