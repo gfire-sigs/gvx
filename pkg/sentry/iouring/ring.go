@@ -66,6 +66,7 @@ type Ring struct {
 	coopTaskrun  bool
 	taskrunFlag  bool
 	deferTaskrun bool
+	account      ringAccount
 
 	// eventFDAtomic mirrors eventFD for lock-free self-wakeup detection inside
 	// NotifyEvent without violating Lock Invariant I7. eventFDHostBacked
@@ -425,6 +426,7 @@ func New(ctx gvisorctx.Context, entries uint32, params *linux.IOUringParams) (*v
 		deferTaskrun: params.Flags&linux.IORING_SETUP_DEFER_TASKRUN != 0,
 		disabled:     disabled,
 		issuerTask:   issuerTask,
+		account:      newRingAccount(ctx),
 		sqPoll:       sqPollState,
 		sqPollIdleMS: params.SqThreadIdle,
 		sqPollCPU:    params.SqThreadCPU,
@@ -877,6 +879,25 @@ func (r *Ring) CheckSingleIssuer(t *kernel.Task) error {
 	r.submitMu.Lock()
 	defer r.submitMu.Unlock()
 	return r.checkSingleIssuerLocked(t)
+}
+
+// checkSingleIssuerReadOnly returns EEXIST when r is bound to a single issuer
+// task other than t, without modifying r.issuerTask.
+//
+// +checklocksexclude:r.submitMu
+func (r *Ring) checkSingleIssuerReadOnly(t *kernel.Task) error {
+	if !r.singleIssuer || t == nil {
+		return nil
+	}
+	r.submitMu.Lock()
+	defer r.submitMu.Unlock()
+	if r.disabled || r.issuerTask == nil {
+		return nil
+	}
+	if r.issuerTask != t {
+		return linuxerr.EEXIST
+	}
+	return nil
 }
 
 // +checklocks:r.submitMu
