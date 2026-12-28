@@ -2,6 +2,12 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [Unreleased]
+
+### Fixes and Tooling
+
+- Update `golang.org/x/net` to v0.64.0, `google.golang.org/grpc` to v1.83.1 and containerd to v2.1.9 for published security fixes. containerd stays on 2.1 because 2.2 changes the shim and runtime-spec APIs that `pkg/shim` and `runsc/cgroup` use.
+
 ## [v0.44.10022026122600] - 2026-12-27
 
 - Linux backing memfds are now created with `MFD_CLOEXEC`. SDK helpers and other children no longer inherit them across `exec`.
