@@ -31,8 +31,10 @@ import (
 
 // Names of the components that do not come from a module path.
 const (
-	stdName    = "std"
-	gvisorName = "github.com/google/gvisor"
+	stdName      = "std"
+	gvisorName   = "github.com/google/gvisor"
+	viewerDir    = "cmd/gvx-viewer"
+	viewerModule = "z.gfire.dev/gvx/cmd/gvx-viewer"
 )
 
 // shippedTargets are the platforms that ship rungvx.
@@ -55,7 +57,7 @@ const (
 	groupModule
 )
 
-// component is one licensed unit of the rungvx binary.
+// component is one licensed unit of a binary.
 type component struct {
 	name, version string
 	group         group
@@ -95,6 +97,7 @@ func newComponent(spec componentSpec, refs []reference) component {
 
 // document is everything that the generated text file and the README table show.
 type document struct {
+	viewer     bool
 	goVersion  string
 	components []component
 	notices    []notice
@@ -145,8 +148,11 @@ type inventory struct {
 
 // collectDocument runs go list for every shipped target and reads the license data.
 // It returns the warnings that do not stop the command.
-func collectDocument(root string) (document, []string, error) {
-	inv, err := collectInventory(root)
+func collectDocument(root string, viewer bool) (document, []string, error) {
+	if viewer {
+		root = filepath.Join(root, viewerDir)
+	}
+	inv, err := collectInventory(root, viewer)
 	if err != nil {
 		return document{}, nil, err
 	}
@@ -175,11 +181,20 @@ func collectDocument(root string) (document, []string, error) {
 	if err != nil {
 		return document{}, nil, err
 	}
-	gvisor, err := gvisorComponent(root, scan, refs)
-	if err != nil {
-		return document{}, nil, err
+	comps := []component{std}
+	if viewer {
+		font, err := viewerFont(root, inv)
+		if err != nil {
+			return document{}, nil, err
+		}
+		comps = append(comps, font)
+	} else {
+		gvisor, err := gvisorComponent(root, scan, refs)
+		if err != nil {
+			return document{}, nil, err
+		}
+		comps = append(comps, gvisor)
 	}
-	comps := []component{std, gvisor}
 	for _, path := range sortedKeys(inv.modules) {
 		c, err := moduleComponent(inv, path, refs)
 		if err != nil {
@@ -197,12 +212,42 @@ func collectDocument(root string) (document, []string, error) {
 	notices, noticeWarnings := noticeDocuments(scan, refs)
 	warnings = append(warnings, noticeWarnings...)
 	doc := document{
+		viewer:     viewer,
 		goVersion:  goVersion,
 		components: comps,
 		notices:    notices,
 		embeds:     inv.sortedEmbeds(),
 	}
 	return doc, warnings, nil
+}
+
+// viewerFont associates the bundled B612 files with the exact notice that
+// the panel serves. A new font family needs its own license review.
+func viewerFont(root string, inv inventory) (component, error) {
+	const license = "page/OFL.txt"
+	var files []string
+	for _, e := range inv.sortedEmbeds() {
+		if e.importPath != viewerModule+"/panel" || !strings.HasSuffix(e.file, ".woff2") {
+			continue
+		}
+		if !strings.HasPrefix(e.file, "page/B612-") && !strings.HasPrefix(e.file, "page/B612Mono-") {
+			return component{}, fmt.Errorf("unrecognized panel font %s", e.file)
+		}
+		files = append(files, e.file)
+	}
+	if _, ok := inv.embeds[viewerModule+"/panel "+license]; !ok || len(files) == 0 {
+		return component{}, errors.New("viewer must embed B612 and its OFL notice")
+	}
+	data, err := os.ReadFile(filepath.Join(root, "panel", license))
+	if err != nil {
+		return component{}, err
+	}
+	body := lfOnly(string(data))
+	if !strings.Contains(body, "SIL OPEN FONT LICENSE Version 1.1") {
+		return component{}, errors.New("expected SIL Open Font License 1.1 for B612")
+	}
+	return component{name: "B612", version: "bundled", spdx: "OFL-1.1", group: groupModule,
+		body: body, notes: files, copyright: copyrightIn(normalizeLines(body))}, nil
 }
 
 // goEnv returns the root of the Go distribution and its version.
@@ -224,10 +269,8 @@ type listJob struct {
 	dir, gowork, tags, goos, goarch string
 }
 
-// collectInventory runs go list for each shipped target with CGO_ENABLED=0
-// across both the core rungvx binary (./cmd/rungvx) and the extended binary
-// (./ext/cmd/rungvx with -tags ext_all and, on Linux, -tags ext_all,nvproxy).
-func collectInventory(root string) (inventory, error) {
+// collectInventory covers the viewer or the union of the core and extension builds.
+func collectInventory(root string, viewer bool) (inventory, error) {
 	absRoot, err := filepath.Abs(root)
 	if err != nil {
 		return inventory{}, fmt.Errorf("resolve repository root: %w", err)
@@ -235,9 +278,19 @@ func collectInventory(root string) (inventory, error) {
 	extDir := filepath.Join(absRoot, "ext")
 	extWork := filepath.Join(extDir, "go.work")
 
+	pkg := "./cmd/rungvx"
+	if viewer {
+		pkg = "."
+	}
 	var jobs []listJob
 	for _, t := range shippedTargets {
+		if viewer && t.goos == "android" {
+			continue
+		}
 		jobs = append(jobs, listJob{dir: absRoot, gowork: "off", goos: t.goos, goarch: t.goarch})
+		if viewer {
+			continue
+		}
 		for _, tags := range extBuildTags(t.goos) {
 			jobs = append(jobs, listJob{dir: extDir, gowork: extWork, tags: tags, goos: t.goos, goarch: t.goarch})
 		}
@@ -253,7 +306,7 @@ func collectInventory(root string) (inventory, error) {
 		go func(idx int, j listJob) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			results[idx], errs[idx] = goList(j.dir, j.gowork, j.tags, j.goos, j.goarch)
+			results[idx], errs[idx] = goList(j, pkg)
 		}(i, job)
 	}
 	wg.Wait()
@@ -284,13 +337,14 @@ func extBuildTags(goos string) []string {
 	return []string{"ext_all"}
 }
 
-// goList returns the packages that ./cmd/rungvx links in dir for one target.
-func goList(dir, gowork, tags, goos, goarch string) ([]listedPackage, error) {
-	args := []string{"list", "-deps", "-json"}
+// goList returns the packages linked by pkg on one target.
+func goList(job listJob, pkg string) ([]listedPackage, error) {
+	dir, gowork, tags, goos, goarch := job.dir, job.gowork, job.tags, job.goos, job.goarch
+	args := []string{"list", "-deps", "-json=ImportPath,Standard,Dir,EmbedFiles,Module"}
 	if tags != "" {
 		args = append(args, "-tags", tags)
 	}
-	args = append(args, "./cmd/rungvx")
+	args = append(args, pkg)
 	cmd := exec.Command("go", args...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOWORK="+gowork, "GOOS="+goos, "GOARCH="+goarch)
@@ -339,6 +393,9 @@ func (inv *inventory) add(p listedPackage) error {
 		return fmt.Errorf("package %s belongs to no module and is not in the standard library", p.ImportPath)
 	case p.Module.Main:
 		owner = gvisorName
+		if p.Module.Path == viewerModule {
+			owner = "gvx-viewer"
+		}
 	default:
 		owner = p.Module.Path
 		if prev, ok := inv.modules[owner]; ok && prev.Version != p.Module.Version {
@@ -353,7 +410,11 @@ func (inv *inventory) add(p listedPackage) error {
 		}
 	}
 	for _, f := range p.EmbedFiles {
-		inv.embeds[p.ImportPath+" "+f] = embedEntry{importPath: p.ImportPath, file: f, owner: owner}
+		fileOwner := owner
+		if p.ImportPath == viewerModule+"/panel" && (strings.HasSuffix(f, ".woff2") || f == "page/OFL.txt") {
+			fileOwner = "B612"
+		}
+		inv.embeds[p.ImportPath+" "+f] = embedEntry{importPath: p.ImportPath, file: f, owner: fileOwner}
 	}
 	return nil
 }
@@ -505,6 +566,11 @@ func moduleComponent(inv inventory, path string, refs []reference) (component, e
 	if err != nil {
 		return component{}, fmt.Errorf("module %s: %w", path, err)
 	}
+	// The linked WGSL converter cites this additional MIT notice outside
+	// the module root. Its copyright and grant belong with the main license.
+	if path == "github.com/gogpu/naga" {
+		files = append(files, filepath.Join(m.Dir, "third_party/gfx-rs-naga/LICENSE.MIT"))
+	}
 	texts, err := readFiles(files)
 	if err != nil {
 		return component{}, err
@@ -627,9 +693,12 @@ func sortedKeys[V any](m map[string]V) []string {
 }
 
 // targetNames returns the shipped targets as GOOS/GOARCH pairs.
-func targetNames() []string {
+func targetNames(viewer bool) []string {
 	names := make([]string, 0, len(shippedTargets))
 	for _, t := range shippedTargets {
+		if viewer && t.goos == "android" {
+			continue
+		}
 		names = append(names, t.goos+"/"+t.goarch)
 	}
 	return names

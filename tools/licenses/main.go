@@ -35,6 +35,7 @@ import (
 const (
 	defaultEmbedded = "pkg/rungvx/licenses/THIRD_PARTY_LICENSES.txt"
 	defaultReadme   = "README.md"
+	viewerNotice    = viewerDir + "/THIRD_PARTY_LICENSES.txt"
 )
 
 func main() {
@@ -46,7 +47,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("licenses", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	out := fs.String("o", "", "write the notice text to `FILE`")
-	check := fs.Bool("check", false, "fail when the embedded file, README table, or renderer license manifest is stale or invalid")
+	check := fs.Bool("check", false, "check both binaries' notices and README tables and the renderer license manifest")
+	viewer := fs.Bool("viewer", false, "generate the gvx-viewer notice or README table")
 	markdown := fs.Bool("markdown", false, "print the README table of the third-party modules")
 	embedded := fs.String("embedded", defaultEmbedded, "embedded text file that -check compares")
 	readme := fs.String("readme", defaultReadme, "README file that -check compares")
@@ -72,10 +74,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	doc, warnings, err := collectDocument(".")
-	for _, w := range warnings {
-		_, _ = fmt.Fprintf(stderr, "warning: %s\n", w)
+	if *check && *viewer {
+		_, _ = fmt.Fprintln(stderr, "licenses: -check already includes the viewer")
+		return 2
 	}
+	doc, err := collect(*viewer, stderr)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "licenses: %v\n", err)
 		return 1
@@ -91,35 +94,33 @@ func run(args []string, stdout, stderr io.Writer) int {
 		_, _ = io.WriteString(stdout, doc.markdownTable())
 		return 0
 	default:
-		return checkDocument(doc, *embedded, *readme, stdout, stderr)
+		return checkDocuments(doc, *embedded, *readme, stdout, stderr)
 	}
 }
 
-// checkDocument reports whether the embedded file and the README table match doc.
-func checkDocument(doc document, embeddedPath, readmePath string, stdout, stderr io.Writer) int {
-	stale := false
-	want := doc.text()
-	have, err := os.ReadFile(embeddedPath)
-	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "licenses: %v\n", err)
-		return 1
+func collect(viewer bool, stderr io.Writer) (document, error) {
+	doc, warnings, err := collectDocument(".", viewer)
+	for _, w := range warnings {
+		_, _ = fmt.Fprintf(stderr, "warning: %s\n", w)
 	}
-	// A checkout with CRLF line endings must not make the files look stale.
-	haveText := lfOnly(string(have))
-	if haveText != want {
-		stale = true
-		_, _ = fmt.Fprintf(stderr, "%s is stale; regenerate it with: go run ./tools/licenses -o %s\n", embeddedPath, embeddedPath)
-		_, _ = io.WriteString(stderr, diffSummary(haveText, want))
-	}
+	return doc, err
+}
 
+func checkDocuments(doc document, embeddedPath, readmePath string, stdout, stderr io.Writer) int {
 	readme, err := os.ReadFile(readmePath)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "licenses: %v\n", err)
 		return 1
 	}
-	if table := doc.markdownTable(); !strings.Contains(lfOnly(string(readme)), table) {
+	text := lfOnly(string(readme))
+	stale := !doc.current(embeddedPath, readmePath, text, stderr)
+	viewer, err := collect(true, stderr)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "licenses: %v\n", err)
+		return 1
+	}
+	if !viewer.current(viewerNotice, readmePath, text, stderr) {
 		stale = true
-		_, _ = fmt.Fprintf(stderr, "%s does not contain the current license table; paste the output of: go run ./tools/licenses -markdown\n", readmePath)
 	}
 	if err := checkRenderer("."); err != nil {
 		stale = true
@@ -130,6 +131,27 @@ func checkDocument(doc document, embeddedPath, readmePath string, stdout, stderr
 	}
 	_, _ = fmt.Fprintln(stdout, "license notices are current")
 	return 0
+}
+
+func (d document) current(file, readmePath, readme string, stderr io.Writer) bool {
+	cmd := "go run ./tools/licenses"
+	if d.viewer {
+		cmd += " -viewer"
+	}
+	ok := true
+	if have, err := os.ReadFile(file); err != nil {
+		_, _ = fmt.Fprintf(stderr, "licenses: %v\n", err)
+		ok = false
+	} else if got, want := lfOnly(string(have)), d.text(); got != want {
+		_, _ = fmt.Fprintf(stderr, "%s is stale; regenerate it with: %s -o %s\n", file, cmd, file)
+		_, _ = io.WriteString(stderr, diffSummary(got, want))
+		ok = false
+	}
+	if !strings.Contains(readme, d.markdownTable()) {
+		_, _ = fmt.Fprintf(stderr, "%s does not contain the current license table; paste the output of: %s -markdown\n", readmePath, cmd)
+		ok = false
+	}
+	return ok
 }
 
 // lfOnly returns text with CRLF line endings replaced by LF.
