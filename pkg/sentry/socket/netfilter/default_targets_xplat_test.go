@@ -214,7 +214,7 @@ func TestMarshalTargetForWireNegativeCases(t *testing.T) {
 		{
 			name:       "typed nil GotoTarget",
 			tgt:        (*GotoTarget)(nil),
-			wantSubstr: "nil pointer dereference",
+			wantSubstr: "cannot marshal a nil GotoTarget",
 		},
 	}
 
