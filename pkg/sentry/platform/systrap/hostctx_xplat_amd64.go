@@ -18,8 +18,10 @@ package systrap
 
 import (
 	"encoding/binary"
+	"fmt"
 	"unsafe"
 
+	"z.gfire.dev/gvx/pkg/cpuid"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
 	"z.gfire.dev/gvx/pkg/sentry/platform/hvcommon"
 )
@@ -88,11 +90,31 @@ type xstateComponent struct {
 	size   int
 }
 
-var xstateComponents = []xstateComponent{
-	{2, 576, 256},   // AVX: YMM_Hi128
-	{5, 1088, 64},   // AVX-512: opmask registers
-	{6, 1152, 512},  // AVX-512: ZMM_Hi256
-	{7, 1664, 1024}, // AVX-512: Hi16_ZMM
+var xstateComponents, xstateLayoutErr = xstateLayout((&cpuid.Native{}).Query)
+
+// Standard XSAVE offsets come from CPUID, not the component IDs. In
+// particular, processors without MPX can place the opmask right after YMM.
+// The synthetic layout for absent components is used only by the emulator.
+func xstateLayout(query func(cpuid.In) cpuid.Out) ([4]xstateComponent, error) {
+	components := [4]xstateComponent{{2, 576, 256}, {5, 1088, 64}, {6, 1152, 512}, {7, 1664, 1024}}
+	if query(cpuid.In{}).Eax < 0xd {
+		return components, nil
+	}
+	end := xsaveHeaderOffset + 64
+	for i := range components {
+		c := &components[i]
+		leaf := query(cpuid.In{Eax: 0xd, Ecx: c.id})
+		if leaf.Eax == 0 {
+			continue
+		}
+		off := int(leaf.Ebx)
+		if int(leaf.Eax) != c.size || off < end || off > winXsaveSize-c.size {
+			return components, fmt.Errorf("unsupported XSAVE component %d: offset %d, size %d", c.id, off, leaf.Eax)
+		}
+		c.offset = off
+		end = off + c.size
+	}
+	return components, nil
 }
 
 // xsaveHeaderOffset is the offset of the XSAVE header. The first word of the

@@ -211,7 +211,8 @@ func TestHostContextStoreXStateFailurePreservesFP(t *testing.T) {
 		t.Skip("the host enables no extended XState components")
 	}
 	c := newHostContext()
-	// Clearing CONTEXT_XSTATE causes GetXStateFeaturesMask to fail.
+	// A control-only read does not refresh the extended state, even when
+	// GetXStateFeaturesMask still succeeds on the reused record.
 	c.setFlags(ctxFlagControl)
 	ac := arch.New(arch.Host)
 	fp := fillArchVectorPattern(ac, 0x5A, mask)
@@ -221,6 +222,6 @@ func TestHostContextStoreXStateFailurePreservesFP(t *testing.T) {
 		t.Fatal("storeXState succeeded without CONTEXT_XSTATE, want error")
 	}
 	if !bytes.Equal(fp, before) {
-		t.Fatal("storeXState modified fp bytes after GetXStateFeaturesMask failed")
+		t.Fatal("storeXState modified fp bytes from a control-only record")
 	}
 }

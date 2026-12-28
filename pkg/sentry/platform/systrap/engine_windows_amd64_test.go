@@ -1277,9 +1277,9 @@ func TestExtendedVectorStateSurvivesInterruptAndReload(t *testing.T) {
 	t.Run("fastpath_cold_resume_with_loadFP", func(t *testing.T) {
 		r := newRig(t, p)
 		data := r.mapPage(dataVA, hostarch.ReadWrite)
-		page := r.program(gSyscall(1))
+		entry := gSyscall(1)
 		const storeVA = codeVA + 0x200
-		copy(page[0x200:], storeVecAndExit())
+		r.program(entry, nops(0x200-len(entry)), storeVecAndExit())
 
 		si, _, err := r.run()
 		mustSyscall(t, si, err, 1, r.ac)
@@ -1290,9 +1290,9 @@ func TestExtendedVectorStateSurvivesInterruptAndReload(t *testing.T) {
 		copy(fp[576:592], wantZMM0[16:32])
 		bv := uint64(winXsaveLegacy | avxBit)
 		if hasAVX512 {
-			copy(fp[1152:1184], wantZMM0[32:64])
-			copy(fp[1664:1728], wantZMM16)
-			binary.LittleEndian.PutUint64(fp[1088+8:], uint64(wantK1))
+			copy(fp[xstateComponents[2].offset:], wantZMM0[32:64])
+			copy(fp[xstateComponents[3].offset:], wantZMM16)
+			binary.LittleEndian.PutUint64(fp[xstateComponents[1].offset+8:], uint64(wantK1))
 			bv |= avx512Mask
 		}
 		binary.LittleEndian.PutUint64(fp[xsaveHeaderOffset:], bv)
@@ -1365,9 +1365,9 @@ func TestExtendedVectorStateSurvivesInterruptAndReload(t *testing.T) {
 		copy(fp[576:592], wantZMM0[16:32])
 		bv := uint64(winXsaveLegacy | avxBit)
 		if hasAVX512 {
-			copy(fp[1152:1184], wantZMM0[32:64])
-			copy(fp[1664:1728], wantZMM16)
-			binary.LittleEndian.PutUint64(fp[1088+8:], uint64(wantK1))
+			copy(fp[xstateComponents[2].offset:], wantZMM0[32:64])
+			copy(fp[xstateComponents[3].offset:], wantZMM16)
+			binary.LittleEndian.PutUint64(fp[xstateComponents[1].offset+8:], uint64(wantK1))
 			bv |= avx512Mask
 		}
 		binary.LittleEndian.PutUint64(fp[xsaveHeaderOffset:], bv)

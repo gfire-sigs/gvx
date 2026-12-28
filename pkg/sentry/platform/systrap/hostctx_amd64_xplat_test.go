@@ -20,7 +20,32 @@ import (
 	"bytes"
 	"encoding/binary"
 	"testing"
+
+	"z.gfire.dev/gvx/pkg/cpuid"
 )
+
+func TestXStateLayoutWithoutMPX(t *testing.T) {
+	leaves := map[uint32]cpuid.Out{
+		2: {Eax: 256, Ebx: 576},
+		5: {Eax: 64, Ebx: 832},
+		6: {Eax: 512, Ebx: 896},
+		7: {Eax: 1024, Ebx: 1408},
+	}
+	query := func(in cpuid.In) cpuid.Out {
+		if in.Eax == 0 {
+			return cpuid.Out{Eax: 0xd}
+		}
+		return leaves[in.Ecx]
+	}
+	got, err := xstateLayout(query)
+	if err != nil || got[1].offset != 832 || got[2].offset != 896 || got[3].offset != 1408 {
+		t.Fatalf("XSAVE layout without MPX = %v, %v", got, err)
+	}
+	leaves[7] = cpuid.Out{Eax: 1024, Ebx: winXsaveSize - 1023}
+	if _, err := xstateLayout(query); err == nil {
+		t.Fatal("accepted a component larger than the spill area")
+	}
+}
 
 func TestLoadXStateComponentsHandlesActiveInitialAndNilLocate(t *testing.T) {
 	const (
@@ -96,10 +121,10 @@ func TestStoreXStateComponentsClearsInitialAndReportsMissing(t *testing.T) {
 	if !bytes.Equal(fp[576:576+256], avxSrc) {
 		t.Error("AVX component was not copied from locate")
 	}
-	if !bytes.Equal(fp[1088:1088+64], make([]byte, 64)) {
+	if off := xstateComponents[1].offset; !bytes.Equal(fp[off:off+64], make([]byte, 64)) {
 		t.Error("missing active opmask component kept stale bytes")
 	}
-	if !bytes.Equal(fp[1152:1152+512], make([]byte, 512)) {
+	if off := xstateComponents[2].offset; !bytes.Equal(fp[off:off+512], make([]byte, 512)) {
 		t.Error("initial ZMM_Hi256 component kept stale bytes")
 	}
 }

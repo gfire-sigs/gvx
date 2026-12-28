@@ -191,7 +191,7 @@ func TestWinSysmsgXsaveAlwaysLoadsX87AndSSE(t *testing.T) {
 }
 
 func TestWinSysmsgXsaveSurvivesAShortImage(t *testing.T) {
-	for _, size := range []int{0, 100, xsaveHeaderOffset, xsaveHeaderOffset + 8, 1000} {
+	for _, size := range []int{0, 100, xsaveHeaderOffset, xsaveHeaderOffset + 8, xstateComponents[1].offset + 63} {
 		src := vectorImage(5)[:size]
 		var m winSysmsg
 		m.loadXsave(src, winXsaveMask)
@@ -215,7 +215,7 @@ func TestWinSysmsgXsaveStoreClearsInitialComponents(t *testing.T) {
 	if got := xsaveBV(dst); got != winXsaveMask&^opmask {
 		t.Errorf("XSTATE_BV = %#x, want %#x", got, uint64(winXsaveMask&^opmask))
 	}
-	if !bytes.Equal(dst[1088:1088+64], make([]byte, 64)) {
+	if off := xstateComponents[1].offset; !bytes.Equal(dst[off:off+64], make([]byte, 64)) {
 		t.Error("an initial component kept the old register contents in the Sentry image")
 	}
 }

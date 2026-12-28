@@ -193,6 +193,9 @@ func (c *hostContext) storeXState(fp []byte) error {
 	if x == nil || len(fp) < xsaveHeaderOffset+8 {
 		return nil
 	}
+	if c.u32(ctxOffFlags)&ctxBitXState == 0 {
+		return fmt.Errorf("cannot save extended state from a context without CONTEXT_XSTATE")
+	}
 	var have uint64
 	r, _, e := procGetXStateFeaturesMask.Call(c.ptr(), uintptr(unsafe.Pointer(&have)))
 	if r == 0 {
