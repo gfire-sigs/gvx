@@ -32,6 +32,7 @@ const (
 	contendedHeadTag    = 0x8804
 	contendedNOPTag     = 0x8805
 	contendedAgainTag   = 0x8806
+	contendedReadyTag   = 0x8807
 )
 
 // contendedFutexRing is an owner ring whose parked shared FUTEX_WAIT cannot
@@ -62,15 +63,26 @@ func setupContendedFutexRing(t *testing.T, name string, ringFlags uint32, linkTi
 			return err
 		}
 		wait := ckptFutexSQE(linux.IORING_OP_FUTEX_WAIT, futexSharedU32, addr, 0, contendedWaitTag)
-		if !linkTimeout {
-			return c.submit(task, wait)
+		sqes := []ckptSQE{wait}
+		if linkTimeout {
+			parked = 2
+			if err := c.putTimespec(task, linux.Timespec{Sec: 60}); err != nil {
+				return err
+			}
+			sqes = []ckptSQE{wait.linked(), c.timeoutSQE(linux.IORING_OP_LINK_TIMEOUT, contendedTimeoutTag)}
 		}
-		parked = 2
-		if err := c.putTimespec(task, linux.Timespec{Sec: 60}); err != nil {
-			return err
+		if ringFlags&linux.IORING_SETUP_SQPOLL != 0 {
+			// Wait for a trailing NOP CQE so the SQPOLL poller has completed
+			// FUTEX_WAIT's WaitPrepare and ParkFutexWait before
+			// holdSharedFutexBucket locks the shared futex bucket; Inflight
+			// reaches parked before issue runs.
+			sqes = append(sqes, ckptNopSQE(contendedReadyTag))
 		}
-		return c.submit(task, wait.linked(), c.timeoutSQE(linux.IORING_OP_LINK_TIMEOUT, contendedTimeoutTag))
+		return c.submit(task, sqes...)
 	})
+	if ringFlags&linux.IORING_SETUP_SQPOLL != 0 {
+		c.expectCQEs(t, "the owner FUTEX_WAIT parked", ckptCQE(contendedReadyTag, 0))
+	}
 	waitIOUringInflight(t, h, "the owner FUTEX_WAIT parked", parked)
 	c.fault = holdSharedFutexBucket(t, h)
 	return c

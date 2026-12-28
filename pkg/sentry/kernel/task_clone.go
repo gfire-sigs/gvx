@@ -329,6 +329,7 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 		childCreds = creds.ForkIntoUserNamespace(userns)
 	}
 
+	numaPolicy, numaNodeMask := t.NumaPolicy()
 	cfg := &TaskConfig{
 		Kernel:           t.k,
 		ThreadGroup:      tg,
@@ -338,7 +339,11 @@ func (t *Task) Clone(args *linux.CloneArgs) (ThreadID, *SyscallControl, error) {
 		FDTable:          fdTable,
 		Credentials:      childCreds,
 		NoNewPrivs:       t.GetNoNewPrivs(),
+		Scheduler:        t.GetScheduler(),
 		Niceness:         t.Niceness(),
+		IOPrio:           t.GetIOPrio(),
+		NumaPolicy:       numaPolicy,
+		NumaNodeMask:     numaNodeMask,
 		NetworkNamespace: netns,
 		AllowedCPUMask:   t.CPUMask(),
 		UTSNamespace:     utsns,

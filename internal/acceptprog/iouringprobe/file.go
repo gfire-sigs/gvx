@@ -73,6 +73,17 @@ func ftruncateOp(fd int, size int64) ioUringSQE {
 	return ioUringSQE{Opcode: ioRingOpFtruncate, FD: int32(fd), Off: uint64(size)}
 }
 
+// sysFallocate calls fallocate(2) and retries on EINTR, which Go's async
+// preemption signal (SIGURG) can trigger while tmpfs checks for interrupts.
+func sysFallocate(fd int, mode uint32, off, length int64) error {
+	for {
+		err := unix.Fallocate(fd, mode, off, length)
+		if !errors.Is(err, unix.EINTR) {
+			return err
+		}
+	}
+}
+
 func testFileFallocate(g *opRig) error {
 	p, err := g.filePair("")
 	if err != nil {
@@ -85,9 +96,9 @@ func testFileFallocate(g *opRig) error {
 	unused := fallocateOp(p.uring, 0, 64)
 	unused.OpFlags = 1
 	if err := g.steps([]opStep{
-		{"two pages", fallocateOp(p.uring, 0, 8192), sysRes(unix.Fallocate(p.sys, 0, 0, 8192))},
-		{"negative offset", fallocateOp(p.uring, -1, 64), sysRes(unix.Fallocate(p.sys, 0, -1, 64))},
-		{"pipe", fallocateOp(wfd, 0, 64), sysRes(unix.Fallocate(wfd, 0, 0, 64))},
+		{"two pages", fallocateOp(p.uring, 0, 8192), sysRes(sysFallocate(p.sys, 0, 0, 8192))},
+		{"negative offset", fallocateOp(p.uring, -1, 64), sysRes(sysFallocate(p.sys, 0, -1, 64))},
+		{"pipe", fallocateOp(wfd, 0, 64), sysRes(sysFallocate(wfd, 0, 0, 64))},
 		{"unused field", unused, -int32(unix.EINVAL)},
 	}); err != nil {
 		return err

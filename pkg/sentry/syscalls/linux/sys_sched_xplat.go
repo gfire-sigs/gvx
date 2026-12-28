@@ -115,6 +115,7 @@ func setRealTimePriority(t, task *kernel.Task, policy uint32, param hostarch.Add
 	if !t.HasRootCapability(linux.CAP_SYS_NICE) && rtprio < uint64(r.schedPriority) {
 		return linuxerr.EPERM
 	}
+	task.SetScheduler(linux.SCHED_NORMAL)
 	rtPolicies.Store(task, rtPolicy{policy: policy, priority: r.schedPriority})
 	return nil
 }

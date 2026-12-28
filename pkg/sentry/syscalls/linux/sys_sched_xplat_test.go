@@ -458,3 +458,110 @@ func TestSchedTwoSandboxes(t *testing.T) {
 	res, err = schedCall(android.a, schedGetschedulerXplat, amd64SchedGetscheduler, 0)
 	checkSchedResult(t, "android sched_getscheduler", res, err, linux.SCHED_FIFO, nil)
 }
+
+// TestSchedCloneInheritance checks that Task.Clone inherits scheduling policy,
+// I/O priority, and NUMA memory policy for both process forks and threads.
+func TestSchedCloneInheritance(t *testing.T) {
+	const wantIOPrio = 2<<13 | 3
+	cases := []struct {
+		name string
+		args linux.CloneArgs
+	}{
+		{"fork", linux.CloneArgs{ExitSignal: uint64(linux.SIGCHLD)}},
+		{"thread", linux.CloneArgs{
+			Flags: linux.CLONE_VM | linux.CLONE_FS | linux.CLONE_FILES | linux.CLONE_SIGHAND | linux.CLONE_THREAD,
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSxFixture(t, false)
+			var (
+				childTID  kernel.ThreadID
+				child     *kernel.Task
+				cloneErr  error
+				gotSched  uint
+				gotIOPrio int
+				gotPolicy linux.NumaPolicy
+				gotMask   uint64
+			)
+			f.a.run(func(task *kernel.Task) {
+				task.SetScheduler(linux.SCHED_BATCH)
+				task.SetIOPrio(wantIOPrio)
+				task.SetNumaPolicy(linux.MPOL_BIND, 1)
+				args := tc.args
+				childTID, _, cloneErr = task.Clone(&args)
+				if cloneErr != nil {
+					return
+				}
+				child = task.PIDNamespace().TaskWithID(childTID)
+				if child != nil {
+					gotSched = child.GetScheduler()
+					gotIOPrio = child.GetIOPrio()
+					gotPolicy, gotMask = child.NumaPolicy()
+				}
+			})
+			if cloneErr != nil {
+				t.Fatalf("Clone(%s): %v", tc.name, cloneErr)
+			}
+			if child == nil {
+				t.Fatalf("child tid %d not found in PIDNamespace", childTID)
+			}
+			if gotSched != linux.SCHED_BATCH {
+				t.Errorf("child scheduler = %d, want %d", gotSched, linux.SCHED_BATCH)
+			}
+			if gotIOPrio != wantIOPrio {
+				t.Errorf("child ioprio = %#x, want %#x", gotIOPrio, wantIOPrio)
+			}
+			if gotPolicy != linux.MPOL_BIND || gotMask != 1 {
+				t.Errorf("child NumaPolicy = (%d, %#x), want (%d, 0x1)", gotPolicy, gotMask, linux.MPOL_BIND)
+			}
+			res, err := schedCall(f.a, schedGetschedulerXplat, amd64SchedGetscheduler, uintptr(childTID))
+			checkSchedResult(t, "child sched_getscheduler", res, err, linux.SCHED_BATCH, nil)
+		})
+	}
+}
+
+// TestSchedCloneRTAndroidNoStalePolicy checks that switching an Android task
+// from SCHED_BATCH to SCHED_FIFO clears the upstream scheduler field so cloned
+// children start in SCHED_NORMAL rather than inheriting stale SCHED_BATCH.
+func TestSchedCloneRTAndroidNoStalePolicy(t *testing.T) {
+	f := newSxFixture(t, true)
+	f.a.run(func(task *kernel.Task) {
+		task.SetScheduler(linux.SCHED_BATCH)
+	})
+
+	putSchedParam(t, f.a, f.a.scratch, 50)
+	res, err := schedCall(f.a, schedSetschedulerXplat, amd64SchedSetscheduler, 0, linux.SCHED_FIFO, uintptr(f.a.scratch))
+	checkSchedResult(t, "set fifo", res, err, 0, nil)
+
+	var (
+		childTID kernel.ThreadID
+		cloneErr error
+	)
+	f.a.run(func(task *kernel.Task) {
+		args := linux.CloneArgs{ExitSignal: uint64(linux.SIGCHLD)}
+		childTID, _, cloneErr = task.Clone(&args)
+	})
+	if cloneErr != nil {
+		t.Fatalf("Clone: %v", cloneErr)
+	}
+
+	res, err = schedCall(f.a, schedGetschedulerXplat, amd64SchedGetscheduler, uintptr(childTID))
+	checkSchedResult(t, "child sched_getscheduler", res, err, linux.SCHED_NORMAL, nil)
+
+	putSchedParam(t, f.a, f.a.scratch, 99)
+	res, err = schedCall(f.a, schedGetparamXplat, amd64SchedGetparam, uintptr(childTID), uintptr(f.a.scratch))
+	checkSchedResult(t, "child sched_getparam", res, err, 0, nil)
+	if got := readSchedParam(t, f.a, f.a.scratch); got != 0 {
+		t.Errorf("child priority = %d, want 0", got)
+	}
+
+	res, err = schedCall(f.a, schedGetschedulerXplat, amd64SchedGetscheduler, 0)
+	checkSchedResult(t, "parent sched_getscheduler", res, err, linux.SCHED_FIFO, nil)
+	putSchedParam(t, f.a, f.a.scratch, 0)
+	res, err = schedCall(f.a, schedGetparamXplat, amd64SchedGetparam, 0, uintptr(f.a.scratch))
+	checkSchedResult(t, "parent sched_getparam", res, err, 0, nil)
+	if got := readSchedParam(t, f.a, f.a.scratch); got != 50 {
+		t.Errorf("parent priority = %d, want 50", got)
+	}
+}
