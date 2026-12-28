@@ -375,8 +375,7 @@ func directOpenReadClose(r *probeRing, path string, want []byte, enter func() er
 		OpFlags:  unix.O_RDONLY,
 		SpliceFD: 1, // direct slot 0
 		UserData: 101,
-	})
-	r.pushSQE(ioUringSQE{
+	}, ioUringSQE{
 		Opcode:   ioRingOpRead,
 		Flags:    ioSQEFixedFile | ioSQEIOLink,
 		FD:       0,
@@ -384,8 +383,7 @@ func directOpenReadClose(r *probeRing, path string, want []byte, enter func() er
 		Len:      uint32(len(readBuf)),
 		Off:      0,
 		UserData: 102,
-	})
-	r.pushSQE(ioUringSQE{
+	}, ioUringSQE{
 		Opcode:   ioRingOpClose,
 		SpliceFD: 1, // direct slot 0
 		UserData: 103,

@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"unsafe"
 
@@ -223,6 +224,9 @@ func testBuffersClone(g *opRig) error {
 		return err
 	}
 	defer dst.close()
+	// Registered ring indices belong to the calling task, not the process.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	regFD := ioUringRsrcUpdate{Offset: ioRingRingFDAlloc, Data: uint64(g.fd)}
 	if _, errno := g.register(ioRingRegisterRingFDs, unsafe.Pointer(&regFD), 1); errno != 0 {
 		return fmt.Errorf("REGISTER_RING_FDS: %w", errno)
