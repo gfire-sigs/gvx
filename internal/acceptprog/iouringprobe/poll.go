@@ -19,6 +19,8 @@ package main
 import (
 	"errors"
 	"fmt"
+	"runtime"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -106,6 +108,9 @@ func testPollOneshot(g *opRig) error {
 }
 
 func testPollMultishot(g *opRig) error {
+	// Drive task work on the thread that armed the poll.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	rfd, wfd, err := g.pipe()
 	if err != nil {
 		return err
@@ -131,6 +136,9 @@ func testPollMultishot(g *opRig) error {
 	if err := writeAll(wfd, "o"); err != nil {
 		return err
 	}
+	if err := waitPollOverflow(g); err != nil {
+		return err
+	}
 	for i := range nops {
 		if err := g.next("NOP", ioUringCQE{UserData: uint64(100 + i)}); err != nil {
 			return err
@@ -143,6 +151,22 @@ func testPollMultishot(g *opRig) error {
 		return err
 	}
 	return g.silence("event after the end")
+}
+
+// waitPollOverflow keeps the CQ full until poll task work posts the terminal
+// completion. Draining even one NOP before then allows another F_MORE shot.
+func waitPollOverflow(g *opRig) error {
+	deadline := time.Now().Add(opRigWait)
+	for g.sqFlags()&ioRingSQCQOverflow == 0 {
+		if time.Now().After(deadline) {
+			return errors.New("multishot poll did not overflow the full CQ")
+		}
+		if _, errno := g.enter(0, 0, ioRingEnterGetEvents, nil, 0); errno != 0 && errno != unix.EINTR && errno != unix.EBUSY {
+			return fmt.Errorf("run poll task work: %w", errno)
+		}
+		runtime.Gosched()
+	}
+	return nil
 }
 
 func testPollLevel(g *opRig) error {
@@ -272,13 +296,21 @@ func testPollRingFDClose(g *opRig) error {
 	}
 	err = g.submit(pollOp(target.fd, pollIn, pollAddMulti, 1))
 	if err == nil {
-		err = errors.Join(
-			target.step("NOP", ioUringSQE{Opcode: ioRingOpNOP}, 0),
-			g.event("CQE of the target ring", 1, pollIn, ioRingCQEFMore),
-		)
+		err = target.submit(ioUringSQE{Opcode: ioRingOpNOP})
+	}
+	// Poll task work rechecks readiness. Leave the NOP in the target CQ
+	// until the observing ring has reported POLLIN.
+	if err == nil {
+		err = g.event("CQE of the target ring", 1, pollIn, ioRingCQEFMore)
+	}
+	if err == nil {
+		err = target.next("NOP", ioUringCQE{})
 	}
 	target.close()
-	if err := errors.Join(err, g.event("close of the target ring", 1, pollHup, 0)); err != nil {
+	if err != nil {
+		return err
+	}
+	if err := g.event("close of the target ring", 1, pollHup, 0); err != nil {
 		return err
 	}
 
