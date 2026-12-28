@@ -705,7 +705,7 @@ func TestPollNoteBusyRaceNeverLeavesStaleWokenOnArmedRequest(t *testing.T) {
 		drainCQ()
 	}
 
-	checkBusyPollCheckpoint(t, ctx, k, r, view, params, armQueuedReady)
+	checkBusyPollCheckpoint(t, ctx, k, r, view, armQueuedReady)
 }
 
 func checkRearmedPoll(t *testing.T, ctx context.Context, req *Request, pa *pollArgs, next uint64) {
@@ -730,9 +730,10 @@ func checkRearmedPoll(t *testing.T, ctx context.Context, req *Request, pa *pollA
 	}
 }
 
-func checkBusyPollCheckpoint(t *testing.T, ctx context.Context, k *kernel.Kernel, r *Ring, view *guestRingView, params linux.IOUringParams, armQueuedReady func(uint64, *taskCtx) (*Request, *pollArgs)) {
+func checkBusyPollCheckpoint(t *testing.T, ctx context.Context, k *kernel.Kernel, r *Ring, view *guestRingView, armQueuedReady func(uint64, *taskCtx) (*Request, *pollArgs)) {
 	t.Helper()
-	// 3. Deterministic check: failed POLL_REMOVE clears readyMask without
+	params := view.params
+	// A failed POLL_REMOVE clears readyMask without
 	// setting req.woken, so after task work re-parks in reqArmed an
 	// exited-owner survivor stays armed across QuiesceForSave/ResumeAfterSave.
 	exitedTC := newTaskCtx(nil, r.registry)
