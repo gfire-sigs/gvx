@@ -37,9 +37,7 @@ func probeErrno(errno unix.Errno) int32 { return -int32(errno) }
 
 // submitOps submits sqes and does not wait for a completion.
 func submitOps(r *probeRing, sqes ...ioUringSQE) error {
-	for _, sqe := range sqes {
-		r.pushSQE(sqe)
-	}
+	r.pushSQE(sqes...)
 	if r.params.Flags&ioRingSetupSQPoll != 0 {
 		if r.sqFlags()&ioRingSQNeedWakeup == 0 {
 			return nil

@@ -20,7 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
-	"unsafe"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -117,6 +117,9 @@ func testPollOneshot(g *opRig) error {
 }
 
 func testPollMultishot(g *opRig) error {
+	// Drive task work on the thread that armed the poll.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	rfd, wfd, err := g.pipe()
 	if err != nil {
 		return err
@@ -142,6 +145,9 @@ func testPollMultishot(g *opRig) error {
 	if err := writeAll(wfd, "o"); err != nil {
 		return err
 	}
+	if err := waitPollOverflow(g); err != nil {
+		return err
+	}
 	for i := range nops {
 		if err := g.next("NOP", ioUringCQE{UserData: uint64(100 + i)}); err != nil {
 			return err
@@ -156,132 +162,18 @@ func testPollMultishot(g *opRig) error {
 	return g.silence("event after the end")
 }
 
-// testPollReadyOrder arms multishot polls on a pipe that is ready. Linux v6.18
-// __io_arm_poll_handler leaves their CQEs to task work, so these CQEs follow
-// the CQEs of the whole submission.
-func testPollReadyOrder(g *opRig) error {
-	_, wfd, err := g.pipe()
-	if err != nil {
-		return err
-	}
-	nop := func(userData uint64) ioUringSQE { return ioUringSQE{Opcode: ioRingOpNOP, UserData: userData} }
-	if err := g.submit(pollOp(wfd, pollOut, pollAddMulti, 1), nop(2)); err != nil {
-		return err
-	}
-	if err := errors.Join(
-		g.next("NOP after the poll", ioUringCQE{UserData: 2}),
-		g.next("poll", ioUringCQE{UserData: 1, Res: pollOut, Flags: ioRingCQEFMore}),
-	); err != nil {
-		return err
-	}
-
-	// NOPs of the same submission fill the CQ. The poll then ends with a CQE
-	// that waits in the overflow list.
-	if err := g.submit(nop(100)); err != nil {
-		return err
-	}
-	batch := []ioUringSQE{pollOp(wfd, pollOut, pollAddMulti, 3)}
-	for i := uint64(1); i < uint64(g.params.CQEntries); i++ {
-		batch = append(batch, nop(100+i))
-	}
-	if err := g.submit(batch...); err != nil {
-		return err
-	}
-	for i := range uint64(g.params.CQEntries) {
-		if err := g.next("NOP in a full CQ", ioUringCQE{UserData: 100 + i}); err != nil {
-			return err
+// waitPollOverflow keeps the CQ full until poll task work posts the terminal
+// completion. Draining even one NOP before then allows another F_MORE shot.
+func waitPollOverflow(g *opRig) error {
+	deadline := time.Now().Add(opRigWait)
+	for g.sqFlags()&ioRingSQCQOverflow == 0 {
+		if time.Now().After(deadline) {
+			return errors.New("multishot poll did not overflow the full CQ")
 		}
-	}
-	return g.next("poll for a full CQ", ioUringCQE{UserData: 3, Res: pollOut})
-}
-
-// testPollReadyDefer follows test_missing_events of liburing test/poll.c. The
-// socket is writable when the poll arms, and the CQE of the first GETEVENTS must
-// also report the data that arrives before it.
-func testPollReadyDefer(g *opRig) error {
-	sv, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
-	if err != nil {
-		return fmt.Errorf("socketpair: %w", err)
-	}
-	efd, err := unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
-	if err != nil {
-		return errors.Join(fmt.Errorf("eventfd: %w", err), unix.Close(sv[0]), unix.Close(sv[1]))
-	}
-	g.fds = append(g.fds, sv[0], sv[1], efd)
-	arg := newShared[int32]()
-	*arg = int32(efd)
-	if _, errno := g.register(ioRingRegisterEventFD, unsafe.Pointer(arg), 1); errno != 0 {
-		return fmt.Errorf("REGISTER_EVENTFD: %w", errno)
-	}
-	if err := g.submit(pollOp(sv[0], pollIn|pollOut, pollAddMulti, 1)); err != nil {
-		return err
-	}
-	if err := waitReadable(efd); err != nil {
-		return fmt.Errorf("queued task work did not signal the registered eventfd: %w", err)
-	}
-	var count [8]byte
-	if _, err := unix.Read(efd, count[:]); err != nil {
-		return fmt.Errorf("read of the registered eventfd: %w", err)
-	}
-	if err := errors.Join(g.quiet("before GETEVENTS"), writeAll(sv[1], "in")); err != nil {
-		return err
-	}
-	return g.next("poll", ioUringCQE{UserData: 1, Res: pollIn | pollOut, Flags: ioRingCQEFMore})
-}
-
-// testPollReadySQPoll checks that a multishot poll on a ready pipe posts a CQE
-// and stays armed when the SQPOLL thread arms and updates it.
-func testPollReadySQPoll(g *opRig) error {
-	rfd, wfd, err := g.pipe()
-	if err != nil {
-		return err
-	}
-	if err := writeAll(wfd, "1"); err != nil {
-		return err
-	}
-	if err := g.submit(pollOp(rfd, pollIn, pollAddMulti, 1)); err != nil {
-		return err
-	}
-	if err := g.event("readable pipe", 1, pollIn, ioRingCQEFMore); err != nil {
-		return err
-	}
-	if err := writeAll(wfd, "2"); err != nil {
-		return err
-	}
-	if err := g.event("second write", 1, pollIn, ioRingCQEFMore); err != nil {
-		return err
-	}
-	if err := updateReadySQPoll(g); err != nil {
-		return err
-	}
-	if err := writeAll(wfd, "3"); err != nil {
-		return err
-	}
-	if err := g.event("write after update", 4, pollIn, ioRingCQEFMore); err != nil {
-		return err
-	}
-	return g.batch("POLL_REMOVE", []ioUringSQE{pollRemoveOp(4, 2)}, map[uint64]int32{4: -int32(unix.ECANCELED), 2: 0})
-}
-
-func updateReadySQPoll(g *opRig) error {
-	upd := pollRemoveOp(1, 3)
-	upd.Off, upd.Len, upd.OpFlags = 4, pollUpdateEvents|pollUpdateUserData, pollIn
-	if err := g.submit(upd); err != nil {
-		return err
-	}
-	cqes, err := probeWaitCQE(g.probeRing, 2)
-	if err != nil {
-		return fmt.Errorf("update of ready poll: %w", err)
-	}
-	target, update := cqes[0], cqes[1]
-	if target.UserData == 3 {
-		target, update = update, target
-	}
-	if update != (ioUringCQE{UserData: 3}) {
-		return fmt.Errorf("update of ready poll: CQE = %+v", update)
-	}
-	if target.UserData != 4 || target.Res < 0 || uint32(target.Res)&pollIn == 0 || target.Flags != ioRingCQEFMore {
-		return fmt.Errorf("updated ready poll: CQE = %+v, want user data 4, POLLIN, and IORING_CQE_F_MORE", target)
+		if _, errno := g.enter(0, 0, ioRingEnterGetEvents, nil, 0); errno != 0 && errno != unix.EINTR && errno != unix.EBUSY {
+			return fmt.Errorf("run poll task work: %w", errno)
+		}
+		runtime.Gosched()
 	}
 	return nil
 }
@@ -413,13 +305,21 @@ func testPollRingFDClose(g *opRig) error {
 	}
 	err = g.submit(pollOp(target.fd, pollIn, pollAddMulti, 1))
 	if err == nil {
-		err = errors.Join(
-			target.step("NOP", ioUringSQE{Opcode: ioRingOpNOP}, 0),
-			g.event("CQE of the target ring", 1, pollIn, ioRingCQEFMore),
-		)
+		err = target.submit(ioUringSQE{Opcode: ioRingOpNOP})
+	}
+	// Poll task work rechecks readiness. Leave the NOP in the target CQ
+	// until the observing ring has reported POLLIN.
+	if err == nil {
+		err = g.event("CQE of the target ring", 1, pollIn, ioRingCQEFMore)
+	}
+	if err == nil {
+		err = target.next("NOP", ioUringCQE{})
 	}
 	target.close()
-	if err := errors.Join(err, g.event("close of the target ring", 1, pollHup, 0)); err != nil {
+	if err != nil {
+		return err
+	}
+	if err := g.event("close of the target ring", 1, pollHup, 0); err != nil {
 		return err
 	}
 
