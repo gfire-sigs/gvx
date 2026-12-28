@@ -1720,12 +1720,20 @@ func (r *Rule) AddOpFromExprInfo(nf *NFTables, tab *Table, exprInfo ExprInfo) *s
 		if op, err = initTarget(tab, exprInfo); err != nil {
 			return err
 		}
+	case OpTypeRedir:
+		if op, err = initRedirOp(exprInfo); err != nil {
+			return err
+		}
+	case OpTypeReject:
+		if op, err = initRejectOp(tab, exprInfo); err != nil {
+			return err
+		}
 
 	default:
 		return syserr.NewAnnotatedError(syserr.ErrNoFileOrDir, fmt.Sprintf("unknown expression type not found: %s", exprInfo.ExprName))
 	}
 
-	if exprOpType == OpTypeCT || exprOpType == OpTypeNAT || exprOpType == OpTypeMasq || exprOpType == OpTypeMatch || exprOpType == OpTypeTarget {
+	if exprOpType == OpTypeCT || exprOpType == OpTypeNAT || exprOpType == OpTypeMasq || exprOpType == OpTypeRedir || exprOpType == OpTypeMatch || exprOpType == OpTypeTarget {
 		// NAT, Masq, and xtables operations require connection tracking.
 		nf.connTrackNeeded = true
 	}
