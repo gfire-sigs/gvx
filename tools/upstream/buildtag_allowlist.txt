@@ -598,3 +598,20 @@ seam pkg/tcpip/link/tun/tun_state_autogen.go
 # nft_reject_xplat.go). The seams are two entries of the expression names and two parser cases.
 seam pkg/tcpip/nftables/nftables.go
 seam pkg/tcpip/nftables/nftables_types.go
+
+# runsc runs in a guest: its device filter, its packet sockets, and its overlay.
+# Content seam: PACKET_VNET_HDR and PACKET_FANOUT.
+seam pkg/abi/linux/socket.go
+# Content seam: SetParam keeps each value of the overlay option "lowerdir+"
+# (pkg/sentry/fsimpl/fsconfigfd/params_xplat.go).
+seam pkg/sentry/fsimpl/fsconfigfd/fsconfigfd.go
+# Content seam: device programs have identifiers, so that bpf(2) can find them
+# (pkg/sentry/syscalls/linux/sys_bpf_device_xplat.go).
+seam pkg/sentry/syscalls/linux/sys_ebpf.go
+# Content seam: packet sockets have a virtio header and a fanout group
+# (pkg/tcpip/transport/packet/options_xplat.go).
+seam pkg/tcpip/transport/packet/endpoint.go
+seam pkg/tcpip/transport/packet/packet_state_autogen.go
+# Content seam: a keyring that a task joins may have another key limit
+# (pkg/sentry/kernel/task_key_xplat.go).
+seam pkg/sentry/kernel/task_key.go

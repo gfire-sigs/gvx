@@ -42,7 +42,9 @@ nestprobe
 `
 
 // TestE2ENestedSandbox checks what container runtimes and runsc need: keyrings that
-// are freed, attributes through an open cgroup directory, and nftables with the message order of
+// are freed, attributes through an open cgroup directory, a device filter that is
+// replaced, packet sockets with segments, an overlay with single lower
+// directories, and nftables with the message order of
 // github.com/google/nftables: a batch gets one datagram for each answer, and
 // its rules apply to the namespace where the socket was opened. The redirect
 // keeps SO_ORIGINAL_DST, and the refused connection ends at once.
@@ -63,7 +65,7 @@ func TestE2ENestedSandbox(t *testing.T) {
 				plat: b.plat, image: "alpine:3.20", argv: []string{"sh", "-c", nestScript}, workspace: dir,
 				net: gvx.NetModeNAT, netRaw: true, nftables: true, timeout: 3 * time.Minute,
 			})
-			requireContains(t, "guest output", out, "PASS install\n", "PASS redirect\n", "PASS reject\n", "PASS keyrings\n", "PASS attributes\n")
+			requireContains(t, "guest output", out, "PASS install\n", "PASS redirect\n", "PASS reject\n", "PASS keyrings\n", "PASS attributes\n", "PASS devices\n", "PASS packets\n", "PASS overlay\n")
 		})
 	}
 }

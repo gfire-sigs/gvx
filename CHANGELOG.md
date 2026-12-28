@@ -14,6 +14,10 @@ This file records the observable changes of each `gvx` release. The release work
 - A netfilter batch gets one datagram for each acknowledgement, as on Linux. Clients that use `github.com/google/nftables` no longer wait forever.
 - Session keyrings that no task uses are freed when their set is full, and root may hold as many as on Linux. A guest no longer refuses containers with `Quota exceeded` after 200 containers or commands in them.
 - Extended attributes work through an open directory of `cgroup2`, not only by path. `runsc` stores its device rules there.
+- `bpf(2)` can replace the device filter of a cgroup: `BPF_OBJ_GET_INFO_BY_FD`, `BPF_PROG_GET_FD_BY_ID`, and `BPF_PROG_ATTACH` with `BPF_F_REPLACE` work for device programs. `runsc` changes its device rules in this way.
+- `AF_PACKET` sockets accept `PACKET_VNET_HDR` and `PACKET_FANOUT` (with one socket in each group), and links report `IFLA_GSO_MAX_SIZE` and `IFLA_GSO_MAX_SEGS`. The network of a `runsc` sandbox needs them.
+- An overlay created with `fsconfig(2)` accepts `lowerdir+` for each lower directory.
+- `SO_ORIGINAL_DST` finds IPv4 connections that an IPv6 socket accepted.
 - `nftables` messages apply to the network namespace in which the netlink socket was opened, not to the namespace of the sending task.
 
 ## [v0.44.10022026122600] - 2026-12-27

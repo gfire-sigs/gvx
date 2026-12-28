@@ -16,7 +16,8 @@
 
 // Command nestprobe checks what a container runtime and a nested runsc need from
 // their kernel: nftables rules through a raw netlink socket and their effect on
-// TCP connections, session keyrings, and attributes of an open cgroup directory.
+// TCP connections, session keyrings, attributes of an open cgroup directory,
+// replacing a device filter, packet sockets, and an overlay from fsconfig.
 // Each check prints "PASS name" or "FAIL name: reason". The probe runs as root. The caller creates the network
 // namespaces "client" (10.77.0.2) and "gateway" (10.77.0.1), joined by a veth
 // pair, with a default route from client to gateway.
@@ -34,6 +35,7 @@ import (
 	"net/netip"
 	"os"
 	"runtime"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -224,7 +226,7 @@ func dial(address string) (reply string, err error) {
 func redirect() error {
 	var l net.Listener
 	if err := in("gateway", func() (err error) {
-		l, err = net.Listen("tcp4", fmt.Sprintf(":%d", proxyPort))
+		l, err = net.Listen("tcp", fmt.Sprintf(":%d", proxyPort))
 		return err
 	}); err != nil {
 		return err
@@ -287,12 +289,223 @@ func attributes() error {
 	return unix.Fremovexattr(fd, name)
 }
 
+func bpf(cmd int, attr []uint64, size uintptr) (int, error) {
+	r, _, errno := unix.Syscall(unix.SYS_BPF, uintptr(cmd), uintptr(unsafe.Pointer(&attr[0])), size)
+	if errno != 0 {
+		return -1, errno
+	}
+	return int(r), nil
+}
+
+// words packs two 32-bit fields of an attribute.
+func words(low, high int) uint64 { return uint64(uint32(low)) | uint64(high)<<32 }
+
+// loadFilter loads a device filter that allows all.
+func loadFilter() (int, error) {
+	code := []uint64{0x1_0000_00b7, 0x95} // r0 = 1; exit
+	license := []byte("GPL\x00")
+	fd, err := bpf(unix.BPF_PROG_LOAD, []uint64{words(unix.BPF_PROG_TYPE_CGROUP_DEVICE, len(code)),
+		uint64(uintptr(unsafe.Pointer(&code[0]))), uint64(uintptr(unsafe.Pointer(&license[0])))}, 24)
+	runtime.KeepAlive(code)
+	runtime.KeepAlive(license)
+	return fd, err
+}
+
+// devices replaces the device filter of a cgroup, which it finds by its
+// identifier, as runsc does.
+func devices() error {
+	const dir = "/sys/fs/cgroup/devices-probe"
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		return err
+	}
+	defer os.Remove(dir)
+	cgroup, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(cgroup)
+	first, err := loadFilter()
+	if err != nil {
+		return fmt.Errorf("load: %w", err)
+	}
+	second, err := loadFilter()
+	if err != nil {
+		return fmt.Errorf("load: %w", err)
+	}
+	attach := func(prog, flags, replace int) error {
+		_, err := bpf(unix.BPF_PROG_ATTACH, []uint64{words(cgroup, prog), words(unix.BPF_CGROUP_DEVICE, flags), words(replace, 0)}, 20)
+		return err
+	}
+	if err := attach(first, unix.BPF_F_ALLOW_MULTI, 0); err != nil {
+		return fmt.Errorf("attach: %w", err)
+	}
+	info := make([]uint32, 2)
+	if _, err := bpf(unix.BPF_OBJ_GET_INFO_BY_FD, []uint64{words(first, 8), uint64(uintptr(unsafe.Pointer(&info[0])))}, 16); err != nil {
+		return fmt.Errorf("info: %w", err)
+	}
+	unix.Close(first) // the cgroup keeps it
+	found, err := bpf(unix.BPF_PROG_GET_FD_BY_ID, []uint64{uint64(info[1])}, 4)
+	if err != nil {
+		return fmt.Errorf("program %d: %w", info[1], err)
+	}
+	if err := attach(second, unix.BPF_F_ALLOW_MULTI|unix.BPF_F_REPLACE, found); err != nil {
+		return fmt.Errorf("replace: %w", err)
+	}
+	if err := attach(second, unix.BPF_F_ALLOW_MULTI|unix.BPF_F_REPLACE, found); err != unix.ENOENT {
+		return fmt.Errorf("replacing a detached filter: %v", err)
+	}
+	return nil
+}
+
+func packetSocket(device string) (int, error) {
+	fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW, 0)
+	if err != nil {
+		return -1, err
+	}
+	link, err := net.InterfaceByName(device)
+	if err != nil {
+		return -1, err
+	}
+	if err := unix.Bind(fd, &unix.SockaddrLinklayer{Protocol: 0x0300, Ifindex: link.Index}); err != nil {
+		return -1, err
+	}
+	if err := unix.SetsockoptInt(fd, unix.SOL_PACKET, unix.PACKET_VNET_HDR, 1); err != nil {
+		return -1, fmt.Errorf("PACKET_VNET_HDR: %w", err)
+	}
+	return fd, unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &unix.Timeval{Sec: 3})
+}
+
+// gsoMaxSize returns the maximum segment size of the first link.
+func gsoMaxSize() (uint32, error) {
+	const gsoMaxSize = 41 // IFLA_GSO_MAX_SIZE
+	rib, err := syscall.NetlinkRIB(unix.RTM_GETLINK, unix.AF_UNSPEC)
+	if err != nil {
+		return 0, err
+	}
+	messages, err := syscall.ParseNetlinkMessage(rib)
+	if err != nil {
+		return 0, err
+	}
+	for _, m := range messages {
+		attrs, err := syscall.ParseNetlinkRouteAttr(&m)
+		if err != nil || m.Header.Type != unix.RTM_NEWLINK {
+			continue
+		}
+		for _, a := range attrs {
+			if a.Attr.Type == gsoMaxSize {
+				return binary.NativeEndian.Uint32(a.Value), nil
+			}
+		}
+	}
+	return 0, nil
+}
+
+// packets sends a TCP frame with a segment size over the veth pair, and checks
+// that the other end gets the segments, each with a header of its own.
+func packets() error {
+	const mss, payload = 1000, 2500
+	var from, to int
+	if err := in("client", func() (err error) { from, err = packetSocket("v0"); return err }); err != nil {
+		return err
+	}
+	if err := in("gateway", func() (err error) { to, err = packetSocket("v1"); return err }); err != nil {
+		return err
+	}
+	if size, err := gsoMaxSize(); err != nil || size != 65536 {
+		return fmt.Errorf("IFLA_GSO_MAX_SIZE of a link: %d, %v", size, err)
+	}
+	if err := unix.SetsockoptInt(from, unix.SOL_PACKET, unix.PACKET_FANOUT, 0x2000<<16); err != nil {
+		return fmt.Errorf("PACKET_FANOUT: %w", err)
+	}
+	if _, err := unix.GetsockoptInt(from, unix.SOL_PACKET, unix.PACKET_FANOUT); err != nil {
+		return fmt.Errorf("reading PACKET_FANOUT: %w", err)
+	}
+	frame := make([]byte, 10+14+40+payload)
+	copy(frame, []byte{1, 1, 54, 0, mss & 255, mss >> 8, 34, 0, 16, 0}) // checksum needed, TCPv4
+	copy(frame[10:], []byte{2, 0, 0, 0, 0, 9, 2, 0, 0, 0, 0, 8, 8, 0})  // Ethernet
+	copy(frame[24:], []byte{0x45, 0, (40 + payload) >> 8, (40 + payload) & 255, 0, 1, 0, 0, 64, 6, 0, 0, 192, 0, 2, 1, 192, 0, 2, 2})
+	copy(frame[44:], []byte{0x12, 0x34, 0x56, 0x78, 0, 0, 0, 0, 0, 0, 0, 0, 0x50, 0x10})
+	if _, err := unix.Write(from, frame); err != nil {
+		return err
+	}
+	var sizes []int
+	for got := 0; got < payload; {
+		b := make([]byte, 65536)
+		n, err := unix.Read(to, b)
+		if err != nil {
+			return fmt.Errorf("after segments %v: %w", sizes, err)
+		}
+		if n < 64 || b[22] != 8 || b[23] != 0 || string(b[36:44]) != string([]byte{192, 0, 2, 1, 192, 0, 2, 2}) {
+			continue // another packet
+		}
+		sizes = append(sizes, n-64)
+		got += n - 64
+	}
+	if fmt.Sprint(sizes) != "[1000 1000 500]" {
+		return fmt.Errorf("got segments %v", sizes)
+	}
+	return nil
+}
+
+// overlay mounts an overlay whose lower directories come one by one.
+func overlay() error {
+	const dir = "/tmp/overlay-probe"
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	if err := unix.Mount("none", dir, "tmpfs", 0, ""); err != nil {
+		return err
+	}
+	defer unix.Unmount(dir, unix.MNT_DETACH)
+	for _, d := range []string{"a", "b", "upper", "work", "merged"} {
+		if err := os.Mkdir(dir+"/"+d, 0o755); err != nil {
+			return err
+		}
+	}
+	for file, text := range map[string]string{"a/both": "top", "b/both": "bottom", "b/only": "bottom"} {
+		if err := os.WriteFile(dir+"/"+file, []byte(text), 0o644); err != nil {
+			return err
+		}
+	}
+	fd, err := unix.Fsopen("overlay", unix.FSOPEN_CLOEXEC)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	for _, o := range [][2]string{{"lowerdir+", "/a"}, {"lowerdir+", "/b"}, {"upperdir", "/upper"}, {"workdir", "/work"}} {
+		if err := unix.FsconfigSetString(fd, o[0], dir+o[1]); err != nil {
+			return fmt.Errorf("%s: %w", o[0], err)
+		}
+	}
+	if err := unix.FsconfigSetFlag(fd, "volatile"); err != nil {
+		return err
+	}
+	if err := unix.FsconfigCreate(fd); err != nil {
+		return fmt.Errorf("create: %w", err)
+	}
+	mount, err := unix.Fsmount(fd, unix.FSMOUNT_CLOEXEC, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(mount)
+	if err := unix.MoveMount(mount, "", unix.AT_FDCWD, dir+"/merged", unix.MOVE_MOUNT_F_EMPTY_PATH); err != nil {
+		return err
+	}
+	defer unix.Unmount(dir+"/merged", unix.MNT_DETACH)
+	for file, want := range map[string]string{"both": "top", "only": "bottom"} {
+		if b, err := os.ReadFile(dir + "/merged/" + file); err != nil || string(b) != want {
+			return fmt.Errorf("%s: %q, %v", file, b, err)
+		}
+	}
+	return nil
+}
+
 func main() {
 	failed := false
 	for _, c := range []struct {
 		name string
 		f    func() error
-	}{{"install", install}, {"redirect", redirect}, {"reject", reject}, {"keyrings", keyrings}, {"attributes", attributes}} {
+	}{{"install", install}, {"redirect", redirect}, {"reject", reject}, {"keyrings", keyrings}, {"attributes", attributes}, {"devices", devices}, {"packets", packets}, {"overlay", overlay}} {
 		if err := c.f(); err != nil {
 			failed = true
 			fmt.Printf("FAIL %s: %v\n", c.name, err)
