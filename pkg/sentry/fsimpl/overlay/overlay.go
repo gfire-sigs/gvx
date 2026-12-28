@@ -41,7 +41,6 @@ package overlay
 import (
 	"fmt"
 	"os"
-	"strings"
 	"sync/atomic"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
@@ -421,13 +420,11 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		fsopts.UpperRoot = privateUpperRoot
 	}
 
-	if lowerPathnamesStr, ok := mopts["lowerdir"]; ok {
+	if lowerPathnames, ok := lowerDirs(mopts); ok {
 		if len(fsopts.LowerRoots) != 0 {
 			ctx.Infof("overlay.FilesystemType.GetFilesystem: both lowerdir and FilesystemOptions.LowerRoots are specified")
 			return nil, nil, linuxerr.EINVAL
 		}
-		delete(mopts, "lowerdir")
-		lowerPathnames := strings.Split(lowerPathnamesStr, ":")
 		for _, lowerPathname := range lowerPathnames {
 			if len(lowerPathname) == 0 {
 				ctx.Infof("overlay.FilesystemType.GetFilesystem: lowerdir must not contain an empty pathname")

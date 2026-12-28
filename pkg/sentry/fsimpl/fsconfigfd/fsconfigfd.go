@@ -269,7 +269,7 @@ func (fd *Fd) SetParam(key string, param FSParameter) error {
 		} else {
 			// TODO(b/513024543): refactor filesystems to parse options at fsconfig() time
 			// rather than at mount time
-			fdContext.params[key] = param
+			fdContext.params[key] = addParam(key, fdContext.params[key], param)
 		}
 	case *reconfParamsContext:
 		// Filesystem has already been created: reconfiguration mode

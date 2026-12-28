@@ -14,6 +14,25 @@
 
 package overlay
 
+import "strings"
+
+// lowerDirs takes the lower directories out of the mount options, the top one
+// first. fsconfig(2) gives them one by one with "lowerdir+", which the options
+// have as one value with zero bytes in between. Linux takes only one of the
+// two forms, so "lowerdir+" stays in mopts beside "lowerdir", as an unknown
+// option.
+func lowerDirs(mopts map[string]string) (dirs []string, ok bool) {
+	if v, ok := mopts["lowerdir"]; ok {
+		delete(mopts, "lowerdir")
+		return strings.Split(v, ":"), true
+	}
+	if v, ok := mopts["lowerdir+"]; ok {
+		delete(mopts, "lowerdir+")
+		return strings.Split(v, "\x00"), true
+	}
+	return nil, false
+}
+
 // stripBenignMountOptions removes Linux overlayfs mount options whose behavior
 // matches gVisor's overlay implementation as a no-op, while reporting any
 // unsupported option value so the caller returns EINVAL.
