@@ -2,6 +2,10 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [Unreleased]
+
+- `NETLINK_ROUTE` link, address, and route dumps (`RTM_GETLINK`, `RTM_GETADDR`, `RTM_GETROUTE` with `NLM_F_DUMP`) are sent in chunks, one datagram for each read, as Linux does. They were one datagram, so a reader with a one-page buffer got a truncated answer once the links took more than a page. Go's `net.Interfaces()` then failed with `route ip+net: netlinkrib: invalid argument`, and `tailscaled` exited at start on a `k3s` node with about 60 `veth` links.
+
 ## [v0.44.10022026122600] - 2026-12-27
 
 - Linux backing memfds are now created with `MFD_CLOEXEC`. SDK helpers and other children no longer inherit them across `exec`.
