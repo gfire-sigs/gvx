@@ -31,17 +31,7 @@ func TestPlaceScript(t *testing.T) {
 	for i := 1; i <= 99; i++ {
 		many = append(many, strings.TrimSuffix(fmt.Sprintf("note-%d", i), "-1")+".txt")
 	}
-	for _, tt := range []struct {
-		name          string
-		old           []string
-		absent        bool
-		missingImport bool
-		danglingLink  bool
-		failFinalMove bool
-		file          string
-		want          string
-		code          int
-	}{
+	for _, tt := range []placeCase{
 		{name: "free", file: "note.txt", want: "note.txt"},
 		{name: "used", old: []string{"note.txt"}, file: "note.txt", want: "note-2.txt"},
 		{name: "used two times", old: []string{"note.txt", "note-2.txt"}, file: "note.txt", want: "note-3.txt"},
@@ -61,72 +51,12 @@ func TestPlaceScript(t *testing.T) {
 			t.Parallel()
 			root := t.TempDir()
 			folder := filepath.Join(root, "Download")
-			if !tt.absent {
-				if err := os.Mkdir(folder, 0o700); err != nil {
-					t.Fatal(err)
-				}
-			}
-			for _, name := range tt.old {
-				writeFile(t, filepath.Join(folder, name), "old "+name)
-			}
-			if tt.danglingLink {
-				if err := os.Symlink("missing", filepath.Join(folder, tt.file)); err != nil {
-					t.Fatal(err)
-				}
-			}
 			temp := filepath.Join(root, testImportName)
 			staged := filepath.Join(folder, "."+testImportName)
-			if !tt.missingImport {
-				writeFile(t, temp, "new")
-			}
-
-			argv := PlaceCommand(testImportName, tt.file)
-			argv[2] = strings.Replace(argv[2], "d="+downloads, `d=$4`, 1)
-			argv[4] = temp
-			argv = append(argv, folder)
-			if tt.failFinalMove {
-				argv[2] = `mv() {
-  for target do :; done
-  case "$target" in */note.txt) return 1;; esac
-  command mv "$@"
-}
-` + argv[2]
-			}
-			out, err := exec.Command(argv[0], argv[1:]...).Output()
-			code := 0
-			if e, ok := errors.AsType[*exec.ExitError](err); ok {
-				code = e.ExitCode()
-			} else if err != nil {
-				t.Fatal(err)
-			}
-
-			if code != tt.code {
-				t.Fatalf("the script exits with %d, want %d: %v", code, tt.code, err)
-			}
+			tt.prepare(t, folder, temp)
+			out := tt.run(t, folder, temp)
 			if tt.code != 0 {
-				if len(out) > 0 {
-					t.Errorf("a failure prints %q", out)
-				}
-				if tt.failFinalMove {
-					if got := readFile(t, staged); got != "new" {
-						t.Errorf("the staged file holds %q, want new", got)
-					}
-					if _, err := os.Lstat(filepath.Join(folder, tt.file)); !errors.Is(err, os.ErrNotExist) {
-						t.Errorf("the failed move published %q: %v", tt.file, err)
-					}
-				}
-				remove := RemoveImportCommand(testImportName)
-				for i, arg := range remove {
-					switch {
-					case strings.HasPrefix(arg, ImportFolder+"/"):
-						remove[i] = filepath.Join(root, strings.TrimPrefix(arg, ImportFolder+"/"))
-					case strings.HasPrefix(arg, downloads+"/"):
-						remove[i] = filepath.Join(folder, strings.TrimPrefix(arg, downloads+"/"))
-					}
-				}
-				if out, err := exec.Command(remove[0], remove[1:]...).CombinedOutput(); err != nil {
-					t.Fatalf("cleanup failed: %v: %s", err, out)
-				}
+				tt.checkFailure(t, root, folder, staged, out)
 			} else {
 				if got := string(out); got != tt.want+"\n" {
 					t.Errorf("the script prints %q, want %q", got, tt.want+"\n")
@@ -151,6 +81,93 @@ func TestPlaceScript(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+type placeCase struct {
+	name          string
+	old           []string
+	absent        bool
+	missingImport bool
+	danglingLink  bool
+	failFinalMove bool
+	file          string
+	want          string
+	code          int
+}
+
+func (tt placeCase) prepare(t *testing.T, folder, temp string) {
+	t.Helper()
+	if !tt.absent {
+		if err := os.Mkdir(folder, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range tt.old {
+		writeFile(t, filepath.Join(folder, name), "old "+name)
+	}
+	if tt.danglingLink {
+		if err := os.Symlink("missing", filepath.Join(folder, tt.file)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !tt.missingImport {
+		writeFile(t, temp, "new")
+	}
+}
+
+func (tt placeCase) run(t *testing.T, folder, temp string) []byte {
+	t.Helper()
+	argv := PlaceCommand(testImportName, tt.file)
+	argv[2] = strings.Replace(argv[2], "d="+downloads, `d=$4`, 1)
+	argv[4] = temp
+	argv = append(argv, folder)
+	if tt.failFinalMove {
+		argv[2] = `mv() {
+  for target do :; done
+  case "$target" in */note.txt) return 1;; esac
+  command mv "$@"
+}
+` + argv[2]
+	}
+	out, err := exec.Command(argv[0], argv[1:]...).Output()
+	code := 0
+	if e, ok := errors.AsType[*exec.ExitError](err); ok {
+		code = e.ExitCode()
+	} else if err != nil {
+		t.Fatal(err)
+	}
+
+	if code != tt.code {
+		t.Fatalf("the script exits with %d, want %d: %v", code, tt.code, err)
+	}
+	return out
+}
+
+func (tt placeCase) checkFailure(t *testing.T, root, folder, staged string, out []byte) {
+	t.Helper()
+	if len(out) > 0 {
+		t.Errorf("a failure prints %q", out)
+	}
+	if tt.failFinalMove {
+		if got := readFile(t, staged); got != "new" {
+			t.Errorf("the staged file holds %q, want new", got)
+		}
+		if _, err := os.Lstat(filepath.Join(folder, tt.file)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("the failed move published %q: %v", tt.file, err)
+		}
+	}
+	remove := RemoveImportCommand(testImportName)
+	for i, arg := range remove {
+		switch {
+		case strings.HasPrefix(arg, ImportFolder+"/"):
+			remove[i] = filepath.Join(root, strings.TrimPrefix(arg, ImportFolder+"/"))
+		case strings.HasPrefix(arg, downloads+"/"):
+			remove[i] = filepath.Join(folder, strings.TrimPrefix(arg, downloads+"/"))
+		}
+	}
+	if out, err := exec.Command(remove[0], remove[1:]...).CombinedOutput(); err != nil {
+		t.Fatalf("cleanup failed: %v: %s", err, out)
 	}
 }
 
