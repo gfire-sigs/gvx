@@ -181,20 +181,16 @@ func collectDocument(root string, viewer bool) (document, []string, error) {
 	if err != nil {
 		return document{}, nil, err
 	}
-	comps := []component{std}
+	var bundled component
 	if viewer {
-		font, err := viewerFont(root, inv)
-		if err != nil {
-			return document{}, nil, err
-		}
-		comps = append(comps, font)
+		bundled, err = viewerFont(root, inv)
 	} else {
-		gvisor, err := gvisorComponent(root, scan, refs)
-		if err != nil {
-			return document{}, nil, err
-		}
-		comps = append(comps, gvisor)
+		bundled, err = gvisorComponent(root, scan, refs)
 	}
+	if err != nil {
+		return document{}, nil, err
+	}
+	comps := []component{std, bundled}
 	for _, path := range sortedKeys(inv.modules) {
 		c, err := moduleComponent(inv, path, refs)
 		if err != nil {

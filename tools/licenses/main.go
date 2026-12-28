@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Command licenses collects the license notices of the rungvx binary. It writes
-// them as one text file that pkg/rungvx embeds. It also checks that the embedded
-// file and the README table are current.
+// Command licenses generates notices for rungvx or, with -viewer, gvx-viewer.
+// The -check mode verifies both files, their README tables and the GPU renderer
+// manifest.
 //
 // Run the command from the root of the repository. The command runs go list
 // for each shipped target, so the module cache must hold the dependencies.
