@@ -15,6 +15,8 @@ const NON_STAGED_REPO_LINKS = new Set([
   'UPSTREAM_COMMIT',
   'AGENTS.md',
   'CODE_OF_CONDUCT.md',
+  'cmd/gvx-viewer/doc.go',
+  'cmd/gvx-viewer/gate/README.md',
   'ext/workers/gpu-renderer/README.md',
   'pkg/rungvx/licenses/THIRD_PARTY_LICENSES.txt',
 ]);
