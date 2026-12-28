@@ -52,6 +52,10 @@
     <legend>Recording</legend>
     <button type="button" value="Record"><svg viewBox="0 0 24 24" aria-hidden="true"><circle class="start" cx="12" cy="12" r="6"/><path class="stop" d="M7 7h10v10H7z"/><path class="save" d="M12 4v10M8 10l4 4 4-4M5 16v4h14v-4"/></svg><span><span></span><span aria-hidden="true"></span></span></button>
   </fieldset>
+  <fieldset name="report">
+    <legend>Bug report</legend>
+    <button type="button" value="Bug report"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 10a4 4 0 0 1 8 0v5a4 4 0 0 1-8 0zM12 10v9M9.5 6.5 8 4M14.5 6.5 16 4M8 12.500H4M20 12.500h-4M8 9 5 7M16 9l3-2M8 16l-3 2M16 16l3 2"/></svg><span>Bug report<span aria-hidden="true"></span></span></button>
+  </fieldset>
 </div>
 
 <fieldset name="rotation">
@@ -82,16 +86,66 @@
 </form>
 
 <form>
+  <fieldset name="route">
+    <legend>Route</legend>
+    <input type="file" accept=".gpx,.kml" hidden>
+    <button type="button" value="Route"><svg viewBox="0 0 24 24" aria-hidden="true"><path class="start" d="M5 19c9 0 1-9 9-9h1M5 21a2 2 0 1 0 0-4 2 2 0 0 0 0 4zM18 12s-3-3-3-5.500a3 3 0 0 1 6 0C21 9 18 12 18 12z"/><path class="stop" d="M7 7h10v10H7z"/></svg><span><span></span><span aria-hidden="true"></span></span></button>
+    <div class="choice" role="radiogroup" aria-label="Speed of the route">
+      <label><input type="radio" name="speed" value="1" checked><span>1×</span></label>
+      <label><input type="radio" name="speed" value="2"><span>2×</span></label>
+      <label><input type="radio" name="speed" value="5"><span>5×</span></label>
+      <label><input type="radio" name="speed" value="10"><span>10×</span></label>
+    </div>
+  </fieldset>
+</form>
+
+<form>
   <fieldset name="battery">
     <legend>Battery</legend>
     <label class="level">Battery<input type="range" name="level" min="1" max="100" value="80"><output></output></label>
-    <div class="charge" role="radiogroup" aria-label="Status of the battery">
+    <div class="choice" role="radiogroup" aria-label="Status of the battery">
       <label><input type="radio" name="charge" value="Charging" checked><span>Charging</span></label>
       <label><input type="radio" name="charge" value="Discharging"><span>Discharging</span></label>
       <label><input type="radio" name="charge" value="Full"><span>Full</span></label>
     </div>
     <button value="Set the battery" aria-label="Set the battery">Set</button>
     <button type="button" value="Reset the battery" aria-label="Reset the battery" class="undo">Reset</button>
+  </fieldset>
+</form>
+
+<form>
+  <fieldset name="heat">
+    <legend>Thermal state</legend>
+    <label>Thermal<select name="thermal">
+      <option>None</option>
+      <option>Light</option>
+      <option>Moderate</option>
+      <option>Severe</option>
+      <option>Critical</option>
+      <option>Emergency</option>
+    </select></label>
+    <button value="Set the thermal state" aria-label="Set the thermal state">Set</button>
+    <button type="button" value="Reset the thermal state" aria-label="Reset the thermal state" class="undo">Reset</button>
+  </fieldset>
+</form>
+
+<form>
+  <fieldset name="network">
+    <legend>Network</legend>
+    <label>Network<select name="network">
+      <option>Full speed</option>
+      <option>LTE</option>
+      <option>EV-DO</option>
+      <option>HSDPA</option>
+      <option>UMTS</option>
+      <option>EDGE</option>
+      <option>GPRS</option>
+      <option>HSCSD</option>
+      <option>GSM</option>
+      <option>Airplane mode</option>
+    </select></label>
+    <button value="Set the network" aria-label="Set the network">Set</button>
+    <button type="button" value="Reset the network" aria-label="Reset the network" class="undo">Reset</button>
   </fieldset>
 </form>
 

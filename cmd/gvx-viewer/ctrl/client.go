@@ -41,6 +41,9 @@ type Contact struct {
 // ErrNotAllowed tells that the server does not list a capability that the caller named.
 var ErrNotAllowed = errors.New("ctrl: the socket does not allow")
 
+// ErrOldVersion tells that the server does not have the function. The connection stays usable.
+var ErrOldVersion = errors.New("ctrl: this version of gvx cannot make the network slow")
+
 // Error is an error that the server gives in a reply.
 type Error struct {
 	Code      string `json:"code"`
@@ -71,6 +74,7 @@ type helloReply struct {
 	Version       int      `json:"version"`
 	MaxFrameBytes int      `json:"max_frame_bytes"`
 	Capabilities  []string `json:"capabilities"`
+	Features      []string `json:"features"`
 	Error         *Error   `json:"error"`
 }
 
@@ -111,6 +115,7 @@ type Client struct {
 	next       uint32        // the stream ID of the next request; odd
 	frameLimit int           // the largest payload that the client reads
 	goingAway  bool          // the server sent GOAWAY
+	features   []string      // the features of the server
 }
 
 // Dial connects to the control socket at path and runs the handshake. The path
@@ -259,7 +264,7 @@ func handshake(nc net.Conn, token string, deadline time.Time, capabilities []str
 	if limit < 1 || limit > maxFrameBytes {
 		limit = defaultFrameBytes
 	}
-	return &Client{nc: nc, timeout: Timeout, next: 1, frameLimit: limit}, nil
+	return &Client{nc: nc, timeout: Timeout, next: 1, frameLimit: limit, features: r.Features}, nil
 }
 
 // Touch sends one list of contacts through input.touch and waits for the reply.

@@ -39,19 +39,19 @@ func TestPlace(t *testing.T) {
 		want         Rect
 		covers       bool // no side of the viewer has room
 	}{
-		{"viewer on the left", Rect{100, 80, 400, 800}, full, Rect{516, 48, 360, 720}, false},
-		{"viewer in the middle", Rect{760, 80, 400, 800}, full, Rect{1176, 48, 360, 720}, false},
-		{"viewer on the right", Rect{1500, 80, 400, 800}, full, Rect{1124, 48, 360, 720}, false},
-		{"the last place with room on the right", Rect{1136, 80, 400, 800}, full, Rect{1552, 48, 360, 720}, false},
-		{"one less on the right", Rect{1137, 80, 400, 800}, full, Rect{761, 48, 360, 720}, false},
-		{"the last place with room on the left", Rect{384, 80, 1500, 800}, full, Rect{8, 48, 360, 720}, false},
-		{"one less on the left", Rect{383, 80, 1500, 800}, full, Rect{1552, 48, 360, 720}, true},
-		{"viewer as wide as the work area", Rect{0, 32, 1920, 1008}, full, Rect{1552, 0, 360, 720}, true},
-		{"another origin", Rect{70, 60, 400, 800}, Rect{60, 48, 1500, 900}, Rect{486, 48, 360, 720}, false},
-		{"another origin without room on the left", Rect{380, 90, 1100, 800}, Rect{60, 48, 1500, 900}, Rect{1192, 58, 360, 720}, true},
+		{"viewer on the left", Rect{100, 80, 400, 800}, full, Rect{516, 48, 360, 828}, false},
+		{"viewer in the middle", Rect{760, 80, 400, 800}, full, Rect{1176, 48, 360, 828}, false},
+		{"viewer on the right", Rect{1500, 80, 400, 800}, full, Rect{1124, 48, 360, 828}, false},
+		{"the last place with room on the right", Rect{1136, 80, 400, 800}, full, Rect{1552, 48, 360, 828}, false},
+		{"one less on the right", Rect{1137, 80, 400, 800}, full, Rect{761, 48, 360, 828}, false},
+		{"the last place with room on the left", Rect{384, 80, 1500, 800}, full, Rect{8, 48, 360, 828}, false},
+		{"one less on the left", Rect{383, 80, 1500, 800}, full, Rect{1552, 48, 360, 828}, true},
+		{"viewer as wide as the work area", Rect{0, 32, 1920, 1008}, full, Rect{1552, 0, 360, 828}, true},
+		{"another origin", Rect{70, 60, 400, 800}, Rect{60, 48, 1500, 900}, Rect{486, 48, 360, 828}, false},
+		{"another origin without room on the left", Rect{380, 90, 1100, 800}, Rect{60, 48, 1500, 900}, Rect{1192, 58, 360, 828}, true},
 		{"600 high", Rect{100, 32, 400, 560}, Rect{0, 0, 1000, 600}, Rect{516, 0, 360, 552}, false},
-		{"viewer near the bottom", Rect{100, 700, 400, 300}, full, Rect{516, 272, 360, 720}, false},
-		{"viewer above the work area", Rect{100, -20, 400, 800}, full, Rect{516, 0, 360, 720}, false},
+		{"viewer near the bottom", Rect{100, 700, 400, 300}, full, Rect{516, 164, 360, 828}, false},
+		{"viewer above the work area", Rect{100, -20, 400, 800}, full, Rect{516, 0, 360, 828}, false},
 	} {
 		got := Place(tt.viewer, tt.work)
 		if got != tt.want {

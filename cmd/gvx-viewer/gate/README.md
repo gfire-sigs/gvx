@@ -17,10 +17,10 @@ Run `bash cmd/gvx-viewer/gate/android.sh STAGE` from the repository root. Each i
 | `client` | `ctrl` | `execprobe` checks 3 MiB streams in both directions, a 64 MiB import, exit status and stderr, SIGINT, cancellation, pause and resume. |
 | `rotation` | Input mapping or rotation | Snapshots match Android screenshots at rotations 1, 2 and 3. Clicks and touches reach the displayed point. Closing or killing the viewer leaves no rotation listener or panel behind. |
 | `early` | Boot handling | Android claims `/dev/input/event0` before the viewer registers its touch screen on `/dev/input/event1`. The panel opens without taking focus. |
-| `panel` | Panel actions | `actions` sends commands without a browser. Independent guest queries check keys, rotation, display profiles, location, battery, screenshots, recordings and pause behavior. |
+| `panel` | Panel actions | `actions` sends commands without a browser. Independent guest queries check keys, rotation, display profiles, location, routes, battery, thermal state, networks, screenshots, recordings, a bug report and pause behavior. The bug report takes about four minutes. |
 | `drop` | File transfer | `send` checks APK installation, name collisions, shell characters, transfer timestamps, disconnects, a full disk, paused imports and stale file cleanup. |
 
-The Android stages require `rungvx` with `-android-devices` and a matching GPU worker in `GVX_GPU_RENDERER`. The first run downloads the guest image. `GVX_CACHE_DIR` selects the image cache. `GVX_GATE_PORT` defaults to 5901 and forwards to port 5900 in Android.
+The Android stages require `rungvx` with `-android-devices` and a matching GPU worker in `GVX_GPU_RENDERER`. `panel` also needs a `rungvx` with the control feature `eth0_link`. The first run downloads the guest image. `GVX_CACHE_DIR` selects the image cache. `GVX_GATE_PORT` defaults to 5901 and forwards to port 5900 in Android.
 
 `rotation` and `early` require a Windows desktop with Chrome, Edge, Brave or Vivaldi and room for both windows. Use drive-letter paths for the executables. Close any existing **Android controls** window first. Leave the keyboard and mouse alone during the run.
 

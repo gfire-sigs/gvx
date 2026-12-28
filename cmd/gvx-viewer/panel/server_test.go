@@ -86,7 +86,7 @@ type panelBench struct {
 }
 
 // testPlace is the place of the window in the tests.
-var testPlace = Rect{X: -1354, Y: 148, W: 360, H: 720}
+var testPlace = Rect{X: -1354, Y: 148, W: 360, H: 800}
 
 // newPanel starts a panel for the server s. place moves the window, and showErr is the
 // error of the browser.
@@ -197,12 +197,13 @@ func (p *panelBench) ends(d time.Duration, want string) {
 
 // shown is one line of the view as the page reads it.
 type shown struct {
-	Mode, State, Status, File, Record, Sandbox, Profile, Key, Title string
+	Mode, State, Status, File, Record, Sandbox, Profile, Route, Key, Title string
 
-	On    []string
-	Began time.Time
-	At    *Rect
-	End   bool
+	On            []string
+	Began, Report time.Time
+	Played        int
+	At            *Rect
+	End           bool
 }
 
 // stream is the reply to one request for the view.
@@ -317,6 +318,11 @@ func TestButtons(t *testing.T) {
 		{"Set the battery", `,"level":"5","charge":"Discharging"`, "Battery: done", []string{battery + "level 5", battery + "status 3", "cmd battery unplug", battery + "present 1"}},
 		{"Set the battery", `,"level":"0","charge":"Full"`, "Battery: the level must be a whole number from 1 to 100", nil},
 		{"Reset the battery", "", "Battery: done", []string{"cmd battery reset"}},
+		{"Set the thermal state", `,"thermal":"Severe"`, "Thermal state: done", []string{"cmd thermalservice override-status 3"}},
+		{"Reset the thermal state", "", "Thermal state: done", []string{"cmd thermalservice reset"}},
+		{"Set the network", `,"network":"UMTS"`, "Network: done", []string{"network 384000 384000 118ms", linkCall + "up", airplaneCall + "disable"}},
+		{"Set the network", `,"network":"Airplane mode"`, "Network: done", []string{airplaneCall + "enable", linkCall + "down"}},
+		{"Reset the network", "", "Network: done", []string{"network 0 0 0s", linkCall + "up", airplaneCall + "disable"}},
 		{"Sandbox", "", "Pause: done", []string{pauseCall}},
 	} {
 		t.Run(tt.button+tt.fields, func(t *testing.T) {
@@ -331,6 +337,39 @@ func TestButtons(t *testing.T) {
 			})
 		})
 	}
+}
+
+// The body of a request is the file of a route. The button Route ends it.
+func TestSendRoute(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := newPanel(t, newServer(), nil, nil)
+		page, key := p.open()
+		res := p.send(t.Context(), http.MethodPost, "/route?speed=5", key, "<gpx><trk><trkseg>"+
+			`<trkpt lat="1" lon="0"><time>2026-01-02T03:04:05Z</time></trkpt><trkpt lat="1" lon="1"><time>2026-01-02T03:04:55Z</time></trkpt>`+
+			`<trkpt lat="1" lon="2"><time>2026-01-02T04:04:05Z</time></trkpt></trkseg></trk></gpx>`)
+		res.Body.Close()
+		if res.StatusCode != http.StatusNoContent {
+			t.Errorf("the code is %d", res.StatusCode)
+		}
+		p.wait(0)
+		if got := p.last(page); got.Route != "Stop" || slices.Contains(got.On, "location") || slices.Contains(got.On, "sandbox") {
+			t.Errorf("while a route plays, the view is %+v", got)
+		}
+		p.s.take()
+		p.wait(10*time.Second - time.Millisecond)
+		p.requests()
+		p.wait(time.Millisecond)
+		p.requests(moves(1)...)
+		if got := p.last(page); got.Played != 50 {
+			t.Errorf("at the second place, the view is %+v", got)
+		}
+		p.press(key, "Route", "")
+		if got := p.last(page); got.Status != "Route: done" || got.Route != "Play a route" {
+			t.Errorf("after the press, the view is %+v", got)
+		}
+		p.press(key, "Route", "")
+		p.requests()
+	})
 }
 
 // The view has the state of the guest, the texts of the buttons, and the file of the last
@@ -349,9 +388,9 @@ func TestView(t *testing.T) {
 				t.Errorf("%s, the view is\n%s, want\n%s", when, a, b)
 			}
 		}
-		all := []string{"keys", "rotation", "screenshot", "record", "profile", "location", "battery", "sandbox"}
-		ready := shown{Mode: "ready", Record: "Record", Sandbox: "Pause", On: all}
-		see("at the start", shown{Mode: "starting", State: "Android starts", Record: "Record", Sandbox: "Pause", On: []string{"sandbox"}})
+		all := []string{"keys", "rotation", "screenshot", "record", "profile", "location", "route", "battery", "heat", "network", "report", "sandbox"}
+		ready := shown{Mode: "ready", Record: "Record", Route: "Play a route", Sandbox: "Pause", On: all}
+		see("at the start", shown{Mode: "starting", State: "Android starts", Record: "Record", Route: "Play a route", Sandbox: "Pause", On: []string{"sandbox"}})
 		s.setBoot("1\n")
 		p.wait(time.Second)
 		see("after the boot", ready)
@@ -368,7 +407,7 @@ func TestView(t *testing.T) {
 		began := time.Now()
 		p.wait(time.Second)
 		records := taken
-		records.Record, records.Began, records.On = "Stop", began, all[:7]
+		records.Record, records.Began, records.On = "Stop", began, all[:len(all)-1]
 		got := p.last(page)
 		if !got.Began.Equal(began) || got.Record != "Stop" || !slices.Equal(got.On, records.On) {
 			t.Errorf("during a recording, the view is\n%+v, want\n%+v", got, records)
@@ -521,6 +560,7 @@ func TestPlacementCancellation(t *testing.T) {
 // The site refuses each request without the key, and such a request has no effect.
 func TestRefusals(t *testing.T) {
 	const home, host = `{"button":"Home"}`, "127.0.0.1:4000"
+	const points = `<gpx><wpt lat="1" lon="2"/></gpx>`
 	for _, tt := range []struct {
 		name, method, path, host, key, body string
 		want                                int
@@ -539,6 +579,13 @@ func TestRefusals(t *testing.T) {
 		{"an unknown charge", http.MethodPost, "/press", host, "KEY", `{"button":"Set the battery","level":"5","charge":"Half"}`, http.StatusBadRequest},
 		{"a missing charge", http.MethodPost, "/press", host, "KEY", `{"button":"Set the battery","level":"5"}`, http.StatusBadRequest},
 		{"a null charge", http.MethodPost, "/press", host, "KEY", `{"button":"Set the battery","level":"5","charge":null}`, http.StatusBadRequest},
+		{"an unknown thermal state", http.MethodPost, "/press", host, "KEY", `{"button":"Set the thermal state","thermal":"Hot"}`, http.StatusBadRequest},
+		{"an unknown network", http.MethodPost, "/press", host, "KEY", `{"button":"Set the network","network":"Fast"}`, http.StatusBadRequest},
+		{"no thermal state", http.MethodPost, "/press", host, "KEY", `{"button":"Set the thermal state","thermal":""}`, http.StatusBadRequest},
+		{"a route without a key", http.MethodPost, "/route?speed=1", host, "", points, http.StatusForbidden},
+		{"a route for another host", http.MethodPost, "/route?speed=1", "example.com:4000", "KEY", points, http.StatusForbidden},
+		{"a route with an unknown speed", http.MethodPost, "/route?speed=3", host, "KEY", points, http.StatusBadRequest},
+		{"a route without a speed", http.MethodPost, "/route", host, "KEY", points, http.StatusBadRequest},
 		{"no JSON", http.MethodPost, "/press", host, "KEY", "Home", http.StatusBadRequest},
 		{"trailing JSON", http.MethodPost, "/press", host, "KEY", home + home, http.StatusBadRequest},
 		{"a long body", http.MethodPost, "/press", host, "KEY", `{"latitude":"` + strings.Repeat("1", pressBytes) + `","button":"Home"}`, http.StatusBadRequest},
@@ -625,6 +672,27 @@ func TestBrowserRequestHeaders(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestForeignRoute(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := newPanel(t, newServer(), nil, nil)
+		_, key := p.open()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://127.0.0.1:4000/route?speed=1", strings.NewReader("no route"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("Origin", "https://example.test")
+		res, err := p.web.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != http.StatusForbidden {
+			t.Errorf("the foreign route returned %d, want 403", res.StatusCode)
+		}
+	})
 }
 
 func TestForeignViewKeepsTicket(t *testing.T) {

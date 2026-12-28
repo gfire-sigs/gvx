@@ -662,6 +662,7 @@ Linux does not copy the buffer map on `fork`. The Sentry copies the map. Only th
 | `cmd/gvx-viewer/android` | Build guest commands and parse Android responses. |
 | `cmd/gvx-viewer/request` | Bound command output, deadlines and time without progress. |
 | `cmd/gvx-viewer/panel` | Serve the browser controls and run each action on its own connection. |
+| `cmd/gvx-viewer/route` | Read the places and times of a GPX or KML file, up to 32 MB and 200,000 places. |
 | `cmd/gvx-viewer/drop` | Validate dropped files and transfer them one at a time. |
 | `cmd/gvx-viewer` | Draw the frame with `ggfx` in a `ggwd` window via `ggui/wdfx`. Handle input and save snapshots. |
 
@@ -681,7 +682,7 @@ A snapshot doesn't start `logcat`. The viewer queries the rotation after `-snaps
 
 The viewer starts `gvx-viewer panel` once, after the window settles. It waits up to five seconds for an initial rotation if Android is ready. The browser may refuse to move the panel beside the viewer. The panel doesn't follow later window moves.
 
-The panel serves static files on `127.0.0.1` and checks the HTTP `Host`. The browser opens a private local file containing a one-use ticket, keeping the ticket out of the command line. The first view request exchanges it for a bearer key. The panel then removes the file. View updates stream as newline-delimited JSON. Button presses select predefined actions, never arbitrary shell commands. Programs running as the same user and browser extensions with page access are still inside this trust boundary.
+The panel serves static files on `127.0.0.1` and checks the HTTP `Host`. The browser opens a private local file containing a one-use ticket, keeping the ticket out of the command line. The first view request exchanges it for a bearer key. The panel then removes the file. View updates stream as newline-delimited JSON. Button presses select predefined actions, never arbitrary shell commands. A route file arrives in its own request. The host parses it, and only its numbers reach a guest command. Programs running as the same user and browser extensions with page access are still inside this trust boundary.
 
 A page reload has three seconds to reconnect. Closing the viewer closes the panel's standard input. The panel runs in its own process so it can finish saving a recording and resume a sandbox it paused, even if the viewer exits first. If the panel itself crashes, use `rungvx unpause`. Failed recording transfers leave the guest copy available for another attempt. The panel cleans up recordings older than a day at startup.
 

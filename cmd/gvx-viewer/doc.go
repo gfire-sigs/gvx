@@ -42,10 +42,23 @@
 // orientation. A minute of uninterrupted logging resets the failure count.
 //
 // The control panel opens once in a browser. It can send keys, rotate the
-// display, set a screen profile, change location and battery settings, and
-// capture screenshots and recordings. Pause requires lifecycle.pause.
-// The browser may open a tab instead of a separate window or refuse to move
-// it next to the viewer. Closing the panel leaves the viewer running.
+// display, set a screen profile, change location, battery, thermal and network
+// settings, play a route, and capture screenshots, recordings and bug reports.
+// Pause requires lifecycle.pause. The browser may open a tab instead of a
+// separate window or refuse to move it next to the viewer. Closing the panel
+// leaves the viewer running.
+//
+// A route is a GPX or KML file. The location follows its places at 1, 2, 5 or
+// 10 times the recorded speed, or one place a second if the file has no usable
+// times. The last place stays until Clear.
+//
+// A network profile sets the speed and delay of a mobile network, from LTE to
+// GSM. It requires resource.network and the server feature eth0_link. Published
+// ports keep their speed, so the screen and adb stay responsive. Airplane mode
+// needs only exec. A profile outlives the panel until Reset.
+//
+// A bug report is the ZIP file that Android writes for developers. It takes
+// several minutes and can contain personal data.
 //
 // The panel saves screenshots and recordings in the gvx subfolder of Pictures.
 // On Windows, OneDrive may sync this folder. On Linux the panel also writes
@@ -100,4 +113,7 @@
 //     seconds and the panel saves the file.
 //   - On a slow connection, the viewer coalesces moves for the same contacts.
 //     Once the queue fills, a later update can replace a brief tap.
+//   - Closing the panel cancels a bug report. Android can still finish its own
+//     copy, which then stays in the guest.
+//   - The thermal state changes what apps read. It doesn't slow the guest down.
 package main

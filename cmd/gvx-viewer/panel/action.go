@@ -140,6 +140,39 @@ func (r *Runner) ResetBattery() {
 	r.act(ControlBattery, "Battery", r.sequence(android.ResetBattery()))
 }
 
+// SetHeat gives the device the thermal state h.
+func (r *Runner) SetHeat(h android.Heat) {
+	r.act(ControlHeat, "Thermal state", r.sequence(h.Commands()))
+}
+
+// ResetHeat gives the thermal state back to Android.
+func (r *Runner) ResetHeat() {
+	r.act(ControlHeat, "Thermal state", r.sequence(android.ResetHeat()))
+}
+
+// SetNetwork gives the device the network n. The airplane mode keeps the speed and the delay. A socket that
+// does not allow a limit has none to remove.
+func (r *Runner) SetNetwork(n android.Network) {
+	r.act(ControlNetwork, "Network", func(c Conn) (string, error) {
+		if !n.Airplane {
+			_, err := r.connect(ctrl.CapNetwork, r.speed(n))
+			if err != nil && !(n.Unlimited() && errors.Is(err, ctrl.ErrNotAllowed)) {
+				return "", err
+			}
+		}
+		return r.sequence(n.Commands())(c)
+	})
+}
+
+// speed returns an action that sets the speed and the delay of n.
+func (r *Runner) speed(n android.Network) func(c Conn) (string, error) {
+	return func(c Conn) (string, error) {
+		ctx, cancel := context.WithTimeoutCause(r.actions, commandLimit, request.LimitError(commandLimit))
+		defer cancel()
+		return "", request.Result(ctx, c.SetNetwork(ctx, n.Up, n.Down, n.Delay))
+	}
+}
+
 // Sandbox pauses the sandbox, or it continues a paused one. An answer that the sandbox
 // is not paused is a success for the button Continue.
 func (r *Runner) Sandbox() {
@@ -251,13 +284,17 @@ func (r *Runner) command(c Conn, argv []string) (string, error) {
 // sequence returns an action that runs the commands of list one after the other until
 // one fails.
 func (r *Runner) sequence(list []android.Command) func(c Conn) (string, error) {
-	return func(c Conn) (string, error) {
-		for _, cmd := range list {
-			_, err := r.command(c, cmd.Argv)
-			if _, exited := errors.AsType[request.ExitError](err); err != nil && !(exited && cmd.AnyExit) {
-				return "", err
-			}
+	return func(c Conn) (string, error) { return "", runAll(r.actions, c, list) }
+}
+
+// runAll runs the commands of list one after the other until one fails. The end of ctx also ends
+// the command that runs.
+func runAll(ctx context.Context, c Conn, list []android.Command) error {
+	for _, cmd := range list {
+		_, err := request.Command(ctx, c, cmd.Argv, commandLimit, commandBytes)
+		if _, exited := errors.AsType[request.ExitError](err); err != nil && !(exited && cmd.AnyExit) {
+			return err
 		}
-		return "", nil
 	}
+	return nil
 }

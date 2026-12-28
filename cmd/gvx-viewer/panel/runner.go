@@ -52,7 +52,7 @@ var errNoRotation = errors.New("the guest gave no rotation")
 type Control int
 
 // names are the names of the groups in the page.
-var names = [controls]string{"keys", "rotation", "screenshot", "record", "profile", "location", "battery", "sandbox"}
+var names = [controls]string{"keys", "rotation", "screenshot", "record", "profile", "location", "route", "battery", "heat", "network", "report", "sandbox"}
 
 // The groups of controls.
 const (
@@ -62,7 +62,11 @@ const (
 	ControlRecord
 	ControlProfile
 	ControlLocation
+	ControlRoute
 	ControlBattery
+	ControlHeat
+	ControlNetwork
+	ControlReport
 	ControlSandbox
 	controls // the number of groups
 )
@@ -83,15 +87,18 @@ func (s Switches) MarshalJSON() ([]byte, error) {
 
 // View is what the page of the panel shows. The page reads its JSON form.
 type View struct {
-	Mode    string    `json:"mode"`           // starting, ready, paused, foreign, or lost
-	State   string    `json:"state"`          // why the actions are off, or empty
-	Status  string    `json:"status"`         // the result of the last action
-	File    string    `json:"file"`           // the file of the last action, or empty
-	On      Switches  `json:"on"`             // the controls that the user can use
-	Record  string    `json:"record"`         // the text of the record button
-	Began   time.Time `json:"began,omitzero"` // the start of the recording that runs, or zero
-	Sandbox string    `json:"sandbox"`        // the text of the pause button
-	Profile string    `json:"profile"`        // the last profile that the panel set, or empty
+	Mode    string    `json:"mode"`            // starting, ready, paused, foreign, or lost
+	State   string    `json:"state"`           // why the actions are off, or empty
+	Status  string    `json:"status"`          // the result of the last action
+	File    string    `json:"file"`            // the file of the last action, or empty
+	On      Switches  `json:"on"`              // the controls that the user can use
+	Record  string    `json:"record"`          // the text of the record button
+	Began   time.Time `json:"began,omitzero"`  // the start of the recording that runs, or zero
+	Sandbox string    `json:"sandbox"`         // the text of the pause button
+	Profile string    `json:"profile"`         // the last profile that the panel set, or empty
+	Route   string    `json:"route"`           // the text of the route button
+	Played  int       `json:"played"`          // the part of the route that is over, in percent
+	Report  time.Time `json:"report,omitzero"` // the start of the bug report that runs, or zero
 }
 
 // modes are the names of the states of the guest in the page.
@@ -102,6 +109,7 @@ var modes = map[android.State]string{
 // Conn is a connection to the control socket of a sandbox. *ctrl.Client satisfies it.
 type Conn interface {
 	request.Execer
+	SetNetwork(ctx context.Context, up, down uint64, delay time.Duration) error
 	Pause(ctx context.Context) error
 	Unpause(ctx context.Context) error
 	Close() error
@@ -139,6 +147,8 @@ type Runner struct {
 	busy    [controls]bool
 	keys    []android.Key // the running key press and the waiting ones
 	rec     recording
+	route   playing
+	reports time.Time // the start of the bug report that runs, or zero
 	// cleaned tells that the removal of the old recordings started.
 	cleaned bool
 }
@@ -160,6 +170,7 @@ func (r *Runner) View() View {
 	v := View{
 		Mode: "lost", State: r.lost, Status: r.status, File: r.file,
 		Record: r.rec.text(), Began: r.rec.began, Sandbox: "Pause", Profile: r.profile,
+		Route: r.route.text(), Played: r.route.played, Report: r.reports,
 	}
 	if v.State == "" {
 		v.Mode, v.State = modes[r.state], r.state.Message()
@@ -179,8 +190,10 @@ func (r *Runner) on(c Control) bool {
 	case r.closed || r.busy[c] || r.lost != "":
 		return false
 	case c == ControlSandbox:
-		return r.pauses && (r.state == android.Paused || r.rec.phase == recordIdle)
+		return r.pauses && (r.state == android.Paused || r.rec.phase == recordIdle && r.route.stop == nil)
 	case c == ControlRecord && (r.rec.phase == recordSaves || r.busy[ControlSandbox]):
+		return false
+	case c == ControlLocation && r.route.stop != nil, c == ControlRoute && (r.busy[ControlLocation] || r.busy[ControlSandbox]):
 		return false
 	}
 	return r.state == android.Ready
@@ -293,6 +306,9 @@ func (r *Runner) removeOld() {
 // connect opens a connection that allows capability, and it calls f with it.
 func (r *Runner) connect(capability string, f func(c Conn) (string, error)) (string, error) {
 	c, err := r.dial(capability)
+	if errors.Is(err, ctrl.ErrNotAllowed) {
+		return "", err // the server answers, so the other actions stay on
+	}
 	if err != nil {
 		return "", request.NoConnection(err)
 	}

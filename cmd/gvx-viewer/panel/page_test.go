@@ -21,6 +21,8 @@ import (
 	"maps"
 	"math"
 	"net"
+	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -53,9 +55,15 @@ func groups(text, pattern string) []string {
 // The page has each button, group, and mode of the panel one time, and no other one.
 func TestNamesInPage(t *testing.T) {
 	html := readPage(t, "index.html")
-	var charges, states []string
+	var charges, choices, states []string
 	for _, c := range android.Charges {
 		charges = append(charges, c.Name)
+	}
+	for _, h := range android.Heats {
+		choices = append(choices, h.Name)
+	}
+	for _, n := range android.Networks {
+		choices = append(choices, n.Name)
 	}
 	for _, m := range modes {
 		states = append(states, m)
@@ -67,6 +75,8 @@ func TestNamesInPage(t *testing.T) {
 		{"buttons", groups(html, `<button[^>]* value="([^"]*)"`), slices.Collect(maps.Keys(buttons(&Runner{})))},
 		{"groups", groups(html, `<fieldset name="([^"]*)"`), names[:]},
 		{"states of the battery", groups(html, `<input type="radio" name="charge" value="([^"]*)"`), charges},
+		{"thermal states and networks", groups(html, `<option>([^<]*)`), choices},
+		{"speeds of a route", groups(html, `<input type="radio" name="speed" value="([^"]*)"`), slices.Collect(maps.Keys(speeds))},
 		{"modes", groups(readPage(t, "panel.js"), `(?m)^  (\w+): \['`), append(states, "lost", "ended")},
 	} {
 		got, want := slices.Sorted(slices.Values(tt.got)), slices.Sorted(slices.Values(tt.want))
@@ -266,7 +276,7 @@ func TestPage(t *testing.T) {
 	p.metrics(panelWidth, panelHeight, 1.25)
 	p.until("document.title", "Android controls")
 	p.until("location.href", "http://"+p.l.Addr().String()+"/") // no key
-	p.until("innerWidth + 'x' + innerHeight + ' ' + (document.documentElement.scrollHeight <= innerHeight)", "360x720 true")
+	p.until("innerWidth + 'x' + innerHeight + ' ' + (document.documentElement.scrollHeight <= innerHeight)", "360x828 true")
 
 	p.click("[value=Back]")
 	p.status("Back: done")
@@ -293,6 +303,53 @@ func TestPage(t *testing.T) {
 	p.click("[value='Set the battery']")
 	p.status("Battery: done")
 	p.asked("cmd battery set level 81", "cmd battery set status 3", "cmd battery unplug", "cmd battery set present 1")
+
+	p.eval("document.querySelector('[name=thermal]').focus()")
+	p.key("s", 83, "s")
+	p.click("[value='Set the thermal state']")
+	p.status("Thermal state: done")
+	p.asked("cmd thermalservice override-status 3")
+
+	p.eval("document.querySelector('select[name=network]:enabled').focus()")
+	p.key("g", 71, "g")
+	p.click("[value='Set the network']")
+	p.status("Network: done")
+	p.asked("network 28800 57600 118ms", linkCall+"up", airplaneCall+"disable")
+
+	// The page asks for a file only when no route plays. A route with an error gives a message.
+	p.call("Page.setInterceptFileChooserDialog", object{"enabled": true}, nil)
+	file := filepath.Join(t.TempDir(), "a.gpx")
+	for _, text := range []string{"text", "<gpx><trk><trkseg><trkpt lat='1' lon='0'><time>2026-01-02T03:04:05Z</time></trkpt>" +
+		"<trkpt lat='1' lon='1'><time>2026-01-02T03:04:15Z</time></trkpt><trkpt lat='1' lon='2'><time>2026-01-02T04:04:05Z</time></trkpt></trkseg></trk></gpx>"} {
+		if err := os.WriteFile(file, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		p.text("[value=Route] span", "Play a route")
+		p.click("[name=speed][value='10'] + span")
+		p.click("[value=Route]")
+		p.choose(file)
+		if text == "text" {
+			p.status("Route: the file is not a GPX file and not a KML file")
+			p.asked()
+		}
+	}
+	p.text("[value=Route] span", "Stop 50%") // after 1 s, because the speed is 10
+	p.until("[...document.querySelectorAll('fieldset:disabled')].map(f => f.name).join()", "sandbox,location")
+	p.click("[value=Route]")
+	p.status("Route: done")
+	if got := p.s.take(); len(got) != firstMove+2 || !slices.Equal(got[firstMove:], moves(1)) || p.chooser != 0 {
+		t.Errorf("the requests for the route are %q, and the page asks for a file: %v", got, p.chooser != 0)
+	}
+
+	hold := make(chan struct{})
+	p.s.commands["bugreportz"] = func(c *process) (int, string) { <-hold; return writesReport("OK:" + guestReport + "\n")(c) }
+	p.click("[value='Bug report']")
+	p.until("/^Bug report 0:0[1-9]$/.test(document.querySelector(\"[value='Bug report'] span\").textContent)", true)
+	p.until("[...document.querySelectorAll('fieldset:disabled')].map(f => f.name).join()", "report")
+	close(hold)
+	p.until("document.querySelector('.status').textContent.startsWith('Bug report: bugreport-')", true)
+	p.text("[value='Bug report'] span", "Bug report")
+	p.asked(reportCall, readCall, deleteCall)
 
 	p.click("[value='Profile Tablet']")
 	p.status("Profile: done")
@@ -336,7 +393,7 @@ func TestPage(t *testing.T) {
 		p.text("h1", step.word)
 		p.text(".lever", step.text)
 		p.lever(step.lift)
-		p.until("[...document.querySelectorAll('fieldset:enabled')].length", map[string]any{"Paused": 1., "Running": 8.}[step.word])
+		p.until("[...document.querySelectorAll('fieldset:enabled')].length", map[string]any{"Paused": 1., "Running": 12.}[step.word])
 		p.asked(step.call)
 	}
 
@@ -373,7 +430,7 @@ func TestPage(t *testing.T) {
 	p.until("window.drawn === undefined && document.querySelector('h1').textContent", "Running")
 	p.lever(1)
 	name, seen := any(nil), map[string]bool{p.picture(): true}
-	for range 25 {
+	for range 34 {
 		p.key("Tab", 9, "")
 		name = p.eval("document.activeElement.value")
 		shot := p.picture()
@@ -382,8 +439,8 @@ func TestPage(t *testing.T) {
 		}
 		seen[shot] = true
 	}
-	if name != "Reset the battery" {
-		t.Errorf("after 25 steps, the focus is on %q, want the last button", name)
+	if name != "Reset the network" {
+		t.Errorf("after 34 steps, the focus is on %q, want the last button", name)
 	}
 	p.click("[value=Home]")
 	p.status("Home: done")
@@ -391,6 +448,7 @@ func TestPage(t *testing.T) {
 
 	// In a low window, the status does not cover the lever. In a narrow one, the page scrolls to it.
 	p.metrics(panelWidth, 624, 1)
+	p.until("innerHeight - document.documentElement.clientHeight", 0.) // no horizontal scroll bar
 	p.click(".lever")
 	p.text(".lever", "Continue")
 	p.lever(0)

@@ -25,7 +25,7 @@ type Rect struct {
 // The numbers of Place.
 const (
 	panelWidth  = 360
-	panelHeight = 720
+	panelHeight = 828
 	frame       = 48 // the most that the title bar and the borders add to a side of the page
 	gap         = 16 // the space between the viewer and the panel
 	margin      = 8  // the space between the panel and the side of the work area

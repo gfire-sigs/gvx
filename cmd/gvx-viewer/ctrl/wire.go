@@ -89,6 +89,7 @@ const (
 	methodImport  = "fs.import"
 	methodPause   = "lifecycle.pause"
 	methodUnpause = "lifecycle.unpause"
+	methodUpdate  = "resource.update" // changes the speed and the delay of the network
 
 	// The events of exec.start.
 	eventSignal = "exec.signal" // the client sends a signal to the process
@@ -108,7 +109,12 @@ const (
 	CapImport = "fs.import"
 	// CapPause allows Pause and Unpause.
 	CapPause = "lifecycle.pause"
+	// CapNetwork allows SetNetwork.
+	CapNetwork = "resource.network"
 )
+
+// featureLink is the feature in HELLO that SetNetwork needs.
+const featureLink = "eth0_link"
 
 // The limits of one touch list. The server refuses a list that breaks one.
 const (
