@@ -68,6 +68,7 @@ func (ep *endpoint) StateFields() []string {
 		"packetMMapVersion",
 		"packetMMapReserve",
 		"packetMMapEp",
+		"packetOptions",
 	}
 }
 
@@ -91,6 +92,7 @@ func (ep *endpoint) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.SaveInt(14, (*int)(&ep.packetMMapVersion))
 	stateSinkObject.SaveInt(15, &ep.packetMMapReserve)
 	stateSinkObject.Save(16, &ep.packetMMapEp)
+	stateSinkObject.Save(17, &ep.packetOptions)
 }
 
 // +checklocksignore
@@ -112,6 +114,7 @@ func (ep *endpoint) StateLoad(ctx context.Context, stateSourceObject state.Sourc
 	stateSourceObject.LoadInt(14, (*int)(&ep.packetMMapVersion))
 	stateSourceObject.LoadInt(15, &ep.packetMMapReserve)
 	stateSourceObject.Load(16, &ep.packetMMapEp)
+	stateSourceObject.Load(17, &ep.packetOptions)
 	stateSourceObject.AfterLoadTo(ep)
 }
 

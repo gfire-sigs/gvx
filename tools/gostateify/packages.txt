@@ -46,6 +46,7 @@ pkg/tcpip/link/tun
 pkg/tcpip/link/vxlan
 pkg/tcpip/network/ipv4
 pkg/tcpip/stack
+pkg/tcpip/transport/packet
 pkg/tcpip/transport/tcp
 pkg/tcpip/transport/udp
 pkg/waiter

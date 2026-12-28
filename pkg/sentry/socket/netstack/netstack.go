@@ -1985,6 +1985,8 @@ func (s *sock) getSockOptPacket(t *kernel.Task, ep commonEndpoint, name int, out
 			Dropped: tps.Dropped,
 		}
 		return &v, nil
+	case linux.PACKET_VNET_HDR, linux.PACKET_FANOUT:
+		return getPacketOption(ep, name)
 	}
 	return nil, syserr.ErrProtocolNotAvailable
 }
@@ -3093,6 +3095,8 @@ func (s *sock) setSockOptPacket(t *kernel.Task, ep commonEndpoint, name int, opt
 		s.packetMmapMu.Lock()
 		defer s.packetMmapMu.Unlock()
 		return syserr.TranslateNetstackError(ep.SetSockOptInt(tcpip.PacketMMapReserveOption, int(v)))
+	case linux.PACKET_VNET_HDR, linux.PACKET_FANOUT:
+		return setPacketOption(ep, name, optVal)
 	case linux.PACKET_ADD_MEMBERSHIP, linux.PACKET_AUXDATA:
 		// Silently ignore these options.
 		incrementBadSetSocketOptionMetric(t, &socketLevelPacketFieldValue, name)
