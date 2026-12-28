@@ -442,8 +442,10 @@ func TestIOUringPollReadyMultishotCoopOwnEventFD(t *testing.T) {
 			}
 			// The queued task work must not have signaled the ring's own
 			// eventfd before GETEVENTS posts the CQE.
-			if err := r.consume(); !linuxerr.Equals(linuxerr.ErrWouldBlock, err) && !linuxerr.Equals(linuxerr.EAGAIN, err) {
-				return fmt.Errorf("%s: eventfd read before GETEVENTS = %v, want EAGAIN/ErrWouldBlock", step, err)
+			if err := r.consume(); err == nil {
+				return fmt.Errorf("%s: eventfd was signaled before GETEVENTS", step)
+			} else if !linuxerr.Equals(linuxerr.ErrWouldBlock, err) && !linuxerr.Equals(linuxerr.EAGAIN, err) {
+				return fmt.Errorf("%s: eventfd read before GETEVENTS = %w, want EAGAIN/ErrWouldBlock", step, err)
 			}
 			// GETEVENTS posts the initial POLLOUT CQE with IORING_CQE_F_MORE;
 			// that CQE's eventfd signal then wakes the poll with eventUringWake

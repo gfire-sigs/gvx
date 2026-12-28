@@ -251,6 +251,19 @@ func testPollReadySQPoll(g *opRig) error {
 	if err := g.event("second write", 1, pollIn, ioRingCQEFMore); err != nil {
 		return err
 	}
+	if err := updateReadySQPoll(g); err != nil {
+		return err
+	}
+	if err := writeAll(wfd, "3"); err != nil {
+		return err
+	}
+	if err := g.event("write after update", 4, pollIn, ioRingCQEFMore); err != nil {
+		return err
+	}
+	return g.batch("POLL_REMOVE", []ioUringSQE{pollRemoveOp(4, 2)}, map[uint64]int32{4: -int32(unix.ECANCELED), 2: 0})
+}
+
+func updateReadySQPoll(g *opRig) error {
 	upd := pollRemoveOp(1, 3)
 	upd.Off, upd.Len, upd.OpFlags = 4, pollUpdateEvents|pollUpdateUserData, pollIn
 	if err := g.submit(upd); err != nil {
@@ -270,13 +283,7 @@ func testPollReadySQPoll(g *opRig) error {
 	if target.UserData != 4 || target.Res < 0 || uint32(target.Res)&pollIn == 0 || target.Flags != ioRingCQEFMore {
 		return fmt.Errorf("updated ready poll: CQE = %+v, want user data 4, POLLIN, and IORING_CQE_F_MORE", target)
 	}
-	if err := writeAll(wfd, "3"); err != nil {
-		return err
-	}
-	if err := g.event("write after update", 4, pollIn, ioRingCQEFMore); err != nil {
-		return err
-	}
-	return g.batch("POLL_REMOVE", []ioUringSQE{pollRemoveOp(4, 2)}, map[uint64]int32{4: -int32(unix.ECANCELED), 2: 0})
+	return nil
 }
 
 func testPollLevel(g *opRig) error {

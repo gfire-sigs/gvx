@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/eventfd"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
@@ -669,32 +670,7 @@ func TestPollNoteBusyRaceNeverLeavesStaleWokenOnArmedRequest(t *testing.T) {
 		wg.Wait()
 
 		if req.state.Load() == reqArmed {
-			if w := req.woken.Load(); w != 0 {
-				t.Fatalf("iter %d: stale req.woken = %d on parked reqArmed request", iter, w)
-			}
-			if m := pa.readyMask.Load(); m != 0 {
-				t.Fatalf("iter %d: nonzero readyMask = %#x on parked reqArmed request", iter, m)
-			}
-			// A subsequent POLL_UPDATE_USER_DATA must re-park in reqArmed
-			// rather than spuriously re-enqueueing due to a stale woken bit.
-			curUD := req.SQE.UserData
-			upd := &Request{
-				ring: r,
-				args: &pollRemoveArgs{
-					oldUserData:    curUD,
-					newUserData:    ud + 2,
-					updateUserData: true,
-				},
-			}
-			if res := issuePollRemove(&IssueContext{Ctx: ctx, Ring: r}, upd); res.Err != nil {
-				t.Fatalf("iter %d: follow-up POLL_UPDATE_USER_DATA err = %v, want nil", iter, res.Err)
-			}
-			if st := req.state.Load(); st != reqArmed {
-				t.Fatalf("iter %d: state after POLL_UPDATE_USER_DATA = %d, want reqArmed (%d)", iter, st, reqArmed)
-			}
-			if w := req.woken.Load(); w != 0 {
-				t.Fatalf("iter %d: req.woken after POLL_UPDATE_USER_DATA = %d, want 0", iter, w)
-			}
+			checkRearmedPoll(t, ctx, req, pa, ud+2)
 		}
 
 		req.cancel(ctx)
@@ -729,6 +705,33 @@ func TestPollNoteBusyRaceNeverLeavesStaleWokenOnArmedRequest(t *testing.T) {
 		drainCQ()
 	}
 
+	checkBusyPollCheckpoint(t, ctx, k, r, view, params, armQueuedReady)
+}
+
+func checkRearmedPoll(t *testing.T, ctx context.Context, req *Request, pa *pollArgs, next uint64) {
+	t.Helper()
+	if w := req.woken.Load(); w != 0 {
+		t.Fatalf("stale req.woken = %d on armed request %d", w, req.SQE.UserData)
+	}
+	if m := pa.readyMask.Load(); m != 0 {
+		t.Fatalf("nonzero readyMask = %#x on armed request %d", m, req.SQE.UserData)
+	}
+	upd := &Request{ring: req.ring, args: &pollRemoveArgs{
+		oldUserData: req.SQE.UserData, newUserData: next, updateUserData: true,
+	}}
+	if res := issuePollRemove(&IssueContext{Ctx: ctx, Ring: req.ring}, upd); res.Err != nil {
+		t.Fatalf("follow-up POLL_UPDATE_USER_DATA: %v", res.Err)
+	}
+	if st := req.state.Load(); st != reqArmed {
+		t.Fatalf("state after POLL_UPDATE_USER_DATA = %d, want reqArmed (%d)", st, reqArmed)
+	}
+	if w := req.woken.Load(); w != 0 {
+		t.Fatalf("req.woken after POLL_UPDATE_USER_DATA = %d, want 0", w)
+	}
+}
+
+func checkBusyPollCheckpoint(t *testing.T, ctx context.Context, k *kernel.Kernel, r *Ring, view *guestRingView, params linux.IOUringParams, armQueuedReady func(uint64, *taskCtx) (*Request, *pollArgs)) {
+	t.Helper()
 	// 3. Deterministic check: failed POLL_REMOVE clears readyMask without
 	// setting req.woken, so after task work re-parks in reqArmed an
 	// exited-owner survivor stays armed across QuiesceForSave/ResumeAfterSave.
@@ -772,7 +775,6 @@ func TestPollNoteBusyRaceNeverLeavesStaleWokenOnArmedRequest(t *testing.T) {
 	}
 	req.cancel(ctx)
 	r.inflightWG.Wait()
-	drainCQ()
 }
 
 // TestPollReadyMultishotCoopOwnEventFDNoRecursiveSignal verifies that an
@@ -862,6 +864,19 @@ func TestPollReadyMultishotCoopOwnEventFDNoRecursiveSignal(t *testing.T) {
 		t.Fatalf("req.woken = %d before first CQE, want 0", w)
 	}
 
+	runOwnEventFDPoll(t, ctx, tc, req)
+	want := linux.IOUringCqe{UserData: 77, Res: linux.POLLOUT, Flags: linux.IORING_CQE_F_MORE}
+	if got := waitForCQEs(t, r, view, 1, 2*time.Second)[0]; got != want {
+		t.Fatalf("first CQE = %+v, want %+v", got, want)
+	}
+	if ready := efdFile.Readiness(waiter.EventIn) & waiter.EventIn; ready == 0 {
+		t.Fatal("own eventfd was not signaled when task work posted the CQE")
+	}
+}
+
+func runOwnEventFDPoll(t *testing.T, ctx context.Context, tc *taskCtx, req *Request) {
+	t.Helper()
+	r := req.ring
 	// Run queued task work: first CQE must report only POLLOUT with F_MORE.
 	if tc.removeQueued(req) {
 		r.decPendingTaskWork()
@@ -872,12 +887,5 @@ func TestPollReadyMultishotCoopOwnEventFDNoRecursiveSignal(t *testing.T) {
 	woken := req.woken.Swap(0) != 0
 	if res := issuePollAdd(&IssueContext{Ctx: ctx, Ring: r, Woken: woken}, req); !res.Parked {
 		t.Fatalf("issuePollAdd wake = %+v, want Parked", res)
-	}
-	want := linux.IOUringCqe{UserData: 77, Res: linux.POLLOUT, Flags: linux.IORING_CQE_F_MORE}
-	if got := waitForCQEs(t, r, view, 1, 2*time.Second)[0]; got != want {
-		t.Fatalf("first CQE = %+v, want %+v", got, want)
-	}
-	if ready := efdFile.Readiness(waiter.EventIn) & waiter.EventIn; ready == 0 {
-		t.Fatal("own eventfd was not signaled when task work posted the CQE")
 	}
 }
