@@ -15,8 +15,14 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"image/color"
+	"image/png"
+	"net"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -45,15 +51,17 @@ func (w *fakeWindow) RequestFrame() { w.frames++ }
 func (w *fakeWindow) Close() { w.closes++ }
 
 // fakeHost records the calls of the ggwd functions of an app. onWake runs on each
-// call of Wake, which the timers of a snapshot run make from other goroutines.
+// call of Wake, which the timers of a snapshot run and the session reader make from
+// other goroutines. Clipboard methods are accessed without a lock so -race catches
+// any off-event-goroutine clipboard call.
 type fakeHost struct {
-	wakes    atomic.Int32
-	onWake   func()
-	bgFrames int    // calls of RequestBackgroundFrame
-	clip     string // the clipboard text
-	clipErr  error  // the error of ClipboardText
-	reads    int    // calls of ClipboardText
-	writes   []string
+	wakes      atomic.Int32
+	onWake     func()
+	clip       string // the clipboard text
+	clipErr    error  // the error of ClipboardText
+	setClipErr error  // the error of SetClipboardText
+	reads      int    // calls of ClipboardText
+	writes     []string
 }
 
 var (
@@ -75,14 +83,15 @@ func (h *fakeHost) ClipboardText() (string, error) {
 	return h.clip, h.clipErr
 }
 
-// SetClipboardText records the text.
+// SetClipboardText records the text and updates the fake desktop clipboard on success.
 func (h *fakeHost) SetClipboardText(text string) error {
 	h.writes = append(h.writes, text)
+	if h.setClipErr != nil {
+		return h.setClipErr
+	}
+	h.clip = text
 	return nil
 }
-
-// RequestBackgroundFrame counts the request.
-func (h *fakeHost) RequestBackgroundFrame() { h.bgFrames++ }
 
 func TestFrameFits(t *testing.T) {
 	tests := []struct {
@@ -221,53 +230,196 @@ func liveSession(t *testing.T, n int) *session {
 	return s
 }
 
+// paintedSession returns a live session that has completed one update painting (0, 0).
+func paintedSession(t *testing.T, r, g, b byte) (*session, net.Conn) {
+	t.Helper()
+	s, server, _ := connect(t, 320, 240)
+	s.start(func() {}, nil)
+	t.Cleanup(func() {
+		s.close()
+		s.wg.Wait()
+		server.Close()
+	})
+	expectBytes(t, server, requestBytes(false, 320, 240))
+	writeAll(t, server, pixelUpdate(0, 0, r, g, b))
+	expectBytes(t, server, requestBytes(true, 320, 240))
+	return s, server
+}
+
 func TestAppSnapshotOnce(t *testing.T) {
-	t.Run("taken one time when due", func(t *testing.T) {
-		h := &fakeHost{}
+	t.Run("deadline during an incremental update", func(t *testing.T) {
+		s := liveSession(t, 1)
+		sink := lockedSink{s: s}
+		paint := func(red byte) {
+			t.Helper()
+			if err := sink.SetRow(0, 0, []byte{red, 0, 0, 255}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		paint(1)
+		s.finishUpdate()
+		paint(2)
+		path := filepath.Join(t.TempDir(), "frame.png")
+		a := &app{cfg: config{snapshot: path, snapshotAfter: time.Minute}, s: s,
+			win: &fakeWindow{}, host: &fakeHost{}, started: time.Now().Add(-61 * time.Second)}
+		a.onWake()
+		if a.closing || a.snapped || a.timedOut {
+			t.Fatal("snapshot ended during a partial update")
+		}
+		s.finishUpdate()
+		paint(3)
+		a.onWake()
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		img, err := png.Decode(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := color.NRGBAModel.Convert(img.At(0, 0)).(color.NRGBA).R; got != 2 {
+			t.Fatalf("red = %d, want 2 from the completed update", got)
+		}
+	})
+	t.Run("taken one time when due without a GPU frame", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "out.png")
+		s, _ := paintedSession(t, 12, 34, 56)
+		w := &fakeWindow{}
 		a := &app{
-			cfg:     config{snapshot: "out.png", snapshotAfter: 5 * time.Second},
-			s:       liveSession(t, 1),
-			host:    h,
-			painted: true,
+			cfg:     config{snapshot: path, snapshotAfter: 5 * time.Second},
+			s:       s,
+			win:     w,
+			host:    &fakeHost{},
 			started: time.Now().Add(-time.Minute),
 		}
-		if got := a.snapNow(a.painted); got != snapTake {
+		if got := a.snapNow(a.s.paintedNow()); got != snapTake {
 			t.Fatalf("snapAction = %d, want snapTake", got)
 		}
-		a.askSnapshot()
-		a.askSnapshot()
-		if h.bgFrames != 1 {
-			t.Errorf("background frames asked %d times, want 1", h.bgFrames)
+		a.onWake()
+		if !a.snapped || !a.saved {
+			t.Fatalf("after first onWake: snapped=%v saved=%v, want true true", a.snapped, a.saved)
 		}
-		if !a.claimSnapshot() {
-			t.Fatal("first claimSnapshot = false, want true")
-		}
-		if a.claimSnapshot() {
-			t.Error("second claimSnapshot = true, want false: the snapshot is taken one time")
-		}
-		if got := a.snapNow(a.painted); got != snapWait {
+		checkWindow(t, w, 1, 0)
+		if got := a.snapNow(a.s.paintedNow()); got != snapWait {
 			t.Errorf("snapAction after the snapshot = %d, want snapWait", got)
+		}
+		// A second wake does not overwrite the snapshot or re-close the window.
+		if err := os.WriteFile(path, []byte("sentinel"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		a.onWake()
+		gotBytes, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(gotBytes) != "sentinel" {
+			t.Error("second onWake rewrote the snapshot file")
+		}
+		checkWindow(t, w, 1, 0)
+	})
+	t.Run("writes exact CPU-side pixels without onFrame", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "snap.png")
+		s, _ := paintedSession(t, 77, 88, 99)
+		w := &fakeWindow{}
+		a := &app{
+			cfg:     config{snapshot: path, snapshotAfter: 0},
+			s:       s,
+			win:     w,
+			host:    &fakeHost{},
+			started: time.Now().Add(-time.Second),
+		}
+		a.onWake()
+		a.onClosed()
+		if code, line := exitStatus(a.end()); code != 0 || line != "" {
+			t.Fatalf("exitStatus = %d, %q; want 0, empty", code, line)
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		img, err := png.Decode(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if b := img.Bounds(); b.Dx() != 320 || b.Dy() != 240 {
+			t.Fatalf("PNG bounds = %v, want 320x240", b)
+		}
+		got := color.NRGBAModel.Convert(img.At(0, 0)).(color.NRGBA)
+		want := color.NRGBA{77, 88, 99, 255}
+		if got != want {
+			t.Errorf("pixel (0,0) = %v, want %v", got, want)
+		}
+	})
+	t.Run("recovers after DesktopSize resize without hanging", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "resized.png")
+		s, server := paintedSession(t, 1, 2, 3)
+		w := &fakeWindow{}
+		a := &app{
+			cfg:     config{snapshot: path, snapshotAfter: 5 * time.Second},
+			s:       s,
+			win:     w,
+			host:    &fakeHost{},
+			started: time.Now().Add(-10 * time.Second),
+		}
+		// Resize arrives before onWake, clearing painted.
+		writeAll(t, server, update(rectHeader(0, 0, 160, 120, -223)))
+		expectBytes(t, server, requestBytes(false, 160, 120))
+		a.onWake()
+		if a.snapped || a.saved || a.closing {
+			t.Fatalf("after resize before repaint: snapped=%v saved=%v closing=%v, want all false", a.snapped, a.saved, a.closing)
+		}
+		// Repaint at the new size arrives; next wake writes the resized PNG cleanly.
+		writeAll(t, server, pixelUpdate(2, 3, 210, 120, 45))
+		expectBytes(t, server, requestBytes(true, 160, 120))
+		a.onWake()
+		if !a.saved || !a.closing {
+			t.Fatalf("after repaint: saved=%v closing=%v, want true true", a.saved, a.closing)
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		img, err := png.Decode(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if b := img.Bounds(); b.Dx() != 160 || b.Dy() != 120 {
+			t.Fatalf("PNG bounds = %v, want 160x120", b)
+		}
+		got := color.NRGBAModel.Convert(img.At(2, 3)).(color.NRGBA)
+		want := color.NRGBA{210, 120, 45, 255}
+		if got != want {
+			t.Errorf("pixel (2,3) = %v, want %v", got, want)
 		}
 	})
 	t.Run("not taken after the session ended", func(t *testing.T) {
-		s := liveSession(t, 1)
+		path := filepath.Join(t.TempDir(), "dead.png")
+		s, _ := paintedSession(t, 1, 2, 3)
 		s.fail(errors.New("rfb: read a message: EOF"))
+		w := &fakeWindow{}
 		a := &app{
-			cfg:     config{snapshot: "out.png", snapshotAfter: 5 * time.Second},
+			cfg:     config{snapshot: path, snapshotAfter: 5 * time.Second},
 			s:       s,
-			painted: true,
+			win:     w,
+			host:    &fakeHost{},
 			started: time.Now().Add(-time.Minute),
 		}
-		if a.claimSnapshot() {
-			t.Error("claimSnapshot after the session ended = true, want false")
+		a.takeSnapshot()
+		if a.snapped || a.saved {
+			t.Errorf("snapshot taken after session ended: snapped=%v saved=%v", a.snapped, a.saved)
+		}
+		if _, err := os.Stat(path); err == nil {
+			t.Error("snapshot file written after session ended")
 		}
 	})
 	t.Run("not taken without -snapshot", func(t *testing.T) {
-		a := &app{started: time.Now().Add(-time.Minute)}
-		if a.claimSnapshot() {
-			t.Error("claimSnapshot without -snapshot = true, want false")
+		s, _ := paintedSession(t, 1, 2, 3)
+		a := &app{s: s, started: time.Now().Add(-time.Minute)}
+		a.takeSnapshot()
+		if a.snapped {
+			t.Error("takeSnapshot without -snapshot set snapped = true")
 		}
-		if got := a.snapNow(a.painted); got != snapWait {
+		if got := a.snapNow(a.s.paintedNow()); got != snapWait {
 			t.Errorf("snapAction without -snapshot = %d, want snapWait", got)
 		}
 	})
@@ -375,6 +527,24 @@ func checkWindow(t *testing.T, w *fakeWindow, closes, frames int) {
 func TestAppEndStates(t *testing.T) {
 	errSession := errors.New("rfb: read a message: EOF")
 
+	t.Run("stalled incremental update", func(t *testing.T) {
+		s, _ := paintedSession(t, 1, 2, 3)
+		if err := (lockedSink{s: s}).SetRow(0, 0, []byte{4, 5, 6, 255}); err != nil {
+			t.Fatal(err)
+		}
+		a := &app{cfg: config{snapshot: filepath.Join(t.TempDir(), "frame.png")}, s: s,
+			win: &fakeWindow{}, host: &fakeHost{}, started: time.Now().Add(-time.Minute)}
+		a.onWake()
+		if a.updateDeadline.IsZero() || a.closing {
+			t.Fatal("expected a bounded wait for a complete update")
+		}
+		a.updateDeadline = time.Now().Add(-time.Second)
+		a.onWake()
+		if !a.closing || a.snapErr == nil || a.saved {
+			t.Fatal("stalled update did not end the snapshot with an error")
+		}
+	})
+
 	t.Run("no pixels in 60s closes the window and gives exit 3", func(t *testing.T) {
 		a, w := snapApp(t, 0, 61*time.Second)
 		a.onWake()
@@ -409,20 +579,20 @@ func TestAppEndStates(t *testing.T) {
 		}
 	})
 	t.Run("a resize that clears the frame starts no new 60s", func(t *testing.T) {
-		// The frame was painted, and the last upload saw the paint. The 60 seconds count from
-		// the start of the session, so the clear at 61s ends the run at the next wake.
+		// The frame was painted. The 60 seconds count from the start of the session,
+		// so the clear at 61s ends the run at the next wake.
 		s := liveSession(t, 1)
 		sink := lockedSink{s: s}
 		if err := sink.SetRow(0, 0, []byte{1, 2, 3, 255}); err != nil {
 			t.Fatal(err)
 		}
+		s.finishUpdate()
 		w := &fakeWindow{}
 		a := &app{
 			cfg:     config{snapshot: "out.png", snapshotAfter: 90 * time.Second},
 			s:       s,
 			win:     w,
 			host:    &fakeHost{},
-			painted: true,
 			started: time.Now().Add(-61 * time.Second),
 		}
 		a.onWake()
@@ -497,20 +667,12 @@ func TestAppEndStates(t *testing.T) {
 }
 
 // frameApp returns an app whose frame of 320 x 240 pixels was uploaded before. The
-// session has read one update, and the run started a minute ago with a delay of 5
-// seconds. A snapshot is due once the frame holds painted pixels. Nothing is damaged,
-// so the upload needs no GPU.
-func frameApp(t *testing.T, painted bool) *app {
+// session has read one update. Nothing is damaged, so the upload needs no GPU.
+func frameApp(t *testing.T) *app {
 	t.Helper()
 	s := liveSession(t, 1)
 	s.take(320, 240) // drop the damage of the new frame
-	if painted {
-		if err := (lockedSink{s: s}).SetRow(0, 0, []byte{1, 2, 3, 255}); err != nil {
-			t.Fatal(err)
-		}
-	}
 	return &app{
-		cfg:     config{snapshot: "out.png", snapshotAfter: 5 * time.Second},
 		s:       s,
 		win:     &fakeWindow{},
 		host:    &fakeHost{},
@@ -529,51 +691,29 @@ func TestAppFrameWithoutSurface(t *testing.T) {
 	}
 }
 
-// TestAppPresent covers the frame path of onFrame and onBackground. Both call present.
+// TestAppPresent covers the frame upload and draw path of onFrame.
 func TestAppPresent(t *testing.T) {
-	t.Run("snapshot after the draw", func(t *testing.T) {
-		a := frameApp(t, true)
-		var calls []string
-		a.present(func() { calls = append(calls, "draw") }, func() { calls = append(calls, "save") })
-		if want := []string{"draw", "save"}; !slices.Equal(calls, want) {
-			t.Errorf("calls %q, want %q", calls, want)
-		}
-	})
-	t.Run("one snapshot for all frames", func(t *testing.T) {
-		a := frameApp(t, true)
-		var saves int
-		save := func() { saves++ }
-		a.present(nil, save)
-		a.present(nil, save)
-		if saves != 1 {
-			t.Errorf("snapshots = %d, want 1", saves)
-		}
-	})
-	t.Run("no painted pixels, no snapshot", func(t *testing.T) {
-		a := frameApp(t, false)
-		var saves int
-		a.present(nil, func() { saves++ })
-		if saves != 0 {
-			t.Errorf("snapshots = %d, want 0", saves)
+	t.Run("draws after a clean upload", func(t *testing.T) {
+		a := frameApp(t)
+		var drawn bool
+		a.present(func() { drawn = true })
+		if !drawn {
+			t.Error("draw did not run")
 		}
 		if a.s.ended() != nil {
 			t.Errorf("ended() = %v, want nil", a.s.ended())
 		}
 	})
-	t.Run("failed upload ends the session and takes no snapshot", func(t *testing.T) {
-		a := frameApp(t, true)
+	t.Run("failed upload ends the session and still draws the old image", func(t *testing.T) {
+		a := frameApp(t)
 		a.iw, a.ih = 0, 0 // the frame looks new, so the upload compares it with the GPU limit
-		var saves int
 		var drawn bool
-		a.present(func() { drawn = true }, func() { saves++ })
+		a.present(func() { drawn = true })
 		if a.s.ended() == nil {
 			t.Error("ended() = nil after a failed upload, want an error")
 		}
 		if !drawn {
 			t.Error("draw did not run, want the old image drawn after a failed upload")
-		}
-		if saves != 0 {
-			t.Errorf("snapshots = %d, want 0", saves)
 		}
 	})
 }
@@ -607,7 +747,7 @@ func newClipApp(t *testing.T, shared bool, h *fakeHost) (*app, *session) {
 	t.Helper()
 	s, _, _ := connect(t, 320, 240)
 	t.Cleanup(s.close)
-	return &app{cfg: config{clipboard: shared}, s: s, host: h}, s
+	return &app{cfg: config{clipboard: shared}, s: s, win: &fakeWindow{}, host: h}, s
 }
 
 func TestAppClipboard(t *testing.T) {
@@ -631,16 +771,76 @@ func TestAppClipboard(t *testing.T) {
 			t.Errorf("message = %+v, want the clipboard text abc", m)
 		}
 	})
-	t.Run("not sent back after it was received", func(t *testing.T) {
-		h := &fakeHost{clip: "xyz"}
+	t.Run("applied on wake and not sent back on focus", func(t *testing.T) {
+		h := &fakeHost{clip: "old"}
 		a, s := newClipApp(t, true, h)
 		a.receiveClipboard("xyz")
-		if len(h.writes) != 1 || h.writes[0] != "xyz" {
-			t.Errorf("writes = %q, want the received text", h.writes)
+		if len(h.writes) != 0 {
+			t.Fatalf("receiveClipboard wrote %q off the event goroutine, want deferred until wake", h.writes)
+		}
+		if h.wakes.Load() != 1 {
+			t.Errorf("wakes = %d, want 1", h.wakes.Load())
+		}
+		a.onWake()
+		if !slices.Equal(h.writes, []string{"xyz"}) {
+			t.Errorf("writes after onWake = %q, want [xyz]", h.writes)
 		}
 		a.onFocus(ggwd.FocusEvent{Focused: true})
 		if len(s.out) != 0 {
 			t.Errorf("queued = %d messages, want 0", len(s.out))
+		}
+	})
+	t.Run("focus before wake applies pending guest clipboard without echoing stale host text", func(t *testing.T) {
+		h := &fakeHost{clip: "stale-host"}
+		a, s := newClipApp(t, true, h)
+		a.receiveClipboard("fresh-guest")
+		// Focus arrives before WakeEvent; sendClipboard applies pending text first.
+		a.onFocus(ggwd.FocusEvent{Focused: true})
+		if !slices.Equal(h.writes, []string{"fresh-guest"}) {
+			t.Errorf("writes = %q, want [fresh-guest]", h.writes)
+		}
+		if len(s.out) != 0 {
+			t.Errorf("queued = %d messages, want 0 (must not echo stale host text)", len(s.out))
+		}
+	})
+	t.Run("failed SetClipboardText keeps previous clip so focus does not echo", func(t *testing.T) {
+		h := &fakeHost{clip: "same", setClipErr: errors.New("NUL rejected")}
+		a, s := newClipApp(t, true, h)
+		a.clip = "same"
+		a.receiveClipboard("bad\x00text")
+		a.onWake()
+		a.onFocus(ggwd.FocusEvent{Focused: true})
+		if len(s.out) != 0 {
+			t.Errorf("queued = %d messages, want 0", len(s.out))
+		}
+	})
+	t.Run("concurrent receiveClipboard with onWake and onFocus is race-free", func(t *testing.T) {
+		h := &fakeHost{clip: "init"}
+		a, s := newClipApp(t, true, h)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for i := range 200 {
+				a.receiveClipboard(fmt.Sprintf("guest-%d", i))
+			}
+		}()
+		for range 200 {
+			a.onWake()
+			a.onFocus(ggwd.FocusEvent{Focused: true})
+		}
+		<-done
+		a.onWake()
+		if h.clip != "guest-199" {
+			t.Errorf("final desktop clipboard = %q, want %q", h.clip, "guest-199")
+		}
+		if len(s.out) != 0 {
+			// Every focus saw either "init" (if before first guest write, at most 1) or applied guest text.
+			for len(s.out) > 0 {
+				m := <-s.out
+				if m.text != "init" {
+					t.Errorf("unexpected echoed guest clipboard text %q", m.text)
+				}
+			}
 		}
 	})
 	t.Run("empty text sends nothing", func(t *testing.T) {

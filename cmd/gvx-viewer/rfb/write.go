@@ -18,7 +18,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"image"
-	"strings"
 )
 
 // ErrTextTooLong reports clipboard text that is above 1 MiB after the Latin-1 conversion.
@@ -80,9 +79,9 @@ func clampAxis(v, n int) int {
 // it converts the result to Latin-1. It returns ErrTextTooLong and sends
 // nothing when the converted text is above 1 MiB. It is safe for concurrent use.
 func (c *Conn) SendCutText(s string) error {
-	text := encodeLatin1(strings.ReplaceAll(s, "\r\n", "\n"))
-	if len(text) > maxText {
-		return ErrTextTooLong
+	text, err := encodeLatin1(s, maxText)
+	if err != nil {
+		return err
 	}
 	msg := make([]byte, 8, 8+len(text))
 	msg[0] = 6 // ClientCutText
@@ -91,15 +90,27 @@ func (c *Conn) SendCutText(s string) error {
 	return c.write(msg)
 }
 
-// encodeLatin1 converts s to Latin-1 bytes. A rune above U+00FF becomes '?'.
-// Each invalid byte of UTF-8 becomes '?' too, because it decodes to U+FFFD.
-func encodeLatin1(s string) []byte {
-	b := make([]byte, 0, len(s))
-	for _, r := range s {
+// encodeLatin1 converts s to Latin-1 bytes while replacing CRLF with LF. A rune
+// above U+00FF becomes '?'. Each invalid byte of UTF-8 becomes '?' too, because
+// it decodes to U+FFFD. It enforces limit before allocating oversized buffers
+// and returns ErrTextTooLong as soon as the output would exceed limit bytes.
+func encodeLatin1(s string, limit int) ([]byte, error) {
+	// Every output byte consumes at most 4 UTF-8 bytes (or 2 bytes for CRLF).
+	if len(s) > 4*limit {
+		return nil, ErrTextTooLong
+	}
+	b := make([]byte, 0, min(len(s), limit))
+	for i, r := range s {
+		if r == '\r' && i+1 < len(s) && s[i+1] == '\n' {
+			continue
+		}
+		if len(b) == limit {
+			return nil, ErrTextTooLong
+		}
 		if r > 0xff {
 			r = '?'
 		}
 		b = append(b, byte(r))
 	}
-	return b
+	return b, nil
 }

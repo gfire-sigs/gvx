@@ -20,7 +20,6 @@ import (
 	"image"
 	"image/color"
 	"image/png"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"testing"
@@ -130,8 +129,8 @@ func TestWriteAtomic(t *testing.T) {
 		if !bytes.Equal(got, data) {
 			t.Errorf("file holds %q, want %q", got, data)
 		}
-		if _, err := os.Stat(path + ".tmp"); !errors.Is(err, fs.ErrNotExist) {
-			t.Errorf("temporary file after the rename: err = %v, want it gone", err)
+		if files, err := os.ReadDir(dir); err != nil || len(files) != 1 {
+			t.Errorf("snapshot directory after rename: %v, %v", files, err)
 		}
 	})
 	t.Run("missing directory", func(t *testing.T) {
@@ -140,20 +139,15 @@ func TestWriteAtomic(t *testing.T) {
 			t.Error("writeAtomic into a missing directory succeeded, want an error")
 		}
 	})
-	t.Run("a temporary file that cannot be made keeps the old file", func(t *testing.T) {
-		dir := t.TempDir()
-		path := filepath.Join(dir, "frame.png")
-		if err := os.WriteFile(path, []byte("old"), 0o644); err != nil {
+	t.Run("leaves unrelated temporary files alone", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "frame.png")
+		if err := os.WriteFile(path+".tmp", []byte("old"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		// A directory at the temporary name makes the write fail before the file at path changes.
-		if err := os.Mkdir(path+".tmp", 0o755); err != nil {
+		if err := writeAtomic(path, []byte("new")); err != nil {
 			t.Fatal(err)
 		}
-		if err := writeAtomic(path, []byte("new")); err == nil {
-			t.Fatal("writeAtomic succeeded although the temporary name is a directory")
-		}
-		got, err := os.ReadFile(path)
+		got, err := os.ReadFile(path + ".tmp")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -171,8 +165,8 @@ func TestWriteAtomic(t *testing.T) {
 		if err := writeAtomic(path, []byte("new")); err == nil {
 			t.Fatal("writeAtomic over a directory succeeded, want an error")
 		}
-		if _, err := os.Stat(path + ".tmp"); !errors.Is(err, fs.ErrNotExist) {
-			t.Errorf("temporary file after the failed rename: err = %v, want it removed", err)
+		if files, err := os.ReadDir(dir); err != nil || len(files) != 1 {
+			t.Errorf("snapshot directory after failed rename: %v, %v", files, err)
 		}
 	})
 }

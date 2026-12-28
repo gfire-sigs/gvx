@@ -14,7 +14,10 @@
 
 package screen
 
-import "math"
+import (
+	"math"
+	"math/bits"
+)
 
 // Fit returns the scale and the offset that center a frame of fw x fh pixels
 // in a window of ww x wh pixels without distortion.
@@ -27,12 +30,23 @@ func Fit(fw, fh, ww, wh int) (scale, dx, dy float64) {
 	if fw <= 0 || fh <= 0 || ww <= 0 || wh <= 0 {
 		return 0, 0, 0
 	}
-	scale = min(float64(ww)/float64(fw), float64(wh)/float64(fh))
-	// The product fw*scale can round a little above ww. The floor then gives
-	// -1, so the max keeps the offset at 0.
-	dx = max(0, math.Floor((float64(ww)-float64(fw)*scale)/2))
-	dy = max(0, math.Floor((float64(wh)-float64(fh)*scale)/2))
-	return scale, dx, dy
+	// Compare ww/fw and wh/fh and compute floor((free)/2) in exact 128-bit
+	// integer arithmetic so FMA contraction on arm64 and rounding near exact
+	// integers produce identical results on every architecture.
+	aHi, aLo := bits.Mul64(uint64(ww), uint64(fh))
+	bHi, bLo := bits.Mul64(uint64(wh), uint64(fw))
+	if aHi < bHi || (aHi == bHi && aLo <= bLo) {
+		scale = float64(ww) / float64(fw)
+		diffLo, borrow := bits.Sub64(bLo, aLo, 0)
+		diffHi, _ := bits.Sub64(bHi, aHi, borrow)
+		q, _ := bits.Div64(diffHi, diffLo, uint64(fw))
+		return scale, 0, float64(q / 2)
+	}
+	scale = float64(wh) / float64(fh)
+	diffLo, borrow := bits.Sub64(aLo, bLo, 0)
+	diffHi, _ := bits.Sub64(aHi, bHi, borrow)
+	q, _ := bits.Div64(diffHi, diffLo, uint64(fh))
+	return scale, float64(q / 2), 0
 }
 
 // ToFrame converts a window position to a frame pixel. The result is clamped

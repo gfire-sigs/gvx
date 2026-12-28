@@ -565,8 +565,8 @@ func TestTouchSender(t *testing.T) {
 			time.Sleep(time.Second)
 			s.push(one(0, 9, 9))
 			time.Sleep(time.Second)
-			if f.isClosed() {
-				t.Error("the sender closed the connection after a refusal")
+			if !f.isClosed() {
+				t.Error("the sender kept the connection open after lifting contacts on a refusal")
 			}
 			s.close()
 			lists, _ := f.sent()
@@ -786,6 +786,22 @@ func TestTouchSender(t *testing.T) {
 			}
 			wantList(t, "last accepted", got[len(got)-1], a)
 		})
+	})
+	t.Run("take compacts the queue without drifting its backing array", func(t *testing.T) {
+		s := &touchSender{wake: make(chan struct{}, 1), quit: make(chan struct{})}
+		for i := range 200 {
+			s.push(one(uint32(i), 1, 2))
+			s.push(one(uint32(i+1000), 3, 4))
+			if _, ok := s.take(); !ok {
+				t.Fatalf("iter %d: first take failed", i)
+			}
+			if _, ok := s.take(); !ok {
+				t.Fatalf("iter %d: second take failed", i)
+			}
+		}
+		if cap(s.queue) > maxQueued {
+			t.Errorf("queue cap = %d, want at most %d", cap(s.queue), maxQueued)
+		}
 	})
 }
 

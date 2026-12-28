@@ -48,7 +48,10 @@ func run(args []string, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "gvx-viewer: %v\n", err)
 		return 1
 	}
-	defer s.close()
+	defer func() {
+		s.close()
+		s.wg.Wait()
+	}()
 
 	var touch *touchSender
 	if cfg.control != "" {
@@ -63,6 +66,7 @@ func run(args []string, stderr io.Writer) int {
 	}
 
 	a := &app{cfg: cfg, s: s, host: ggwdHost{}, touch: touch}
+	defer a.stopTimers()
 	if err := wdfx.Run(a, runOptions(cfg), nil); err != nil {
 		fmt.Fprintf(stderr, "gvx-viewer: %v\n", err)
 		return 1

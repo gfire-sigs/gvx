@@ -190,7 +190,7 @@ func TestSessionIncrementalRequests(t *testing.T) {
 
 		writeAll(t, server, pixelUpdate(0, 0, 10, 20, 30))
 		expectBytes(t, server, requestBytes(true, 320, 240))
-		fw, fh, parts, _ := s.take(320, 240)
+		fw, fh, parts := s.take(320, 240)
 		if fw != 320 || fh != 240 || len(parts) != 1 {
 			t.Fatalf("take after an update = %d x %d with %d parts, want 320 x 240 with 1 part", fw, fh, len(parts))
 		}
@@ -220,7 +220,7 @@ func TestSessionFullRequestAfterDesktopSize(t *testing.T) {
 		if got := wakes.Load(); got != 1 {
 			t.Errorf("wake count = %d, want 1", got)
 		}
-		fw, fh, parts, _ := s.take(160, 120)
+		fw, fh, parts := s.take(160, 120)
 		whole := image.Rect(0, 0, 160, 120)
 		if fw != 160 || fh != 120 || len(parts) != 1 || parts[0].rect != whole || len(parts[0].pix) != 160*120*4 {
 			t.Errorf("take after a size change = %d x %d, %d parts; want the whole 160 x 120 frame", fw, fh, len(parts))
@@ -439,7 +439,7 @@ func TestSessionLargeTextKeepsSession(t *testing.T) {
 func checkWholeTake(t *testing.T, s *session, w, h int) {
 	t.Helper()
 	whole := image.Rect(0, 0, 320, 240)
-	fw, fh, parts, _ := s.take(w, h)
+	fw, fh, parts := s.take(w, h)
 	if fw != 320 || fh != 240 || len(parts) != 1 || parts[0].rect != whole || len(parts[0].pix) != 320*240*4 {
 		t.Fatalf("take(%d, %d) = %d x %d, %d parts; want the whole frame", w, h, fw, fh, len(parts))
 	}
@@ -451,7 +451,7 @@ func TestSessionTake(t *testing.T) {
 
 		// The new frame is damaged as a whole.
 		checkWholeTake(t, s, 320, 240)
-		if _, _, parts, _ := s.take(320, 240); len(parts) != 0 {
+		if _, _, parts := s.take(320, 240); len(parts) != 0 {
 			t.Errorf("take without damage gave %d parts, want 0", len(parts))
 		}
 
@@ -467,7 +467,7 @@ func TestSessionTake(t *testing.T) {
 			t.Fatal(err)
 		}
 		sink.MarkDamage(rect)
-		_, _, parts, _ := s.take(320, 240)
+		_, _, parts := s.take(320, 240)
 		if len(parts) != 1 || parts[0].rect != rect || !bytes.Equal(parts[0].pix, want) {
 			t.Fatalf("damage take = %d parts, want the one part %v %x", len(parts), rect, want)
 		}
@@ -641,37 +641,79 @@ func TestHandshakeDeadline(t *testing.T) {
 	})
 }
 
-// TestSessionPainted verifies the painted flag of the frame. A resize clears it, and a
-// paint sets it. A call that fails changes nothing.
+// TestSessionPainted verifies that painted becomes true only when a complete update
+// finishes after a non-empty draw, that empty draws and failed calls do not paint,
+// and that Resize clears both painted and pending mid-update draws.
 func TestSessionPainted(t *testing.T) {
 	s, _, _ := connect(t, 320, 240)
 	defer s.close()
 	sink := lockedSink{s: s}
-	painted := func() bool {
-		_, _, _, p := s.take(320, 240)
-		return p
-	}
 
-	if painted() {
+	if s.paintedNow() {
 		t.Fatal("the new frame is painted, want black and not painted")
 	}
+	if _, _, _, ok := s.snapshotFrame(); ok {
+		t.Fatal("snapshotFrame succeeded before any update painted pixels")
+	}
+
+	// Empty draws must not set painted even after finishUpdate.
+	if err := sink.SetRow(0, 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.Fill(image.Rect(0, 0, 0, 5), [4]byte{1, 2, 3, 255}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sink.Copy(image.Rect(0, 0, 5, 0), image.Pt(0, 0)); err != nil {
+		t.Fatal(err)
+	}
+	s.finishUpdate()
+	if s.paintedNow() {
+		t.Error("painted = true after empty SetRow/Fill/Copy, want false")
+	}
+
+	// Mid-update SetRow must not expose painted before finishUpdate.
 	if err := sink.SetRow(0, 0, []byte{1, 2, 3, 255}); err != nil {
 		t.Fatal(err)
 	}
-	if !painted() {
-		t.Error("painted = false after SetRow, want true")
+	if s.paintedNow() {
+		t.Error("painted = true mid-update before finishUpdate, want false")
+	}
+	if _, _, _, ok := s.snapshotFrame(); ok {
+		t.Error("snapshotFrame succeeded mid-update before finishUpdate")
+	}
+	s.finishUpdate()
+	if !s.paintedNow() {
+		t.Error("painted = false after SetRow + finishUpdate, want true")
+	}
+	pix, w, h, ok := s.snapshotFrame()
+	if !ok || w != 320 || h != 240 || !bytes.Equal(pix[:4], []byte{1, 2, 3, 255}) {
+		t.Errorf("snapshotFrame = %dx%d ok=%v pix0=%x, want 320x240 ok=true 010203ff", w, h, ok, pix[:min(4, len(pix))])
+	}
+
+	// Resize clears painted and any pending paint from earlier in the same update.
+	if err := sink.SetRow(1, 0, []byte{4, 5, 6, 255}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, ok := s.snapshotFrame(); ok {
+		t.Error("snapshotFrame mixed the previous frame with a partial update")
 	}
 	if err := sink.Resize(160, 120); err != nil {
 		t.Fatal(err)
 	}
-	if painted() {
+	if s.paintedNow() {
 		t.Error("painted = true after Resize, want false")
 	}
+	s.finishUpdate()
+	if s.paintedNow() {
+		t.Error("painted = true after SetRow then Resize in the same update, want false")
+	}
+
 	if err := sink.Fill(image.Rect(0, 0, 2, 2), [4]byte{9, 9, 9, 255}); err != nil {
 		t.Fatal(err)
 	}
-	if !painted() {
-		t.Error("painted = false after Fill, want true")
+	s.finishUpdate()
+	if !s.paintedNow() {
+		t.Error("painted = false after Fill + finishUpdate, want true")
 	}
 	if err := sink.Resize(160, 120); err != nil {
 		t.Fatal(err)
@@ -679,8 +721,9 @@ func TestSessionPainted(t *testing.T) {
 	if err := sink.Copy(image.Rect(0, 0, 1, 1), image.Pt(1, 1)); err != nil {
 		t.Fatal(err)
 	}
-	if !painted() {
-		t.Error("painted = false after Copy, want true")
+	s.finishUpdate()
+	if !s.paintedNow() {
+		t.Error("painted = false after Copy + finishUpdate, want true")
 	}
 	if err := sink.Resize(160, 120); err != nil {
 		t.Fatal(err)
@@ -688,8 +731,21 @@ func TestSessionPainted(t *testing.T) {
 	if err := sink.SetRow(-1, 0, []byte{1, 2, 3, 255}); err == nil {
 		t.Fatal("SetRow outside the frame succeeded")
 	}
-	if painted() {
+	s.finishUpdate()
+	if s.paintedNow() {
 		t.Error("painted = true after a SetRow that failed, want false")
+	}
+}
+
+func TestSessionFailBeforeStart(t *testing.T) {
+	s, _, cc := connect(t, 320, 240)
+	errBoom := errors.New("early failure")
+	s.fail(errBoom)
+	if got := s.ended(); !errors.Is(got, errBoom) {
+		t.Errorf("ended() = %v, want %v", got, errBoom)
+	}
+	if n := cc.closes.Load(); n != 1 {
+		t.Errorf("Close calls = %d, want 1", n)
 	}
 }
 

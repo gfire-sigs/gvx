@@ -20,6 +20,7 @@ import (
 	"image"
 	"image/png"
 	"os"
+	"path/filepath"
 	"time"
 )
 
@@ -32,7 +33,7 @@ type snapAction int
 
 const (
 	snapWait    snapAction = iota // keep waiting
-	snapTake                      // take the snapshot in the next frame
+	snapTake                      // take the snapshot from the session frame
 	snapTimeout                   // close the window: no pixels came in time
 )
 
@@ -88,11 +89,10 @@ func encodePNG(pix []byte, w, h int) ([]byte, error) {
 	if w < 1 || h < 1 {
 		return nil, fmt.Errorf("the image size %d x %d is below 1 x 1", w, h)
 	}
-	if len(pix) != 4*w*h {
+	if w > len(pix)/4 || h > len(pix)/(4*w) || len(pix) != 4*w*h {
 		return nil, fmt.Errorf("the pixels are %d bytes, want %d for %d x %d", len(pix), 4*w*h, w, h)
 	}
-	img := image.NewNRGBA(image.Rect(0, 0, w, h))
-	copy(img.Pix, pix)
+	img := &image.NRGBA{Pix: pix, Stride: 4 * w, Rect: image.Rect(0, 0, w, h)}
 	var buf bytes.Buffer
 	if err := png.Encode(&buf, img); err != nil {
 		return nil, err
@@ -100,15 +100,13 @@ func encodePNG(pix []byte, w, h int) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// writeAtomic writes data to the temporary file path + ".tmp" in the directory of
-// path, then renames it to path. A failed write leaves the file at path unchanged.
-// On a failure after the temporary file is made, the temporary file is removed.
+// writeAtomic replaces path only after a complete write in the same directory.
 func writeAtomic(path string, data []byte) error {
-	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	f, err := os.CreateTemp(filepath.Dir(path), ".gvx-snapshot-*")
 	if err != nil {
 		return err
 	}
+	tmp := f.Name()
 	_, err = f.Write(data)
 	if closeErr := f.Close(); err == nil {
 		err = closeErr
@@ -138,32 +136,9 @@ func (a *app) snapNow(painted bool) snapAction {
 	return snapshotState(time.Since(a.started), a.cfg.snapshotAfter, painted)
 }
 
-// claimSnapshot reports whether the caller takes the snapshot now. It reads the
-// pixels of the image, which the snapshot file holds. It returns true one time only:
-// the first call that finds the snapshot due marks it as taken.
-func (a *app) claimSnapshot() bool {
-	if a.snapNow(a.painted) != snapTake {
-		return false
-	}
-	a.snapped = true
-	return true
-}
-
-// askSnapshot asks ggwd for one background frame. The snapshot is taken in that
-// frame, or in a frame of the window, whichever comes first.
-func (a *app) askSnapshot() {
-	if a.asked {
-		return
-	}
-	a.asked = true
-	a.host.RequestBackgroundFrame()
-}
-
 // snapshotWake applies the snapshot rules at a wake. The window closes when the
-// session has ended, or when no pixels came in time. The rules read the frame as the
-// session holds it now, not the last upload: a wake can come after a resize cleared
-// the frame, and no later frame may come. The background frame is asked for when the
-// snapshot is due.
+// session has ended, when no pixels came in time, or after the snapshot file is
+// written directly from the session frame.
 func (a *app) snapshotWake() {
 	if a.s.ended() != nil {
 		a.closeWindow()
@@ -174,16 +149,42 @@ func (a *app) snapshotWake() {
 		a.timedOut = true
 		a.closeWindow()
 	case snapTake:
-		a.askSnapshot()
+		a.takeSnapshot()
 	}
 }
 
-// saveSnapshot reads the image back, writes it as a PNG file, and closes the window.
-// It runs in a frame, after the newest parts reached the image.
-func (a *app) saveSnapshot() {
-	pix := make([]byte, 4*a.iw*a.ih)
-	a.img.ReadPixels(pix)
-	data, err := encodePNG(pix, a.iw, a.ih)
+// takeSnapshot copies the painted frame from the session, encodes and writes it
+// as a PNG file, and closes the window. If a concurrent resize cleared the frame
+// or the session ended before the copy, the snapshot stays untaken and the new
+// state is handled.
+func (a *app) takeSnapshot() {
+	if !a.snapshotOn() || a.closing || a.snapped {
+		return
+	}
+	pix, w, h, ok := a.s.snapshotFrame()
+	if !ok {
+		if a.s.ended() != nil {
+			a.closeWindow()
+		} else if a.snapNow(a.s.paintedNow()) == snapTimeout {
+			a.timedOut = true
+			a.closeWindow()
+		} else if a.updateDeadline.IsZero() {
+			a.updateDeadline = time.Now().Add(noUpdateLimit)
+			a.timers = append(a.timers, time.AfterFunc(noUpdateLimit, a.wake))
+		} else if !time.Now().Before(a.updateDeadline) {
+			a.snapErr = fmt.Errorf("framebuffer update did not finish within %s", noUpdateLimit)
+			a.closeWindow()
+		}
+		return
+	}
+	a.snapped = true
+	a.saveSnapshot(pix, w, h)
+}
+
+// saveSnapshot encodes pix as a w x h PNG, writes it atomically to the snapshot
+// path, and closes the window.
+func (a *app) saveSnapshot(pix []byte, w, h int) {
+	data, err := encodePNG(pix, w, h)
 	if err == nil {
 		err = writeAtomic(a.cfg.snapshot, data)
 	}

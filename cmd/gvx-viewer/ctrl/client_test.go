@@ -527,3 +527,51 @@ func TestWireErrorText(t *testing.T) {
 		t.Errorf("Error() = %q, want the quoted message %s", got, want)
 	}
 }
+
+// TestLiveControlInterop exercises Client against live pkg/gvx/control servers
+// started by pkg/gvx/control/viewer_interop_test.go. It skips when the test
+// socket environment variable is unset.
+func TestLiveControlInterop(t *testing.T) {
+	sock := os.Getenv("GVX_TEST_CONTROL_SOCKET")
+	if sock == "" {
+		t.Skip("GVX_TEST_CONTROL_SOCKET is not set")
+	}
+
+	t.Run("authenticated input.touch exchange", func(t *testing.T) {
+		c, err := Dial(sock)
+		if err != nil {
+			t.Fatalf("Dial(%q): %v", sock, err)
+		}
+		defer c.Close()
+
+		if err := c.Touch([]Contact{}); err != nil {
+			t.Fatalf("Touch(empty) = %v, want nil", err)
+		}
+		if err := c.Touch([]Contact{{ID: 0, X: 0, Y: 0}, {ID: 1, X: MaxCoordinate, Y: MaxCoordinate}}); err != nil {
+			t.Fatalf("Touch(two contacts) = %v, want nil", err)
+		}
+		wantCode(t, c.Touch([]Contact{{ID: 2, X: 16384, Y: 100}}), CodeBusy, true)
+		wantCode(t, c.Touch([]Contact{{ID: 3, X: 1, Y: 2}}), CodeLimitExceeded, true)
+		wantCode(t, c.Touch([]Contact{{ID: 4, X: 500, Y: 600}}), "INVALID_ARGUMENT", false)
+	})
+
+	if nocap := os.Getenv("GVX_TEST_CONTROL_NOCAPS_SOCKET"); nocap != "" {
+		t.Run("socket without input.touch is refused", func(t *testing.T) {
+			c, err := Dial(nocap)
+			if err == nil {
+				c.Close()
+			}
+			wantFailure(t, err, "does not allow input.touch")
+		})
+	}
+
+	if noauth := os.Getenv("GVX_TEST_CONTROL_NOAUTH_SOCKET"); noauth != "" {
+		t.Run("missing token fails with UNAUTHORIZED", func(t *testing.T) {
+			c, err := Dial(noauth)
+			if err == nil {
+				c.Close()
+			}
+			wantCode(t, err, "UNAUTHORIZED", false)
+		})
+	}
+}

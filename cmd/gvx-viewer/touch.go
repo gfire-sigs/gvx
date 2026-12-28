@@ -250,8 +250,9 @@ func (s *touchSender) take() ([]ctrl.Contact, bool) {
 		i = len(s.queue) - 1
 	}
 	list := s.queue[i]
-	clear(s.queue[:i+1])
-	s.queue = s.queue[i+1:]
+	n := copy(s.queue, s.queue[i+1:])
+	clear(s.queue[n:])
+	s.queue = s.queue[:n]
 	return list, true
 }
 
@@ -322,7 +323,9 @@ func (s *touchSender) next() ([]ctrl.Contact, bool) {
 			return list, true
 		}
 		if s.quitting() {
-			return nil, false
+			// The window may have queued its final release between take
+			// and close. No more lists can arrive after quit closes.
+			return s.take()
 		}
 	}
 }
@@ -381,10 +384,11 @@ func (s *touchSender) wait(d time.Duration) bool {
 }
 
 // fail stops the touch input after err, for the rest of the session. After a
-// refusal of the sandbox, the connection stays usable. Then fail sends the empty
-// list once, when the last accepted list holds a contact. After any other error,
-// such as a timeout, the state of the connection is unknown. Then fail closes the
-// connection and sends nothing. fail logs one line, unless close caused err.
+// refusal of the sandbox, the connection stays usable long enough to send the
+// empty list once when the last accepted list holds a contact, and then fail
+// closes the connection. After any other error, such as a timeout, the state of
+// the connection is unknown, so fail closes the connection without sending. fail
+// logs one line, unless close caused err.
 func (s *touchSender) fail(err error) {
 	s.mu.Lock()
 	s.stopped = true
@@ -393,10 +397,11 @@ func (s *touchSender) fail(err error) {
 	if errors.Is(err, errClosing) || s.closing.Load() {
 		return
 	}
-	if _, ok := errors.AsType[*ctrl.Error](err); !ok {
-		s.conn.Close()
-	} else if len(s.accepted) > 0 && s.conn.Touch([]ctrl.Contact{}) == nil {
-		s.accepted = []ctrl.Contact{}
+	if _, ok := errors.AsType[*ctrl.Error](err); ok && len(s.accepted) > 0 {
+		if s.conn.Touch([]ctrl.Contact{}) == nil {
+			s.accepted = []ctrl.Contact{}
+		}
 	}
+	s.conn.Close()
 	s.log(fmt.Sprintf("%v; the touch input stops for the rest of the session", err))
 }

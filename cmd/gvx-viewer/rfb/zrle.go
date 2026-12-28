@@ -25,6 +25,8 @@ import (
 const (
 	// maxBlock is the largest ZRLE block, in bytes.
 	maxBlock = 64 << 20
+	// keepBufCap is the largest retained ZRLE input buffer capacity across rectangles.
+	keepBufCap = 1 << 20
 	// maxUnread is the largest number of compressed bytes that may stay unread after a rectangle.
 	maxUnread = 1024
 	// tileSide is the width and the height of a full ZRLE tile, in pixels.
@@ -76,12 +78,8 @@ type zrle struct {
 	tile [tileSide * tileSide * 4]byte // one tile of R, G, B, and A
 }
 
-// readZRLE reads the ZRLE rectangle r and draws it on s. fw and fh are the size of the
-// frame before the rectangle.
-func (c *Conn) readZRLE(s Sink, r image.Rectangle, fw, fh int) error {
-	if err := validateRect("rectangle", r, fw, fh); err != nil {
-		return err
-	}
+// readZRLE reads the ZRLE rectangle r and draws it on s.
+func (c *Conn) readZRLE(s Sink, r image.Rectangle) error {
 	if err := c.appendZRLEBlock(); err != nil {
 		return err
 	}
@@ -93,7 +91,26 @@ func (c *Conn) readZRLE(s Sink, r image.Rectangle, fw, fh int) error {
 	if n := len(c.z.src.b); n > maxUnread {
 		return fmt.Errorf("rfb: %d unread ZRLE bytes after a rectangle, above the limit of %d bytes", n, maxUnread)
 	}
+	c.shrinkZRLEBuf()
 	return nil
+}
+
+// shrinkZRLEBuf releases a large ZRLE backing buffer after a rectangle finishes,
+// copying any unread tail bytes into a small slice so a transient multi-megabyte
+// block is not retained across subsequent frames.
+func (c *Conn) shrinkZRLEBuf() {
+	if cap(c.z.buf) <= keepBufCap {
+		return
+	}
+	if len(c.z.src.b) == 0 {
+		c.z.buf = nil
+		c.z.src.b = nil
+		return
+	}
+	small := make([]byte, len(c.z.src.b))
+	copy(small, c.z.src.b)
+	c.z.buf = small
+	c.z.src.b = small
 }
 
 // appendZRLEBlock reads the length and the bytes of one ZRLE block, and appends them to the
@@ -108,11 +125,13 @@ func (c *Conn) appendZRLEBlock() error {
 		return fmt.Errorf("rfb: the ZRLE block has %d bytes, above the limit of %d bytes", n, maxBlock)
 	}
 	left := len(c.z.src.b)
+	need := left + int(n)
 	buf := c.z.buf
-	if cap(buf) < left+int(n) {
-		buf = make([]byte, left+int(n))
+	if cap(buf) < need || (cap(buf) > keepBufCap && need <= keepBufCap) {
+		buf = make([]byte, need)
+	} else {
+		buf = buf[:need]
 	}
-	buf = buf[:left+int(n)]
 	copy(buf, c.z.src.b) // copy moves the unread bytes correctly when the arrays overlap
 	if _, err := io.ReadFull(c.br, buf[left:]); err != nil {
 		return fmt.Errorf("rfb: read a ZRLE block: %w", unexpectedEOF(err))
@@ -130,7 +149,7 @@ func (c *Conn) readZRLETiles(s Sink, r image.Rectangle) error {
 	if c.z.br == nil {
 		zr, err := zlib.NewReader(&c.z.src)
 		if err != nil {
-			return fmt.Errorf("rfb: open the ZRLE zlib stream: %w", err)
+			return fmt.Errorf("rfb: open the ZRLE zlib stream: %w", unexpectedEOF(err))
 		}
 		c.z.br = bufio.NewReader(zr)
 	}
@@ -203,7 +222,8 @@ func (c *Conn) readZRLEPacked(s Sink, tr image.Rectangle, n int) error {
 	bits := packedBits(n)
 	per := 8 / bits // the number of indexes in one byte
 	tw, th := tr.Dx(), tr.Dy()
-	row := make([]byte, (tw*bits+7)/8)
+	var rowBuf [tileSide / 2]byte // max packed row: 64 pixels * 4 bits / 8 = 32 bytes
+	row := rowBuf[:(tw*bits+7)/8]
 	for y := range th {
 		if err := c.readZ(row); err != nil {
 			return err

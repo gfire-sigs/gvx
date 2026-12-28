@@ -101,8 +101,7 @@ func send(addr string) error {
 	return waitFrame(c, w, h)
 }
 
-// waitFrame requests one full update of a w x h frame and reads the reply. The
-// reply must be a frame update, because the server answers in order.
+// waitFrame ignores asynchronous bell and clipboard messages until the update.
 func waitFrame(c *rfb.Conn, w, h int) error {
 	f, err := screen.NewFrame(w, h)
 	if err != nil {
@@ -111,12 +110,10 @@ func waitFrame(c *rfb.Conn, w, h int) error {
 	if err := c.RequestUpdate(false, f.Bounds()); err != nil {
 		return err
 	}
-	ev, _, err := c.ReadMessage(f)
-	if err != nil {
-		return err
+	for {
+		ev, _, err := c.ReadMessage(f)
+		if err != nil || ev == rfb.EventUpdate {
+			return err
+		}
 	}
-	if ev != rfb.EventUpdate {
-		return fmt.Errorf("the server sent event %d, want a frame update", ev)
-	}
-	return nil
 }

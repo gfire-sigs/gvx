@@ -41,7 +41,6 @@ type host interface {
 	Wake()
 	ClipboardText() (string, error)
 	SetClipboardText(text string) error
-	RequestBackgroundFrame()
 }
 
 var (
@@ -64,41 +63,40 @@ func (ggwdHost) ClipboardText() (string, error) { return ggwd.ClipboardText() }
 // SetClipboardText calls ggwd.SetClipboardText.
 func (ggwdHost) SetClipboardText(text string) error { return ggwd.SetClipboardText(text) }
 
-// RequestBackgroundFrame calls ggwd.RequestBackgroundFrame.
-func (ggwdHost) RequestBackgroundFrame() { ggwd.RequestBackgroundFrame() }
-
 // app is the ggwd handler of the viewer. ggwd calls it on its event goroutine,
 // which never reads or writes the network and never waits for the server.
 type app struct {
-	cfg     config
-	s       *session
-	win     window
-	host    host
-	img     *ggfx.Image
-	iw, ih  int     // size of img; zero before the first frame
-	pw, ph  int     // size of the screen in pixels
-	scale   float64 // pixels for each DIP
-	painted bool    // img holds painted pixels, as of the last upload
-	in      input
-	woken   atomic.Bool
-	dead    bool  // the title shows the end of the session
-	err     error // the error of the session when the window closed
-	clipMu  sync.Mutex
-	clip    string // last clipboard text that was sent or received
+	cfg    config
+	s      *session
+	win    window
+	host   host
+	img    *ggfx.Image
+	iw, ih int     // size of img; zero before the first frame
+	pw, ph int     // size of the screen in pixels
+	scale  float64 // pixels for each DIP
+	in     input
+	woken  atomic.Bool
+	dead   bool  // the title shows the end of the session
+	err    error // the error of the session when the window closed
+
+	clipMu         sync.Mutex
+	clipPending    string // guest clipboard text waiting for the event goroutine
+	hasClipPending bool   // whether clipPending is waiting to be applied
+	clip           string // last clipboard text sent or applied on the event goroutine
 
 	// The touch input, see touch.go. touch is nil without -control.
 	touch   *touchSender
 	touches touchState
 
 	// The snapshot run, see snapshot.go. started is the start of the session.
-	started  time.Time
-	timers   []*time.Timer
-	asked    bool  // a background frame is asked for the snapshot
-	snapped  bool  // the snapshot is claimed; it is taken one time
-	closing  bool  // the window is closing
-	saved    bool  // the snapshot file was written
-	snapErr  error // the snapshot file or its PNG failed
-	timedOut bool  // no pixels came in time
+	started        time.Time
+	timers         []*time.Timer
+	updateDeadline time.Time // bounds the wait for a partial update to finish
+	snapped        bool      // the snapshot is taken one time
+	closing        bool      // the window is closing
+	saved          bool      // the snapshot file was written
+	snapErr        error     // the snapshot file or its PNG failed
+	timedOut       bool      // no pixels came in time
 }
 
 // HandleEvent calls the method of the app for the kind of the event ev.
@@ -110,8 +108,6 @@ func (a *app) HandleEvent(ev ggwd.Event) error {
 		a.onWake()
 	case ggwd.FrameEvent:
 		return a.onFrame(ev)
-	case ggwd.BackgroundFrameEvent:
-		a.onBackground()
 	case ggwd.ResizeEvent:
 		a.onResize()
 	case ggwd.KeyEvent:
@@ -182,8 +178,8 @@ func windowTitle(cfg config, desktop string) string {
 
 // frameFits returns an error when a frame of fw x fh pixels is above the limit on
 // one side. The limit is ggfx.MaxImageSize, which is zero before the graphics
-// backend starts. The app uploads a frame only in a frame or a background frame
-// event, and both come after the start event.
+// backend starts. The app uploads a frame only in a frame event, which comes
+// after the start event.
 func frameFits(fw, fh, limit int) error {
 	if fw <= limit && fh <= limit {
 		return nil
@@ -213,11 +209,14 @@ func (a *app) clearWake() {
 	a.woken.Store(false)
 }
 
-// onWake clears the pending wake. It sets the title to the end of the session, once,
-// unless the window is closing. A snapshot run applies its rules. A window that is
-// closing gets no frame request.
+// onWake clears the pending wake, applies any queued guest clipboard text, updates
+// the title after disconnect, and applies snapshot rules. A window that is closing
+// gets no frame request.
 func (a *app) onWake() {
 	a.clearWake()
+	if a.cfg.clipboard && !a.closing {
+		a.applyPendingClipboard()
+	}
 	if err := a.s.ended(); err != nil && !a.dead && !a.closing {
 		a.dead = true
 		a.win.SetTitle(cleanTitle("gvx-viewer: disconnected: " + err.Error()))
@@ -230,10 +229,9 @@ func (a *app) onWake() {
 	}
 }
 
-// onFrame uploads the changed parts of the frame, draws the image in the window, and
-// takes the snapshot when it is due. A frame that the GPU cannot hold ends the
-// session, and the old image stays on the screen. A frame without a surface of the
-// ggfx renderer gives errNoSurface.
+// onFrame uploads the changed parts of the frame and draws the image in the window.
+// A frame that the GPU cannot hold ends the session, and the old image stays on the
+// screen. A frame without a surface of the ggfx renderer gives errNoSurface.
 func (a *app) onFrame(ev ggwd.FrameEvent) error {
 	view, ok := wdfx.Frame(ev)
 	if !ok {
@@ -242,32 +240,18 @@ func (a *app) onFrame(ev ggwd.FrameEvent) error {
 	b := view.Screen.Bounds()
 	a.pw, a.ph = b.Dx(), b.Dy()
 	a.scale = ev.Scale
-	a.present(func() { a.draw(view.Screen) }, a.saveSnapshot)
+	a.present(func() { a.draw(view.Screen) })
 	return nil
 }
 
-// onBackground uploads the changed parts of the frame and takes the snapshot when it
-// is due. A background frame runs when the window draws no frame, so it has no screen.
-func (a *app) onBackground() {
-	a.present(nil, a.saveSnapshot)
-}
-
-// snapshotter takes the snapshot of the image. present calls it, and a test passes a fake.
-type snapshotter func()
-
-// present uploads the changed parts of the frame, calls draw when it is not nil, and
-// takes the snapshot when it is due. The snapshot comes after the draw, and only
-// after a good upload. An upload that fails ends the session and takes no snapshot.
-func (a *app) present(draw func(), save snapshotter) {
-	err := a.upload()
-	if err != nil {
+// present uploads the changed parts of the frame and calls draw when it is not nil.
+// An upload that fails ends the session and keeps drawing the previous image.
+func (a *app) present(draw func()) {
+	if err := a.upload(); err != nil {
 		a.s.fail(err)
 	}
 	if draw != nil {
 		draw()
-	}
-	if err == nil && a.claimSnapshot() {
-		save()
 	}
 }
 
@@ -275,7 +259,7 @@ func (a *app) present(draw func(), save snapshotter) {
 // size makes a new image. It returns an error when the GPU cannot hold the frame,
 // and then the old image stays.
 func (a *app) upload() error {
-	fw, fh, parts, painted := a.s.take(a.iw, a.ih)
+	fw, fh, parts := a.s.take(a.iw, a.ih)
 	if fw != a.iw || fh != a.ih {
 		if err := frameFits(fw, fh, ggfx.MaxImageSize()); err != nil {
 			return err
@@ -289,7 +273,6 @@ func (a *app) upload() error {
 	for _, p := range parts {
 		a.img.SubImage(p.rect).(*ggfx.Image).WritePixels(p.pix)
 	}
-	a.painted = painted
 	return nil
 }
 
@@ -415,31 +398,49 @@ func (a *app) onFocus(ev ggwd.FocusEvent) {
 	}
 }
 
-// sendClipboard sends the clipboard text of the desktop when it differs from the
-// last text that was sent or received.
+// sendClipboard applies any queued guest clipboard text first, then sends the
+// clipboard text of the desktop when it differs from the last text sent or applied.
+// It runs only on the event goroutine.
 func (a *app) sendClipboard() {
+	a.applyPendingClipboard()
 	text, err := a.host.ClipboardText()
 	if err != nil || text == "" {
 		return
 	}
-	a.clipMu.Lock()
-	changed := text != a.clip
-	a.clip = text
-	a.clipMu.Unlock()
-	if changed {
-		a.s.send([]message{{kind: msgText, text: text}})
+	if text == a.clip {
+		return
 	}
+	a.clip = text
+	a.s.send([]message{{kind: msgText, text: text}})
 }
 
-// receiveClipboard stores the clipboard text of the server and puts it on the
-// clipboard of the desktop. It runs on the reader goroutine of the session.
+// receiveClipboard queues the clipboard text of the server for the event goroutine
+// and wakes the app. It runs on the reader goroutine of the session.
 func (a *app) receiveClipboard(text string) {
 	a.clipMu.Lock()
-	a.clip = text
+	a.clipPending = text
+	a.hasClipPending = true
+	a.clipMu.Unlock()
+	a.wake()
+}
+
+// applyPendingClipboard writes any queued server clipboard text to the desktop
+// clipboard and records it in a.clip. It runs only on the event goroutine.
+func (a *app) applyPendingClipboard() {
+	a.clipMu.Lock()
+	if !a.hasClipPending {
+		a.clipMu.Unlock()
+		return
+	}
+	text := a.clipPending
+	a.clipPending = ""
+	a.hasClipPending = false
 	a.clipMu.Unlock()
 	// The desktop refuses some text, such as text with a NUL character on Windows.
-	// The session continues without the text.
-	_ = a.host.SetClipboardText(text)
+	// Keep a.clip unchanged on failure so focus does not echo stale text.
+	if err := a.host.SetClipboardText(text); err == nil {
+		a.clip = text
+	}
 }
 
 // onClosed records that the window closed. It lifts the touches, stops the snapshot

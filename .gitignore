@@ -41,6 +41,7 @@ go.work.sum
 /licenses
 /licenses.exe
 /cmd/gvx-viewer/gvx-viewer
+/cmd/gvx-viewer/gvx-viewer.exe
 
 # Renderer bundle and caches of scripts/gpu/build-renderer.sh
 /build/

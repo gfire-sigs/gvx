@@ -72,12 +72,15 @@ type session struct {
 	cut  func(string)   // receives the clipboard text of the server; may be nil
 	wg   sync.WaitGroup // reader and writer
 
-	mu      sync.Mutex    // protects the fields below
-	frame   *screen.Frame // replaced by Resize
-	closed  bool
-	err     error
-	resized bool // the frame was resized since the last update was read
-	painted bool // a pixel was painted since the frame was last resized
+	mu             sync.Mutex    // protects the fields below
+	frame          *screen.Frame // replaced by Resize
+	closed         bool
+	err            error
+	resized        bool // the frame was resized since the last update ended
+	pendingPainted bool // a pixel was painted during the in-progress update since the last resize
+	painted        bool // a complete update painted pixels since the frame was last resized
+	wantSnapshot   bool // save the next complete frame before decoding another update
+	snapshot       *image.NRGBA
 }
 
 // dial connects to the RFB server at addr and runs the handshake.
@@ -179,7 +182,9 @@ func (s *session) fail(err error) {
 	close(s.done)
 	s.mu.Unlock()
 	s.nc.Close()
-	s.wake()
+	if s.wake != nil {
+		s.wake()
+	}
 }
 
 // close ends the session without an error and closes the connection. It does
@@ -203,10 +208,10 @@ func (s *session) ended() error {
 	return s.err
 }
 
-// take returns the size of the frame, the parts that changed since the last call,
-// and whether the frame holds painted pixels. When the size of the frame differs
-// from w x h, the whole frame is the one part. Each part holds a copy of its pixels.
-func (s *session) take(w, h int) (fw, fh int, parts []part, painted bool) {
+// take returns the size of the frame and the parts that changed since the last call.
+// When the size of the frame differs from w x h, the whole frame is the one part.
+// Each part holds a copy of its pixels.
+func (s *session) take(w, h int) (fw, fh int, parts []part) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rects := s.frame.TakeDamage()
@@ -217,7 +222,27 @@ func (s *session) take(w, h int) (fw, fh int, parts []part, painted bool) {
 	for _, r := range rects {
 		parts = append(parts, part{rect: r, pix: s.frame.Read(r)})
 	}
-	return fw, fh, parts, s.painted
+	return fw, fh, parts
+}
+
+// snapshotFrame returns a copy of the whole frame and its dimensions when the
+// session is active and a complete update has painted pixels since the last resize.
+func (s *session) snapshotFrame() (pix []byte, w, h int, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || !s.painted {
+		return nil, 0, 0, false
+	}
+	if img := s.snapshot; img != nil {
+		s.snapshot = nil
+		return img.Pix, img.Rect.Dx(), img.Rect.Dy(), true
+	}
+	if s.pendingPainted {
+		s.wantSnapshot = true
+		return nil, 0, 0, false
+	}
+	b := s.frame.Bounds()
+	return s.frame.Read(b), b.Dx(), b.Dy(), true
 }
 
 // read reads the server messages until the session ends. It asks for the frame
@@ -238,7 +263,7 @@ func (s *session) read() {
 		}
 		switch ev {
 		case rfb.EventUpdate:
-			resized := s.takeResized()
+			resized := s.finishUpdate()
 			s.wakeApp()
 			if err := s.requestFrame(!resized); err != nil {
 				s.fail(err)
@@ -255,6 +280,9 @@ func (s *session) read() {
 // wakeApp wakes the app unless the session has ended. The test of done and the wake
 // are not one step, so a wake can still come after close. The app ignores that wake.
 func (s *session) wakeApp() {
+	if s.wake == nil {
+		return
+	}
 	select {
 	case <-s.done:
 	default:
@@ -262,10 +290,20 @@ func (s *session) wakeApp() {
 	}
 }
 
-// takeResized reports whether the frame was resized since the last call, and clears the mark.
-func (s *session) takeResized() bool {
+// finishUpdate commits any pixels painted during the update that just ended,
+// reports whether the frame was resized during that update, and clears the marks.
+func (s *session) finishUpdate() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.pendingPainted {
+		s.painted = true
+		s.pendingPainted = false
+		if s.wantSnapshot {
+			b := s.frame.Bounds()
+			s.snapshot = &image.NRGBA{Pix: s.frame.Read(b), Stride: 4 * b.Dx(), Rect: b}
+			s.wantSnapshot = false
+		}
+	}
 	resized := s.resized
 	s.resized = false
 	return resized
@@ -330,7 +368,9 @@ func (k lockedSink) SetRow(x, y int, rgba []byte) error {
 	if err := k.s.frame.SetRow(x, y, rgba); err != nil {
 		return err
 	}
-	k.s.painted = true
+	if len(rgba) > 0 {
+		k.s.pendingPainted = true
+	}
 	return nil
 }
 
@@ -341,7 +381,9 @@ func (k lockedSink) Fill(r image.Rectangle, c [4]byte) error {
 	if err := k.s.frame.Fill(r, c); err != nil {
 		return err
 	}
-	k.s.painted = true
+	if !r.Empty() {
+		k.s.pendingPainted = true
+	}
 	return nil
 }
 
@@ -352,7 +394,9 @@ func (k lockedSink) Copy(dst image.Rectangle, src image.Point) error {
 	if err := k.s.frame.Copy(dst, src); err != nil {
 		return err
 	}
-	k.s.painted = true
+	if !dst.Empty() {
+		k.s.pendingPainted = true
+	}
 	return nil
 }
 
@@ -367,7 +411,9 @@ func (k lockedSink) Resize(w, h int) error {
 	defer k.s.mu.Unlock()
 	k.s.frame = f
 	k.s.resized = true
+	k.s.snapshot = nil
 	k.s.painted = false
+	k.s.pendingPainted = false
 	return nil
 }
 

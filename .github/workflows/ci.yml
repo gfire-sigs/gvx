@@ -159,13 +159,14 @@ jobs:
           go test -count=1 ./...
       - name: Select the viewer module
         # The module cmd/gvx-viewer has its own go.mod and imports no root package.
-        # Only a change to the module or to this workflow can break it, so every other change skips it.
+        # Changes to the viewer module, the control protocol server, or this workflow
+        # run its tests, cross-builds, and live control wire interoperability check.
         id: viewer
         env:
           EVENT: ${{ github.event_name }}
           BEFORE: ${{ github.event.before }}
         run: |
-          if [ "$EVENT" = workflow_dispatch ]; then
+          if [ "$EVENT" = workflow_dispatch ] || [ "$GITHUB_REF_TYPE" = tag ]; then
             echo run=true >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -175,7 +176,7 @@ jobs:
             git fetch --depth=1 origin "$BEFORE"
             base=$BEFORE
           fi
-          if git diff --name-only "$base" HEAD | grep -qE '^(cmd/gvx-viewer/|\.github/workflows/ci\.yml$)'; then
+          if git diff --name-only "$base" HEAD | grep -qE '^(cmd/gvx-viewer/|pkg/gvx/control/|\.github/workflows/ci\.yml$)'; then
             echo run=true >> "$GITHUB_OUTPUT"
           else
             echo run=false >> "$GITHUB_OUTPUT"
@@ -184,12 +185,17 @@ jobs:
         # The tests open no window, so they need no display.
         if: steps.viewer.outputs.run == 'true'
         working-directory: cmd/gvx-viewer
+        env:
+          GOWORK: off
         run: |
           go vet ./...
           go test -race -count=1 ./...
           for target in windows/amd64 windows/arm64 darwin/arm64 linux/amd64 linux/arm64; do
             GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 go build ./...
           done
+      - name: Test viewer control wire interoperability
+        if: steps.viewer.outputs.run == 'true'
+        run: go test -race -count=1 -run '^TestViewerCtrlLiveInterop$' ./pkg/gvx/control
 
   build:
     name: build, vet, and lint (${{ matrix.label }})

@@ -119,9 +119,9 @@ wait_ready() {
 }
 
 (cd "$root" && go build -o "$TMP/rungvx$exe" ./cmd/rungvx)
-(cd "$mod" && go build -o "$TMP/gvx-viewer$exe" . &&
-	go build -o "$TMP/checkpng$exe" ./gate/checkpng &&
-	go build -o "$TMP/sendkeys$exe" ./gate/sendkeys)
+(cd "$mod" && GOWORK=off go build -o "$TMP/gvx-viewer$exe" . &&
+	GOWORK=off go build -o "$TMP/checkpng$exe" ./gate/checkpng &&
+	GOWORK=off go build -o "$TMP/sendkeys$exe" ./gate/sendkeys)
 
 cp "$here/guest.sh" "$TMP/out/guest.sh"
 cache_args=()

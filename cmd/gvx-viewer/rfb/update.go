@@ -23,6 +23,13 @@ import (
 	"strings"
 )
 
+// maxUpdatePixels is the largest total number of decoded pixels permitted in a
+// single FramebufferUpdate message (two full maxSide x maxSide frames).
+const maxUpdatePixels int64 = 2 * maxSide * maxSide
+
+// ErrUpdateTooLarge reports a FramebufferUpdate whose rectangles exceed maxUpdatePixels.
+var ErrUpdateTooLarge = errors.New("rfb: FramebufferUpdate exceeds the pixel limit")
+
 // errTwoResizes reports a FramebufferUpdate with a second DesktopSize rectangle.
 var errTwoResizes = errors.New("rfb: two DesktopSize rectangles in one update")
 
@@ -104,9 +111,10 @@ func (c *Conn) readUpdate(s Sink) error {
 		return fmt.Errorf("rfb: read the rectangle count: %w", err)
 	}
 	resized := false // a DesktopSize rectangle was read in this update
+	var updatePixels int64
 	for range int(n) {
 		fw, fh := c.Size() // a DesktopSize rectangle before this one changes the size
-		if err := c.readRect(s, fw, fh, &resized); err != nil {
+		if err := c.readRect(s, fw, fh, &resized, &updatePixels); err != nil {
 			return err
 		}
 	}
@@ -116,7 +124,7 @@ func (c *Conn) readUpdate(s Sink) error {
 // readRect reads one rectangle and draws it on s. fw and fh are the size of the
 // frame before the rectangle. resized is set by a DesktopSize rectangle, and a second
 // one in the same update is an error. It marks the damage after the rectangle is drawn.
-func (c *Conn) readRect(s Sink, fw, fh int, resized *bool) error {
+func (c *Conn) readRect(s Sink, fw, fh int, resized *bool, updatePixels *int64) error {
 	var hdr [12]byte
 	if _, err := io.ReadFull(c.br, hdr[:]); err != nil {
 		return fmt.Errorf("rfb: read a rectangle header: %w", err)
@@ -131,11 +139,17 @@ func (c *Conn) readRect(s Sink, fw, fh int, resized *bool) error {
 	var err error
 	switch enc {
 	case encRaw:
-		err = c.readRaw(s, r, fw, fh)
+		if err = c.checkPixelRect(r, fw, fh, updatePixels); err == nil {
+			err = c.readRaw(s, r)
+		}
 	case encCopyRect:
-		err = c.readCopyRect(s, r, fw, fh)
+		if err = c.checkPixelRect(r, fw, fh, updatePixels); err == nil {
+			err = c.readCopyRect(s, r, fw, fh)
+		}
 	case encZRLE:
-		err = c.readZRLE(s, r, fw, fh)
+		if err = c.checkPixelRect(r, fw, fh, updatePixels); err == nil {
+			err = c.readZRLE(s, r)
+		}
 	case encDesktopSize:
 		if *resized {
 			return errTwoResizes
@@ -152,6 +166,20 @@ func (c *Conn) readRect(s Sink, fw, fh int, resized *bool) error {
 	return nil
 }
 
+// checkPixelRect validates that r lies inside a frame of fw x fh pixels and charges
+// its pixel count against the per-update budget.
+func (c *Conn) checkPixelRect(r image.Rectangle, fw, fh int, updatePixels *int64) error {
+	if err := validateRect("rectangle", r, fw, fh); err != nil {
+		return err
+	}
+	pixels := int64(r.Dx()) * int64(r.Dy())
+	if *updatePixels+pixels > maxUpdatePixels {
+		return fmt.Errorf("%w: %d pixels exceeds the limit of %d", ErrUpdateTooLarge, *updatePixels+pixels, maxUpdatePixels)
+	}
+	*updatePixels += pixels
+	return nil
+}
+
 // validateRect returns an error that names what when r does not lie inside a frame of fw x fh pixels.
 func validateRect(what string, r image.Rectangle, fw, fh int) error {
 	if r.Min.X < 0 || r.Min.Y < 0 || r.Max.X > fw || r.Max.Y > fh {
@@ -162,10 +190,7 @@ func validateRect(what string, r image.Rectangle, fw, fh int) error {
 
 // readRaw reads the pixels of a Raw rectangle r and draws them row by row.
 // Each pixel has 4 bytes. The fourth byte is unused by the server, so it becomes 255.
-func (c *Conn) readRaw(s Sink, r image.Rectangle, fw, fh int) error {
-	if err := validateRect("rectangle", r, fw, fh); err != nil {
-		return err
-	}
+func (c *Conn) readRaw(s Sink, r image.Rectangle) error {
 	if r.Empty() {
 		return nil
 	}
@@ -186,9 +211,6 @@ func (c *Conn) readRaw(s Sink, r image.Rectangle, fw, fh int) error {
 
 // readCopyRect copies the source rectangle to r. The source position follows the header.
 func (c *Conn) readCopyRect(s Sink, r image.Rectangle, fw, fh int) error {
-	if err := validateRect("rectangle", r, fw, fh); err != nil {
-		return err
-	}
 	sx, err := readU16(c.br)
 	if err != nil {
 		return fmt.Errorf("rfb: read the source x of a CopyRect: %w", err)
@@ -200,6 +222,9 @@ func (c *Conn) readCopyRect(s Sink, r image.Rectangle, fw, fh int) error {
 	src := image.Rect(int(sx), int(sy), int(sx)+r.Dx(), int(sy)+r.Dy())
 	if err := validateRect("CopyRect source", src, fw, fh); err != nil {
 		return err
+	}
+	if r.Empty() {
+		return nil
 	}
 	if err := s.Copy(r, image.Pt(int(sx), int(sy))); err != nil {
 		return fmt.Errorf("rfb: draw: %w", err)
@@ -213,12 +238,12 @@ func (c *Conn) readDesktopSize(s Sink, w, h int) (image.Rectangle, error) {
 	if err := checkSize(w, h); err != nil {
 		return image.Rectangle{}, err
 	}
-	c.smu.Lock()
-	c.w, c.h = w, h
-	c.smu.Unlock()
 	if err := s.Resize(w, h); err != nil {
 		return image.Rectangle{}, fmt.Errorf("rfb: draw: %w", err)
 	}
+	c.smu.Lock()
+	c.w, c.h = w, h
+	c.smu.Unlock()
 	return image.Rect(0, 0, w, h), nil
 }
 

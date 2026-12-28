@@ -243,6 +243,10 @@ func TestWriteCutText(t *testing.T) {
 			"CRLF becomes LF and a lone CR stays", "a\r\nb\rc\n",
 			[]byte{6, 0, 0, 0, 0, 0, 0, 6, 'a', '\n', 'b', '\r', 'c', '\n'},
 		},
+		{
+			"double CR before LF keeps the first CR", "\r\r\n",
+			[]byte{6, 0, 0, 0, 0, 0, 0, 2, '\r', '\n'},
+		},
 		{"invalid UTF-8 is a question mark", "\xc3", []byte{6, 0, 0, 0, 0, 0, 0, 1, '?'}},
 		{"rune above U+FFFF is a question mark", "\U0001F600", []byte{6, 0, 0, 0, 0, 0, 0, 1, '?'}},
 	} {
@@ -284,6 +288,26 @@ func TestWriteCutText(t *testing.T) {
 			t.Fatalf("SendCutText: %v", err)
 		}
 		wantWrites(t, rec, cutMsg(append(bytes.Repeat([]byte{'x'}, 1048575), '\n')))
+	})
+	t.Run("CRLF past the limit fails", func(t *testing.T) {
+		c, rec := newWriteConn(640, 480)
+		if err := c.SendCutText(strings.Repeat("x", 1048576) + "\r\n"); !errors.Is(err, ErrTextTooLong) {
+			t.Errorf("error = %v, want ErrTextTooLong", err)
+		}
+		wantWrites(t, rec, nil)
+	})
+	t.Run("5 MiB input is rejected without allocating output buffer", func(t *testing.T) {
+		c, rec := newWriteConn(640, 480)
+		huge := strings.Repeat("x", 5<<20)
+		allocs := testing.AllocsPerRun(5, func() {
+			if err := c.SendCutText(huge); !errors.Is(err, ErrTextTooLong) {
+				t.Errorf("error = %v, want ErrTextTooLong", err)
+			}
+		})
+		if allocs != 0 {
+			t.Errorf("SendCutText(5 MiB) made %v allocs, want 0", allocs)
+		}
+		wantWrites(t, rec, nil)
 	})
 }
 

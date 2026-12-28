@@ -849,6 +849,19 @@ func TestZRLEErrors(t *testing.T) {
 		}
 	})
 
+	t.Run("zero-byte first block wraps unexpected EOF", func(t *testing.T) {
+		msg := concat(updateHead(1), rectHeader(0, 0, 1, 1, encZRLE), be32(0))
+		c := updateConn(msg, 4, 3)
+		_, _, err := c.ReadMessage(newMemSink(4, 3))
+		wantZRLEError(t, err, "open the ZRLE zlib stream")
+		if errors.Is(err, io.EOF) {
+			t.Errorf("error %q wraps io.EOF, want io.ErrUnexpectedEOF", err)
+		}
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Errorf("error %q does not wrap io.ErrUnexpectedEOF", err)
+		}
+	})
+
 	t.Run("block of random bytes that is not zlib", func(t *testing.T) {
 		rng := rand.New(rand.NewPCG(61, 62))
 		raw := randBytes(rng, 32)
@@ -916,6 +929,53 @@ func TestZRLEErrors(t *testing.T) {
 			t.Errorf("the sink got calls %q, want none", s.calls)
 		}
 	})
+}
+
+// TestZRLEBufferShrinksAfterLargeBlock verifies that a transient ZRLE block
+// larger than keepBufCap is released once decoded and does not break later blocks.
+func TestZRLEBufferShrinksAfterLargeBlock(t *testing.T) {
+	// A 1024 x 512 rectangle of raw tiles is 1024*512*3 = 1.5 MiB uncompressed;
+	// stored zlib blocks (level 0) keep the compressed block above keepBufCap (1 MiB).
+	enc := newZRLEEnc(0)
+	rect := image.Rect(0, 0, 1024, 512)
+	tiles := splitTiles(rect)
+	var bigTiles []byte
+	for _, tr := range tiles {
+		raw := make([]byte, 1+tr.Dx()*tr.Dy()*3)
+		raw[0] = zrleRaw
+		raw[1], raw[2], raw[3] = 0x11, 0x22, 0x33
+		bigTiles = append(bigTiles, raw...)
+	}
+	bigBlock := enc.block(bigTiles)
+	if len(bigBlock)-4 <= keepBufCap {
+		t.Fatalf("test block is %d bytes, want > %d", len(bigBlock)-4, keepBufCap)
+	}
+	smallBlock := enc.block(zSolidTile(zrgb{0xaa, 0xbb, 0xcc}))
+
+	msg := concat(
+		zrleMsg(rect, bigBlock),
+		zrleMsg(image.Rect(0, 0, 2, 2), smallBlock),
+	)
+	c := updateConn(msg, 1024, 512)
+	s := newMemSink(1024, 512)
+
+	if _, _, err := c.ReadMessage(s); err != nil {
+		t.Fatalf("first ReadMessage: %v", err)
+	}
+	if cap(c.z.buf) > keepBufCap {
+		t.Errorf("cap(c.z.buf) = %d after large block, want <= %d", cap(c.z.buf), keepBufCap)
+	}
+	if got := s.pixel(0, 0); got != [4]byte{0x11, 0x22, 0x33, 255} {
+		t.Errorf("pixel (0,0) = % x, want 11 22 33 ff", got)
+	}
+
+	if _, _, err := c.ReadMessage(s); err != nil {
+		t.Fatalf("second ReadMessage: %v", err)
+	}
+	if got := s.pixel(0, 0); got != [4]byte{0xaa, 0xbb, 0xcc, 255} {
+		t.Errorf("pixel (0,0) after second block = % x, want aa bb cc ff", got)
+	}
+	expectEnd(t, c, s)
 }
 
 // TestZRLESinkError verifies that an error of the sink is wrapped with "rfb: draw: ".

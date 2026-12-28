@@ -318,6 +318,86 @@ func TestUpdateCopyRect(t *testing.T) {
 	expectEnd(t, c, s)
 }
 
+// TestUpdateCopyRectEmpty reads an empty CopyRect followed by a real pixel.
+// The empty CopyRect consumes its 4-byte source coordinate payload and validates
+// source bounds, but does not invoke s.Copy.
+func TestUpdateCopyRectEmpty(t *testing.T) {
+	msg := concat(
+		updateHead(3),
+		rectHeader(0, 0, 0, 2, encCopyRect), be16(1), be16(1),
+		rectHeader(0, 0, 2, 0, encCopyRect), be16(1), be16(1),
+		rectHeader(2, 2, 1, 1, encRaw), []byte{4, 5, 6, 0},
+	)
+	c := updateConn(msg, 4, 4)
+	s := newMemSink(4, 4)
+	ev, _, err := c.ReadMessage(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev != EventUpdate {
+		t.Errorf("ReadMessage = %v, want EventUpdate", ev)
+	}
+	wantCalls := []string{"damage (0,0)-(0,2)", "damage (0,0)-(2,0)", "row 2,2", "damage (2,2)-(3,3)"}
+	if !slices.Equal(s.calls, wantCalls) {
+		t.Errorf("calls %q, want %q", s.calls, wantCalls)
+	}
+	if got := s.pixel(2, 2); got != [4]byte{4, 5, 6, 255} {
+		t.Errorf("pixel (2,2) = % x, want 04 05 06 ff", got)
+	}
+	expectEnd(t, c, s)
+}
+
+// noopSink accepts every call without allocating a framebuffer, for budget tests.
+type noopSink struct{ copies int }
+
+func (n *noopSink) SetRow(int, int, []byte) error       { return nil }
+func (n *noopSink) Fill(image.Rectangle, [4]byte) error { return nil }
+func (n *noopSink) Copy(image.Rectangle, image.Point) error {
+	n.copies++
+	return nil
+}
+func (n *noopSink) Resize(int, int) error      { return nil }
+func (n *noopSink) MarkDamage(image.Rectangle) {}
+
+// TestUpdatePixelLimit verifies that a FramebufferUpdate exceeding maxUpdatePixels
+// fails immediately with ErrUpdateTooLarge before reading the offending rectangle body.
+func TestUpdatePixelLimit(t *testing.T) {
+	t.Run("two full maxSide frames succeed", func(t *testing.T) {
+		msg := concat(
+			updateHead(2),
+			rectHeader(0, 0, maxSide, maxSide, encCopyRect), be16(0), be16(0),
+			rectHeader(0, 0, maxSide, maxSide, encCopyRect), be16(0), be16(0),
+		)
+		c := updateConn(msg, maxSide, maxSide)
+		s := &noopSink{}
+		ev, _, err := c.ReadMessage(s)
+		if err != nil {
+			t.Fatalf("ReadMessage error: %v", err)
+		}
+		if ev != EventUpdate || s.copies != 2 {
+			t.Errorf("ev=%v copies=%d, want EventUpdate and 2", ev, s.copies)
+		}
+	})
+	t.Run("three full maxSide frames fail before reading the third body", func(t *testing.T) {
+		msg := concat(
+			updateHead(3),
+			rectHeader(0, 0, maxSide, maxSide, encCopyRect), be16(0), be16(0),
+			rectHeader(0, 0, maxSide, maxSide, encCopyRect), be16(0), be16(0),
+			rectHeader(0, 0, maxSide, maxSide, encCopyRect), // no source coordinates follow
+		)
+		c := updateConn(msg, maxSide, maxSide)
+		s := &noopSink{}
+		_, _, err := c.ReadMessage(s)
+		wantError(t, err)
+		if !errors.Is(err, ErrUpdateTooLarge) {
+			t.Errorf("error = %v, want ErrUpdateTooLarge", err)
+		}
+		if s.copies != 2 {
+			t.Errorf("copies = %d, want 2", s.copies)
+		}
+	})
+}
+
 // TestUpdateBounds sends rectangles and sources that leave the 4x3 frame.
 // Each one is an error before the sink gets a call.
 func TestUpdateBounds(t *testing.T) {
@@ -775,6 +855,11 @@ func TestUpdateSinkError(t *testing.T) {
 			}
 			if !strings.HasPrefix(err.Error(), "rfb: draw: ") {
 				t.Errorf("error %q does not start with %q", err, "rfb: draw: ")
+			}
+			if tc.fail == "resize" {
+				if w, h := c.Size(); w != 4 || h != 3 {
+					t.Errorf("Size() = %d, %d after Resize error, want 4, 3", w, h)
+				}
 			}
 		})
 	}
