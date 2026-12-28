@@ -1,0 +1,345 @@
+/* The colors are those of the project page: charcoal, zinc, and the cobalt of the cube. */
+:root {
+  color-scheme: dark;
+  --back: #09090b;
+  --key: #17171b;
+  --over: #1c2333;
+  --line: #2b2b31;
+  --edge: #46464f;
+  --ink: #ededf0;
+  --dim: #a1a1aa;
+  --off: #5e5e68;
+  --cobalt: #2563eb;
+  --sky: #93c5fd;
+  --live: #ff6a55;
+  --hexagon: polygon(50% 0, 100% 25%, 100% 75%, 50% 100%, 0 75%, 0 25%);
+  --focus: 2px solid var(--sky);
+}
+
+@font-face { font-family: B612; src: url(B612-Regular.woff2); }
+@font-face { font-family: B612; font-weight: 700; src: url(B612-Bold.woff2); }
+@font-face { font-family: "B612 Mono"; src: url(B612Mono-Regular.woff2); }
+
+* { box-sizing: border-box; min-width: 0; margin: 0; padding: 0; }
+
+html {
+  scrollbar-width: thin;
+  scrollbar-color: var(--edge) var(--back);
+}
+
+body {
+  background: var(--back);
+  color: var(--ink);
+  font: 12px/1.2 B612, system-ui, sans-serif;
+  user-select: none;
+}
+
+/* No view is there yet, or the window does not have its place and its size yet. */
+.hidden main { visibility: hidden; }
+
+/* A window can be a little too narrow. Below 356 px, the page scrolls. */
+main {
+  min-width: 356px;
+  max-width: 360px;
+  margin: auto;
+  padding-bottom: 8px;
+}
+
+/* A legend is only for a screen reader. */
+legend {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+fieldset { border: 0; }
+
+svg {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+button, input { font: inherit; color: inherit; }
+
+button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  font-size: 11px;
+  line-height: 1.1;
+  background: var(--key);
+  border: 1px solid var(--edge);
+  border-radius: 2px;
+}
+
+button:enabled { cursor: pointer; }
+button:enabled:hover { background: var(--over); border-color: var(--sky); }
+button:enabled:active { background: var(--cobalt); }
+button:disabled { color: var(--off); background: #0f0f12; border-color: var(--line); }
+:focus-visible { outline: var(--focus); outline-offset: 2px; }
+
+/* The picture, the state, and the lever. In a low window, the picture is lower. */
+.sky {
+  position: relative;
+  height: clamp(222px, 100vh - 455px, 262px);
+  overflow: hidden;
+}
+
+canvas {
+  position: absolute;
+  width: 360px;
+  height: 262px;
+}
+
+h1 {
+  position: absolute;
+  top: 16px;
+  left: 16px;
+  width: 124px;
+  font-size: 28px;
+  line-height: 1;
+  letter-spacing: -.01em;
+}
+
+.rail {
+  position: absolute;
+  right: 33px;
+  width: 9px;
+  border-right: 1px solid var(--edge);
+  background: repeating-linear-gradient(var(--edge) 0 1px, #0000 1px 9.25px) left / 5px 100% no-repeat;
+}
+
+button.lever {
+  position: absolute;
+  right: 0;
+  width: 68px;
+  height: 32px;
+  margin-top: -16px;
+  padding-left: 6px;
+  font-size: 12px;
+  color: #fff;
+  background: var(--cobalt);
+  border: 0;
+  border-radius: 0;
+  clip-path: polygon(0 50%, 9px 0, 100% 0, 100% 100%, 9px 100%);
+  touch-action: none;
+}
+
+button.lever:enabled { z-index: 1; cursor: grab; }
+button.lever:enabled:hover { background: #3b76f0; }
+button.lever:enabled:active { cursor: grabbing; }
+button.lever:disabled { color: #85858f; background: #27272a; }
+button.lever:focus-visible { outline: 0; text-decoration: underline 2px; text-underline-offset: 3px; }
+
+/* A long text covers the lower part of the picture, but not a lever that works. */
+.lines {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  padding: 14px 16px 10px;
+  line-height: 1.3;
+  color: var(--dim);
+  background: linear-gradient(#09090b00, var(--back) 12px);
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.lines p:empty { display: none; }
+.status { color: var(--ink); }
+
+/* The keys, the screenshot, and the recording. */
+.top {
+  display: grid;
+  grid-template: repeat(2, 1fr) / 1fr 90px;
+  gap: 8px;
+  height: 132px;
+  margin: 0 16px;
+}
+
+.honeycomb {
+  position: relative;
+  grid-row: 1 / 3;
+}
+
+.honeycomb button {
+  position: absolute;
+  flex-direction: column;
+  gap: 4px;
+  width: 64px;
+  height: 74px;
+  padding: 0 5px;
+  background: var(--edge);
+  border: 0;
+  border-radius: 0;
+  clip-path: var(--hexagon);
+}
+
+.honeycomb button::before {
+  content: "";
+  position: absolute;
+  inset: 1.3px;
+  z-index: -1;
+  background: var(--key);
+  clip-path: var(--hexagon);
+}
+
+.honeycomb button:nth-of-type(2) { left: 66px; }
+.honeycomb button:nth-of-type(3) { left: 132px; }
+.honeycomb button:nth-of-type(4) { top: 57px; left: 33px; }
+.honeycomb button:nth-of-type(5) { top: 57px; left: 99px; }
+.honeycomb button:nth-of-type(6) { top: 57px; left: 165px; }
+.honeycomb button:enabled:hover, .honeycomb button:enabled:active { background: var(--sky); }
+.honeycomb button:enabled:hover::before { background: var(--over); }
+.honeycomb button:enabled:active::before { background: var(--cobalt); }
+.honeycomb button:disabled { background: var(--line); }
+.honeycomb button:disabled::before { background: #0f0f12; }
+.honeycomb button:focus-visible { outline: 0; background: var(--sky); }
+.honeycomb button:focus-visible::before { inset: 3px; }
+
+[name=screenshot] button, [name=record] button {
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+}
+
+[name=record] svg > * { display: none; fill: var(--live); stroke: var(--live); }
+[name=record] .save { fill: none; }
+[data-text="Record"] .start, [data-text="Stop"] .stop, [data-text="Save again"] .save { display: inline; }
+[data-text="Stop"]:enabled { border-color: var(--live); }
+[name=record] button:disabled svg > * { fill: none; stroke: currentColor; }
+
+[name=rotation] {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  margin: 12px 16px;
+}
+
+[name=rotation] button { height: 36px; white-space: nowrap; }
+
+[name=profile], [name=location], [name=battery] {
+  display: grid;
+  gap: 8px;
+  margin: 0 16px 12px;
+  padding-top: 11px;
+  border-top: 1px solid var(--line);
+}
+
+[name=profile] { grid-template-columns: repeat(5, 1fr); gap: 0; }
+
+[name=profile] button {
+  flex-direction: column;
+  justify-content: start;
+  color: var(--dim);
+  background: none;
+  border: 0;
+}
+
+[name=profile] svg { width: 34px; height: 42px; stroke-width: 1.4; }
+[name=profile] .unknown { stroke-dasharray: 2.5; }
+[name=profile] button:enabled:hover { color: var(--ink); }
+[name=profile] [aria-pressed=true]:enabled { color: var(--sky); }
+[name=profile] [aria-pressed=true]:enabled rect { fill: #2563eb66; }
+[name=profile] button:disabled { color: var(--off); }
+
+[name=location] { grid-template-columns: 1fr 1fr 54px 54px; align-items: end; }
+[name=battery] { grid-template-columns: 1fr 54px 54px; }
+label { font-size: 11px; color: var(--dim); }
+form button { height: 32px; }
+.undo { background: none; }
+
+[name=location] input {
+  display: block;
+  width: 100%;
+  height: 32px;
+  margin-top: 5px;
+  padding: 0 9px;
+  font: 13px "B612 Mono", monospace;
+  color: var(--ink);
+  background: #000;
+  border: 1px solid var(--edge);
+  border-radius: 2px;
+}
+
+[name=location] input::placeholder { color: #7c7c87; }
+
+.level {
+  display: flex;
+  grid-column: 1 / -1;
+  align-items: center;
+  gap: 10px;
+}
+
+.level output {
+  width: 4ch;
+  font: 12px "B612 Mono", monospace;
+  color: var(--ink);
+  text-align: right;
+}
+
+/* The slider has a mark for each 10 percent. --level comes from panel.js. */
+.level input {
+  --track: linear-gradient(90deg, var(--cobalt) var(--level), #0000 var(--level)),
+    repeating-linear-gradient(90deg, var(--edge) 0 1px, var(--key) 1px 10%);
+  flex: 1;
+  height: 22px;
+  background: none;
+  appearance: none;
+}
+
+.level input:enabled { cursor: pointer; }
+.level input::-webkit-slider-runnable-track { height: 8px; background: var(--track); }
+.level input::-moz-range-track { height: 8px; background: var(--track); }
+
+.level input::-webkit-slider-thumb {
+  width: 10px;
+  height: 20px;
+  margin-top: -6px;
+  background: var(--sky);
+  border-radius: 1px;
+  appearance: none;
+}
+
+.level input::-moz-range-thumb {
+  width: 10px;
+  height: 20px;
+  background: var(--sky);
+  border: 0;
+  border-radius: 1px;
+}
+
+.charge {
+  display: flex;
+  background: var(--key);
+  border: 1px solid var(--edge);
+  border-radius: 2px;
+}
+
+.charge label { flex: auto; text-align: center; }
+.charge input { position: absolute; opacity: 0; pointer-events: none; }
+.charge span { display: block; padding: 0 8px; line-height: 30px; cursor: pointer; }
+.charge :checked + span { color: #fff; background: #26304a; }
+.charge :focus-visible + span { outline: var(--focus); outline-offset: -2px; }
+
+fieldset:disabled label, fieldset:disabled .charge span, input:disabled { color: var(--off); }
+fieldset:disabled .charge { background: #0f0f12; border-color: var(--line); }
+fieldset:disabled .charge span { background: none; cursor: default; }
+[name=location]:disabled input, [name=battery]:disabled output { opacity: .45; }
+.level input:disabled { filter: grayscale(1) opacity(.45); }
+
+/* In the contrast mode of the system, these parts need their own colors. */
+@media (forced-colors: active) {
+  .sky, .honeycomb button, .level input, .charge :checked + span { forced-color-adjust: none; }
+  .sky { background: var(--back); }
+}

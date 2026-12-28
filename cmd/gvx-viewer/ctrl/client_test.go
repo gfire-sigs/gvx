@@ -16,6 +16,7 @@ package ctrl
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"flag"
@@ -152,6 +153,14 @@ func wantFailure(t *testing.T, err error, text string) {
 }
 
 func TestWireReadToken(t *testing.T) {
+	t.Run("nonregular token", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "control.sock")
+		if err := os.Mkdir(path+".token", 0o700); err != nil {
+			t.Fatal(err)
+		}
+		_, err := ReadToken(path)
+		wantFailure(t, err, "regular file")
+	})
 	t.Run("recorded token file", func(t *testing.T) {
 		raw := readTestdata(t, "t.sock.token")
 		token, err := ReadToken(recordedToken)
@@ -185,6 +194,23 @@ func TestWireReadToken(t *testing.T) {
 // The replay tests run in a bubble, so a client that writes the wrong bytes
 // fails at once and not after the real timeout.
 
+func TestControlHandshakeUsesRemainingTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		client, server := net.Pipe()
+		defer server.Close()
+		_, err := dialWith(ctx, recordedToken, func(string) (net.Conn, error) {
+			time.Sleep(2 * time.Second)
+			return client, nil
+		}, CapTouch)
+		if err == nil || time.Since(start) != 3*time.Second {
+			t.Fatalf("control setup took %v, error %v; want timeout at 3s", time.Since(start), err)
+		}
+	})
+}
+
 func TestWireRecordedSession(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		dial, server := pipeDialer()
@@ -195,7 +221,7 @@ func TestWireRecordedSession(t *testing.T) {
 			st("client-touch-3.bin", "server-invalid.bin"),
 			st("client-touch-4.bin", "server-limit.bin"),
 		})
-		c, err := dialWith(recordedToken, dial)
+		c, err := dialWith(t.Context(), recordedToken, dial, CapTouch)
 		if err != nil {
 			failDial(t, err, server, done)
 		}
@@ -217,7 +243,7 @@ func TestWireRecordedRefusals(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			dial, server := pipeDialer()
 			done := replay(t, server, []step{st("client-hello-notoken.bin", "server-hello-unauthorized.bin")})
-			_, err := dialWith(filepath.Join(t.TempDir(), "x.sock"), dial)
+			_, err := dialWith(t.Context(), filepath.Join(t.TempDir(), "x.sock"), dial, CapTouch)
 			wantCode(t, err, "UNAUTHORIZED", false)
 			if err := <-done; err != nil {
 				t.Errorf("fake server: %v", err)
@@ -228,7 +254,7 @@ func TestWireRecordedRefusals(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			dial, server := pipeDialer()
 			done := replay(t, server, []step{st("client-hello.bin", "server-hello-nocaps.bin")})
-			c, err := dialWith(recordedToken, dial)
+			c, err := dialWith(t.Context(), recordedToken, dial, CapTouch)
 			if err == nil {
 				c.Close()
 			}
@@ -249,7 +275,7 @@ func TestWireRecordedRefusals(t *testing.T) {
 			}
 			dial, server := pipeDialer()
 			serveRequest(server, len(readTestdata(t, "client-hello.bin")), other)
-			c, err := dialWith(recordedToken, dial)
+			c, err := dialWith(t.Context(), recordedToken, dial, CapTouch)
 			if err == nil {
 				c.Close()
 			}
@@ -268,7 +294,7 @@ func TestWireRecordedFrames(t *testing.T) {
 				st("client-pong.bin", "server-event.bin", "server-data.bin", "server-ok.bin"),
 				st("client-touch-2.bin", "server-cancel.bin", "server-goaway.bin", "server-ok-3.bin"),
 			})
-			c, err := dialWith(recordedToken, dial)
+			c, err := dialWith(t.Context(), recordedToken, dial, CapTouch)
 			if err != nil {
 				failDial(t, err, server, done)
 			}
@@ -293,7 +319,7 @@ func TestWireRecordedFrames(t *testing.T) {
 				st("client-hello.bin", "server-hello.bin"),
 				st("client-touch-1.bin", "server-cancel.bin"),
 			})
-			c, err := dialWith(recordedToken, dial)
+			c, err := dialWith(t.Context(), recordedToken, dial, CapTouch)
 			if err != nil {
 				failDial(t, err, server, done)
 			}
@@ -313,7 +339,7 @@ func TestWireRecordedFrames(t *testing.T) {
 				st("client-touch-1.bin", "server-ok.bin"),
 				st("client-touch-2.bin", "server-ok.bin", "server-busy.bin"),
 			})
-			c, err := dialWith(recordedToken, dial)
+			c, err := dialWith(t.Context(), recordedToken, dial, CapTouch)
 			if err != nil {
 				failDial(t, err, server, done)
 			}
@@ -350,7 +376,7 @@ func helloSession(t *testing.T) (*Client, net.Conn, int) {
 	t.Helper()
 	dial, server := pipeDialer()
 	serveRequest(server, len(readTestdata(t, "client-hello.bin")), readTestdata(t, "server-hello.bin"))
-	c, err := dialWith(recordedToken, dial)
+	c, err := dialWith(t.Context(), recordedToken, dial, CapTouch)
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
@@ -363,7 +389,7 @@ func TestWireLimits(t *testing.T) {
 			c, server, n := helloSession(t)
 			defer c.Close()
 			hdr := bytes.Clone(readTestdata(t, "server-ok.bin")[:headerSize])
-			binary.BigEndian.PutUint32(hdr[offLength:headerSize], maxPayload+1)
+			binary.BigEndian.PutUint32(hdr[offLength:headerSize], 262_145)
 			serveRequest(server, n, hdr)
 			err := c.Touch(recordedLists[0])
 			if err == nil || !strings.Contains(err.Error(), "limit") {
@@ -391,7 +417,7 @@ func TestWireLimits(t *testing.T) {
 			defer server.Close()
 			go io.Copy(io.Discard, server)
 			start := time.Now()
-			if _, err := dialWith(recordedToken, dial); err == nil {
+			if _, err := dialWith(t.Context(), recordedToken, dial, CapTouch); err == nil {
 				t.Error("dial with a silent server succeeded")
 			}
 			if d := time.Since(start); d != Timeout {
@@ -495,7 +521,7 @@ func TestWireSocketPath(t *testing.T) {
 				// The recorded HELLO holds the token, so the client read the token
 				// file of the path without the prefix.
 				done := replay(t, server, []step{st("client-hello.bin", "server-hello.bin")})
-				c, err := dialWith(prefix+recordedToken, dial)
+				c, err := dialWith(t.Context(), prefix+recordedToken, dial, CapTouch)
 				if err != nil {
 					failDial(t, err, server, done)
 				}
@@ -512,7 +538,7 @@ func TestWireSocketPath(t *testing.T) {
 	t.Run("a prefix without a path", func(t *testing.T) {
 		dial, server := pipeDialer()
 		defer server.Close()
-		if _, err := dialWith("unix://", dial); err == nil || !strings.Contains(err.Error(), "empty") {
+		if _, err := dialWith(t.Context(), "unix://", dial, CapTouch); err == nil || !strings.Contains(err.Error(), "empty") {
 			t.Errorf("dial of unix:// = %v, want an error about the empty path", err)
 		}
 	})
@@ -539,7 +565,7 @@ func TestLiveControlInterop(t *testing.T) {
 	t.Chdir(*interopDir)
 	t.Run("authenticated input.touch exchange", func(t *testing.T) {
 		const sock = "unix://t.sock"
-		c, err := Dial(sock)
+		c, err := Dial(sock, CapTouch)
 		if err != nil {
 			t.Fatalf("Dial(%q): %v", sock, err)
 		}
@@ -557,17 +583,79 @@ func TestLiveControlInterop(t *testing.T) {
 	})
 
 	t.Run("socket without input.touch is refused", func(t *testing.T) {
-		c, err := Dial("n.sock")
+		c, err := Dial("n.sock", CapTouch)
 		if err == nil {
 			c.Close()
 		}
 		wantFailure(t, err, "does not allow input.touch")
 	})
 	t.Run("missing token fails with UNAUTHORIZED", func(t *testing.T) {
-		c, err := Dial("a.sock")
+		c, err := Dial("a.sock", CapTouch)
 		if err == nil {
 			c.Close()
 		}
 		wantCode(t, err, "UNAUTHORIZED", false)
+	})
+
+	t.Run("pause blocks exec until unpaused", func(t *testing.T) {
+		c, err := Dial("c.sock", CapPause, CapExec)
+		if err != nil {
+			t.Fatalf("Dial lifecycle and exec: %v", err)
+		}
+		defer c.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+
+		if err := c.Pause(ctx); err != nil {
+			t.Fatalf("Pause: %v", err)
+		}
+		wantCode(t, c.Pause(ctx), "ALREADY_PAUSED", false)
+
+		var stdout bytes.Buffer
+		req := ExecRequest{
+			Argv:   []string{"interop-exec", "two words"},
+			Stdin:  strings.NewReader("first line\nsecond line\n"),
+			Stdout: &stdout,
+		}
+		_, err = c.Exec(ctx, req)
+		wantCode(t, err, "ALREADY_PAUSED", false)
+		if stdout.Len() != 0 {
+			t.Fatalf("refused exec wrote stdout: %q", stdout.String())
+		}
+
+		if err := c.Unpause(ctx); err != nil {
+			t.Fatalf("Unpause: %v", err)
+		}
+		wantCode(t, c.Unpause(ctx), "NOT_PAUSED", false)
+
+		res, err := c.Exec(ctx, req)
+		if err != nil {
+			t.Fatalf("Exec after unpause: %v", err)
+		}
+		if got, want := stdout.String(), "exec output\n"; got != want {
+			t.Errorf("stdout = %q, want %q", got, want)
+		}
+		if got, want := string(res.Stderr), "exec diagnostic\n"; got != want {
+			t.Errorf("stderr = %q, want %q", got, want)
+		}
+		if res.ExitCode != 17 {
+			t.Errorf("exit code = %d, want 17", res.ExitCode)
+		}
+	})
+
+	t.Run("fs.import streams a file and rejects a missing destination", func(t *testing.T) {
+		c, err := Dial("c.sock", CapImport)
+		if err != nil {
+			t.Fatalf("Dial import: %v", err)
+		}
+		defer c.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+
+		const name, content = "interop.bin", "\x00viewer import\n\xff"
+		if err := c.Import(ctx, "/tmp/interop", name, int64(len(content)), strings.NewReader(content)); err != nil {
+			t.Fatalf("Import: %v", err)
+		}
+		wantCode(t, c.Import(ctx, "", name, int64(len(content)), strings.NewReader(content)), "INVALID_ARGUMENT", false)
 	})
 }

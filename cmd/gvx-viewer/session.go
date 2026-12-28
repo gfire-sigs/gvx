@@ -15,6 +15,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"image"
@@ -26,7 +27,7 @@ import (
 	"z.gfire.dev/gvx/cmd/gvx-viewer/screen"
 )
 
-// dialTimeout limits the connection, and then the handshake, to this long.
+// dialTimeout covers the connection and the RFB handshake together.
 const dialTimeout = 10 * time.Second
 
 // outCap is the number of messages that can wait for the writer. It holds the
@@ -83,13 +84,22 @@ type session struct {
 	snapshot       *image.NRGBA
 }
 
-// dial connects to the RFB server at addr and runs the handshake.
-func dial(addr string) (*session, error) {
-	nc, err := net.DialTimeout("tcp", dialAddr(addr), dialTimeout)
+// connectFunc connects to an address within a time limit. net.DialTimeout is the
+// production value.
+type connectFunc func(network, addr string, limit time.Duration) (net.Conn, error)
+
+// dial connects to the RFB server at addr with connect and runs the handshake.
+// The connection and handshake share one deadline.
+func dial(connect connectFunc, addr string, end time.Time) (*session, error) {
+	left := time.Until(end)
+	if left <= 0 {
+		return nil, fmt.Errorf("connect: %w", context.DeadlineExceeded)
+	}
+	nc, err := connect("tcp", dialAddr(addr), left)
 	if err != nil {
 		return nil, fmt.Errorf("connect: %w", err)
 	}
-	s, err := handshake(nc)
+	s, err := handshake(nc, end)
 	if err != nil {
 		nc.Close()
 		return nil, err
@@ -107,11 +117,10 @@ func dialAddr(addr string) string {
 	return net.JoinHostPort("127.0.0.1", port)
 }
 
-// handshake runs the RFB handshake on nc. The handshake must finish within
-// dialTimeout. The deadline is removed after a success. The caller closes nc
-// after an error.
-func handshake(nc net.Conn) (*session, error) {
-	if err := nc.SetDeadline(time.Now().Add(dialTimeout)); err != nil {
+// handshake runs the RFB handshake on nc before end.
+// The deadline is removed after a success. The caller closes nc after an error.
+func handshake(nc net.Conn, end time.Time) (*session, error) {
+	if err := nc.SetDeadline(end); err != nil {
 		return nil, err
 	}
 	conn, err := rfb.Handshake(nc)
@@ -309,7 +318,8 @@ func (s *session) finishUpdate() bool {
 	return resized
 }
 
-// paintedNow reports whether the frame holds painted pixels at the time of the call.
+// paintedNow reports whether the frame holds painted pixels at the time of the call. The
+// pixels of an update that is not complete do not count.
 func (s *session) paintedNow() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()

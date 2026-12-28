@@ -55,7 +55,7 @@ func TestFit(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			scale, dx, dy := Fit(tc.fw, tc.fh, tc.ww, tc.wh)
+			scale, dx, dy := Fit(tc.fw, tc.fh, tc.ww, tc.wh, 0)
 			if math.Abs(scale-tc.scale) > 1e-12 || dx != tc.dx || dy != tc.dy {
 				t.Errorf("Fit(%d, %d, %d, %d) = %v, %v, %v; want %v, %v, %v",
 					tc.fw, tc.fh, tc.ww, tc.wh, scale, dx, dy, tc.scale, tc.dx, tc.dy)
@@ -68,7 +68,7 @@ func TestFitInside(t *testing.T) {
 	r := rand.New(rand.NewPCG(1, 2))
 	for range 2000 {
 		fw, fh, ww, wh := randomSizes(r)
-		scale, dx, dy := Fit(fw, fh, ww, wh)
+		scale, dx, dy := Fit(fw, fh, ww, wh, 0)
 		drawnW := float64(fw) * scale
 		drawnH := float64(fh) * scale
 		if dx < 0 || dy < 0 {
@@ -116,7 +116,7 @@ func TestToFrame(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			gotX, gotY := ToFrame(tc.x, tc.y, tc.fw, tc.fh, tc.ww, tc.wh)
+			gotX, gotY := ToFrame(tc.x, tc.y, View{tc.fw, tc.fh, tc.ww, tc.wh, 1, 0})
 			if gotX != tc.wantX || gotY != tc.wantY {
 				t.Errorf("ToFrame(%v, %v, %d, %d, %d, %d) = %d, %d; want %d, %d",
 					tc.x, tc.y, tc.fw, tc.fh, tc.ww, tc.wh, gotX, gotY, tc.wantX, tc.wantY)
@@ -142,10 +142,10 @@ func TestToFrameNonFinite(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if gotX, _ := ToFrame(tc.v, 0, 640, 480, 1280, 960); gotX != tc.wantX {
+			if gotX, _ := ToFrame(tc.v, 0, View{640, 480, 1280, 960, 1, 0}); gotX != tc.wantX {
 				t.Errorf("x = %v gives pixel %d; want %d", tc.v, gotX, tc.wantX)
 			}
-			if _, gotY := ToFrame(0, tc.v, 640, 480, 1280, 960); gotY != tc.wantY {
+			if _, gotY := ToFrame(0, tc.v, View{640, 480, 1280, 960, 1, 0}); gotY != tc.wantY {
 				t.Errorf("y = %v gives pixel %d; want %d", tc.v, gotY, tc.wantY)
 			}
 		})
@@ -199,10 +199,10 @@ func TestToFrameRandom(t *testing.T) {
 	r := rand.New(rand.NewPCG(3, 4))
 	for range 1000 {
 		fw, fh, ww, wh := randomSizes(r)
-		scale, dx, dy := Fit(fw, fh, ww, wh)
+		scale, dx, dy := Fit(fw, fh, ww, wh, 0)
 		x := dx + r.Float64()*float64(fw)*scale
 		y := dy + r.Float64()*float64(fh)*scale
-		gotX, gotY := ToFrame(x, y, fw, fh, ww, wh)
+		gotX, gotY := ToFrame(x, y, View{fw, fh, ww, wh, 1, 0})
 		wantX, borderX := wantPixel(x, dx, scale, fw)
 		wantY, borderY := wantPixel(y, dy, scale, fh)
 		if !pixelMatches(gotX, wantX, borderX) || !pixelMatches(gotY, wantY, borderY) {
@@ -214,7 +214,7 @@ func TestToFrameRandom(t *testing.T) {
 		fw, fh, ww, wh := randomSizes(r)
 		x := randomPosition(r, ww+fw)
 		y := randomPosition(r, wh+fh)
-		gotX, gotY := ToFrame(x, y, fw, fh, ww, wh)
+		gotX, gotY := ToFrame(x, y, View{fw, fh, ww, wh, 1, 0})
 		if gotX < 0 || gotX >= fw || gotY < 0 || gotY >= fh {
 			t.Fatalf("ToFrame(%v, %v, %d, %d, %d, %d) = %d, %d; want 0..%d and 0..%d",
 				x, y, fw, fh, ww, wh, gotX, gotY, fw-1, fh-1)
@@ -226,14 +226,14 @@ func TestToFrameRoundTrip(t *testing.T) {
 	r := rand.New(rand.NewPCG(5, 6))
 	for range 1000 {
 		fw, fh, ww, wh := randomSizes(r)
-		scale, dx, dy := Fit(fw, fh, ww, wh)
+		scale, dx, dy := Fit(fw, fh, ww, wh, 0)
 		if scale <= 0 {
 			t.Fatalf("Fit(%d, %d, %d, %d) gives scale %v; want more than 0", fw, fh, ww, wh, scale)
 		}
 		px, py := r.IntN(fw), r.IntN(fh)
 		x := dx + (float64(px)+0.5)*scale
 		y := dy + (float64(py)+0.5)*scale
-		gotX, gotY := ToFrame(x, y, fw, fh, ww, wh)
+		gotX, gotY := ToFrame(x, y, View{fw, fh, ww, wh, 1, 0})
 		if gotX != px || gotY != py {
 			t.Fatalf("center of pixel (%d, %d) of a %dx%d frame in a %dx%d window gives %d, %d",
 				px, py, fw, fh, ww, wh, gotX, gotY)
