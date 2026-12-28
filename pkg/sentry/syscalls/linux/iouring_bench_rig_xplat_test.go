@@ -53,8 +53,15 @@ type benchBody func(task *kernel.Task, scratch hostarch.Addr) (loop func(n int) 
 // of the Sentry, which splits the result lines that benchstat reads.
 func bootBenchTask(b *testing.B, name string) *ioUringTaskHarness {
 	b.Helper()
+	prev := log.Warning
+	switch {
+	case log.IsLogging(log.Debug):
+		prev = log.Debug
+	case log.IsLogging(log.Info):
+		prev = log.Info
+	}
 	log.SetLevel(log.Warning)
-	b.Cleanup(func() { log.SetLevel(log.Info) })
+	b.Cleanup(func() { log.SetLevel(prev) })
 	return bootIOUringTestTask(b, name)
 }
 

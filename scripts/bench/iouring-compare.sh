@@ -19,23 +19,37 @@
 set -eu
 
 usage() {
-	sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+	sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//' >&2
 	exit 2
 }
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
 log=""
-run=1
+has_f=0
+has_o=0
 while getopts "f:o:h" opt; do
 	case "$opt" in
-	f) log=$OPTARG run=0 ;;
-	o) log=$OPTARG ;;
+	f) [ -n "$OPTARG" ] || usage; log=$OPTARG has_f=1 ;;
+	o) [ -n "$OPTARG" ] || usage; log=$OPTARG has_o=1 ;;
 	*) usage ;;
 	esac
 done
+shift $((OPTIND - 1))
+if [ "$has_f" -eq 1 ] && [ "$has_o" -eq 1 ]; then
+	echo "iouring-compare.sh: -f and -o cannot be used together" >&2
+	usage
+fi
+if [ "$#" -ne 0 ]; then
+	echo "iouring-compare.sh: unexpected argument: $1" >&2
+	usage
+fi
+if [ "$has_f" -eq 1 ] && [ ! -r "$log" ]; then
+	echo "iouring-compare.sh: cannot read $log" >&2
+	exit 2
+fi
 
 status=0
-if [ "$run" -eq 1 ]; then
+if [ "$has_f" -eq 0 ]; then
 	[ -n "$log" ] || log=$(mktemp "${TMPDIR:-/tmp}/iouring-bench.XXXXXX")
 	echo "Running TestE2EMicroBench; the log goes to $log" >&2
 	# Only macOS needs the signing wrapper.
@@ -71,7 +85,7 @@ function range(key) { return (key in low) ? low[key] "-" high[key] : "-" }
 function row(name, against, a, b, compareCPU,    p, ratio) {
 	split(a, p, SUBSEP)
 	ratio = "-"
-	if ((a in ns) && (b in ns)) {
+	if ((a in ns) && (b in ns) && ns[b] + 0 > 0) {
 		ratio = sprintf("%.2f", ns[a] / ns[b])
 		if ((a in low) && (b in low) && low[a] + 0 <= high[b] + 0 && low[b] + 0 <= high[a] + 0) ratio = ratio "~"
 	}

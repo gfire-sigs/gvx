@@ -133,6 +133,14 @@ func selectBenchConfigs(mode, only string) ([][]benchConfig, error) {
 
 // withBaselines adds the baseline of each io_uring case that names lacks.
 func withBaselines(names []string) []string {
+	// Each name identifies one sample series. Keep its first position.
+	unique := names[:0]
+	for _, name := range names {
+		if !slices.Contains(unique, name) {
+			unique = append(unique, name)
+		}
+	}
+	names = unique
 	for _, name := range names {
 		if base := ioURingBaseline(name); base != "" && !slices.Contains(names, base) {
 			names = append(names, base)
@@ -179,6 +187,7 @@ func TestMicroBenchConfigs(t *testing.T) {
 		{"both", "", map[bool]string{false: baselines, true: all}},
 		{"both", "getpid,uring_nop_b1", map[bool]string{false: "getpid", true: "getpid,uring_nop_b1"}},
 		{"both", "uring_nop_b1", map[bool]string{false: "getpid", true: "uring_nop_b1,getpid"}},
+		{"both", "uring_nop_b1,getpid,uring_nop_b1,getpid", map[bool]string{false: "getpid", true: "uring_nop_b1,getpid"}},
 		{"off", "pread4k", map[bool]string{false: "pread4k"}},
 	} {
 		if got, err := names(tc.mode, tc.only); err != nil || !maps.Equal(got, tc.want) {
@@ -190,6 +199,150 @@ func TestMicroBenchConfigs(t *testing.T) {
 			t.Errorf("mode %q, only %q: benchmarks = %v, want an error", tc[0], tc[1], got)
 		}
 	}
+}
+
+type fakeBenchFatal struct{}
+
+type fakeBenchReporter struct {
+	logs   []string
+	errors []string
+	fatals []string
+}
+
+func (*fakeBenchReporter) Helper() {}
+
+func (f *fakeBenchReporter) Logf(format string, args ...any) {
+	f.logs = append(f.logs, fmt.Sprintf(format, args...))
+}
+
+func (f *fakeBenchReporter) Errorf(format string, args ...any) {
+	f.errors = append(f.errors, fmt.Sprintf(format, args...))
+}
+
+func (f *fakeBenchReporter) Fatalf(format string, args ...any) {
+	f.fatals = append(f.fatals, fmt.Sprintf(format, args...))
+	panic(fakeBenchFatal{})
+}
+
+func runReportGuestGroup(group []benchConfig, series []map[string]*guestSeries, repeat int) (rec *fakeBenchReporter) {
+	rec = &fakeBenchReporter{}
+	defer func() {
+		if v := recover(); v != nil {
+			if _, ok := v.(fakeBenchFatal); !ok {
+				panic(v)
+			}
+		}
+	}()
+	reportGuestGroup(rec, group, series, repeat)
+	return rec
+}
+
+// TestMicroBenchReportGuestGroup verifies that compareGuest reports every
+// setting in a group before failing, so a failure on one setting does not hide
+// the comparison lines of the other.
+func TestMicroBenchReportGuestGroup(t *testing.T) {
+	off := benchConfig{
+		gateBackend: gateBackend{name: "hvf"},
+		iouring:     false,
+		names:       []string{"getpid", "pread4k"},
+	}
+	on := benchConfig{
+		gateBackend: gateBackend{name: "hvf+uring"},
+		iouring:     true,
+		names:       []string{"getpid", "pread4k", "uring_nop_b1"},
+	}
+	group := []benchConfig{off, on}
+
+	t.Run("first_setting_fails_second_still_reports", func(t *testing.T) {
+		series := []map[string]*guestSeries{
+			{
+				"getpid":  {b: off, name: "getpid", samples: []float64{500}, cpu: []float64{95}, failures: 1},
+				"pread4k": {b: off, name: "pread4k", failures: 2},
+			},
+			{
+				"getpid":       {b: on, name: "getpid", samples: []float64{510, 520}, cpu: []float64{96, 97}},
+				"pread4k":      {b: on, name: "pread4k", samples: []float64{900, 920}, cpu: []float64{88, 90}},
+				"uring_nop_b1": {b: on, name: "uring_nop_b1", samples: []float64{400, 410}, cpu: []float64{80, 82}},
+			},
+		}
+		rec := runReportGuestGroup(group, series, 2)
+		joined := strings.Join(rec.logs, "\n")
+		for _, want := range []string{
+			"MBSUMMARY backend=hvf name=getpid ",
+			"MBSPREAD backend=hvf name=getpid ",
+			"MBDONE backend=hvf failures=3",
+			"MBSUMMARY backend=hvf+uring name=getpid ",
+			"MBSPREAD backend=hvf+uring name=getpid ",
+			"MBSUMMARY backend=hvf+uring name=uring_nop_b1 ",
+			" baseline=getpid",
+			"MBSPREAD backend=hvf+uring name=uring_nop_b1 ",
+			"MBDONE backend=hvf+uring failures=0",
+		} {
+			if !strings.Contains(joined, want) {
+				t.Errorf("logs missing %q:\n%s", want, joined)
+			}
+		}
+		if len(rec.errors) != 1 || !strings.Contains(rec.errors[0], "pread4k produced 0 valid samples") {
+			t.Errorf("errors = %v, want 1 zero-sample error for pread4k", rec.errors)
+		}
+		if len(rec.fatals) != 1 || rec.fatals[0] != "backend hvf had 3 micro-benchmark failures" {
+			t.Errorf("fatals = %v, want single fatal for hvf", rec.fatals)
+		}
+	})
+
+	t.Run("both_settings_fail_both_report", func(t *testing.T) {
+		series := []map[string]*guestSeries{
+			{
+				"getpid":  {b: off, name: "getpid", samples: []float64{500}, cpu: []float64{95}, failures: 1},
+				"pread4k": {b: off, name: "pread4k", samples: []float64{900, 910}, cpu: []float64{88, 89}},
+			},
+			{
+				"getpid":       {b: on, name: "getpid", samples: []float64{510, 520}, cpu: []float64{96, 97}},
+				"pread4k":      {b: on, name: "pread4k", samples: []float64{900, 920}, cpu: []float64{88, 90}},
+				"uring_nop_b1": {b: on, name: "uring_nop_b1", samples: []float64{400}, cpu: []float64{80}, failures: 2},
+			},
+		}
+		rec := runReportGuestGroup(group, series, 2)
+		joined := strings.Join(rec.logs, "\n")
+		for _, want := range []string{
+			"MBDONE backend=hvf failures=1",
+			"MBDONE backend=hvf+uring failures=2",
+		} {
+			if !strings.Contains(joined, want) {
+				t.Errorf("logs missing %q:\n%s", want, joined)
+			}
+		}
+		if len(rec.fatals) != 1 || !strings.Contains(rec.fatals[0], "backend hvf had 1") || !strings.Contains(rec.fatals[0], "backend hvf+uring had 2") {
+			t.Errorf("fatals = %v, want single fatal naming both backends", rec.fatals)
+		}
+	})
+
+	t.Run("clean_group_does_not_fail", func(t *testing.T) {
+		series := []map[string]*guestSeries{
+			{
+				"getpid":  {b: off, name: "getpid", samples: []float64{500, 510}, cpu: []float64{95, 96}},
+				"pread4k": {b: off, name: "pread4k", samples: []float64{900, 910}, cpu: []float64{88, 89}},
+			},
+			{
+				"getpid":       {b: on, name: "getpid", samples: []float64{510, 520}, cpu: []float64{96, 97}},
+				"pread4k":      {b: on, name: "pread4k", samples: []float64{900, 920}, cpu: []float64{88, 90}},
+				"uring_nop_b1": {b: on, name: "uring_nop_b1", samples: []float64{400, 410}, cpu: []float64{80, 82}},
+			},
+		}
+		rec := runReportGuestGroup(group, series, 2)
+		if len(rec.errors) != 0 || len(rec.fatals) != 0 {
+			t.Errorf("clean group recorded errors=%v fatals=%v, want none", rec.errors, rec.fatals)
+		}
+		joined := strings.Join(rec.logs, "\n")
+		for _, want := range []string{
+			"MBDONE backend=hvf failures=0",
+			"MBDONE backend=hvf+uring failures=0",
+		} {
+			if !strings.Contains(joined, want) {
+				t.Errorf("logs missing %q:\n%s", want, joined)
+			}
+		}
+	})
 }
 
 func benchRepeat(tb testing.TB) int {
@@ -390,8 +543,17 @@ func (s *coldStartSeries) report(t *testing.T, spread bool) {
 	}
 }
 
+// benchReporter is the subset of testing.TB used to log benchmark summaries and
+// record failures.
+type benchReporter interface {
+	Helper()
+	Logf(format string, args ...any)
+	Errorf(format string, args ...any)
+	Fatalf(format string, args ...any)
+}
+
 // logSpread prints the range of v for iouring-compare.sh.
-func logSpread(t *testing.T, backend, name string, v []float64) {
+func logSpread(t benchReporter, backend, name string, v []float64) {
 	t.Helper()
 	t.Logf("MBSPREAD backend=%s name=%s min=%.0f max=%.0f", backend, name, slices.Min(v), slices.Max(v))
 }
@@ -461,6 +623,15 @@ func compareGuest(t *testing.T, group []benchConfig, bin string, repeat int) {
 			}
 		}
 	}
+	reportGuestGroup(t, group, series, repeat)
+}
+
+// reportGuestGroup logs the summaries, spreads, and MBDONE lines for every
+// entry in group before failing, so a failure on one setting does not hide the
+// comparison output of the other.
+func reportGuestGroup(t benchReporter, group []benchConfig, series []map[string]*guestSeries, repeat int) {
+	t.Helper()
+	var failed []string
 	for i, b := range group {
 		failures := 0
 		for _, name := range b.names {
@@ -468,7 +639,12 @@ func compareGuest(t *testing.T, group []benchConfig, bin string, repeat int) {
 			s.report(t, repeat, true)
 			failures += s.failures
 		}
-		reportFailures(t, b, failures)
+		if msg := logBackendDone(t, b, failures); msg != "" {
+			failed = append(failed, msg)
+		}
+	}
+	if len(failed) != 0 {
+		t.Fatalf("%s", strings.Join(failed, "; "))
 	}
 }
 
@@ -608,7 +784,7 @@ func (s *guestSeries) run(t *testing.T, bin string, rep int) {
 }
 
 // report prints the medians of repeat repetitions.
-func (s *guestSeries) report(t *testing.T, repeat int, spread bool) {
+func (s *guestSeries) report(t benchReporter, repeat int, spread bool) {
 	t.Helper()
 	if len(s.samples) == 0 {
 		t.Errorf("backend %s benchmark %s produced 0 valid samples out of %d runs", s.b.name, s.name, repeat)
@@ -645,11 +821,19 @@ func benchGuest(t *testing.T, b benchConfig, bin string, repeat int) {
 	reportFailures(t, b, failures)
 }
 
-func reportFailures(t *testing.T, b benchConfig, failures int) {
+func logBackendDone(t benchReporter, b benchConfig, failures int) string {
 	t.Helper()
 	t.Logf("MBDONE backend=%s failures=%d", b.name, failures)
 	if failures != 0 {
-		t.Fatalf("backend %s had %d micro-benchmark failures", b.name, failures)
+		return fmt.Sprintf("backend %s had %d micro-benchmark failures", b.name, failures)
+	}
+	return ""
+}
+
+func reportFailures(t benchReporter, b benchConfig, failures int) {
+	t.Helper()
+	if msg := logBackendDone(t, b, failures); msg != "" {
+		t.Fatalf("%s", msg)
 	}
 }
 

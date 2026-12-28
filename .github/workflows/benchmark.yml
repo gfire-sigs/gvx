@@ -55,7 +55,7 @@ jobs:
       ${{ matrix.os == 'darwin' && 'macos-15' ||
           matrix.os == 'windows' && (matrix.arch == 'arm64' && 'windows-11-arm' || 'windows-latest') ||
           (matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04') }}
-    timeout-minutes: 35
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && inputs.iouring == 'both' && 60 || 35 }}
     strategy:
       fail-fast: false
       matrix:
@@ -83,7 +83,11 @@ jobs:
           GVX_ALLOW_NO_HYPERVISOR: ${{ (matrix.os == 'darwin' || (matrix.os == 'windows' && matrix.arch == 'arm64')) && '1' || '0' }}
         run: |
           set -o pipefail
-          args=(-count=1 -timeout 25m -v -run TestE2EMicroBench)
+          timeout=25m
+          if [ "$GVX_E2E_BENCH_IOURING" = both ]; then
+            timeout=50m
+          fi
+          args=(-count=1 -timeout "$timeout" -v -run TestE2EMicroBench)
           if [ "$RUNNER_OS" = macOS ]; then
             args+=(-exec "$PWD/scripts/codesign-exec.sh")
           fi

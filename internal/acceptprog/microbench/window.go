@@ -17,12 +17,12 @@
 package main
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"sync"
 	"syscall"
 	"time"
-	"unsafe"
 )
 
 const (
@@ -253,7 +253,7 @@ func fillRound(msg []byte, k int) {
 	for j := range msg {
 		msg[j] = byte(k + 3*j)
 	}
-	*(*uint64)(unsafe.Pointer(&msg[0])) = uint64(k)
+	binary.LittleEndian.PutUint64(msg, uint64(k))
 }
 
 // checkRound verifies that msg holds the content of round trip k.
