@@ -158,6 +158,20 @@ var boundaryRules = []importRule{
 		forbidden: []string{"pkg/*", "internal/*", "cmd/*", "e2e/*", "tools/upstream/*", "runsc/*", "shim/*"},
 	},
 
+	// Isolated RFB guest screen viewer module.
+	{
+		pkg:     "cmd/gvx-viewer",
+		tier:    Tier1Additive,
+		subtree: true,
+		allowed: []string{
+			"github.com/ironpark/ggfx",
+			"github.com/ironpark/ggui/wdfx",
+			"github.com/ironpark/ggwd",
+		},
+		forbidden:       []string{"pkg/*", "internal/*", "cmd/*", "ext/*", "e2e/*", "tools/*", "scripts/*", "runsc/*", "shim/*"},
+		forbiddenExcept: []string{"cmd/gvx-viewer/*"},
+	},
+
 	// G3 boundary for containerd shim (AGENTS.md Section 2 and SPEC 2.1).
 	{
 		pkg:       "cmd/containerd-shim-gvx-v2",
@@ -1515,7 +1529,7 @@ func normalizeImportRaw(impPath string) string {
 }
 
 func isIsolatedSubmoduleDir(pkgDir string) bool {
-	return inTree(pkgDir, "ext") || inTree(pkgDir, "tools/shiminterop")
+	return inTree(pkgDir, "ext") || inTree(pkgDir, "tools/shiminterop") || inTree(pkgDir, "cmd/gvx-viewer")
 }
 
 func isStdlibImport(impPath string) bool {
@@ -1900,7 +1914,7 @@ func VerifyBoundaries(cfg BoundaryConfig) (BoundaryReport, error) {
 			}
 			if relSlash != "." {
 				if _, statErr := os.Stat(filepath.Join(abs, "go.mod")); statErr == nil {
-					if relSlash == "tools/shiminterop" || relSlash == "ext" {
+					if relSlash == "tools/shiminterop" || relSlash == "ext" || relSlash == "cmd/gvx-viewer" {
 						return collectSubmoduleJobs(abs, relSlash, &jobs)
 					}
 					return filepath.SkipDir

@@ -24,6 +24,7 @@ func TestClassifyFilePartitionsThreeIsolationTiers(t *testing.T) {
 		want IsolationTier
 	}{
 		{name: "tier1 cli runner", path: "cmd/rungvx/main.go", want: Tier1Additive},
+		{name: "tier1 isolated viewer module", path: "cmd/gvx-viewer/main.go", want: Tier1Additive},
 		{name: "tier1 cli library", path: "pkg/rungvx/main.go", want: Tier1Additive},
 		{name: "tier1 ext module", path: "ext/extensions/gpu/plugin.go", want: Tier1Additive},
 		{name: "tier1 shim command", path: "cmd/containerd-shim-gvx-v2/main.go", want: Tier1Additive},
@@ -161,6 +162,8 @@ func TestRepositoryMaskKeepsUpstreamTreesIncluded(t *testing.T) {
 		"pkg/sentry/platform/hvcommon/arm64.go",
 		"internal/testelf/elf.go",
 		"cmd/containerd-shim-gvx-v2/main.go",
+		"cmd/gvx-viewer/main.go",
+		"cmd/gvx-viewer/go.mod",
 		"internal/gvxshim/lifecycle.go",
 		"tools/shiminterop/shim_manager_linux_test.go",
 		"tools/shiminterop/go.mod",

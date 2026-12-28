@@ -105,9 +105,10 @@ func warnRawTargetWire(tgt stack.Target) {
 func marshalTargetForWire(target stack.Target) []byte {
 	switch t := target.(type) {
 	case *GotoTarget:
-		if t != nil {
-			return marshalTarget(&t.JumpTarget)
+		if t == nil {
+			panic("netfilter: cannot marshal a nil GotoTarget")
 		}
+		return marshalTarget(&t.JumpTarget)
 	case *stack.AcceptTarget:
 		if t != nil && isIPProtocol(t.NetworkProtocol) {
 			warnRawTargetWire(t)
