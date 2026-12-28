@@ -1518,7 +1518,7 @@ M10a adds path and xattr opcodes, all on workers, and advertises `LINKED_FILE`.
 | Test | Proves |
 | :--- | :--- |
 | `TestE2EIOUringPath` | Subtests `openat`, `openat2-resolve-beneath`, `openat-direct-linked-read`, `statx`, `renameat`, `unlinkat`, `mkdirat`, `symlinkat`, `linkat`, `xattr` pass on `tmpfs` and on a `hostfs` workspace. `openat-pty` opens, writes, and reads a terminal. `pty-background-read` gets the same result from `READ` and `read(2)` in a background process group. Both succeed, because `devpts` does not refuse background reads. |
-| `TestIOUringOpenTerminal` | `OPENAT` opens a `devpts` replica on a worker, with `IOSQE_ASYNC`, and with SQPOLL. The terminal then serves `WRITE`, `READ`, and a hangup from each side. The controlling terminal stays unset. |
+| `TestIOUringOpenTerminal`, `TestIOUringOpenTerminalPersonality`, `TestIOUringOpenTerminalDevTTY` | `OPENAT` opens a `devpts` replica on a worker, with `IOSQE_ASYNC`, and with SQPOLL. The terminal serves `WRITE`, `READ`, and a hangup from each side, leaves the controlling terminal unset, honors registered personalities on mode-0600 replicas, and returns `ENXIO` for `/dev/tty`. |
 | `TestIOUringPathLinuxFidelity`, `TestIOUringLinkatEmptyPath` | Path opcodes refuse a request at the same stage as Linux v6.18, so `io_uring_enter` returns the same submission count. The umask, `RLIMIT_NOFILE`, and the `AT_EMPTY_PATH` credential check apply. |
 
 #### M10b: File Opcodes

@@ -190,11 +190,13 @@ func comparePTYReads(g *opRig, index int, sqeFlags uint8) error {
 	if err != nil {
 		return err
 	}
-	n, err := unix.Read(int(fd), make([]byte, 16))
-	want := int32(n)
-	if err != nil {
-		want = sysRes(err)
+	const want = "x\n"
+	if err := expectRead("background read", int(fd), want); err != nil {
+		return err
 	}
-	_, addr := g.alloc(16)
-	return g.step("READ in the background", ioUringSQE{Opcode: ioRingOpRead, Flags: sqeFlags, FD: fd, Addr: addr, Len: 16}, want)
+	buf, addr := g.alloc(16)
+	if err := g.step("READ in the background", ioUringSQE{Opcode: ioRingOpRead, Flags: sqeFlags, FD: fd, Addr: addr, Len: 16}, int32(len(want))); err != nil {
+		return err
+	}
+	return expectMem("READ in the background", buf, want)
 }
