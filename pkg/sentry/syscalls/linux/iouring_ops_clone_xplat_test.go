@@ -57,7 +57,7 @@ func runCloneTest(t *testing.T, name string, nrPages uint64, fn func(*cloneRig) 
 		if err != nil {
 			return err
 		}
-		if err := c.registerTagged(0, nrPages, 0); err != nil {
+		if err := registerTaggedPages(c.ringRig, c.pages, 0, nrPages, 0); err != nil {
 			return err
 		}
 		if err := fn(c); err != nil {
@@ -92,12 +92,8 @@ func newCloneRig(r *ringRig, nrPages uint64) (*cloneRig, error) {
 	}, nil
 }
 
-// registerTagged registers pages [first, first+n) as the buffers of the ring c
-// embeds. Buffer i has tag firstTag+i, or no tag when firstTag is 0.
-func (c *cloneRig) registerTagged(first, n, firstTag uint64) error {
-	return registerTaggedPages(c.ringRig, c.pages, first, n, firstTag)
-}
-
+// registerTaggedPages registers pages [first, first+n) on r. Buffer i has
+// tag firstTag+i, or no tag when firstTag is 0.
 func registerTaggedPages(r *ringRig, pages hostarch.Addr, first, n, firstTag uint64) error {
 	var iovs, tags []byte
 	for i := range n {
@@ -503,7 +499,7 @@ func TestIOUringCloneBuffersSelf(t *testing.T) {
 		}
 		// Tagged self-clone posts evicted slot tags in descending order and
 		// preserves tags outside the destination range.
-		if err := c.registerTagged(0, 4, 200); err != nil {
+		if err := registerTaggedPages(c.ringRig, c.pages, 0, 4, 200); err != nil {
 			return err
 		}
 		if err := c.expectClones(c.ringRig, cloneStep{"tagged self-overlap", args{SrcOff: 0, DstOff: 1, Nr: 2, Flags: cloneReplace}, nil}); err != nil {
@@ -554,7 +550,7 @@ func TestIOUringCloneBuffersSlotLimit(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		return c, c.registerTagged(0, 4, 0)
+		return c, registerTaggedPages(c.ringRig, c.pages, 0, 4, 0)
 	}
 	limited.run(t, func(task *kernel.Task) error {
 		c, err := setup(limited, task)
@@ -683,7 +679,7 @@ func TestIOUringCloneBuffersOtherProcess(t *testing.T) {
 		if issuer, err = newTaskRingHelper(task, h.scratch+2*hostarch.Addr(hostarch.PageSize), 8, linux.IORING_SETUP_SINGLE_ISSUER); err != nil {
 			return err
 		}
-		if err := c.registerTagged(0, 1, 0); err != nil {
+		if err := registerTaggedPages(c.ringRig, c.pages, 0, 1, 0); err != nil {
 			return err
 		}
 		tid, _, err := task.Clone(&linux.CloneArgs{
