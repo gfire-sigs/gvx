@@ -71,7 +71,7 @@ The table lists every file the plan creates or edits. "Cost" counts audit budget
 | `pkg/sentry/iouring/{link,timeout,cancel}.go` | 1 | Chains, drain, timeouts, cancellation, sync cancel, clock. | M5 | 0 |
 | `pkg/sentry/iouring/poll.go` | 1 | `POLL_ADD`, `POLL_REMOVE`, multishot and level polls. | M6 | 0 |
 | `pkg/sentry/iouring/{files,rsrc}.go` | 1 | Fixed file table, direct descriptors, resource nodes and tags. | M7a | 0 |
-| `pkg/sentry/iouring/buffers.go` | 1 | Fixed buffers and buffer cloning. | M7b | 0 |
+| `pkg/sentry/iouring/{buffers,ring_account}.go` | 1 | Fixed buffers, creator accounts, and buffer cloning. | M7b | 0 |
 | `pkg/sentry/iouring/{personality,restrict,ringfd,iowq}.go` | 1 | Personalities, restrictions, registered ring descriptors, worker limits. | M7c | 0 |
 | `pkg/sentry/iouring/pbuf.go` | 1 | Legacy provided buffers and buffer rings. | M8 | 0 |
 | `pkg/sentry/iouring/msgring.go` | 1 | `MSG_RING` and `REGISTER_SEND_MSG_RING`. | M11 | 0 |
@@ -465,30 +465,34 @@ Linux pins registered buffer pages. The engine instead records `(memory manager,
 
 While the registering memory manager stays live, `fork` sharers resolve fixed buffers through it, matching Linux pinned pages. After `munmap`, or after exit or `execve` drops that memory manager to zero users, later fixed I/O returns `EFAULT`. `REGISTER_CLONE_BUFFERS` shares buffer entries across rings without duplicating byte accounting.
 
-A clone follows `io_clone_buffers` in Linux v6.18.14. A destination offset on a ring without buffers creates a table with empty leading slots. `DST_REPLACE` past the end grows the table. All slots, the empty ones included, count against `Limits.MaxFixedBuffers`. An error changes neither the table nor the count.
+A clone follows `io_clone_buffers` in Linux v6.18.14. Cloning with a nonzero destination offset into a ring without buffers creates a table with empty leading slots. With `IORING_REGISTER_DST_REPLACE` (`DST_REPLACE`), cloning past the end of the destination table grows it. All slots, including empty ones, count against `Limits.MaxFixedBuffers`. An error leaves both the table and the slot count unchanged.
 
-`DST_REPLACE` releases only the nodes inside the cloned range, and their tags post from the highest slot to the lowest one. A request in flight keeps its node, so that tag follows the completion. Slots outside the range keep their nodes and tags. Linux v6.18.0 to v6.18.2 drop the nodes above the range, which v6.18.3 fixes. Releases before v6.18.14 check rows 12 and 13 for the destination before row 10 and the source range.
+`DST_REPLACE` releases only the nodes inside the destination range and posts their tag CQEs in descending slot order. An in-flight request keeps its node, so its tag CQE posts after the request completes. Slots outside the destination range keep their nodes and tags. Linux v6.18.0 to v6.18.2 dropped nodes above the range, which v6.18.3 fixed.
+
+`io_uring_register` requires `nr_args == 1` and a nonzero `arg` (`EINVAL` otherwise), and returns `EFAULT` if copying `io_uring_clone_buffers` fails. Validation then runs in this order:
 
 | Order | Condition | Error |
 | ---: | :--- | :--- |
 | 1 | Unknown flag | `EINVAL` |
-| 2 | The destination has buffers, without `DST_REPLACE` | `EBUSY` |
+| 2 | Destination already has buffers and `DST_REPLACE` is unset | `EBUSY` |
 | 3 | Nonzero padding | `EINVAL` |
-| 4 | Registered index out of range | `EINVAL` |
-| 5 | No open file at the descriptor or index | `EBADF` |
-| 6 | The source is not a ring | `EOPNOTSUPP` |
-| 7 | Another task owns the `SINGLE_ISSUER` source | `EEXIST` |
-| 8 | A task with another user or address space created the source | `EINVAL` |
-| 9 | An offset without a count | `EINVAL` |
-| 10 | The source has no buffers | `ENXIO` |
-| 11 | The count exceeds the source table | `EINVAL` |
-| 12 | The source range passes the end, or the destination range wraps around | `EOVERFLOW` |
-| 13 | The destination range exceeds 16,384 slots | `EINVAL` |
-| 14 | The sandbox has too few free slots | `ENOMEM` |
+| 4 | Registered source index out of range (`IORING_REGISTER_SRC_REGISTERED`) | `EINVAL` |
+| 5 | No usable open file at the descriptor or registered index, including `O_PATH` descriptors | `EBADF` |
+| 6 | Source descriptor is not an `io_uring` file | `EOPNOTSUPP` |
+| 7 | Another task owns the `SINGLE_ISSUER` source ring | `EEXIST` |
+| 8 | Source and destination rings have different creator accounts (user or address space) | `EINVAL` |
+| 9 | Nonzero `src_off` or `dst_off` with `nr == 0` | `EINVAL` |
+| 10 | Source ring has no fixed buffer table | `ENXIO` |
+| 11 | Count `nr` exceeds the source table length | `EINVAL` |
+| 12 | Source range exceeds the source table or wraps `uint32`, or destination range wraps `uint32` | `EOVERFLOW` |
+| 13 | Destination range exceeds 16,384 slots | `EINVAL` |
+| 14 | Sandbox has too few free slots in `Limits.MaxFixedBuffers` | `ENOMEM` |
 
-`Ring.account` records the creator for row 8: the address space, and the real user unless the creator had `CAP_IPC_LOCK`. It never changes. A ring from before an `execve` is therefore refused after it, and processes that share an address space can clone. The engine still charges each buffer to the task that registers it.
+Linux releases before v6.18.14 check the destination range (rows 12 and 13) before checking the source table and source range (rows 10 to 12). When `IORING_REGISTER_SRC_REGISTERED` is set and the calling task has no registered ring table, `LookupRegisteredRing` returns `EBADF` rather than Linux's `EINVAL` (Section 11.7).
 
-A clone between two rings copies the source under one `Ring.tableMu` and changes the destination under the other (Invariant I8). A clone from a ring to itself does both under one lock, so `UNREGISTER_BUFFERS` runs before or after it.
+`Ring.account` records the creator for row 8: the address space, and the real user unless the creator held `CAP_IPC_LOCK` in the root user namespace. It never changes. Cloning between a ring created before `execve` and one created after it therefore fails because `execve` replaces the address space. Two rings created by processes or threads sharing an address space and a matching user account can clone, regardless of which process calls `REGISTER_CLONE_BUFFERS`. The engine still charges each buffer to the task that registers it.
+
+A clone between two rings snapshots the source table under the source ring's `tableMu` and updates the destination table under the destination ring's `tableMu` (Invariant I8). A self-clone holds `Ring.tableMu` across both steps, so a concurrent `UNREGISTER_BUFFERS` runs either before or after it.
 
 ### 5.3 Provided Buffers
 
@@ -569,6 +573,7 @@ The table orders the engine locks and the upstream locks that the engine takes w
 
 | Rank | Lock | Type | Protects |
 | ---: | :--- | :--- | :--- |
+| 0 | `Ring.registerMu` | `sync.RWMutex` | Serializes `REGISTER_ENABLE_RINGS` and `REGISTER_RESTRICTIONS` against other register operations while `IORING_SETUP_R_DISABLED` is active; bypassed once enabled. |
 | 1 | `Ring.submitMu` | `sync.Mutex` | `sqHead`, SQ consumption, issuer identity for `SINGLE_ISSUER`, enable state, restrictions, register operations. |
 | 2 | `Ring.tableMu` | `sync.RWMutex` | Fixed files, fixed buffers, buffer groups, personalities, eventfd registration. |
 | 3 | `Ring.mu` | `sync.Mutex` | In-flight list, link successors, drain queue, timeout lists, overflow list, `cqTail`, `sq_flags` writes. |
@@ -1125,6 +1130,7 @@ The tables below record each item moved between "implement" and "refuse", and ea
 | Task-bound pollable I/O on thread exit | Task-bound pollable requests (`READ`, `RECV`, `WRITE`, `SEND` parked on pipes or sockets) cancel with `ECANCELED` immediately when the submitting thread exits. | Linux v6.12 leaves non-tracked pollable I/O armed across thread exit and completes it with `ECANCELED` on the next file wakeup (`PF_EXITING`). |
 | `ASYNC_CANCEL` and `REGISTER_SYNC_CANCEL` with `CANCEL_ALL` or `CANCEL_ANY` | Returns the exact count `N` of cancelled requests across poll, timeout, futex, waitid, and worker targets. | Linux v6.12 `__io_async_cancel` counts `io_try_cancel` calls rather than individual requests and returns `1` for `N` cancelled futex or waitid waiters. It also adds one for each other task whose io-wq worker runs a match. |
 | Cross-process fixed-buffer borrow across registering group exit | An active fixed-buffer request in a live thread group retains a transient `MemoryManager` reference (`bufMM`) on the exiting registering group until that request completes, preserving `CLONE_BUFFERS` semantics. | Pinned physical pages outlive the registering `mm_struct` without holding an `mm_users` reference. |
+| Registered ring lookup without a task ring table | `LookupRegisteredRing` (used by `IORING_ENTER_REGISTERED_RING`, `IORING_REGISTER_USE_REGISTERED_RING`, and `IORING_REGISTER_SRC_REGISTERED`) returns `EBADF` for in-range indices when the task has no registered ring table. | `io_uring_register_get_file` returns `EINVAL` when `!current->io_uring`. |
 | Multishot `POLL_ADD` on an `epoll` fd watching the ring's own `eventfd` | `vfs.EpollInstance` drops `eventUringWake`, so multishot re-fires until `cq_entries` fills and stops; the guest consumes only its own CPU. | Linux forwards `EPOLL_URING_WAKE` through `ep_poll_callback` and switches the poll to one-shot on the first self-wakeup. |
 | `POLL_ADD` event consumed before its task work runs | The task work reads the readiness of the file again. If another thread consumed the event first, the poll posts no CQE and stays armed. | `io_poll_check_events` posts the mask of the wakeup, and reads the state again only without one. |
 | Checkpoint with a blocked worker | Quiesce soft-interrupts a running worker only in the three cases of Section 9.2. These are an idempotent request, an `rpcfs` read or write, and an `O_CREAT` or `O_TRUNC` open that waits in a FIFO. For the FIFO open, `-EINTR` has the effects of a signal on the task path. The first two are requeued, or complete with their count before the save. The FIFO open completes with `-EINTR`, because a requeue would resolve its path again. Every other body runs on; if it still runs after the 5 s timeout, checkpoint fails with `ErrCheckpointIOUringBusy` and the guest resumes. A guest `fuse` daemon keeps this window open until it replies to a non-idempotent request or to the `FUSE_FLUSH` of a `CLOSE`. Otherwise only a stalled `rpcfs` peer or host call opens it (Section 9.2.5). An `OPENAT` without `O_CREAT`, `O_TRUNC`, and `O_TMPFILE` on `fuse` is requeued as in upstream, although its `FUSE_OPEN` can allocate a daemon handle (Invariant S-2). | CRIU freezes user threads and cannot checkpoint active `io_uring` instances natively. |
@@ -1486,12 +1492,12 @@ M7b adds registered buffers by memory manager and range (Section 5.2).
 | `TestE2EIOUringBuffers` | Subtests `fixed-rw`, `fixed-rw-errors`, `readv-fixed`, `clone-buffers`, `clone-buffers-offsets`, `fixed-after-munmap-efault`, `memlock-enomem`, `rsrc-tags-buffers`, `fixed-fork-sharer`, `fixed-sqpoll`, `fixed-exit-inflight` pass. |
 | `TestE2EIOUringBufferBytesArePerSandbox` | A sandbox at its `MaxRegisteredBufferBytes` cap does not reduce the cap of a concurrent sandbox. |
 | `TestIOUringCloneBuffersSourceErrors`, `TestIOUringCloneBuffersRangeErrors` | A clone reports the errors of Section 5.2 in order. |
-| `TestIOUringCloneBuffersOffsets`, `TestIOUringCloneBuffersEmptySlots`, `TestIOUringCloneBuffersSelf` | A clone creates, grows, and changes a table at any offset, also from a ring to itself. |
-| `TestIOUringCloneBuffersTags`, `TestIOUringCloneBuffersInflight` | Only replaced buffers post tags, from the highest slot down, and after requests in flight. |
+| `TestIOUringCloneBuffersOffsets`, `TestIOUringCloneBuffersEmptySlots`, `TestIOUringCloneBuffersSelf` | A clone creates, grows, updates, and clears buffer slots at any offset, including self-clones. |
+| `TestIOUringCloneBuffersTags`, `TestIOUringCloneBuffersInflight` | Only replaced buffers post tag CQEs, in descending slot order, after in-flight requests complete. |
 | `TestIOUringCloneBuffersSlotLimit` | New slots count against the limit of one sandbox. A failed clone charges none, and a second sandbox keeps its own limit. |
-| `TestIOUringCloneBuffersOtherUser`, `TestIOUringCloneBuffersOtherProcess` | Rings of two users or two processes share no buffers. |
-| `TestCloneOwnBuffersRacesUnregister` | A clone from a ring to itself leaves no table behind a concurrent `UNREGISTER_BUFFERS`. |
-| `TestIOUringCheckpointRestoresClonedBuffers`, `TestIOUringCheckpointKeepsExitedRingCreator` | A cloned table and the creators of the rings survive a checkpoint, also after a creator exits. |
+| `TestIOUringCloneBuffersOtherUser`, `TestIOUringCloneBuffersOtherProcess`, `TestIOUringCloneBuffersAcrossExecve` | Rings created by different users or in different address spaces cannot clone buffers from each other, while rings sharing an address space and user account can. |
+| `TestCloneOwnBuffersRacesUnregister` | A self-clone serializes with a concurrent `UNREGISTER_BUFFERS`, leaving no buffer table or leaked slot charges. |
+| `TestIOUringCheckpointRestoresClonedBuffers`, `TestIOUringCheckpointKeepsExitedRingCreator` | Cloned buffer tables and ring creator accounts survive checkpoint and restore, even after a creator exits. |
 
 #### M7c: Personalities, Restrictions, and Ring Descriptors
 

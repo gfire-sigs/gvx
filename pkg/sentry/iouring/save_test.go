@@ -33,6 +33,7 @@ import (
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/futex"
 	"z.gfire.dev/gvx/pkg/sentry/mm"
 	"z.gfire.dev/gvx/pkg/state"
@@ -1015,6 +1016,19 @@ func TestStateSaveRoundTripCoreTypes(t *testing.T) {
 	}
 	if loadedPA != *origPA {
 		t.Fatalf("loaded pollArgs = %+v, want %+v", loadedPA, *origPA)
+	}
+
+	origAcct := &ringAccount{limited: true, uid: auth.KUID(1000)}
+	buf.Reset()
+	if _, err := state.Save(context.Background(), &buf, origAcct); err != nil {
+		t.Fatalf("state.Save(ringAccount): %v", err)
+	}
+	var loadedAcct ringAccount
+	if _, err := state.Load(context.Background(), &buf, &loadedAcct); err != nil {
+		t.Fatalf("state.Load(ringAccount): %v", err)
+	}
+	if loadedAcct != *origAcct {
+		t.Fatalf("loaded ringAccount = %+v, want %+v", loadedAcct, *origAcct)
 	}
 }
 

@@ -284,7 +284,7 @@ func testBuffersCloneOffsets(g *opRig) error {
 		arg  cloneBuffers
 		want unix.Errno
 	}{
-		{"source that is no ring", cloneBuffers{SrcFD: uint32(fd)}, unix.EOPNOTSUPP},
+		{"non-ring source", cloneBuffers{SrcFD: uint32(fd)}, unix.EOPNOTSUPP},
 		{"source range past the end", cloneBuffers{SrcFD: src, SrcOff: 1, Nr: 2}, unix.EOVERFLOW},
 		{"count above the source table", cloneBuffers{SrcFD: src, Nr: 3}, unix.EINVAL},
 		{"new table with an empty slot", cloneBuffers{SrcFD: src, DstOff: 1, Nr: 1}, 0},
@@ -493,8 +493,8 @@ func runBuffersForkChild(args []string) error {
 	})
 }
 
-// expectCloneRefused verifies that a ring of this process takes no buffers from
-// the ring srcFD of another process.
+// expectCloneRefused verifies that a ring created by this process cannot clone
+// buffers from another process's ring srcFD.
 func expectCloneRefused(srcFD uint32) error {
 	own, err := newOpRig(ioUringParams{})
 	if err != nil {

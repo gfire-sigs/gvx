@@ -22,30 +22,32 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/mm"
 )
 
-// ringAccount is the account of the task that created a ring. It holds the
-// two values that Linux v6.18 io_ring_ctx_alloc records as ctx->user and
-// ctx->mm_account. Two rings share buffers only when their accounts are equal.
+// ringAccount records the accounting identity of the task that created a ring.
+// It holds the two values that Linux v6.18 io_uring_create records as ctx->user
+// and ctx->mm_account. Two rings can clone buffers only when their accounts
+// match.
 //
 // The engine charges each fixed buffer to the task that registers it, so the
 // account decides only whether REGISTER_CLONE_BUFFERS may run.
 //
 // +stateify savable
 type ringAccount struct {
-	// limited is false when the creator had CAP_IPC_LOCK in the root user
+	// limited is false when the creator held CAP_IPC_LOCK in the root user
 	// namespace. Linux then records no user, and uid is zero.
 	limited bool
 	uid     auth.KUID
 
-	// mm is the address space of the creator. The ring holds no reference on
-	// it, as fixedBuf does not. The last user can exit before the ring closes,
-	// and a checkpoint then saves mm without users.
+	// mm is the creator's address space. Like fixedBuf, the ring holds no user
+	// reference on mm. All tasks using mm can exit before the ring closes, in
+	// which case checkpoint saves mm with zero active users.
 	mm *mm.MemoryManager
 }
 
-// newRingAccount returns the account of the task or the credentials in ctx.
+// newRingAccount captures the creator's credentials from ctx and, when ctx is
+// a task, its MemoryManager.
 func newRingAccount(ctx context.Context) ringAccount {
 	var a ringAccount
-	if creds := auth.CredentialsFromContext(ctx); !creds.HasRootCapability(linux.CAP_IPC_LOCK) {
+	if creds := auth.CredentialsFromContext(ctx); creds != nil && !creds.HasRootCapability(linux.CAP_IPC_LOCK) {
 		a.limited, a.uid = true, creds.RealKUID
 	}
 	if t := kernel.TaskFromContext(ctx); t != nil {

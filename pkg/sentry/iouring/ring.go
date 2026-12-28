@@ -881,6 +881,25 @@ func (r *Ring) CheckSingleIssuer(t *kernel.Task) error {
 	return r.checkSingleIssuerLocked(t)
 }
 
+// checkSingleIssuerReadOnly returns EEXIST when r is bound to a single issuer
+// task other than t, without modifying r.issuerTask.
+//
+// +checklocksexclude:r.submitMu
+func (r *Ring) checkSingleIssuerReadOnly(t *kernel.Task) error {
+	if !r.singleIssuer || t == nil {
+		return nil
+	}
+	r.submitMu.Lock()
+	defer r.submitMu.Unlock()
+	if r.disabled || r.issuerTask == nil {
+		return nil
+	}
+	if r.issuerTask != t {
+		return linuxerr.EEXIST
+	}
+	return nil
+}
+
 // +checklocks:r.submitMu
 func (r *Ring) checkSingleIssuerLocked(t *kernel.Task) error {
 	if !r.singleIssuer || t == nil || r.disabled {

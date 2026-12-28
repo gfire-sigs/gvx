@@ -454,6 +454,7 @@ func (r *Ring) unregisterBuffers(t *kernel.Task, arg hostarch.Addr, nrArgs uint3
 	r.tableMu.Unlock()
 
 	r.registry.releaseFixedBuffers(len(oldSlots))
+	slices.Reverse(oldSlots)
 	r.releaseRsrcNodes(t, oldSlots)
 	return 0, nil
 }
@@ -633,19 +634,19 @@ func (r *Ring) updateBuffersRange(t *kernel.Task, offset uint32, dataAddr, tagsA
 	return 0, loopErr
 }
 
-// snapshot validates one REGISTER_CLONE_BUFFERS range against the source table
-// t and returns its buffers, each with a new reference. An empty slot gives a
-// nil entry. The order of the checks is that of io_clone_buffers since Linux
-// v6.18.14. Earlier releases check the destination before the empty source and
-// the end of the source range.
-func (t *bufTable) snapshot(srcOff, dstOff, nr uint32) ([]*fixedBuf, error) {
+// snapshot validates the source and destination ranges of
+// REGISTER_CLONE_BUFFERS against b and returns the source buffers, each with an
+// incremented reference (nil for empty slots). Check order matches Linux
+// v6.18.14 io_clone_buffers; earlier v6.18 releases checked destination bounds
+// before checking whether the source table was registered or large enough.
+func (b *bufTable) snapshot(srcOff, dstOff, nr uint32) ([]*fixedBuf, error) {
 	if nr == 0 && (srcOff != 0 || dstOff != 0) {
 		return nil, linuxerr.EINVAL
 	}
-	if !t.registered {
+	if !b.registered || len(b.slots) == 0 {
 		return nil, linuxerr.ENXIO
 	}
-	srcLen := uint32(len(t.slots))
+	srcLen := uint32(len(b.slots))
 	if nr == 0 {
 		nr = srcLen
 	}
@@ -660,7 +661,7 @@ func (t *bufTable) snapshot(srcOff, dstOff, nr uint32) ([]*fixedBuf, error) {
 	}
 
 	cloned := make([]*fixedBuf, nr)
-	for i, node := range t.slots[srcOff : srcOff+nr] {
+	for i, node := range b.slots[srcOff : srcOff+nr] {
 		if node != nil && node.buf != nil {
 			node.buf.incRef()
 			cloned[i] = node.buf
@@ -669,26 +670,31 @@ func (t *bufTable) snapshot(srcOff, dstOff, nr uint32) ([]*fixedBuf, error) {
 	return cloned, nil
 }
 
-// install stores cloned in t from slot dstOff and returns the nodes that it
-// replaced, highest slot first, which is the order of their tag CQEs in Linux
-// io_rsrc_data_free. The table grows to hold the range, and slots outside the
-// range keep their nodes and tags. The snapshot call bounds the range by
-// maxFixedBuffersPerRing. An error leaves t and the slot count of reg
-// unchanged.
-func (t *bufTable) install(reg *Registry, cloned []*fixedBuf, dstOff uint32, dstReplace bool) ([]*rsrcNode, error) {
-	if t.registered && !dstReplace {
+// install stores cloned into b starting at slot dstOff and returns replaced
+// nodes in descending slot order, matching the tag CQE order of Linux
+// io_rsrc_data_free. The table grows as needed, and slots outside the written
+// range keep their nodes and tags. Callers must bound dstOff+len(cloned) to
+// maxFixedBuffersPerRing (enforced by snapshot). On error, b and reg's slot
+// count remain unchanged.
+func (b *bufTable) install(reg *Registry, cloned []*fixedBuf, dstOff uint32, dstReplace bool) ([]*rsrcNode, error) {
+	if b.registered && !dstReplace {
 		return nil, linuxerr.EBUSY
 	}
-	if grow := int(dstOff) + len(cloned) - len(t.slots); grow > 0 {
+	if len(cloned) == 0 || uint64(dstOff)+uint64(len(cloned)) > maxFixedBuffersPerRing {
+		return nil, linuxerr.EINVAL
+	}
+	if grow := int(dstOff) + len(cloned) - len(b.slots); grow > 0 {
 		if err := reg.tryReserveFixedBuffers(grow); err != nil {
 			return nil, err
 		}
-		t.slots = append(t.slots, make([]*rsrcNode, grow)...)
+		oldLen := len(b.slots)
+		b.slots = slices.Grow(b.slots, grow)[:oldLen+grow]
+		clear(b.slots[oldLen:])
 	}
-	t.registered = true
+	b.registered = true
 
 	var replaced []*rsrcNode
-	slots := t.slots[dstOff:]
+	slots := b.slots[dstOff:]
 	for i, fb := range slices.Backward(cloned) {
 		if slots[i] != nil {
 			replaced = append(replaced, slots[i])
@@ -702,8 +708,8 @@ func (t *bufTable) install(reg *Registry, cloned []*fixedBuf, dstOff uint32, dst
 }
 
 // snapshotFixedBuffers copies fixedBuf pointers with acquired references from
-// r under r.tableMu.RLock so callers can clone into another ring without ever
-// holding two rings' locks simultaneously (Invariant I8).
+// r under r.tableMu.RLock so callers can clone into another ring without
+// holding two rings' tableMu locks simultaneously (Invariant I8).
 //
 // +checklocksexclude:r.tableMu
 func (r *Ring) snapshotFixedBuffers(srcOff, dstOff, nr uint32) ([]*fixedBuf, error) {
@@ -725,26 +731,34 @@ func (r *Ring) installClonedBuffers(t *kernel.Task, cloned []*fixedBuf, dstOff u
 	return r.finishClone(t, cloned, replaced, err)
 }
 
-// cloneOwnBuffers clones a range of the table of r into the same table. One
-// critical section covers both steps, so a concurrent UNREGISTER_BUFFERS
-// happens before or after the clone, never between the steps.
+// cloneOwnBuffers clones a range of r's buffer table into itself. Holding
+// r.tableMu across both snapshot and install ensures a concurrent
+// UNREGISTER_BUFFERS runs either before or after the clone, never between them.
 //
 // +checklocksexclude:r.submitMu
 // +checklocksexclude:r.tableMu
 // +checklocksexclude:r.mu
-func (r *Ring) cloneOwnBuffers(t *kernel.Task, cb *linux.IOUringCloneBuffers) error {
-	var replaced []*rsrcNode
+func (r *Ring) cloneOwnBuffers(t *kernel.Task, cb *linux.IOUringCloneBuffers, replace bool) error {
+	var (
+		cloned   []*fixedBuf
+		replaced []*rsrcNode
+		err      error
+	)
 	r.tableMu.Lock()
-	cloned, err := r.bufs.snapshot(cb.SrcOff, cb.DstOff, cb.Nr)
-	if err == nil {
-		replaced, err = r.bufs.install(r.registry, cloned, cb.DstOff, cb.Flags&linux.IORING_REGISTER_DST_REPLACE != 0)
+	if !replace && r.bufs.registered {
+		err = linuxerr.EBUSY
+	} else {
+		cloned, err = r.bufs.snapshot(cb.SrcOff, cb.DstOff, cb.Nr)
+		if err == nil {
+			replaced, err = r.bufs.install(r.registry, cloned, cb.DstOff, replace)
+		}
 	}
 	r.tableMu.Unlock()
 	return r.finishClone(t, cloned, replaced, err)
 }
 
-// finishClone releases the replaced nodes of a clone, or the references in
-// cloned when err stopped it, and returns err.
+// finishClone releases replaced nodes on success, or drops the borrowed
+// references in cloned when err is non-nil, and returns err.
 //
 // +checklocksexclude:r.submitMu
 // +checklocksexclude:r.tableMu
@@ -762,25 +776,13 @@ func (r *Ring) finishClone(t *kernel.Task, cloned []*fixedBuf, replaced []*rsrcN
 	return nil
 }
 
-// hasBuffers reports whether r has a fixed buffer table.
-//
-// +checklocksexclude:r.tableMu
-func (r *Ring) hasBuffers() bool {
-	r.tableMu.RLock()
-	defer r.tableMu.RUnlock()
-	return r.bufs.registered
-}
-
-// cloneSource returns the source file of cb and its ring. The caller drops the
-// file. The errors are those of io_uring_register_get_file in Linux v6.18,
-// except that a registered index of a task that has no io_uring state gives
-// EBADF instead of EINVAL.
+// cloneSource resolves cb's source ring descriptor. On success, the caller
+// owns one reference on the returned FileDescription. Errors match Linux v6.18
+// io_uring_register_get_file, except that LookupRegisteredRing returns EBADF
+// rather than EINVAL when the task has no registered ring table.
 func cloneSource(t *kernel.Task, cb *linux.IOUringCloneBuffers) (*vfs.FileDescription, *Ring, error) {
 	var file *vfs.FileDescription
 	if cb.Flags&linux.IORING_REGISTER_SRC_REGISTERED != 0 {
-		if cb.SrcFD > math.MaxInt32 {
-			return nil, nil, linuxerr.EINVAL
-		}
 		var err error
 		if file, err = LookupRegisteredRing(t, int32(cb.SrcFD)); err != nil {
 			return nil, nil, err
@@ -800,8 +802,9 @@ func cloneSource(t *kernel.Task, cb *linux.IOUringCloneBuffers) (*vfs.FileDescri
 }
 
 // registerCloneBuffers implements IORING_REGISTER_CLONE_BUFFERS (Linux
-// io_uring/rsrc.c:io_register_clone_buffers and io_clone_buffers). A table
-// without DST_REPLACE fails before the padding and the source descriptor.
+// io_uring/rsrc.c:io_register_clone_buffers and io_clone_buffers). If the
+// destination already has a buffer table and IORING_REGISTER_DST_REPLACE is
+// unset, it returns EBUSY before validating padding or resolving the source.
 //
 // +checklocksexclude:r.submitMu
 // +checklocksexclude:r.tableMu
@@ -821,8 +824,10 @@ func (r *Ring) registerCloneBuffers(t *kernel.Task, arg hostarch.Addr, nrArgs ui
 		return 0, linuxerr.EINVAL
 	}
 	replace := cb.Flags&linux.IORING_REGISTER_DST_REPLACE != 0
-	if !replace && r.hasBuffers() {
-		return 0, linuxerr.EBUSY
+	if !replace {
+		if _, exists := r.bufTableLen(); exists {
+			return 0, linuxerr.EBUSY
+		}
 	}
 	if cb.Pad != [3]uint32{} {
 		return 0, linuxerr.EINVAL
@@ -834,12 +839,12 @@ func (r *Ring) registerCloneBuffers(t *kernel.Task, arg hostarch.Addr, nrArgs ui
 	}
 	defer srcFile.DecRef(t)
 	if srcRing == r {
-		return 0, r.cloneOwnBuffers(t, &cb)
+		return 0, r.cloneOwnBuffers(t, &cb, replace)
 	}
 	if srcRing.k != r.k {
 		return 0, linuxerr.EINVAL
 	}
-	if err := srcRing.CheckSingleIssuer(t); err != nil {
+	if err := srcRing.checkSingleIssuerReadOnly(t); err != nil {
 		return 0, err
 	}
 	if srcRing.account != r.account {

@@ -24,6 +24,7 @@ import (
 	"z.gfire.dev/gvx/pkg/atomicbitops"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
+	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 )
 
@@ -227,14 +228,14 @@ func TestFixedBufferCloneSharesAccountingAndLocalTags(t *testing.T) {
 		t.Errorf("fixedBufferCount after clone = %d, want 4", got)
 	}
 
-	// A clone that fails at the install step returns its references. A buffer
-	// registration after the first EBUSY check has the same effect.
+	// A clone that fails at the install step releases its borrowed references,
+	// matching a concurrent REGISTER_BUFFERS racing after the initial EBUSY check.
 	cloned, err = r1.snapshotFixedBuffers(0, 0, 0)
 	if err != nil {
 		t.Fatalf("snapshotFixedBuffers(2): %v", err)
 	}
 	if err := r2.installClonedBuffers(nil, cloned, 0, false); !linuxerr.Equals(linuxerr.EBUSY, err) {
-		t.Fatalf("installClonedBuffers on a table = %v, want EBUSY", err)
+		t.Fatalf("installClonedBuffers on existing table = %v, want EBUSY", err)
 	}
 
 	// Unregister r1: posts r1's tag CQE, keeps byte charge alive while r2 holds fb.
@@ -354,9 +355,9 @@ func TestConcurrentFixedBufferLookupCloneAndRelease(t *testing.T) {
 	}
 }
 
-// TestCloneOwnBuffersRacesUnregister verifies that a clone from a ring to the
-// same ring and UNREGISTER_BUFFERS run one after the other. In both orders the
-// ring ends without a table and without charged slots.
+// TestCloneOwnBuffersRacesUnregister verifies that a self-clone and a
+// concurrent UNREGISTER_BUFFERS serialize. In either order, the ring ends with
+// no buffer table and zero charged buffer slots.
 func TestCloneOwnBuffersRacesUnregister(t *testing.T) {
 	ctx, _, _, _ := newTestEnv(t, "iouring-fbuf-self-race")
 	var params linux.IOUringParams
@@ -378,7 +379,7 @@ func TestCloneOwnBuffersRacesUnregister(t *testing.T) {
 
 		var wg sync.WaitGroup
 		var cloneErr, unregisterErr error
-		wg.Go(func() { cloneErr = r.cloneOwnBuffers(nil, clone) })
+		wg.Go(func() { cloneErr = r.cloneOwnBuffers(nil, clone, true) })
 		wg.Go(func() { _, unregisterErr = r.unregisterBuffers(nil, 0, 0) })
 		wg.Wait()
 		if cloneErr != nil && !linuxerr.Equals(linuxerr.ENXIO, cloneErr) {
@@ -391,7 +392,185 @@ func TestCloneOwnBuffersRacesUnregister(t *testing.T) {
 		registered := r.bufs.registered
 		r.tableMu.RUnlock()
 		if count := r.registry.fixedBufferCount(); registered || count != 0 {
-			t.Fatalf("round %d: table = %t with %d charged slots after the unregister, want none", round, registered, count)
+			t.Fatalf("round %d: registered = %t, charged slots = %d after unregister, want false and 0", round, registered, count)
 		}
+	}
+}
+
+// TestCloneOwnBuffersWithoutReplaceReturnsEBUSYBeforeRangeChecks verifies that
+// cloneOwnBuffers checks !replace && registered before snapshot so racing with
+// REGISTER_BUFFERS never produces a non-linearizable EINVAL or EOVERFLOW.
+func TestCloneOwnBuffersWithoutReplaceReturnsEBUSYBeforeRangeChecks(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "iouring-fbuf-self-ebusy")
+	var params linux.IOUringParams
+	fd, err := New(ctx, 4, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	r, _ := FromFile(fd)
+
+	if err := r.registry.tryReserveFixedBuffers(2); err != nil {
+		t.Fatalf("tryReserveFixedBuffers: %v", err)
+	}
+	r.tableMu.Lock()
+	r.bufs = bufTable{registered: true, slots: make([]*rsrcNode, 2)}
+	r.tableMu.Unlock()
+
+	for _, tc := range []struct {
+		name string
+		cb   linux.IOUringCloneBuffers
+	}{
+		{"count above table", linux.IOUringCloneBuffers{Nr: 5}},
+		{"source past end", linux.IOUringCloneBuffers{SrcOff: 10, Nr: 1}},
+		{"offset without count", linux.IOUringCloneBuffers{DstOff: 1}},
+		{"valid full clone", linux.IOUringCloneBuffers{}},
+	} {
+		if err := r.cloneOwnBuffers(nil, &tc.cb, false); !linuxerr.Equals(linuxerr.EBUSY, err) {
+			t.Errorf("cloneOwnBuffers(%s, replace=false) = %v, want EBUSY", tc.name, err)
+		}
+	}
+	if _, err := r.unregisterBuffers(nil, 0, 0); err != nil {
+		t.Fatalf("unregisterBuffers: %v", err)
+	}
+	if got := r.registry.fixedBufferCount(); got != 0 {
+		t.Errorf("fixedBufferCount = %d, want 0", got)
+	}
+}
+
+// TestBufTableInstallGuardsBounds verifies that bufTable.install rejects an
+// empty clone slice or a destination range exceeding maxFixedBuffersPerRing.
+func TestBufTableInstallGuardsBounds(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "iouring-fbuf-install-bounds")
+	var params linux.IOUringParams
+	fd, err := New(ctx, 4, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	r, _ := FromFile(fd)
+
+	var bt bufTable
+	if _, err := bt.install(r.registry, nil, 0, false); !linuxerr.Equals(linuxerr.EINVAL, err) {
+		t.Errorf("install(empty) = %v, want EINVAL", err)
+	}
+	if bt.registered {
+		t.Errorf("bt.registered = true after rejected empty install")
+	}
+	if _, err := bt.install(r.registry, make([]*fixedBuf, 1), maxFixedBuffersPerRing, false); !linuxerr.Equals(linuxerr.EINVAL, err) {
+		t.Errorf("install(dstOff=max) = %v, want EINVAL", err)
+	}
+	if got := r.registry.fixedBufferCount(); got != 0 {
+		t.Errorf("fixedBufferCount = %d, want 0", got)
+	}
+}
+
+// TestCheckSingleIssuerReadOnlyDoesNotBind verifies that cloning from a
+// SINGLE_ISSUER ring never assigns issuerTask as a side effect.
+func TestCheckSingleIssuerReadOnlyDoesNotBind(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "iouring-fbuf-readonly-issuer")
+	params := linux.IOUringParams{Flags: linux.IORING_SETUP_SINGLE_ISSUER}
+	fd, err := New(ctx, 4, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	r, _ := FromFile(fd)
+
+	t1 := new(kernel.Task)
+	t2 := new(kernel.Task)
+	if err := r.checkSingleIssuerReadOnly(t1); err != nil {
+		t.Fatalf("checkSingleIssuerReadOnly(unbound) = %v, want nil", err)
+	}
+	r.submitMu.Lock()
+	bound := r.issuerTask
+	r.submitMu.Unlock()
+	if bound != nil {
+		t.Fatalf("issuerTask = %p after read-only check, want nil", bound)
+	}
+
+	if err := r.CheckSingleIssuer(t1); err != nil {
+		t.Fatalf("CheckSingleIssuer(t1) = %v, want nil", err)
+	}
+	if err := r.checkSingleIssuerReadOnly(t1); err != nil {
+		t.Fatalf("checkSingleIssuerReadOnly(owner) = %v, want nil", err)
+	}
+	if err := r.checkSingleIssuerReadOnly(t2); !linuxerr.Equals(linuxerr.EEXIST, err) {
+		t.Fatalf("checkSingleIssuerReadOnly(other) = %v, want EEXIST", err)
+	}
+}
+
+// TestConcurrentBidirectionalCrossRingCloneAndUnregister exercises concurrent
+// cross-ring clones in both directions alongside unregisterBuffers under the
+// race detector to verify deadlock freedom (Invariant I8) and clean accounting.
+func TestConcurrentBidirectionalCrossRingCloneAndUnregister(t *testing.T) {
+	ctx, _, _, _ := newTestEnv(t, "iouring-fbuf-bidir-race")
+	page := uint64(hostarch.PageSize)
+
+	var p1, p2 linux.IOUringParams
+	fd1, err := New(ctx, 8, &p1)
+	if err != nil {
+		t.Fatalf("New(1): %v", err)
+	}
+	defer fd1.DecRef(ctx)
+	r1, _ := FromFile(fd1)
+
+	fd2, err := New(ctx, 8, &p2)
+	if err != nil {
+		t.Fatalf("New(2): %v", err)
+	}
+	defer fd2.DecRef(ctx)
+	r2, _ := FromFile(fd2)
+
+	installOne := func(r *Ring, addr hostarch.Addr) {
+		if err := r.registry.tryReserveFixedBuffers(2); err != nil {
+			t.Fatalf("tryReserveFixedBuffers: %v", err)
+		}
+		if err := r.registry.tryReserveFixedBufBytes(page, false, 0, 0); err != nil {
+			t.Fatalf("tryReserveFixedBufBytes: %v", err)
+		}
+		fb := &fixedBuf{
+			ar:        hostarch.AddrRange{Start: addr, End: addr + hostarch.Addr(page)},
+			acctBytes: page,
+			reg:       r.registry,
+			refs:      atomicbitops.FromInt64(1),
+		}
+		r.tableMu.Lock()
+		r.bufs = bufTable{registered: true, slots: []*rsrcNode{newBufRsrcNode(fb, 0), nil}}
+		r.tableMu.Unlock()
+	}
+	installOne(r1, 0x1000)
+	installOne(r2, 0x3000)
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 32 {
+			if cloned, err := r1.snapshotFixedBuffers(0, 0, 0); err == nil {
+				_ = r2.installClonedBuffers(nil, cloned, 0, true)
+			}
+		}
+	})
+	wg.Go(func() {
+		for range 32 {
+			if cloned, err := r2.snapshotFixedBuffers(0, 0, 0); err == nil {
+				_ = r1.installClonedBuffers(nil, cloned, 0, true)
+			}
+		}
+	})
+	wg.Go(func() {
+		for range 16 {
+			_, _ = r1.unregisterBuffers(nil, 0, 0)
+			_, _ = r2.unregisterBuffers(nil, 0, 0)
+		}
+	})
+	wg.Wait()
+
+	r1.clearBuffers(ctx)
+	r2.clearBuffers(ctx)
+	if got := r1.registry.fixedBufferCount(); got != 0 {
+		t.Errorf("fixedBufferCount = %d, want 0", got)
+	}
+	if got := r1.registry.registeredBufferBytesCount(); got != 0 {
+		t.Errorf("registeredBufferBytesCount = %d, want 0", got)
 	}
 }

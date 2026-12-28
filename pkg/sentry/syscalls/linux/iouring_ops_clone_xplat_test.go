@@ -22,6 +22,7 @@ import (
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
+	"z.gfire.dev/gvx/pkg/sentry/arch"
 	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
@@ -35,8 +36,8 @@ const (
 	noPage = -1
 )
 
-// cloneRig is a source ring, which is the embedded ring, and a destination
-// ring of one task. Both use buffers in the same pages.
+// cloneRig pairs a source ring (the embedded ringRig) with a destination ring
+// in the same task. Both use buffers in the same pages.
 type cloneRig struct {
 	*ringRig
 
@@ -124,11 +125,11 @@ type cloneStep struct {
 	want error
 }
 
-// expectClones runs steps on the ring dst. A step without a source descriptor
-// clones from the source ring.
+// expectClones runs steps on the ring dst. When SRC_REGISTERED is unset and
+// SrcFD is zero, it substitutes the source ring descriptor.
 func (c *cloneRig) expectClones(dst *ringRig, steps ...cloneStep) error {
 	for _, s := range steps {
-		if s.arg.SrcFD == 0 {
+		if s.arg.SrcFD == 0 && s.arg.Flags&linux.IORING_REGISTER_SRC_REGISTERED == 0 {
 			s.arg.SrcFD = uint32(c.ringFD)
 		}
 		buf := make([]byte, s.arg.SizeBytes())
@@ -141,8 +142,9 @@ func (c *cloneRig) expectClones(dst *ringRig, steps ...cloneStep) error {
 	return nil
 }
 
-// expectSlots reports a table of r other than want. want[i] is the page of
-// slot i or noPage, and the slot after the last one must not exist.
+// expectSlots verifies that r's fixed buffer table matches want, where want[i]
+// is the expected page index for slot i (or noPage for an empty slot), and
+// that slot len(want) is out of range.
 func (c *cloneRig) expectSlots(step string, r *ringRig, want ...int) error {
 	for slot, wantPage := range append(want, noPage) {
 		for page := range c.nrPages {
@@ -167,8 +169,8 @@ func (r *ringRig) unregisterBuffers() error {
 }
 
 // TestIOUringCloneBuffersSourceErrors verifies the errors before the range
-// checks: the flags, the table of the destination, the padding, and the source
-// descriptor, in this order.
+// checks: argument validation, flags, destination table presence, padding, and
+// source resolution, in this order.
 func TestIOUringCloneBuffersSourceErrors(t *testing.T) {
 	type args = linux.IOUringCloneBuffers
 	const (
@@ -185,30 +187,68 @@ func TestIOUringCloneBuffersSourceErrors(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		// The slot after the registered ring stays empty.
+		disabledIssuer, err := newTaskRingHelper(c.task, c.h.scratch+3*hostarch.Addr(hostarch.PageSize), 8, linux.IORING_SETUP_SINGLE_ISSUER|linux.IORING_SETUP_R_DISABLED)
+		if err != nil {
+			return err
+		}
+		// Pre-copy argument validation and SRC_REGISTERED before any
+		// REGISTER_RING_FDS creates a per-task registered ring table.
+		if err := c.dst.expectRegisters([]registerStep{
+			{"nr_args zero", linux.IORING_REGISTER_CLONE_BUFFERS, c.arg, 0, linuxerr.EINVAL},
+			{"nr_args two", linux.IORING_REGISTER_CLONE_BUFFERS, c.arg, 2, linuxerr.EINVAL},
+			{"null arg", linux.IORING_REGISTER_CLONE_BUFFERS, 0, 1, linuxerr.EINVAL},
+			{"unmapped arg", linux.IORING_REGISTER_CLONE_BUFFERS, hostarch.Addr(0x1000), 1, linuxerr.EFAULT},
+		}); err != nil {
+			return err
+		}
+		if err := c.expectClones(c.dst, cloneStep{"registered source without table", args{SrcFD: 0, Flags: registered}, linuxerr.EBADF}); err != nil {
+			return err
+		}
+
+		// Register c.ringFD in slot 0 and leave slot 1 empty.
 		ringFDs := linux.IOUringFilesUpdate{Offset: math.MaxUint32, Fds: uint64(c.ringFD)}
 		buf := make([]byte, ringFDs.SizeBytes())
 		ringFDs.MarshalBytes(buf)
 		if n, err := registerIOUringOpN(c.task, c.ringFD, linux.IORING_REGISTER_RING_FDS, hostarch.Addr(c.arena.put(buf)), 1); err != nil || n != 1 {
 			return fmt.Errorf("REGISTER_RING_FDS = (%d, %w), want 1", n, err)
 		}
-		return c.expectClones(
+		if err := c.expectClones(
 			c.dst,
 			cloneStep{"unknown flag", args{Flags: 1 << 2}, linuxerr.EINVAL},
 			cloneStep{"padding before the source", args{SrcFD: noFD, Pad: pad}, linuxerr.EINVAL},
 			cloneStep{"bad descriptor", args{SrcFD: noFD, SrcOff: 1}, linuxerr.EBADF},
-			cloneStep{"file that is no ring", args{SrcFD: uint32(c.sink)}, linuxerr.EOPNOTSUPP},
+			cloneStep{"non-ring file", args{SrcFD: uint32(c.sink)}, linuxerr.EOPNOTSUPP},
 			cloneStep{"O_PATH file", args{SrcFD: uint32(pathFD)}, linuxerr.EBADF},
 			cloneStep{"registered index out of range", args{SrcFD: 16, Flags: registered}, linuxerr.EINVAL},
 			cloneStep{"negative registered index", args{SrcFD: noFD, Flags: registered}, linuxerr.EINVAL},
 			cloneStep{"empty registered slot", args{SrcFD: 1, Flags: registered}, linuxerr.EBADF},
 			cloneStep{"SINGLE_ISSUER source of the same task", args{SrcFD: uint32(issuer.ringFD)}, linuxerr.ENXIO},
-			cloneStep{"valid", args{}, nil},
+			cloneStep{"disabled SINGLE_ISSUER source", args{SrcFD: uint32(disabledIssuer.ringFD)}, linuxerr.ENXIO},
+			cloneStep{"valid registered source at slot 0", args{SrcFD: 0, Flags: registered}, nil},
 			cloneStep{"flag before the table", args{Flags: 1 << 2}, linuxerr.EINVAL},
 			cloneStep{"table before the padding", args{SrcFD: noFD, Pad: pad}, linuxerr.EBUSY},
 			cloneStep{"table before the source", args{SrcFD: noFD}, linuxerr.EBUSY},
-			cloneStep{"DST_REPLACE before the source", args{SrcFD: noFD, Flags: cloneReplace}, linuxerr.EBADF},
-		)
+			cloneStep{"DST_REPLACE reaches the source", args{SrcFD: noFD, Flags: cloneReplace}, linuxerr.EBADF},
+		); err != nil {
+			return err
+		}
+		if err := c.expectSlots("registered source at slot 0", c.dst, 0); err != nil {
+			return err
+		}
+		// Self-clone using SRC_REGISTERED and USE_REGISTERED_RING on slot 0.
+		selfReg := args{SrcFD: 0, Flags: registered | cloneReplace}
+		raw := make([]byte, selfReg.SizeBytes())
+		selfReg.MarshalBytes(raw)
+		c.arena.overwrite(uint64(c.arg), raw)
+		if _, _, err := ioUringRegisterXplat(c.task, ioUringRegisterNo, arch.SyscallArguments{
+			{Value: 0},
+			{Value: linux.IORING_REGISTER_CLONE_BUFFERS | linux.IORING_REGISTER_USE_REGISTERED_RING},
+			{Value: uintptr(c.arg)},
+			{Value: 1},
+		}); err != nil {
+			return fmt.Errorf("USE_REGISTERED_RING self-clone: %w", err)
+		}
+		return c.expectSlots("USE_REGISTERED_RING self-clone", c.ringRig, 0)
 	})
 }
 
@@ -285,7 +325,14 @@ func TestIOUringCloneBuffersOffsets(t *testing.T) {
 		if err := c.expectClones(c.dst, cloneStep{"DST_REPLACE without a table", args{DstOff: 1, Nr: 1, Flags: cloneReplace}, nil}); err != nil {
 			return err
 		}
-		return c.expectSlots("DST_REPLACE without a table", c.dst, noPage, 0)
+		if err := c.expectSlots("DST_REPLACE without a table", c.dst, noPage, 0); err != nil {
+			return err
+		}
+		// Full clone (Nr == 0) with DST_REPLACE grows a smaller destination table.
+		if err := c.expectClones(c.dst, cloneStep{"full replace grows smaller table", args{Flags: cloneReplace}, nil}); err != nil {
+			return err
+		}
+		return c.expectSlots("full replace grows smaller table", c.dst, 0, 1, 2, 3)
 	})
 }
 
@@ -345,8 +392,8 @@ func TestIOUringCloneBuffersEmptySlots(t *testing.T) {
 }
 
 // TestIOUringCloneBuffersTags verifies the tag CQEs of a clone with
-// DST_REPLACE. A replaced buffer posts its tag, from the highest slot to the
-// lowest one. A slot outside the range keeps its tag, and a clone has none.
+// DST_REPLACE. Replaced buffers post their tags in descending slot order.
+// Slots outside the destination range keep their tags, and clones carry none.
 func TestIOUringCloneBuffersTags(t *testing.T) {
 	type args = linux.IOUringCloneBuffers
 	runCloneTest(t, "iouring-clone-tags", 4, func(c *cloneRig) error {
@@ -427,8 +474,8 @@ func TestIOUringCloneBuffersInflight(t *testing.T) {
 	})
 }
 
-// TestIOUringCloneBuffersSelf verifies clones from a ring to the same ring. The
-// source is the table before the clone, also when the ranges overlap.
+// TestIOUringCloneBuffersSelf verifies self-clones within one ring. The source
+// snapshot reflects the table before the clone, even when ranges overlap.
 func TestIOUringCloneBuffersSelf(t *testing.T) {
 	type args = linux.IOUringCloneBuffers
 	runCloneTest(t, "iouring-clone-self", 4, func(c *cloneRig) error {
@@ -451,7 +498,34 @@ func TestIOUringCloneBuffersSelf(t *testing.T) {
 		if err := c.unregisterBuffers(); err != nil {
 			return err
 		}
-		return c.expectClones(c.ringRig, cloneStep{"without a table", args{Flags: cloneReplace}, linuxerr.ENXIO})
+		if err := c.expectClones(c.ringRig, cloneStep{"without a table", args{Flags: cloneReplace}, linuxerr.ENXIO}); err != nil {
+			return err
+		}
+		// Tagged self-clone posts evicted slot tags in descending order and
+		// preserves tags outside the destination range.
+		if err := c.registerTagged(0, 4, 200); err != nil {
+			return err
+		}
+		if err := c.expectClones(c.ringRig, cloneStep{"tagged self-overlap", args{SrcOff: 0, DstOff: 1, Nr: 2, Flags: cloneReplace}, nil}); err != nil {
+			return err
+		}
+		for _, tag := range []uint64{202, 201} {
+			if err := c.ringRig.expectNext("self-clone replaced tag", tag, cqeWant{}); err != nil {
+				return err
+			}
+		}
+		if err := c.ringRig.expectPending("self-clone untouched slots"); err != nil {
+			return err
+		}
+		if err := c.unregisterBuffers(); err != nil {
+			return err
+		}
+		for _, tag := range []uint64{203, 200} {
+			if err := c.ringRig.expectNext("remaining slot tag", tag, cqeWant{}); err != nil {
+				return err
+			}
+		}
+		return c.ringRig.expectPending("after tagged self-clone unregister")
 	})
 }
 
@@ -498,7 +572,13 @@ func TestIOUringCloneBuffersSlotLimit(t *testing.T) {
 			if err := c.expectClones(c.dst, cloneStep{"growth above the limit", args{DstOff: 5, Nr: 4, Flags: cloneReplace}, linuxerr.ENOMEM}); err != nil {
 				return err
 			}
+			if err := c.expectClones(c.ringRig, cloneStep{"self-clone growth above the limit", args{SrcFD: uint32(c.ringFD), DstOff: 4, Nr: 1, Flags: cloneReplace}, linuxerr.ENOMEM}); err != nil {
+				return err
+			}
 			if err := c.expectSlots("after the errors", c.dst, noPage, noPage, noPage, noPage, 0, 1, 2, 3); err != nil {
+				return err
+			}
+			if err := c.expectSlots("source after self-clone ENOMEM", c.ringRig, 0, 1, 2, 3); err != nil {
 				return err
 			}
 			if err := c.dst.unregisterBuffers(); err != nil {
@@ -520,7 +600,7 @@ func TestIOUringCloneBuffersSlotLimit(t *testing.T) {
 // TestIOUringCloneBuffersOtherUser verifies that rings of one process share
 // buffers only when the same real user created them. A creator with
 // CAP_IPC_LOCK has no user in this comparison, as in Linux v6.18
-// io_ring_ctx_alloc, so root without the capability is another user.
+// io_uring_create, so root without the capability is another user.
 func TestIOUringCloneBuffersOtherUser(t *testing.T) {
 	type args = linux.IOUringCloneBuffers
 	runCloneTest(t, "iouring-clone-user", 1, func(c *cloneRig) error {
@@ -554,6 +634,14 @@ func TestIOUringCloneBuffersOtherUser(t *testing.T) {
 		if err != nil {
 			return err
 		}
+		// The third ring has a different real user (also without CAP_IPC_LOCK).
+		if err := c.task.SetREUID(2000, 2000); err != nil {
+			return err
+		}
+		third, err := ring()
+		if err != nil {
+			return err
+		}
 		if err := c.expectClones(first, cloneStep{"root to user", args{}, linuxerr.EINVAL}); err != nil {
 			return err
 		}
@@ -561,7 +649,13 @@ func TestIOUringCloneBuffersOtherUser(t *testing.T) {
 			return err
 		}
 		fromFirst := args{SrcFD: uint32(first.ringFD)}
-		if err := c.expectClones(second, cloneStep{"same user", fromFirst, nil}); err != nil {
+		if err := c.expectClones(second, cloneStep{"same real user", fromFirst, nil}); err != nil {
+			return err
+		}
+		if err := c.expectClones(limited, cloneStep{"uid 1000 to limited uid 0", fromFirst, linuxerr.EINVAL}); err != nil {
+			return err
+		}
+		if err := c.expectClones(third, cloneStep{"uid 1000 to uid 2000", fromFirst, linuxerr.EINVAL}); err != nil {
 			return err
 		}
 		return c.expectClones(c.dst, cloneStep{"user to root", fromFirst, linuxerr.EINVAL})
@@ -569,12 +663,15 @@ func TestIOUringCloneBuffersOtherUser(t *testing.T) {
 }
 
 // TestIOUringCloneBuffersOtherProcess verifies that rings share buffers only
-// when one process created them. The process that clones does not matter.
+// when both rings share a creator address space. The calling process does not
+// matter, and sibling threads sharing an address space can clone from each
+// other unless SINGLE_ISSUER restricts the source ring.
 func TestIOUringCloneBuffersOtherProcess(t *testing.T) {
 	type args = linux.IOUringCloneBuffers
 	h := bootIOUringTestTask(t, "iouring-clone-process")
 	var c *cloneRig
 	var issuer *taskRingHelper
+	var sibTask *kernel.Task
 	h.run(t, func(task *kernel.Task) error {
 		r, err := newRingRig(h, task, 0)
 		if err != nil {
@@ -586,7 +683,42 @@ func TestIOUringCloneBuffersOtherProcess(t *testing.T) {
 		if issuer, err = newTaskRingHelper(task, h.scratch+2*hostarch.Addr(hostarch.PageSize), 8, linux.IORING_SETUP_SINGLE_ISSUER); err != nil {
 			return err
 		}
-		return c.registerTagged(0, 1, 0)
+		if err := c.registerTagged(0, 1, 0); err != nil {
+			return err
+		}
+		tid, _, err := task.Clone(&linux.CloneArgs{
+			Flags: linux.CLONE_VM | linux.CLONE_FS | linux.CLONE_FILES | linux.CLONE_SIGHAND | linux.CLONE_THREAD,
+		})
+		if err != nil {
+			return fmt.Errorf("Clone sibling thread: %w", err)
+		}
+		sibTask = task.PIDNamespace().TaskWithID(tid)
+		if sibTask == nil {
+			return fmt.Errorf("missing cloned sibling task tid=%d", tid)
+		}
+		return nil
+	})
+	// A sibling thread shares the same MemoryManager, so a ring it creates can
+	// clone from c, while a SINGLE_ISSUER source ring still refuses it with EEXIST.
+	plat := h.k.Platform.(*ioUringTestPlatform)
+	plat.mu.Lock()
+	sibPctx := plat.contexts[len(plat.contexts)-1]
+	plat.mu.Unlock()
+	sib := &ioUringTaskHarness{k: h.k, task: sibTask, pctx: sibPctx, scratch: h.scratch}
+	sib.run(t, func(task *kernel.Task) error {
+		sibRing, err := newTaskRingHelper(task, h.scratch+3*hostarch.Addr(hostarch.PageSize), 8, 0)
+		if err != nil {
+			return err
+		}
+		dst := &ringRig{taskRingHelper: sibRing, h: sib}
+		if err := c.expectClones(
+			dst,
+			cloneStep{"sibling thread SINGLE_ISSUER source", args{SrcFD: uint32(issuer.ringFD)}, linuxerr.EEXIST},
+			cloneStep{"sibling thread shared address space", args{SrcFD: uint32(c.ringFD)}, nil},
+		); err != nil {
+			return err
+		}
+		return c.expectSlots("sibling thread clone", dst, 0)
 	})
 	var files []*vfs.FileDescription
 	for _, r := range []*taskRingHelper{c.taskRingHelper, c.dst.taskRingHelper, issuer} {

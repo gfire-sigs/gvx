@@ -98,8 +98,12 @@ func (r *Ring) Register(t *kernel.Task, op uint32, arg hostarch.Addr, nrArgs uin
 			}
 		}
 	default:
-		r.registerMu.RLock()
-		defer r.registerMu.RUnlock()
+		// Enabling is one-way. Only a disabled ring needs to exclude
+		// concurrent changes to its restrictions during dispatch.
+		if r.isDisabled() {
+			r.registerMu.RLock()
+			defer r.registerMu.RUnlock()
+		}
 		if err := r.CheckSingleIssuer(t); err != nil {
 			return 0, err
 		}
