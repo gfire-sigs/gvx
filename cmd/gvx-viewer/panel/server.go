@@ -211,13 +211,13 @@ func (s *site) serveFile(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", types[path.Ext(name)])
-	w.Write(data) //nolint:gosec // The data is a file of this program.
+	w.Write(data)
 }
 
 // knows reports whether req has the key.
 func knows(req *http.Request, key string) bool {
-	got, _ := strings.CutPrefix(req.Header.Get("Authorization"), "Bearer ")
-	return key != "" && subtle.ConstantTimeCompare([]byte(got), []byte(key)) == 1
+	got, ok := strings.CutPrefix(req.Header.Get("Authorization"), "Bearer ")
+	return ok && key != "" && subtle.ConstantTimeCompare([]byte(got), []byte(key)) == 1
 }
 
 // first reports whether req is the first request of the page. That request has the ticket,
@@ -260,6 +260,19 @@ type line struct {
 	End   bool   `json:"end,omitempty"`   // the panel ended, and the page closes its window
 }
 
+func (s *site) placeWindow(ctx context.Context, send func(line) bool) bool {
+	title := "gvx " + rand.Text()
+	if !send(line{Key: s.token, Title: title}) {
+		return false
+	}
+	placeCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(s.r.actions, cancel)
+	defer stop()
+	s.place(placeCtx, title)
+	return ctx.Err() == nil
+}
+
 // serveView gives the view of the runner, and each new view after a change.
 func (s *site) serveView(w http.ResponseWriter, req *http.Request) {
 	first := s.first(req)
@@ -285,16 +298,7 @@ func (s *site) serveView(w http.ResponseWriter, req *http.Request) {
 	if first {
 		next = line{Key: s.token, At: &s.at}
 		if s.place != nil {
-			title := "gvx " + rand.Text()
-			if !send(line{Key: s.token, Title: title}) {
-				return
-			}
-			ctx, cancel := context.WithCancel(req.Context())
-			stop := context.AfterFunc(s.r.actions, cancel)
-			s.place(ctx, title)
-			stop()
-			cancel()
-			if req.Context().Err() != nil {
+			if !s.placeWindow(req.Context(), send) {
 				return
 			}
 			next.Key = ""

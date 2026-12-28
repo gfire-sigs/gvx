@@ -159,6 +159,11 @@ func (s *Sender) short(ctx context.Context, argv []string, limit time.Duration) 
 // command again each second.
 func (s *Sender) command(argv []string, src *source) error {
 	var retry *time.Ticker
+	defer func() {
+		if retry != nil {
+			retry.Stop()
+		}
+	}()
 	for {
 		err := s.long(src, func(ctx context.Context, c Conn) error {
 			var out bytes.Buffer
@@ -174,7 +179,6 @@ func (s *Sender) command(argv []string, src *source) error {
 		s.wait(s.ctx, true) // a third drop can replace the text
 		if retry == nil {
 			retry = time.NewTicker(pauseRetry)
-			defer retry.Stop()
 		}
 		select {
 		case <-retry.C:

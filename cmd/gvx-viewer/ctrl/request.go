@@ -382,17 +382,8 @@ func (r *request) next() (frame, error) {
 		}
 		switch f.typ {
 		case frameWindowUpdate:
-			if len(f.payload) != 4 {
-				return frame{}, fmt.Errorf("ctrl: a WINDOW_UPDATE has %d bytes, want 4", len(f.payload))
-			}
-			delta := binary.BigEndian.Uint32(f.payload)
-			if delta == 0 {
-				return frame{}, errors.New("ctrl: a WINDOW_UPDATE must give positive credit")
-			}
-			r.credit.Add(int64(delta))
-			select {
-			case r.more <- struct{}{}:
-			default:
+			if err := r.addCredit(f.payload); err != nil {
+				return frame{}, err
 			}
 		case frameCancel:
 			return frame{}, fmt.Errorf("ctrl: the server canceled the request: %q", f.payload)
@@ -400,6 +391,22 @@ func (r *request) next() (frame, error) {
 			return f, nil
 		}
 	}
+}
+
+func (r *request) addCredit(payload []byte) error {
+	if len(payload) != 4 {
+		return fmt.Errorf("ctrl: a WINDOW_UPDATE has %d bytes, want 4", len(payload))
+	}
+	delta := binary.BigEndian.Uint32(payload)
+	if delta == 0 {
+		return errors.New("ctrl: a WINDOW_UPDATE must give positive credit")
+	}
+	r.credit.Add(int64(delta))
+	select {
+	case r.more <- struct{}{}:
+	default:
+	}
+	return nil
 }
 
 // reply reads frames until the RESPONSE of the request, and returns its error.

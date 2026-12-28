@@ -148,9 +148,7 @@ func (c *fakeConn) Exec(ctx context.Context, req ctrl.ExecRequest) (ctrl.ExecRes
 			answer = g.dumpsys
 		}
 	case name == "rm":
-		if len(req.Argv) != 4 || !slices.Equal(req.Argv, android.RemoveImportCommand(strings.TrimPrefix(req.Argv[2], android.ImportFolder+"/"))) {
-			return ctrl.ExecResult{}, fmt.Errorf("unexpected cleanup command: %q", req.Argv)
-		}
+		return ctrl.ExecResult{}, validateCleanup(req.Argv)
 	case !slices.Contains([]string{"find", "sh"}, name):
 		return ctrl.ExecResult{}, fmt.Errorf("the command %q is not known", req.Argv)
 	}
@@ -180,6 +178,13 @@ func (c *fakeConn) Exec(ctx context.Context, req ctrl.ExecRequest) (ctrl.ExecRes
 	case <-c.closed:
 		return ctrl.ExecResult{}, errors.New("ctrl: read the reply: use of closed connection")
 	}
+}
+
+func validateCleanup(argv []string) error {
+	if len(argv) != 4 || !slices.Equal(argv, android.RemoveImportCommand(strings.TrimPrefix(argv[2], android.ImportFolder+"/"))) {
+		return fmt.Errorf("unexpected cleanup command: %q", argv)
+	}
+	return nil
 }
 
 // Import reads the file and notes the request.

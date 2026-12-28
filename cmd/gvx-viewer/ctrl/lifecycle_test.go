@@ -64,6 +64,30 @@ func testInFlightWrite(t *testing.T, typ, flags byte, channel uint16, drain bool
 	}
 	c := &Client{nc: nc, next: 1, frameLimit: defaultFrameBytes}
 	s := &server{nc: peer}
+	importing := typ == frameData && channel == channelGeneric
+	done := startOutgoingFrame(t, c, s, typ, flags, channel)
+	if drain {
+		checkRemainingFrame(t, peer, typ, flags, channel)
+	}
+	o := result(t, done)
+	if importing {
+		wantCode(t, o.err, "ALREADY_PAUSED", false)
+	} else if o.err != nil || o.res.ExitCode != 7 {
+		t.Fatalf("Exec = code %d, %v; want code 7, nil", o.res.ExitCode, o.err)
+	}
+	if !drain {
+		var one [1]byte
+		if _, err := peer.Read(one[:]); err != io.EOF {
+			t.Fatalf("read after the request returned: %v, want EOF", err)
+		}
+		return
+	}
+	checkNextRequest(t, c, s)
+}
+
+func startOutgoingFrame(t *testing.T, c *Client, s *server, typ, flags byte, channel uint16) <-chan outcome {
+	t.Helper()
+	peer := s.nc
 	interrupt := make(chan struct{})
 	importing := typ == frameData && channel == channelGeneric
 	done := run(func() (ExecResult, error) {
@@ -109,27 +133,22 @@ func testInFlightWrite(t *testing.T, typ, flags byte, channel uint16, drain bool
 		t.Fatalf("request returned with a partial frame in flight: %+v", o)
 	default:
 	}
-	if drain {
-		f, err := readFrame(io.MultiReader(bytes.NewReader(first[:]), peer), maxPayload)
-		if err != nil || f.typ != typ || f.flags != flags || f.channel != channel || f.stream != 1 {
-			t.Fatalf("read the rest of the outbound frame: %d/%d/%d/%d, %v", f.typ, f.flags, f.channel, f.stream, err)
-		}
+	return done
+}
+
+func checkRemainingFrame(t *testing.T, peer net.Conn, typ, flags byte, channel uint16) {
+	t.Helper()
+	f, err := readFrame(io.MultiReader(bytes.NewReader([]byte{typ}), peer), maxPayload)
+	if err != nil || f.typ != typ || f.flags != flags || f.channel != channel || f.stream != 1 {
+		t.Fatalf("read the rest of the outbound frame: %d/%d/%d/%d, %v", f.typ, f.flags, f.channel, f.stream, err)
 	}
-	o := result(t, done)
-	if importing {
-		wantCode(t, o.err, "ALREADY_PAUSED", false)
-	} else if o.err != nil || o.res.ExitCode != 7 {
-		t.Fatalf("Exec = code %d, %v; want code 7, nil", o.res.ExitCode, o.err)
-	}
-	if !drain {
-		if _, err := peer.Read(first[:]); err != io.EOF {
-			t.Fatalf("read after the request returned: %v, want EOF", err)
-		}
-		return
-	}
-	// The first frame after return must be the new request, not leftover input
-	// or a queued interrupt, even when the peer finished reading just in time.
-	done = run(func() (ExecResult, error) { return ExecResult{}, c.Pause(t.Context()) })
+}
+
+// After return, only the next request may reach the peer.
+func checkNextRequest(t *testing.T, c *Client, s *server) {
+	t.Helper()
+	peer := s.nc
+	done := run(func() (ExecResult, error) { return ExecResult{}, c.Pause(t.Context()) })
 	if f, err := readFrame(peer, maxPayload); err != nil || f.typ != frameRequest || f.stream != 3 {
 		t.Fatalf("read next request: %+v, %v", f, err)
 	}
