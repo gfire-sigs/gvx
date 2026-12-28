@@ -499,7 +499,9 @@ func (tc *taskCtx) enqueueWithWakeSource(req *Request, fromSelf bool, fromRingEv
 		return
 	}
 	if notifyCoop {
-		r.scheduleTaskWorkNotify()
+		// Suppress a recursive eventfd signal when this wake came from this
+		// ring's own registered eventfd (Linux eventfd_signal_allowed).
+		r.scheduleTaskWorkNotifyMode(!fromRingEventFD)
 	}
 }
 

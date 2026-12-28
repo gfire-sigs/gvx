@@ -203,7 +203,7 @@ func testPollReadyDefer(g *opRig) error {
 	if err != nil {
 		return fmt.Errorf("socketpair: %w", err)
 	}
-	efd, err := unix.Eventfd(0, unix.EFD_CLOEXEC)
+	efd, err := unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
 	if err != nil {
 		return errors.Join(fmt.Errorf("eventfd: %w", err), unix.Close(sv[0]), unix.Close(sv[1]))
 	}
@@ -216,7 +216,9 @@ func testPollReadyDefer(g *opRig) error {
 	if err := g.submit(pollOp(sv[0], pollIn|pollOut, pollAddMulti, 1)); err != nil {
 		return err
 	}
-	// The queued task work signals the eventfd, so this read returns.
+	if err := waitReadable(efd); err != nil {
+		return fmt.Errorf("queued task work did not signal the registered eventfd: %w", err)
+	}
 	var count [8]byte
 	if _, err := unix.Read(efd, count[:]); err != nil {
 		return fmt.Errorf("read of the registered eventfd: %w", err)
@@ -249,7 +251,32 @@ func testPollReadySQPoll(g *opRig) error {
 	if err := g.event("second write", 1, pollIn, ioRingCQEFMore); err != nil {
 		return err
 	}
-	return g.batch("POLL_REMOVE", []ioUringSQE{pollRemoveOp(1, 2)}, map[uint64]int32{1: -int32(unix.ECANCELED), 2: 0})
+	upd := pollRemoveOp(1, 3)
+	upd.Off, upd.Len, upd.OpFlags = 4, pollUpdateEvents|pollUpdateUserData, pollIn
+	if err := g.submit(upd); err != nil {
+		return err
+	}
+	cqes, err := probeWaitCQE(g.probeRing, 2)
+	if err != nil {
+		return fmt.Errorf("update of ready poll: %w", err)
+	}
+	target, update := cqes[0], cqes[1]
+	if target.UserData == 3 {
+		target, update = update, target
+	}
+	if update != (ioUringCQE{UserData: 3}) {
+		return fmt.Errorf("update of ready poll: CQE = %+v", update)
+	}
+	if target.UserData != 4 || target.Res < 0 || uint32(target.Res)&pollIn == 0 || target.Flags != ioRingCQEFMore {
+		return fmt.Errorf("updated ready poll: CQE = %+v, want user data 4, POLLIN, and IORING_CQE_F_MORE", target)
+	}
+	if err := writeAll(wfd, "3"); err != nil {
+		return err
+	}
+	if err := g.event("write after update", 4, pollIn, ioRingCQEFMore); err != nil {
+		return err
+	}
+	return g.batch("POLL_REMOVE", []ioUringSQE{pollRemoveOp(4, 2)}, map[uint64]int32{4: -int32(unix.ECANCELED), 2: 0})
 }
 
 func testPollLevel(g *opRig) error {

@@ -18,6 +18,7 @@ import (
 	"runtime"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/atomicbitops"
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/eventfd"
@@ -71,8 +72,9 @@ type pollArgs struct {
 	exclusive     bool
 	armed         bool
 	// readyMask holds the events that a multishot request found when it armed
-	// or changed its events, until its task work posts them (queueReadyPoll).
-	readyMask  waiter.EventMask
+	// or changed its events, until its task work consumes them (queueReadyPoll)
+	// or a failed POLL_REMOVE or update clears them (noteBusyPollLocked).
+	readyMask  atomicbitops.Uint64
 	targetRing *Ring
 }
 
@@ -237,7 +239,9 @@ func parkPollRequest(ctx context.Context, req *Request) Result {
 // Invariant P-1: a multishot request with a nonzero readyMask is in reqQueued or
 // on its way there, so its task work runs once without a further wake. req.woken
 // is cleared before the readiness test that found the events. A later wake sets
-// it, and issuePollAddWake then reads the readiness again.
+// req.woken, and issuePollAddWake then ignores and clears readyMask. A failed
+// POLL_REMOVE or update clears readyMask directly (noteBusyPollLocked) without
+// mutating req.woken.
 //
 // Callers: issuePollAddInitial and applyPollUpdate.
 //
@@ -261,7 +265,7 @@ func queueReadyPoll(ic *IssueContext, req *Request, pa *pollArgs, revents waiter
 	if req.cancelled.Load() != 0 {
 		return Result{Err: linuxerr.ECANCELED}
 	}
-	pa.readyMask = revents
+	pa.readyMask.Store(uint64(revents))
 	if req.tryEnqueueFromIssuing() {
 		// A signal of the ring's own eventfd here would wake this request.
 		ownEventFD := req.waitEventFD != nil && req.waitEventFD == req.ring.eventFDAtomic.Load()
@@ -371,13 +375,15 @@ func issuePollAddInitial(ic *IssueContext, req *Request, pa *pollArgs) Result {
 
 func issuePollAddWake(ic *IssueContext, req *Request, pa *pollArgs) Result {
 	revents, targetClosed := pollTargetReadiness(req.file, pa.targetRing, pa.pollMask)
-	if !ic.Woken {
+	if ic.Woken {
+		pa.readyMask.Store(0)
+	} else {
 		// No wake followed the test that found readyMask. Linux
 		// io_poll_check_events then posts the events of that test, even if
-		// another thread has consumed them.
-		revents |= pa.readyMask
+		// another thread has consumed them, unless noteBusyPollLocked cleared
+		// readyMask first.
+		revents |= waiter.EventMask(pa.readyMask.Swap(0))
 	}
-	pa.readyMask = 0
 	if revents == 0 && !targetClosed {
 		return parkPollRequest(ic.Ctx, req)
 	}
@@ -396,19 +402,29 @@ func issuePollAddWake(ic *IssueContext, req *Request, pa *pollArgs) Result {
 	return parkPollRequest(ic.Ctx, req)
 }
 
-// noteBusyPoll makes the queued task work of req read the readiness of its file
-// again. A failed io_poll_disarm raises poll_refs, so Linux io_poll_check_events
-// drops the events of the arming and polls the file.
-func noteBusyPoll(req *Request, state uint32) {
+// noteBusyPollLocked clears readyMask on a queued POLL_ADD so its task work
+// reads the readiness of its file again. A failed io_poll_disarm raises
+// poll_refs, so Linux io_poll_check_events drops the events of the arming and
+// polls the file. Clearing readyMask instead of setting req.woken avoids
+// leaving a stale woken bit on an armed request after parkPollRequest. Holding
+// r.mu while req is on r.inflight synchronizes reading req.args with
+// detachExternalRefs and prevents a concurrent claimPollForUpdate from starting
+// a new queueReadyPoll on req.
+//
+// +checklocks:r.mu
+func (r *Ring) noteBusyPollLocked(req *Request, state uint32) {
 	if state == reqQueued {
-		req.woken.Store(1)
+		if pa, ok := req.args.(*pollArgs); ok && pa != nil {
+			pa.readyMask.Store(0)
+		}
 	}
 }
 
 // claimPollForRemove locates an in-flight POLL_ADD request matching userData
 // and attempts to win reqCompleting from reqDeferred or reqArmed. A request
 // with queued task work fails with EALREADY and keeps running, because Linux
-// io_poll_disarm cannot take its ownership (io_uring/poll.c). See noteBusyPoll.
+// io_poll_disarm cannot take its ownership (io_uring/poll.c). See
+// noteBusyPollLocked.
 //
 // +checklocksexclude:r.mu
 func (r *Ring) claimPollForRemove(userData uint64) (target *Request, err error) {
@@ -432,7 +448,7 @@ func (r *Ring) claimPollForRemove(userData uint64) (target *Request, err error) 
 			case reqEnqueueing:
 				sawEnqueueing = true
 			default:
-				noteBusyPoll(cand, cur)
+				r.noteBusyPollLocked(cand, cur)
 				foundBusy = true
 			}
 			if target != nil {
@@ -480,7 +496,7 @@ func (r *Ring) claimPollForUpdate(userData uint64) (target *Request, err error) 
 			case reqEnqueueing:
 				sawEnqueueing = true
 			default:
-				noteBusyPoll(cand, cur)
+				r.noteBusyPollLocked(cand, cur)
 				foundBusy = true
 			}
 			if target != nil {

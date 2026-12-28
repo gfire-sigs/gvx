@@ -17,12 +17,14 @@ package linux
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/eventfd"
+	"z.gfire.dev/gvx/pkg/waiter"
 )
 
 // The tests in this file arm a multishot POLL_ADD on a file that is ready. Linux
@@ -384,4 +386,101 @@ func (r *readyPollRig) getEvents() error {
 		{Value: uintptr(r.ringFD)}, {Value: 0}, {Value: 0}, {Value: linux.IORING_ENTER_GETEVENTS},
 	})
 	return err
+}
+
+// TestIOUringPollReadyMultishotCoopOwnEventFD verifies that off-task ready
+// multishot polls (linked behind an IOSQE_ASYNC NOP, and updated via an
+// IOSQE_ASYNC POLL_REMOVE) on a COOP_TASKRUN ring polling its own registered
+// eventfd do not recursively signal the eventfd or downgrade the first CQE to
+// one-shot.
+func TestIOUringPollReadyMultishotCoopOwnEventFD(t *testing.T) {
+	const coopFlags = linux.IORING_SETUP_COOP_TASKRUN | linux.IORING_SETUP_TASKRUN_FLAG
+	runReadyPollTest(t, "iouring-poll-ready-coop-own-efd", coopFlags, func(r *readyPollRig) error {
+		efdArg := hostarch.Addr(r.arena.put(hostarch.ByteOrder.AppendUint32(nil, uint32(r.efd))))
+		if _, _, err := ioUringRegisterXplat(r.task, ioUringRegisterNo, arch.SyscallArguments{
+			{Value: uintptr(r.ringFD)}, {Value: linux.IORING_REGISTER_EVENTFD}, {Value: uintptr(efdArg)}, {Value: 1},
+		}); err != nil {
+			return fmt.Errorf("IORING_REGISTER_EVENTFD: %w", err)
+		}
+
+		ringFile := r.task.GetFile(r.ringFD)
+		if ringFile == nil {
+			return linuxerr.EBADF
+		}
+		defer ringFile.DecRef(r.task)
+
+		checkOffTaskOwnEventFD := func(step string, trigger func() error) error {
+			entry, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
+			if err := ringFile.EventRegister(&entry); err != nil {
+				return fmt.Errorf("%s: EventRegister(ring): %w", step, err)
+			}
+			defer ringFile.EventUnregister(&entry)
+
+			if err := trigger(); err != nil {
+				return fmt.Errorf("%s: trigger: %w", step, err)
+			}
+			// Wait for the off-task enqueue to set IORING_SQ_TASKRUN and run
+			// its COOP_TASKRUN notifier (which wakes ringFile pollers).
+			select {
+			case <-ch:
+			case <-time.After(5 * time.Second):
+				return fmt.Errorf("%s: timed out waiting for COOP_TASKRUN ring notification", step)
+			}
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				flags, err := getUserU32(r.task, r.ringsAddr+hostarch.Addr(r.params.SqOff.Flags))
+				if err != nil {
+					return err
+				}
+				if flags&linux.IORING_SQ_TASKRUN != 0 {
+					break
+				}
+				if time.Now().After(deadline) {
+					return fmt.Errorf("%s: timed out waiting for IORING_SQ_TASKRUN", step)
+				}
+				time.Sleep(time.Millisecond)
+			}
+			// The queued task work must not have signaled the ring's own
+			// eventfd before GETEVENTS posts the CQE.
+			if err := r.consume(); !linuxerr.Equals(linuxerr.ErrWouldBlock, err) && !linuxerr.Equals(linuxerr.EAGAIN, err) {
+				return fmt.Errorf("%s: eventfd read before GETEVENTS = %v, want EAGAIN/ErrWouldBlock", step, err)
+			}
+			// GETEVENTS posts the initial POLLOUT CQE with IORING_CQE_F_MORE;
+			// that CQE's eventfd signal then wakes the poll with eventUringWake
+			// and terminates it cleanly with a final POLLIN|POLLOUT CQE.
+			if err := r.getEvents(); err != nil {
+				return fmt.Errorf("%s: GETEVENTS: %w", step, err)
+			}
+			if err := r.expectNext(step+" first CQE", readyPollData, cqeWant{res: linux.POLLOUT}.withMore()); err != nil {
+				return err
+			}
+			if err := r.expectNext(step+" final CQE after CQE eventfd signal", readyPollData, cqeWant{res: readyPollEvents}); err != nil {
+				return err
+			}
+			return r.consume()
+		}
+
+		// Case 1: linked ready multishot POLL_ADD behind an IOSQE_ASYNC NOP.
+		if err := checkOffTaskOwnEventFD("linked-async-nop", func() error {
+			nop := rawIOUringSQE{
+				opcode:   linux.IORING_OP_NOP,
+				flags:    linux.IOSQE_ASYNC | linux.IOSQE_IO_LINK | linux.IOSQE_CQE_SKIP_SUCCESS,
+				userData: readyPollOther,
+			}
+			return r.enter(nop, r.poll(readyPollEvents))
+		}); err != nil {
+			return err
+		}
+
+		// Case 2: armed multishot POLL_ADD updated on a worker via IOSQE_ASYNC
+		// POLL_REMOVE(UPDATE_EVENTS) to include POLLOUT.
+		if err := r.enter(r.poll(linux.POLLIN)); err != nil {
+			return fmt.Errorf("arm POLLIN: %w", err)
+		}
+		return checkOffTaskOwnEventFD("async-poll-update", func() error {
+			upd := pollRemoveSQE(linux.IORING_POLL_UPDATE_EVENTS, readyPollEvents)
+			upd.flags = linux.IOSQE_ASYNC | linux.IOSQE_CQE_SKIP_SUCCESS
+			return r.enter(upd)
+		})
+	})
 }

@@ -15,6 +15,7 @@
 package iouring
 
 import (
+	goctx "context"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -23,6 +24,9 @@ import (
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/eventfd"
+	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/vfs"
+	"z.gfire.dev/gvx/pkg/usermem"
 	"z.gfire.dev/gvx/pkg/waiter"
 )
 
@@ -560,5 +564,320 @@ func TestPollReadyMultishotReportsWakeDroppedByQuiesce(t *testing.T) {
 	want := linux.IOUringCqe{UserData: 1, Res: linux.POLLIN | linux.POLLOUT, Flags: linux.IORING_CQE_F_MORE}
 	if got := waitForCQEs(t, r, view, 1, 2*time.Second)[0]; got != want {
 		t.Fatalf("CQE = %+v, want %+v", got, want)
+	}
+}
+
+// TestPollNoteBusyRaceNeverLeavesStaleWokenOnArmedRequest races POLL_REMOVE
+// and POLL_UPDATE against runQueuedTaskWork -> parkPollRequest and against
+// finalizeCollect. noteBusyPollLocked must clear readyMask without leaving
+// stale req.woken on an armed request (which would spuriously re-enqueue on a
+// later POLL_UPDATE_USER_DATA or cancel an exited-owner survivor on restore)
+// and without racing req.args teardown.
+func TestPollNoteBusyRaceNeverLeavesStaleWokenOnArmedRequest(t *testing.T) {
+	ctx, k, _, _ := newTestEnv(t, "iouring-poll-notebusy-race")
+	params := linux.IOUringParams{
+		Flags:     linux.IORING_SETUP_CQSIZE | linux.IORING_SETUP_NO_SQARRAY,
+		CqEntries: 32,
+	}
+	fd, err := New(ctx, 8, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	r, _ := FromFile(fd)
+	view := mapGuestRingView(t, ctx, fd, params)
+	efdFile := newTestEventFD(t, ctx, k.VFS())
+	efd := efdFile.Impl().(*eventfd.EventFileDescription)
+
+	drainCQ := func() {
+		tail := view.loadWord(params.CqOff.Tail)
+		view.storeWord(params.CqOff.Head, tail)
+	}
+
+	armQueuedReady := func(ud uint64, tc *taskCtx) (*Request, *pollArgs) {
+		if err := efd.Signal(1); err != nil {
+			t.Fatalf("Signal: %v", err)
+		}
+		spec := parsePollEvents(linux.POLLIN, linux.IORING_POLL_ADD_MULTI)
+		pa := &pollArgs{
+			rawEvents:     spec.rawEvents,
+			pollMask:      spec.pollMask,
+			multishot:     true,
+			edgeTriggered: true,
+		}
+		efdFile.IncRef()
+		req := &Request{
+			SQE:          linux.IOUringSqe{Opcode: linux.IORING_OP_POLL_ADD, UserData: ud},
+			ring:         r,
+			file:         efdFile,
+			ownerTaskCtx: tc,
+			desc:         opTable[linux.IORING_OP_POLL_ADD],
+		}
+		req.SetArgs(pa)
+		req.state.Store(reqIssuing)
+		req.seqAccounted.Store(1)
+		if err := r.registry.tryReserveInflight(); err != nil {
+			t.Fatalf("tryReserveInflight: %v", err)
+		}
+		if !r.registerInflight(req) {
+			t.Fatal("registerInflight failed")
+		}
+		if res := issuePollAdd(&IssueContext{Ctx: ctx, Ring: r}, req); !res.Parked || req.state.Load() != reqQueued {
+			t.Fatalf("issuePollAdd = %+v, state = %d, want reqQueued", res, req.state.Load())
+		}
+		var buf [8]byte
+		if _, err := efdFile.Read(ctx, usermem.BytesIOSequence(buf[:]), vfs.ReadOptions{}); err != nil {
+			t.Fatalf("consume eventfd: %v", err)
+		}
+		if req.woken.Load() != 0 {
+			t.Fatalf("consume eventfd unexpectedly set req.woken = %d", req.woken.Load())
+		}
+		return req, pa
+	}
+
+	// 1. Race queued task work -> parkPollRequest against POLL_REMOVE and
+	// POLL_UPDATE_USER_DATA.
+	for iter := range 200 {
+		ud := uint64(0x3000 + iter*10)
+		req, pa := armQueuedReady(ud, newTaskCtx(nil, r.registry))
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			if req.tryEnterIssuingFromQueued() {
+				woken := req.woken.Swap(0) != 0
+				res := issuePollAdd(&IssueContext{Ctx: ctx, Ring: r, Woken: woken}, req)
+				if !res.Parked {
+					req.finishFromIssuing(ctx, res, true)
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			args := &pollRemoveArgs{oldUserData: ud}
+			if iter%2 == 1 {
+				args.newUserData = ud + 1
+				args.updateUserData = true
+			}
+			_ = issuePollRemove(&IssueContext{Ctx: ctx, Ring: r}, &Request{ring: r, args: args})
+		}()
+		close(start)
+		wg.Wait()
+
+		if req.state.Load() == reqArmed {
+			if w := req.woken.Load(); w != 0 {
+				t.Fatalf("iter %d: stale req.woken = %d on parked reqArmed request", iter, w)
+			}
+			if m := pa.readyMask.Load(); m != 0 {
+				t.Fatalf("iter %d: nonzero readyMask = %#x on parked reqArmed request", iter, m)
+			}
+			// A subsequent POLL_UPDATE_USER_DATA must re-park in reqArmed
+			// rather than spuriously re-enqueueing due to a stale woken bit.
+			curUD := req.SQE.UserData
+			upd := &Request{
+				ring: r,
+				args: &pollRemoveArgs{
+					oldUserData:    curUD,
+					newUserData:    ud + 2,
+					updateUserData: true,
+				},
+			}
+			if res := issuePollRemove(&IssueContext{Ctx: ctx, Ring: r}, upd); res.Err != nil {
+				t.Fatalf("iter %d: follow-up POLL_UPDATE_USER_DATA err = %v, want nil", iter, res.Err)
+			}
+			if st := req.state.Load(); st != reqArmed {
+				t.Fatalf("iter %d: state after POLL_UPDATE_USER_DATA = %d, want reqArmed (%d)", iter, st, reqArmed)
+			}
+			if w := req.woken.Load(); w != 0 {
+				t.Fatalf("iter %d: req.woken after POLL_UPDATE_USER_DATA = %d, want 0", iter, w)
+			}
+		}
+
+		req.cancel(ctx)
+		r.inflightWG.Wait()
+		drainCQ()
+	}
+
+	// 2. Race noteBusyPollLocked against finalizeCollect (detachExternalRefs)
+	// under -race to verify r.mu synchronizes reading req.args.
+	for iter := range 100 {
+		ud := uint64(0x6000 + iter*10)
+		req, _ := armQueuedReady(ud, newTaskCtx(nil, r.registry))
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			req.cancel(ctx)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_ = issuePollRemove(&IssueContext{Ctx: ctx, Ring: r}, &Request{
+				ring: r,
+				args: &pollRemoveArgs{oldUserData: ud},
+			})
+		}()
+		close(start)
+		wg.Wait()
+		r.inflightWG.Wait()
+		drainCQ()
+	}
+
+	// 3. Deterministic check: failed POLL_REMOVE clears readyMask without
+	// setting req.woken, so after task work re-parks in reqArmed an
+	// exited-owner survivor stays armed across QuiesceForSave/ResumeAfterSave.
+	exitedTC := newTaskCtx(nil, r.registry)
+	exitedTC.mu.Lock()
+	exitedTC.refs = 1
+	exitedTC.mu.Unlock()
+	req, pa := armQueuedReady(0x9001, exitedTC)
+	if res := issuePollRemove(&IssueContext{Ctx: ctx, Ring: r}, &Request{
+		ring: r,
+		args: &pollRemoveArgs{oldUserData: 0x9001},
+	}); !linuxerr.Equals(linuxerr.EALREADY, res.Err) {
+		t.Fatalf("POLL_REMOVE on queued poll = %+v, want EALREADY", res)
+	}
+	if w := req.woken.Load(); w != 0 {
+		t.Fatalf("req.woken after noteBusyPollLocked = %d, want 0", w)
+	}
+	if m := pa.readyMask.Load(); m != 0 {
+		t.Fatalf("readyMask after noteBusyPollLocked = %#x, want 0", m)
+	}
+	beforeTail := view.loadWord(params.CqOff.Tail)
+	if !req.tryEnterIssuingFromQueued() {
+		t.Fatalf("state = %d, want reqQueued", req.state.Load())
+	}
+	if res := issuePollAdd(&IssueContext{Ctx: ctx, Ring: r}, req); !res.Parked || req.state.Load() != reqArmed {
+		t.Fatalf("issuePollAdd after busy remove = %+v, state = %d, want reqArmed", res, req.state.Load())
+	}
+	if gotTail := view.loadWord(params.CqOff.Tail); gotTail != beforeTail {
+		t.Fatalf("CQ tail advanced from %d to %d after consumed readyMask was cleared", beforeTail, gotTail)
+	}
+	exitedTC.mu.Lock()
+	exitedTC.exited = true
+	exitedTC.exitedAtomic.Store(1)
+	exitedTC.mu.Unlock()
+	if err := QuiesceForSave(goctx.Background(), k, time.Second); err != nil {
+		t.Fatalf("QuiesceForSave: %v", err)
+	}
+	ResumeAfterSave(k)
+	if st := req.state.Load(); st != reqArmed {
+		t.Fatalf("exited-owner survivor state after ResumeAfterSave = %d, want reqArmed (%d)", st, reqArmed)
+	}
+	req.cancel(ctx)
+	r.inflightWG.Wait()
+	drainCQ()
+}
+
+// TestPollReadyMultishotCoopOwnEventFDNoRecursiveSignal verifies that an
+// off-task ready multishot POLL_ADD on a COOP_TASKRUN ring polling its own
+// registered eventfd wakes ring pollers without recursively signaling the
+// eventfd or prematurely downgrading the multishot poll to one-shot.
+func TestPollReadyMultishotCoopOwnEventFDNoRecursiveSignal(t *testing.T) {
+	ctx, k, _, _ := newTestEnv(t, "iouring-poll-coop-own-efd")
+	params := linux.IOUringParams{
+		Flags: linux.IORING_SETUP_NO_SQARRAY | linux.IORING_SETUP_COOP_TASKRUN | linux.IORING_SETUP_TASKRUN_FLAG,
+	}
+	fd, err := New(ctx, 8, &params)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer fd.DecRef(ctx)
+	r, _ := FromFile(fd)
+	view := mapGuestRingView(t, ctx, fd, params)
+
+	efdFile := newTestEventFD(t, ctx, k.VFS())
+	efd := efdFile.Impl().(*eventfd.EventFileDescription)
+
+	// Register efdFile as the ring's own eventfd.
+	r.tableMu.Lock()
+	efdFile.IncRef()
+	r.eventFDFile = efdFile
+	r.eventFD = efd
+	r.eventFDAtomic.Store(efd)
+	r.tableMu.Unlock()
+
+	entry, pollCh := waiter.NewChannelEntry(waiter.ReadableEvents)
+	r.cqQueue.EventRegister(&entry)
+	defer r.cqQueue.EventUnregister(&entry)
+
+	fakeTask := new(kernel.Task)
+	tc := r.registry.acquireTaskCtx(fakeTask)
+	defer tc.release(r.registry)
+
+	spec := parsePollEvents(linux.POLLIN|linux.POLLOUT, linux.IORING_POLL_ADD_MULTI)
+	efdFile.IncRef()
+	req := &Request{
+		SQE:          linux.IOUringSqe{Opcode: linux.IORING_OP_POLL_ADD, UserData: 77},
+		ring:         r,
+		file:         efdFile,
+		ownerTaskCtx: tc,
+		desc:         opTable[linux.IORING_OP_POLL_ADD],
+	}
+	req.SetArgs(&pollArgs{
+		rawEvents:     spec.rawEvents,
+		pollMask:      spec.pollMask,
+		multishot:     true,
+		edgeTriggered: true,
+	})
+	req.state.Store(reqIssuing)
+	req.seqAccounted.Store(1)
+	if err := r.registry.tryReserveInflight(); err != nil {
+		t.Fatalf("tryReserveInflight: %v", err)
+	}
+	if !r.registerInflight(req) {
+		t.Fatal("registerInflight failed")
+	}
+	defer func() {
+		req.cancel(ctx)
+		r.inflightWG.Wait()
+	}()
+
+	// Issue off-task (isOnTaskContext is false for fakeTask) so COOP_TASKRUN
+	// runs scheduleTaskWorkNotifyMode(!fromRingEventFD).
+	ic := &IssueContext{Ctx: ctx, Ring: r}
+	if res := issuePollAdd(ic, req); !res.Parked || ic.WroteToCQ || req.state.Load() != reqQueued {
+		t.Fatalf("issuePollAdd = %+v, WroteToCQ = %v, state = %d, want reqQueued", res, ic.WroteToCQ, req.state.Load())
+	}
+	r.waitTaskWorkNotifyIdle()
+
+	select {
+	case <-pollCh:
+	default:
+		t.Fatal("COOP_TASKRUN off-task ready poll did not wake cqQueue pollers")
+	}
+	if ready := efdFile.Readiness(waiter.EventIn) & waiter.EventIn; ready != 0 {
+		t.Fatalf("own eventfd became readable (%#x) before task work posted CQE", ready)
+	}
+	if oneshot := req.pollOneshot.Load(); oneshot != 0 {
+		t.Fatalf("req.pollOneshot = %d before first CQE, want 0", oneshot)
+	}
+	if w := req.woken.Load(); w != 0 {
+		t.Fatalf("req.woken = %d before first CQE, want 0", w)
+	}
+
+	// Run queued task work: first CQE must report only POLLOUT with F_MORE.
+	if tc.removeQueued(req) {
+		r.decPendingTaskWork()
+	}
+	if !req.tryEnterIssuingFromQueued() {
+		t.Fatalf("state = %d, want reqQueued", req.state.Load())
+	}
+	woken := req.woken.Swap(0) != 0
+	if res := issuePollAdd(&IssueContext{Ctx: ctx, Ring: r, Woken: woken}, req); !res.Parked {
+		t.Fatalf("issuePollAdd wake = %+v, want Parked", res)
+	}
+	want := linux.IOUringCqe{UserData: 77, Res: linux.POLLOUT, Flags: linux.IORING_CQE_F_MORE}
+	if got := waitForCQEs(t, r, view, 1, 2*time.Second)[0]; got != want {
+		t.Fatalf("first CQE = %+v, want %+v", got, want)
+	}
+	if ready := efdFile.Readiness(waiter.EventIn) & waiter.EventIn; ready == 0 {
+		t.Fatal("own eventfd was not signaled when task work posted the CQE")
 	}
 }

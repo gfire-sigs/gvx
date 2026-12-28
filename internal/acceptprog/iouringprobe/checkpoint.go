@@ -66,14 +66,19 @@ func runCheckpointDeferTaskrun() error {
 	}
 	defer r.Close()
 
-	var p [2]int
+	var p, other [2]int
 	if err := unix.Pipe2(p[:], unix.O_CLOEXEC); err != nil {
 		return fmt.Errorf("pipe2: %w", err)
 	}
 	defer unix.Close(p[0])
 	defer unix.Close(p[1])
+	if err := unix.Pipe2(other[:], unix.O_CLOEXEC); err != nil {
+		return fmt.Errorf("pipe2: %w", err)
+	}
+	defer unix.Close(other[0])
+	defer unix.Close(other[1])
 
-	if err := queueDeferredPoll(r, p[0], p[1]); err != nil {
+	if err := queueDeferredPoll(r, p, other); err != nil {
 		return err
 	}
 
@@ -88,24 +93,20 @@ func runCheckpointDeferTaskrun() error {
 	return err
 }
 
-// queueDeferredPoll queues the task work of two requests on a pipe without
+// queueDeferredPoll queues the task work of two requests on two pipes without
 // GETEVENTS, so IORING_SQ_TASKRUN is set. The multishot poll 300 finds data
 // when it arms, and a read then consumes that data. The poll 301 gets its event
 // from a write after it arms.
-func queueDeferredPoll(r *probeRing, readFD, writeFD int) error {
-	if _, err := unix.Write(writeFD, []byte("V")); err != nil {
+func queueDeferredPoll(r *probeRing, p, other [2]int) error {
+	if _, err := unix.Write(p[1], []byte("V")); err != nil {
 		return fmt.Errorf("write pipe: %w", err)
 	}
-	r.pushSQE(pollOp(readFD, pollIn, pollAddMulti, 300))
+	r.pushSQE(pollOp(p[0], pollIn, pollAddMulti, 300))
 	if n, errno := r.enter(1, 0, 0, nil, 0); errno != 0 || n != 1 {
 		return fmt.Errorf("submit multishot POLL_ADD = (%d, %w)", n, errno)
 	}
-	if err := expectRead("pipe", readFD, "V"); err != nil {
+	if err := expectRead("pipe", p[0], "V"); err != nil {
 		return err
-	}
-	var other [2]int
-	if err := unix.Pipe2(other[:], unix.O_CLOEXEC); err != nil {
-		return fmt.Errorf("pipe2: %w", err)
 	}
 	r.pushSQE(pollOp(other[0], pollIn, 0, 301))
 	if n, errno := r.enter(1, 0, 0, nil, 0); errno != 0 || n != 1 {
