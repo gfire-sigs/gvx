@@ -45,6 +45,8 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+
+	"z.gfire.dev/gvx/internal/acceptprog/guestcpu"
 )
 
 // The ioctl numbers of /dev/uinput.
@@ -229,6 +231,13 @@ func ppoll(fd int, timeout time.Duration) {
 // createDevice creates a uinput device with the key A. It returns the file and
 // the time at which the create call returned.
 func createDevice() (int, time.Time, error) {
+	// The ioctl may return early on an interrupt. Keep Go's asynchronous
+	// preemption signal out of the listener synchronization being tested.
+	unblock, err := guestcpu.BlockSignals(syscall.SIGURG)
+	if err != nil {
+		return -1, time.Time{}, err
+	}
+	defer unblock()
 	fd, err := syscall.Open("/dev/uinput", syscall.O_RDWR|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return -1, time.Time{}, err

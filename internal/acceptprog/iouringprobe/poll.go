@@ -39,6 +39,7 @@ const (
 	pollAddLevel       = 1 << 3
 
 	pollIn         = 0x0001
+	pollOut        = 0x0004
 	pollHup        = 0x0010
 	pollRdHup      = 0x2000
 	epollExclusive = 1 << 28
@@ -48,6 +49,14 @@ const (
 var pollSubtests = []subtest{
 	{"poll-oneshot", withOpRig(ioUringParams{}, testPollOneshot)},
 	{"poll-multishot", withOpRig(ioUringParams{Flags: ioRingSetupCQSize, CQEntries: 16}, testPollMultishot)},
+	{"poll-ready-order", withOpRig(ioUringParams{Flags: ioRingSetupCQSize, CQEntries: 16}, testPollReadyOrder)},
+	{"poll-ready-defer", func() error {
+		// IORING_SETUP_SINGLE_ISSUER binds the ring to one thread.
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		return withOpRig(ioUringParams{Flags: ioRingSetupSingleIssuer | ioRingSetupDeferTaskrun}, testPollReadyDefer)()
+	}},
+	{"poll-ready-sqpoll", withOpRig(ioUringParams{Flags: ioRingSetupSQPoll, SQThreadIdle: 1000}, testPollReadySQPoll)},
 	{"poll-level", withOpRig(ioUringParams{}, testPollLevel)},
 	{"poll-update", withOpRig(ioUringParams{}, testPollUpdate)},
 	{"poll-remove", withOpRig(ioUringParams{}, testPollRemove)},
