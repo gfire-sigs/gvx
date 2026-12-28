@@ -333,6 +333,13 @@ func TestIPSetCreateAddTestListDelete(t *testing.T) {
 	if got := ipAttrs[ipsetAttrIPAddrV4].value; fmt.Sprint(got) != "[10 0 0 1]" {
 		t.Errorf("element address = %v", got)
 	}
+	// Linux writes the inner address with nla_put_in_addr: no NLA_F_NET_BYTEORDER
+	// in a reply. vishvananda/netlink (Istio's CNI agent) drops the address when
+	// the flag is there, and then deletes "IP <nil>".
+	if e[ipsetAttrIP].flags&nlaFNested == 0 || ipAttrs[ipsetAttrIPAddrV4].netOrder() {
+		t.Errorf("element address flags: IP nested=%v, IPADDR_IPV4 net byte order=%v; want nested, no net byte order",
+			e[ipsetAttrIP].flags&nlaFNested != 0, ipAttrs[ipsetAttrIPAddrV4].netOrder())
+	}
 	if got := e[ipsetAttrTimeout].be32(); got < 59 || got > 60 {
 		t.Errorf("element timeout = %d, want about 60", got)
 	}

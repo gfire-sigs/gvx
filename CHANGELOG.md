@@ -2,6 +2,10 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [Unreleased]
+
+- `ipset` list and header replies write the inner address (`IPSET_ATTR_IPADDR_IPV4`, `IPSET_ATTR_IPADDR_IPV6`) without `NLA_F_NET_BYTEORDER`, as Linux does (`nla_put_in_addr`). With the flag, `vishvananda/netlink` dropped every listed address, and Istio's ambient CNI agent failed to remove pods with `failed to delete IP <nil> from ipset istio-inpod-probes-v4: invalid protocol`. Requests still need the flag.
+
 ## [v0.44.10022026122600] - 2026-12-27
 
 - Linux backing memfds are now created with `MFD_CLOEXEC`. SDK helpers and other children no longer inherit them across `exec`.
