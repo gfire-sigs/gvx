@@ -20,6 +20,7 @@ This file records the observable changes of each `gvx` release. The release work
 - An overlay created with `fsconfig(2)` accepts `lowerdir+` for each lower directory.
 - `SO_ORIGINAL_DST` finds IPv4 connections that an IPv6 socket accepted.
 - `nftables` messages apply to the network namespace in which the netlink socket was opened, not to the namespace of the sending task.
+- `NETLINK_ROUTE` link, address, and route dumps (`RTM_GETLINK`, `RTM_GETADDR`, `RTM_GETROUTE` with `NLM_F_DUMP`) are sent in chunks, one datagram for each read, as Linux does. They were one datagram, so a reader with a one-page buffer got a truncated answer once the links took more than a page. Go's `net.Interfaces()` then failed with `route ip+net: netlinkrib: invalid argument`, and `tailscaled` exited at start on a `k3s` node with about 60 `veth` links.
 
 ## [v0.44.10022026122600] - 2026-12-27
 
