@@ -731,6 +731,12 @@ func scanAMD64HiddenExits(before, origPage, after, patchedPage []byte) []amd64Hi
 			entry.HasOuter = true
 			entry.OuterOffset = best.off
 			entry.OuterLen = best.len
+			// An aligned routine that sets the syscall number immediately
+			// before a standalone SYSCALL is better evidence than a sweep
+			// through an odd run of zero padding. Keep the exit trap itself.
+			if entry.ExitKind == amd64SiteSyscall && alignedSyscall(origPage, best.off, entry.ExitOffset) {
+				entry.HasOuter = false
+			}
 		}
 		touchesExit := entry.ExitOffset >= -1 && entry.ExitOffset < len(origPage)
 		touchesOuter := entry.HasOuter && entry.OuterOffset < len(origPage) && entry.OuterOffset+entry.OuterLen > 0
@@ -739,6 +745,45 @@ func scanAMD64HiddenExits(before, origPage, after, patchedPage []byte) []amd64Hi
 		}
 	}
 	return out
+}
+
+// alignedSyscall recognizes a syscall sequence after a padded routine. A
+// linear sweep can decode the last padding byte as ADD and lose alignment.
+// Require a complete instruction before the number load: a zero immediately
+// before the load may itself be the opcode of an overlapping instruction.
+func alignedSyscall(page []byte, guard, exit int) bool {
+	if guard <= 0 || exit > len(page) {
+		return false
+	}
+	for start := guard &^ 15; start >= amd64MaxInsnLen+1; start -= 16 {
+		if page[start] == 0 || page[start-1] != 0 {
+			continue
+		}
+		prev := start - 1
+		for prev >= 0 && page[prev] == 0 {
+			prev--
+		}
+		if prev >= 0 && page[prev] == amd64INT3 && start-prev-1 >= amd64MaxInsnLen {
+			return loadsSyscallNumber(page[start:exit], guard-start)
+		}
+	}
+	return false
+}
+
+func loadsSyscallNumber(code []byte, guard int) bool {
+	for pos := 0; pos < len(code); {
+		inst, err := decodeX86(code[pos:])
+		if err != nil || inst.Op == 0 || inst.Len == 0 {
+			return false
+		}
+		if pos+inst.Len == len(code) {
+			_, immediate := inst.Args[1].(x86asm.Imm)
+			return pos > 0 && pos < guard && inst.Op == x86asm.MOV && immediate &&
+				(inst.Args[0] == x86asm.RAX || inst.Args[0] == x86asm.EAX)
+		}
+		pos += inst.Len
+	}
+	return false
 }
 
 // applyAMD64HiddenExits installs single-byte INT3 traps in page for every

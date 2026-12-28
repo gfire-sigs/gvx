@@ -696,6 +696,49 @@ func TestScanAMD64KeepsSitesWhenEverySweepSkips(t *testing.T) {
 	}
 }
 
+func TestHiddenExitAfterPaddedVectorRoutine(t *testing.T) {
+	// The end of the first routine leaves an odd number of zero bytes.
+	page := make([]byte, 0x200)
+	copy(page, []byte{
+		0x62, 0xd1, 0xfe, 0x48, 0x6f, 0x04, 0x24,
+		0x62, 0xc1, 0xfe, 0x48, 0x6f, 0x84, 0x24, 0x40, 0, 0, 0,
+		0xc4, 0xc1, 0x78, 0x90, 0x8c, 0x24, 0x80, 0, 0, 0, 0xcc,
+	})
+	page = append(page,
+		0x62, 0xd1, 0xfe, 0x48, 0x7f, 0x84, 0x24, 0, 1, 0, 0,
+		0x62, 0xc1, 0xfe, 0x48, 0x7f, 0x84, 0x24, 0x40, 1, 0, 0,
+		0xc4, 0xc1, 0x78, 0x91, 0x8c, 0x24, 0x80, 1, 0, 0,
+		0x48, 0xb8, 93, 0, 0, 0, 0, 0, 0, 0, 0x0f, 0x05)
+	patched := bytes.Clone(page)
+	hidden := scanAMD64HiddenExits(nil, page, nil, patched)
+	applyAMD64HiddenExits(patched, page, hidden)
+	exit := len(page) - 2
+	if !bytes.Equal(patched[:exit], page[:exit]) || patched[exit] != amd64INT3 {
+		t.Fatalf("patched vector routine: %x", patched[0x200:])
+	}
+}
+
+func TestHiddenExitKeepsOriginalGuardAfterPadding(t *testing.T) {
+	for _, tc := range []struct {
+		code  []byte
+		guard int
+	}{
+		{[]byte{0xc0, 0x48, 0xb8, 0x0f, 0x05, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90}, 17},
+		{[]byte{0x0f, 0x05, 0x11, 0x22, 0x33, 0x44}, 15},
+		{[]byte{0x05, 0x0f, 0x05, 0, 0}, 15},
+		{[]byte{0x48, 0xb8, 93, 0, 0, 0, 0, 0, 0, 0, 0x0f, 0x05}, 25},
+		{[]byte{0xc1, 0xb8, 0, 0, 0, 0, 0xb0, 0x0f, 0x05, 0x11, 0x22, 0x33, 0x44}, 22},
+	} {
+		page := append(make([]byte, 16), tc.code...)
+		page[0] = amd64INT3
+		patched := bytes.Clone(page)
+		applyAMD64HiddenExits(patched, page, scanAMD64HiddenExits(nil, page, nil, patched))
+		if patched[tc.guard] != amd64INT3 || hasRemainingKernelExit(nil, patched, nil) {
+			t.Errorf("missing original guard at %d or raw exit in %x", tc.guard, patched)
+		}
+	}
+}
+
 func TestHiddenExitsNeutralizeMajorityVoteBypass(t *testing.T) {
 	t.Run("nop_sled_movabs_imm64_0f05", func(t *testing.T) {
 		// 64 NOPs synchronize all 16 sweeps before `movabs rax, 0x909090909090050f`.
