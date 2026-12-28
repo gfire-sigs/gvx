@@ -29,7 +29,9 @@ func hasContextFlag(flags, f uint32) bool { return flags&f == f }
 
 func TestStopContextExcludesVectorState(t *testing.T) {
 	c := newHostContext()
-	c.loadFrom(arch.New(arch.Host), false)
+	if err := c.loadFrom(arch.New(arch.Host), false); err != nil {
+		t.Fatalf("loadFrom(false): %v", err)
+	}
 	got := c.u32(ctxOffFlags)
 	if got != c.gprFlags() {
 		t.Fatalf("flags of a stop without vector state = %#x, want gprFlags %#x", got, c.gprFlags())
@@ -44,7 +46,9 @@ func TestStopContextExcludesVectorState(t *testing.T) {
 
 func TestStartContextWithVectorStateSelectsEverything(t *testing.T) {
 	c := newHostContext()
-	c.loadFrom(arch.New(arch.Host), true)
+	if err := c.loadFrom(arch.New(arch.Host), true); err != nil {
+		t.Fatalf("loadFrom(true): %v", err)
+	}
 	got := c.u32(ctxOffFlags)
 	if got != c.guestFlags() {
 		t.Fatalf("flags of a start with vector state = %#x, want guestFlags %#x", got, c.guestFlags())
@@ -59,8 +63,12 @@ func TestStartContextWithVectorStateSelectsEverything(t *testing.T) {
 func TestLoadFromReplacesEarlierFlags(t *testing.T) {
 	c := newHostContext()
 	ac := arch.New(arch.Host)
-	c.loadFrom(ac, true)
-	c.loadFrom(ac, false)
+	if err := c.loadFrom(ac, true); err != nil {
+		t.Fatalf("loadFrom(true): %v", err)
+	}
+	if err := c.loadFrom(ac, false); err != nil {
+		t.Fatalf("loadFrom(false): %v", err)
+	}
 	if got := c.u32(ctxOffFlags); hasContextFlag(got, ctxFlagFloat) {
 		t.Fatalf("flags %#x keep the vector component of the earlier start", got)
 	}

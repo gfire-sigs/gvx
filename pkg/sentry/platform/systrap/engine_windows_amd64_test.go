@@ -18,15 +18,19 @@ package systrap
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/memmap"
 	"z.gfire.dev/gvx/pkg/sentry/platform"
+	sentrytime "z.gfire.dev/gvx/pkg/sentry/time"
 )
 
 // TestFSBaseIsRepairedAfterPreemption runs a loop that reads through %fs for
@@ -1104,4 +1108,337 @@ func TestCD03BreakpointAfterBlockDropRaisesSIGTRAP(t *testing.T) {
 		si, _, err = r.run()
 		wantSignal(t, si, err, linux.SIGTRAP)
 	})
+}
+
+// TestExtendedVectorStateSurvivesInterruptAndReload exercises real guest YMM
+// (and, when enabled by the host CPU/OS, ZMM0, ZMM16, and K1) registers across
+// forced interrupts, signal-handler vzeroupper, rt_sigreturn reloads on parked
+// debug-path threads, fast-path cold resumes, and active-to-initial resets.
+func TestExtendedVectorStateSurvivesInterruptAndReload(t *testing.T) {
+	mask := xstateMask()
+	const avxBit = uint64(1) << 2
+	if mask&avxBit == 0 {
+		t.Skip("host does not enable AVX XState")
+	}
+	const avx512Mask = uint64(1<<5 | 1<<6 | 1<<7)
+	hasAVX512 := mask&avx512Mask == avx512Mask
+
+	// Build guest sequences operating on a data page pointed to by R12:
+	//   [0x000..0x040) input YMM0/ZMM0   [0x100..0x140) output YMM0/ZMM0
+	//   [0x040..0x080) input ZMM16       [0x140..0x180) output ZMM16
+	//   [0x080..0x082) input K1          [0x180..0x182) output K1
+	//   [0x200..0x208) spin counter
+	loadVec := func() []byte {
+		var c []byte
+		if hasAVX512 {
+			c = append(c, 0x62, 0xD1, 0xFE, 0x48, 0x6F, 0x04, 0x24)                // vmovdqu64 zmm0, [r12]
+			c = append(c, 0x62, 0xC1, 0xFE, 0x48, 0x6F, 0x84, 0x24, 0x40, 0, 0, 0) // vmovdqu64 zmm16, [r12+0x40]
+			c = append(c, 0xC4, 0xC1, 0x78, 0x90, 0x8C, 0x24, 0x80, 0, 0, 0)       // kmovw k1, [r12+0x80]
+		} else {
+			c = append(c, 0xC4, 0xC1, 0x7E, 0x6F, 0x04, 0x24) // vmovdqu ymm0, [r12]
+		}
+		return c
+	}
+	storeVecAndExit := func() []byte {
+		var c []byte
+		if hasAVX512 {
+			c = append(c, 0x62, 0xD1, 0xFE, 0x48, 0x7F, 0x84, 0x24, 0x00, 0x01, 0, 0) // vmovdqu64 [r12+0x100], zmm0
+			c = append(c, 0x62, 0xC1, 0xFE, 0x48, 0x7F, 0x84, 0x24, 0x40, 0x01, 0, 0) // vmovdqu64 [r12+0x140], zmm16
+			c = append(c, 0xC4, 0xC1, 0x78, 0x91, 0x8C, 0x24, 0x80, 0x01, 0, 0)       // kmovw [r12+0x180], k1
+		} else {
+			c = append(c, 0xC4, 0xC1, 0x7E, 0x7F, 0x84, 0x24, 0x00, 0x01, 0, 0) // vmovdqu [r12+0x100], ymm0
+		}
+		return append(c, gSyscall(93)...)
+	}
+	fillInput := func(seed byte) (zmm0, zmm16 []byte, k1 uint16) {
+		n := 32
+		if hasAVX512 {
+			n = 64
+		}
+		zmm0 = make([]byte, n)
+		for i := range zmm0 {
+			zmm0[i] = seed + byte(i*11+3)
+		}
+		if hasAVX512 {
+			zmm16 = make([]byte, 64)
+			for i := range zmm16 {
+				zmm16[i] = seed ^ byte(i*19+0x41)
+			}
+			k1 = uint16(0xA500) | uint16(seed)
+		}
+		return zmm0, zmm16, k1
+	}
+	assertOutput := func(t *testing.T, data, wantZMM0, wantZMM16 []byte, wantK1 uint16) {
+		t.Helper()
+		if got := data[0x100 : 0x100+len(wantZMM0)]; !bytes.Equal(got, wantZMM0) {
+			t.Fatalf("output YMM0/ZMM0 = %x, want %x", got, wantZMM0)
+		}
+		if hasAVX512 {
+			if got := data[0x140 : 0x140+64]; !bytes.Equal(got, wantZMM16) {
+				t.Fatalf("output ZMM16 = %x, want %x", got, wantZMM16)
+			}
+			if got := binary.LittleEndian.Uint16(data[0x180:]); got != wantK1 {
+				t.Fatalf("output K1 = %#x, want %#x", got, wantK1)
+			}
+		}
+	}
+
+	p := newFastPlatform(t)
+
+	t.Run("interrupt_vzeroupper_and_parked_sigreturn", func(t *testing.T) {
+		r := newRig(t, p)
+		data := r.mapPage(dataVA, hostarch.ReadWrite)
+		wantZMM0, wantZMM16, wantK1 := fillInput(0x23)
+		copy(data[0x000:], wantZMM0)
+		if hasAVX512 {
+			copy(data[0x040:], wantZMM16)
+			binary.LittleEndian.PutUint16(data[0x080:], wantK1)
+		}
+
+		// Main guest: load vector registers, spin until R13 != 0, then store
+		// vector registers to [r12+0x100..] and exit via syscall 93.
+		prog := append([]byte(nil), loadVec()...)
+		prog = append(prog,
+			0x49, 0xFF, 0x84, 0x24, 0x00, 0x02, 0x00, 0x00, // loop: inc qword [r12+0x200]
+			0x4D, 0x85, 0xED, // test r13, r13
+			0x74, 0xF3, // jz loop (-13)
+		)
+		prog = append(prog, storeVecAndExit()...)
+
+		page := r.program(prog)
+		// Signal handler at codeVA+0x400 resets extended registers to initial
+		// state via vzeroupper and parks the thread on the debug path via int3.
+		const handlerVA = codeVA + 0x400
+		copy(page[0x400:], []byte{0xC5, 0xF8, 0x77, 0xCC}) // vzeroupper; int3
+
+		r.ac.StateData().Regs.R12 = dataVA
+		r.ac.StateData().Regs.R13 = 0
+		counterWord := (*uint64)(unsafe.Pointer(&data[0x200]))
+
+		done := make(chan error, 1)
+		go func() {
+			si, _, err := r.run()
+			if si != nil {
+				err = errors.New(describe(si))
+			}
+			done <- err
+		}()
+		deadline := time.Now().Add(20 * time.Second)
+		for atomic.LoadUint64(counterWord) == 0 {
+			if time.Now().After(deadline) {
+				t.Fatal("guest did not enter spin loop")
+			}
+			runtime.Gosched()
+		}
+		r.ctx.Interrupt()
+		select {
+		case err := <-done:
+			if !errors.Is(err, platform.ErrContextInterrupt) {
+				t.Fatalf("Switch after Interrupt = %v, want ErrContextInterrupt", err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("Interrupt did not stop spinning guest")
+		}
+
+		if err := r.ctx.PullFullState(r.as, r.ac); err != nil {
+			t.Fatalf("PullFullState after Interrupt: %v", err)
+		}
+		savedFP := bytes.Clone(*r.ac.FloatingPointData())
+		savedRegs := r.ac.StateData().Regs
+
+		// Run the vzeroupper handler, parking the thread via SIGTRAP while its
+		// AVX/AVX-512 components are in initial state.
+		fp := *r.ac.FloatingPointData()
+		clear(fp[160:416])
+		clear(fp[xsaveHeaderOffset+8:])
+		binary.LittleEndian.PutUint64(fp[xsaveHeaderOffset:], winXsaveLegacy)
+		r.ctx.FullStateChanged()
+		r.ac.SetIP(handlerVA)
+		si, _, err := r.run()
+		wantSignal(t, si, err, linux.SIGTRAP)
+
+		// PullFullState on the vzeroupper-parked thread leaves th.ctx's XState
+		// mask cleared before sigreturn reloads the saved vector state.
+		if err := r.ctx.PullFullState(r.as, r.ac); err != nil {
+			t.Fatalf("PullFullState after vzeroupper: %v", err)
+		}
+
+		// Simulate rt_sigreturn: restore registers and FP state on the parked
+		// thread, set R13=1 to exit the spin loop, and verify hardware output.
+		r.ac.StateData().Regs = savedRegs
+		r.ac.StateData().Regs.R13 = 1
+		copy(*r.ac.FloatingPointData(), savedFP)
+		r.ctx.FullStateChanged()
+		si, _, err = r.run()
+		mustSyscall(t, si, err, 93, r.ac)
+		assertOutput(t, data, wantZMM0, wantZMM16, wantK1)
+	})
+
+	t.Run("fastpath_cold_resume_with_loadFP", func(t *testing.T) {
+		r := newRig(t, p)
+		data := r.mapPage(dataVA, hostarch.ReadWrite)
+		page := r.program(gSyscall(1))
+		const storeVA = codeVA + 0x200
+		copy(page[0x200:], storeVecAndExit())
+
+		si, _, err := r.run()
+		mustSyscall(t, si, err, 1, r.ac)
+
+		wantZMM0, wantZMM16, wantK1 := fillInput(0x6D)
+		fp := *r.ac.FloatingPointData()
+		copy(fp[160:176], wantZMM0[:16])
+		copy(fp[576:592], wantZMM0[16:32])
+		bv := uint64(winXsaveLegacy | avxBit)
+		if hasAVX512 {
+			copy(fp[1152:1184], wantZMM0[32:64])
+			copy(fp[1664:1728], wantZMM16)
+			binary.LittleEndian.PutUint64(fp[1088+8:], uint64(wantK1))
+			bv |= avx512Mask
+		}
+		binary.LittleEndian.PutUint64(fp[xsaveHeaderOffset:], bv)
+		r.ctx.FullStateChanged()
+		r.ac.StateData().Regs.R12 = dataVA
+		r.ac.SetIP(storeVA)
+
+		si, _, err = r.run()
+		mustSyscall(t, si, err, 93, r.ac)
+		if got := fastStats(t, r).colds.Load(); got != 1 {
+			t.Errorf("cold resumes = %d, want 1", got)
+		}
+		assertOutput(t, data, wantZMM0, wantZMM16, wantK1)
+	})
+
+	t.Run("parked_initial_clears_stale_vector_state", func(t *testing.T) {
+		r := newRig(t, p)
+		data := r.mapPage(dataVA, hostarch.ReadWrite)
+		inZMM0, inZMM16, inK1 := fillInput(0x4B)
+		copy(data[0x000:], inZMM0)
+		if hasAVX512 {
+			copy(data[0x040:], inZMM16)
+			binary.LittleEndian.PutUint16(data[0x080:], inK1)
+		}
+		// Poison output slots so untouched stores fail.
+		for i := 0x100; i < 0x190; i++ {
+			data[i] = 0xFF
+		}
+
+		page := r.program(append(loadVec(), 0xCC)) // load vector regs; int3
+		const storeVA = codeVA + 0x200
+		copy(page[0x200:], storeVecAndExit())
+		r.ac.StateData().Regs.R12 = dataVA
+
+		si, _, err := r.run()
+		wantSignal(t, si, err, linux.SIGTRAP)
+
+		// Mark extended components initial while leaving non-zero bytes in the
+		// FP buffer to prove loadXState zeroes CONTEXT instead of copying them.
+		fp := *r.ac.FloatingPointData()
+		clear(fp[160:416])
+		for i := xsaveHeaderOffset + 8; i < len(fp); i++ {
+			fp[i] = 0xEE
+		}
+		binary.LittleEndian.PutUint64(fp[xsaveHeaderOffset:], winXsaveLegacy)
+		r.ctx.FullStateChanged()
+		r.ac.SetIP(storeVA)
+
+		si, _, err = r.run()
+		mustSyscall(t, si, err, 93, r.ac)
+		zeroZMM0 := make([]byte, len(inZMM0))
+		var zeroZMM16 []byte
+		if hasAVX512 {
+			zeroZMM16 = make([]byte, 64)
+		}
+		assertOutput(t, data, zeroZMM0, zeroZMM16, 0)
+	})
+
+	t.Run("fresh_parked_thread_loadFP", func(t *testing.T) {
+		r := newRig(t, p)
+		data := r.mapPage(dataVA, hostarch.ReadWrite)
+		r.program(storeVecAndExit())
+
+		// A fresh Context acquires a brand-new parked thread whose hostContext
+		// has never run GetThreadContext(fpFlags), so XState.Mask starts at 0
+		// for every extended component (YMM, K, ZMM_Hi256, Hi16_ZMM).
+		wantZMM0, wantZMM16, wantK1 := fillInput(0x83)
+		fp := *r.ac.FloatingPointData()
+		copy(fp[160:176], wantZMM0[:16])
+		copy(fp[576:592], wantZMM0[16:32])
+		bv := uint64(winXsaveLegacy | avxBit)
+		if hasAVX512 {
+			copy(fp[1152:1184], wantZMM0[32:64])
+			copy(fp[1664:1728], wantZMM16)
+			binary.LittleEndian.PutUint64(fp[1088+8:], uint64(wantK1))
+			bv |= avx512Mask
+		}
+		binary.LittleEndian.PutUint64(fp[xsaveHeaderOffset:], bv)
+		r.ctx.FullStateChanged()
+		r.ac.StateData().Regs.R12 = dataVA
+
+		si, _, err := r.run()
+		mustSyscall(t, si, err, 93, r.ac)
+		assertOutput(t, data, wantZMM0, wantZMM16, wantK1)
+	})
+}
+
+// TestPreWindowRestartInterruptDoesNotLeakTrapFlag repeatedly restarts a
+// pre-window SYSCALL with a non-zero FS base (routing through trampAddr into
+// the pre-window slot's entry code) while concurrently interrupting the thread.
+// Single-stepping must never leak TF=1 into the spill routine or stop inside
+// engine code.
+func TestPreWindowRestartInterruptDoesNotLeakTrapFlag(t *testing.T) {
+	g := newPreWindowGuest(movStackRbx)
+	r := newRig(t, newFastPlatform(t))
+	g.mapInto(r)
+	r.mapPage(dataVA, hostarch.ReadWrite)
+	setTLSBase(r.ac, dataVA)
+
+	// First call patches the block with a pre-window slot and establishes th.
+	si, _, err := r.run()
+	mustSyscall(t, si, err, 1, r.ac)
+	th := r.ctx.th.Load()
+	if !th.inFastCode(trampAddr(0)) {
+		t.Fatalf("inFastCode(trampAddr(0)=%#x) = false, want true", trampAddr(0))
+	}
+	if !th.inFastCode(guardCodeAddr(0)) {
+		t.Fatalf("inFastCode(guardCodeAddr(0)=%#x) = false, want true", guardCodeAddr(0))
+	}
+
+	freq := sentrytime.CounterFrequencyHz()
+	for i := range 150 {
+		// Restart at g.site so fastStart takes a cold resume and archStart
+		// routes through trampAddr(slot) directly into the pre-window s.entry.
+		r.ac.SetIP(uintptr(g.site))
+		type result struct {
+			si  *linux.SignalInfo
+			err error
+		}
+		done := make(chan result, 1)
+		go func() {
+			si, _, err := r.run()
+			done <- result{si, err}
+		}()
+		delayTicks := uint64(i%25) * 2 * freq / 1_000_000
+		for start := sentrytime.ReadCounterTicks(); sentrytime.ReadCounterTicks()-start < delayTicks; {
+			runtime.Gosched()
+		}
+		r.ctx.Interrupt()
+		select {
+		case res := <-done:
+			if res.si != nil {
+				t.Fatalf("round %d: unexpected signal %s", i, describe(res.si))
+			}
+			if res.err != nil && !errors.Is(res.err, platform.ErrContextInterrupt) {
+				t.Fatalf("round %d: unexpected error %v", i, res.err)
+			}
+			regs := &r.ac.StateData().Regs
+			if regs.Eflags&eflagsTrap != 0 {
+				t.Fatalf("round %d: guest EFLAGS leaked TF=1 (%#x) at RIP %#x", i, regs.Eflags, regs.Rip)
+			}
+			if inInternal(regs.Rip) || r.as.inIsland(regs.Rip) || r.p.inSpillCode(regs.Rip) {
+				t.Fatalf("round %d: guest stopped inside engine code at RIP %#x", i, regs.Rip)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("round %d: Switch hung under concurrent pre-window restart and Interrupt", i)
+		}
+	}
 }
