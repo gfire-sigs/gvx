@@ -853,7 +853,17 @@ func TestSpillLoadsTheVectorStateThatTheSentryWrote(t *testing.T) {
 
 func TestSpillDoesNotWriteTheVectorImageOutsideItsComponents(t *testing.T) {
 	r := newSpillRig(t, rigNop3)
-	const gap = 900 // between the AVX component and the opmask component
+	// Without MPX, the spare space follows the last component.
+	gap := uint64(xsaveHeaderOffset + 64)
+	for _, c := range xstateComponents {
+		if gap < uint64(c.offset) {
+			break
+		}
+		gap = uint64(c.offset + c.size)
+	}
+	if gap >= winXsaveSize {
+		t.Fatal("no spare space in the spill image")
+	}
 	r.m.mem[rigSysm+winOffXsave+gap] = 0x5A
 	r.m.onYield = func(m *x86Machine) { r.setState(winStateRunHot) }
 	if err := r.m.run(100000); err != nil {

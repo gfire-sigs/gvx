@@ -1215,7 +1215,7 @@ var boundaryExceptions = []importException{
 	{[]string{"pkg/sentry/fsimpl/ext4lite"}, "pkg/sentry/arch", "vfs.FileDescriptionImpl.Ioctl accepts arch.SyscallArguments"},
 	{platformBackends, "pkg/sentry/platform/interrupt", "platform.Context.Switch callers wake a running vCPU via interrupt.Forwarder"},
 	{[]string{"pkg/sentry/platform/whpx", "pkg/sentry/platform/hvf", "pkg/sentry/platform/hvcommon"}, "pkg/ring0/pagetables", "hardware backends build guest stage-1 and stage-2 page tables with pagetables"},
-	{[]string{"pkg/sentry/platform/whpx"}, "pkg/cpuid", "amd64 whpx sizes the guest XSAVE layout from CPUID leaf 0xD"},
+	{[]string{"pkg/sentry/platform/whpx", "pkg/sentry/platform/systrap"}, "pkg/cpuid", "amd64 backends read the guest XSAVE layout from CPUID leaf 0xD"},
 	{[]string{"pkg/sentry/platform/hvf"}, "pkg/cpuid", "arm64 hvf limits the guest cpuid.FeatureSet to the features of its vCPU ID registers"},
 	{[]string{"pkg/sentry/fsimpl/hostfs", "pkg/sentry/fsimpl/ext4lite", "pkg/sentry/fsimpl/rpcfs", "pkg/sentry/fsimpl/chunkcache", "pkg/sentry/fsimpl/fsutilx"}, "pkg/sentry/kernel/auth", "vfs.FilesystemImpl methods accept auth.Credentials"},
 	{[]string{"pkg/sentry/fsimpl/hostfs", "pkg/sentry/fsimpl/ext4lite", "pkg/sentry/fsimpl/fsutilx"}, "pkg/sentry/limits", "VFS write paths read limits.FileSize"},

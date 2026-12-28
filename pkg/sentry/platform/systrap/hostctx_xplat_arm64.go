@@ -91,7 +91,7 @@ func (c *hostContext) gprFlags() uint32 { return ctxFlagControl | ctxFlagInteger
 func (c *hostContext) fpFlags() uint32 { return ctxFlagFloat }
 
 // prepareGet is a no-op: an ARM64 record has no extended area.
-func (c *hostContext) prepareGet() {}
+func (c *hostContext) prepareGet(uint32) error { return nil }
 
 func (c *hostContext) pc() uint64     { return c.u64(ctxOffPC) }
 func (c *hostContext) setPC(v uint64) { c.put64(ctxOffPC, v) }
@@ -147,7 +147,7 @@ func copyFPToArch(ac *arch.Context64, vec []byte, fpsr, fpcr uint32) {
 // loadFrom copies the guest registers of ac into the record. It sets the
 // context flags to gprFlags, or to guestFlags when fp is true and the record
 // also carries the vector state.
-func (c *hostContext) loadFrom(ac *arch.Context64, fp bool) {
+func (c *hostContext) loadFrom(ac *arch.Context64, fp bool) error {
 	st := ac.StateData()
 	regs := &st.Regs
 	if fp {
@@ -162,12 +162,13 @@ func (c *hostContext) loadFrom(ac *arch.Context64, fp bool) {
 	c.put64(ctxOffSP, regs.Sp)
 	c.put64(ctxOffPC, regs.Pc)
 	if !fp {
-		return
+		return nil
 	}
 	if fpsr, fpcr, ok := copyFPFromArch(c.buf[ctxOffV:ctxOffV+32*16], ac); ok {
 		c.put32(ctxOffFpsr, fpsr)
 		c.put32(ctxOffFpcr, fpcr)
 	}
+	return nil
 }
 
 // storeTo copies the general-purpose state of the record into ac. The record
@@ -185,6 +186,7 @@ func (c *hostContext) storeTo(ac *arch.Context64) {
 
 // storeFP copies the vector state of the record into ac. The record must hold
 // fpFlags.
-func (c *hostContext) storeFP(ac *arch.Context64) {
+func (c *hostContext) storeFP(ac *arch.Context64) error {
 	copyFPToArch(ac, c.buf[ctxOffV:ctxOffV+32*16], c.u32(ctxOffFpsr), c.u32(ctxOffFpcr))
+	return nil
 }

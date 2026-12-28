@@ -17,6 +17,7 @@
 package systrap
 
 import (
+	"fmt"
 	"sync"
 	"unsafe"
 )
@@ -119,11 +120,22 @@ func (c *hostContext) fpFlags() uint32 {
 	return ctxFlagFloat
 }
 
-// prepareGet asks Windows for every component that the record carries.
-func (c *hostContext) prepareGet() {
-	if x := c.xs(); x != nil {
-		procSetXStateFeaturesMask.Call(c.ptr(), uintptr(x.mask))
+// prepareGet asks Windows for every extended component that the record carries
+// when flags selects CONTEXT_XSTATE.
+func (c *hostContext) prepareGet(flags uint32) error {
+	x := c.xs()
+	if x == nil || flags&ctxFlagXState != ctxFlagXState {
+		return nil
 	}
+	r, _, e := procSetXStateFeaturesMask.Call(c.ptr(), uintptr(x.mask))
+	if r == 0 {
+		return fmt.Errorf("SetXStateFeaturesMask(%#x): %w", x.mask, e)
+	}
+	return nil
+}
+
+func (c *hostContext) clearXStateFlag() {
+	c.setFlags(c.u32(ctxOffFlags) &^ ctxBitXState)
 }
 
 // locate returns the bytes of one component inside the record.
@@ -138,27 +150,62 @@ func (c *hostContext) locate(id uint32, size int) []byte {
 
 // loadXState copies the extended components of the Linux XSAVE image fp into
 // the record. A component that the image marks as initial becomes zeros.
-func (c *hostContext) loadXState(fp []byte) {
+//
+// WHY: LocateXStateFeature returns NULL for any feature bit absent from the
+// CONTEXT XState mask, which starts at zero after InitializeContext and drops
+// initial components after GetThreadContext. Set the mask first so every
+// enabled component is located and either populated or zeroed before
+// SetThreadContext runs.
+func (c *hostContext) loadXState(fp []byte) error {
 	x := c.xs()
 	if x == nil {
-		return
+		return nil
 	}
+	r, _, e := procSetXStateFeaturesMask.Call(c.ptr(), uintptr(x.mask))
+	if r == 0 {
+		c.clearXStateFlag()
+		return fmt.Errorf("SetXStateFeaturesMask(%#x): %w", x.mask, e)
+	}
+	var located uint64
 	loadXStateComponents(fp, x.mask, func(comp xstateComponent) []byte {
-		return c.locate(comp.id, comp.size)
+		dst := c.locate(comp.id, comp.size)
+		if dst != nil {
+			located |= uint64(1) << comp.id
+		}
+		return dst
 	})
-	procSetXStateFeaturesMask.Call(c.ptr(), uintptr(x.mask))
+	if located != x.mask {
+		if located == 0 {
+			_, _, _ = procSetXStateFeaturesMask.Call(c.ptr(), 0)
+			c.clearXStateFlag()
+		} else if r, _, _ := procSetXStateFeaturesMask.Call(c.ptr(), uintptr(located)); r == 0 {
+			c.clearXStateFlag()
+		}
+		return fmt.Errorf("LocateXStateFeature missing components: located %#x, want %#x", located, x.mask)
+	}
+	return nil
 }
 
 // storeXState copies the extended components of the record into the Linux
 // XSAVE image fp and sets their bits in the XSTATE_BV header word.
-func (c *hostContext) storeXState(fp []byte) {
+func (c *hostContext) storeXState(fp []byte) error {
 	x := c.xs()
 	if x == nil || len(fp) < xsaveHeaderOffset+8 {
-		return
+		return nil
+	}
+	if c.u32(ctxOffFlags)&ctxBitXState == 0 {
+		return fmt.Errorf("cannot save extended state from a context without CONTEXT_XSTATE")
 	}
 	var have uint64
-	procGetXStateFeaturesMask.Call(c.ptr(), uintptr(unsafe.Pointer(&have)))
-	storeXStateComponents(fp, x.mask, have, func(comp xstateComponent) []byte {
+	r, _, e := procGetXStateFeaturesMask.Call(c.ptr(), uintptr(unsafe.Pointer(&have)))
+	if r == 0 {
+		return fmt.Errorf("GetXStateFeaturesMask: %w", e)
+	}
+	missing := storeXStateComponents(fp, x.mask, have, func(comp xstateComponent) []byte {
 		return c.locate(comp.id, comp.size)
 	})
+	if missing != 0 {
+		return fmt.Errorf("LocateXStateFeature missing active components %#x (have %#x)", missing, have)
+	}
+	return nil
 }

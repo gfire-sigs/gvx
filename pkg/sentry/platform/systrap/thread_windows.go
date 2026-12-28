@@ -155,7 +155,9 @@ func (th *thread) waitEventUntil(limit time.Duration, abort <-chan struct{}) (de
 // getContext reads the registers of the thread into th.ctx. Callers hold mu.
 func (th *thread) getContext(flags uint32) error {
 	th.ctx.setFlags(flags)
-	th.ctx.prepareGet()
+	if err := th.ctx.prepareGet(flags); err != nil {
+		return th.ctxErr("SetXStateFeaturesMask", err)
+	}
 	r, _, e := procGetThreadContext.Call(uintptr(th.h), th.ctx.ptr())
 	if r == 0 {
 		return th.ctxErr("GetThreadContext", e)
@@ -385,7 +387,9 @@ func (th *thread) start(ac *arch.Context64, loadFP bool) error {
 	if f := th.fast.Load(); f != nil && f.inSpill {
 		return th.fastStart(f, ac, loadFP)
 	}
-	th.ctx.loadFrom(ac, loadFP)
+	if err := th.ctx.loadFrom(ac, loadFP); err != nil {
+		return err
+	}
 	th.stepping = false
 	th.lastExecPC, th.execRepeats = 0, 0
 	// A step that an earlier stop left open would keep a page writable.

@@ -303,17 +303,32 @@ func (th *thread) stopAndPull(ac *arch.Context64, ev debugEvent) error {
 // stepStop serves a single-step stop. The stop belongs to a forced stop of the
 // thread, so the Sentry reports an interrupt.
 func (c *Context) stepStop(th *thread, ac *arch.Context64, ev debugEvent) outcome {
-	if th.stepping && !th.rewindToSite() && th.inEngineCode(th.ctx.pc()) {
-		// The thread runs engine code that the Sentry planted. Step on until
-		// it reaches guest code, where its registers are the guest registers.
-		// The step exception cleared the single-step flag, so set it again.
-		// Without it the thread runs on, th.stepping stays true, and every
-		// later Interrupt returns at once without a stop.
-		th.ctx.setSingleStep(true)
-		if err := th.continueEvent(ev); err != nil {
-			return fatal(err, unix.EFAULT)
+	if th.stepping && !th.rewindToSite() {
+		pc := th.ctx.pc()
+		if th.inTrapFlow(pc) {
+			// The thread is already inside a syscall slot entry or the spill
+			// routine. Clear single-stepping so TF=1 never reaches spill's
+			// pushfq or ntdll; the spill routine publishes its own stop, and
+			// Switch re-arms stopThread if the thread is leaving spill.
+			th.stepping = false
+			th.ctx.setSingleStep(false)
+			if err := th.continueEvent(ev); err != nil {
+				return fatal(err, unix.EFAULT)
+			}
+			return running
 		}
-		return running
+		if th.inEngineCode(pc) {
+			// The thread runs engine code that the Sentry planted. Step on until
+			// it reaches guest code, where its registers are the guest registers.
+			// The step exception cleared the single-step flag, so set it again.
+			// Without it the thread runs on, th.stepping stays true, and every
+			// later Interrupt returns at once without a stop.
+			th.ctx.setSingleStep(true)
+			if err := th.continueEvent(ev); err != nil {
+				return fatal(err, unix.EFAULT)
+			}
+			return running
+		}
 	}
 	if err := th.stopAndPull(ac, ev); err != nil {
 		return fatal(err, unix.EFAULT)
@@ -667,7 +682,9 @@ func (c *Context) PullFullState(_ platform.AddressSpace, ac *arch.Context64) err
 		if err := th.getContext(th.ctx.fpFlags()); err != nil {
 			return err
 		}
-		th.ctx.storeFP(ac)
+		if err := th.ctx.storeFP(ac); err != nil {
+			return err
+		}
 	}
 	c.fpInStub = false
 	return nil

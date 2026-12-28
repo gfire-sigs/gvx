@@ -595,14 +595,36 @@ func (th *thread) isFastExit(ev debugEvent) bool {
 	return f != nil && ev.Addr == th.sp.p.coldExitVA()
 }
 
-// inFastCode reports whether pc lies in code that a trap runs: the spill
-// routine or a trampoline island. A forced stop must not step there, because
-// the trap publishes its own stop.
+// inFastCode reports whether pc lies in engine code that a forced stop must
+// not single-step: internal engine pages (trampolines, guarded scratch slots,
+// and the spill routine), the ntdll event stubs that the spill routine calls,
+// or a trampoline island.
 func (th *thread) inFastCode(pc uint64) bool {
+	if inInternal(pc) {
+		return true
+	}
 	if th.fast.Load() == nil {
 		return false
 	}
 	return th.sp.p.inSpillCode(pc) || th.inIslandPC(pc)
+}
+
+// inTrapFlow reports whether pc lies in code committed to publishing a
+// fast-path trap: the spill routine, its ntdll stubs, or the entry body of a
+// syscall trampoline slot past its rewindable boundary.
+func (th *thread) inTrapFlow(pc uint64) bool {
+	if th.fast.Load() == nil {
+		return false
+	}
+	if th.sp.p.inSpillCode(pc) {
+		return true
+	}
+	as := th.sp.owner.Load()
+	if as == nil {
+		return false
+	}
+	slot, slotVA, ok := as.slotContaining(pc)
+	return ok && slot.inTrapEntry(slotVA, pc)
 }
 
 // inIslandPC reports whether pc lies in a trampoline island of the stub.
@@ -630,10 +652,11 @@ func (th *thread) stopPin() uint64 {
 	return slotVA
 }
 
-// rewindToSite moves a thread that stopped at the first instruction of a slot
-// back to the instruction that jumps to the slot. The slot has not run, so the
-// registers are the guest registers, and the jump enters the slot again. For a
-// pre-window slot that instruction lies in front of the SYSCALL.
+// rewindToSite moves a thread that stopped at a clean instruction boundary
+// before a slot modifies engine scratch state back to the matching guest
+// address. That covers the first instruction of every slot, every relocated
+// instruction of a pre-window slot, and the SYSCALL entry boundary of a
+// pre-window slot.
 func (th *thread) rewindToSite() bool {
 	if th.fast.Load() == nil {
 		return false
@@ -642,11 +665,16 @@ func (th *thread) rewindToSite() bool {
 	if as == nil {
 		return false
 	}
-	slot, ok := as.slotStart(th.ctx.pc())
+	pc := th.ctx.pc()
+	slot, slotVA, ok := as.slotContaining(pc)
 	if !ok {
 		return false
 	}
-	th.ctx.setPC(slot.jmpVA)
+	gpc, ok := slot.rewindPC(slotVA, pc)
+	if !ok {
+		return false
+	}
+	th.ctx.setPC(gpc)
 	return true
 }
 
