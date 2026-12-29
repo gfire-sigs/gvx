@@ -496,6 +496,25 @@ func (e *env) checkCreateWriterHandoff(t *testing.T, flags uint32) {
 	e.checkMountRaceTarget(t, path, linux.Statx{Mode: linux.S_IFREG | 0o644})
 }
 
+func TestDeleteWithoutMountNamespacePreservesHostEntries(t *testing.T) {
+	e := newEnv(t)
+	e.mustMkdir("empty")
+	e.writeFile("file", []byte("data"))
+	ctx := cookieContext{gvcontext.Background()}
+	if err := e.vfsObj.RmdirAt(ctx, e.creds, e.pop("empty")); !linuxerr.Equals(linuxerr.EINVAL, err) {
+		t.Fatalf("rmdir without namespace: got %v, want EINVAL", err)
+	}
+	if err := e.vfsObj.UnlinkAt(ctx, e.creds, e.pop("file")); !linuxerr.Equals(linuxerr.EINVAL, err) {
+		t.Fatalf("unlink without namespace: got %v, want EINVAL", err)
+	}
+	if st, err := os.Stat(e.host("empty")); err != nil || !st.IsDir() {
+		t.Fatalf("host directory after refused rmdir: %v, %v", st, err)
+	}
+	if data, err := os.ReadFile(e.host("file")); err != nil || string(data) != "data" {
+		t.Fatalf("host file after refused unlink: %q, %v", data, err)
+	}
+}
+
 func TestEnvSmoke(t *testing.T) {
 	e := newEnv(t)
 	e.mustMkdir("sub")

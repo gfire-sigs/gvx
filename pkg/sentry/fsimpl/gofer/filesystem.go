@@ -630,6 +630,9 @@ func (fs *filesystem) unlinkAt(ctx context.Context, rp *vfs.ResolvingPath, dir b
 	}
 
 	mntns := vfs.MountNamespaceFromContext(ctx)
+	if mntns == nil {
+		return linuxerr.EINVAL
+	}
 	defer mntns.DecRef(ctx)
 
 	parent.opMu.Lock()
