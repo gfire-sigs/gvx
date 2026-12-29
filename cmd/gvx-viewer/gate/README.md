@@ -18,6 +18,7 @@ Run `bash cmd/gvx-viewer/gate/android.sh STAGE` from the repository root. Each i
 | `rotation` | Input mapping or rotation | Snapshots match Android screenshots at rotations 1, 2 and 3. Clicks and touches reach the displayed point. Closing or killing the viewer leaves no rotation listener or panel behind. |
 | `early` | Boot handling | Android claims `/dev/input/event0` before the viewer registers its touch screen on `/dev/input/event1`. The panel opens without taking focus. |
 | `panel` | Panel actions | `actions` sends commands without a browser. Independent guest queries check keys, rotation, display profiles, fold postures, location, routes, battery, thermal state, networks, screenshots, recordings, a bug report and pause behavior. The bug report takes about four minutes. |
+| `helper` | `helper` or its Android program | The command `helper` hears a click of Android, finds the microphone, and sends Korean text through the clipboard in both directions. It then kills Android's system server and sends text again, and it looks for leftover processes and files. It opens no window and plays no sound. |
 | `drop` | File transfer | `send` checks APK installation, name collisions, shell characters, transfer timestamps, disconnects, a full disk, paused imports and stale file cleanup. |
 
 The Android stages require `rungvx` with `-android-devices` and a matching GPU worker in `GVX_GPU_RENDERER`. `panel` also needs a `rungvx` with the control feature `eth0_link`. The first run downloads the guest image. `GVX_CACHE_DIR` selects the image cache. `GVX_GATE_PORT` defaults to 5901 and forwards to port 5900 in Android.
@@ -27,6 +28,8 @@ The Android stages require `rungvx` with `-android-devices` and a matching GPU w
 The rotation gate turns off Android animations. If the screen changes during a comparison, the gate can take both images again up to five times. `comparepng` accepts equal-sized images when at most 1% of pixels differ by more than 8. The pointer check allows a two-pixel difference.
 
 For a single operation, `actions -control SOCKET -out FOLDER key Home` presses Home and prints the panel status. `send -control SOCKET note.txt app.apk` prints transfer progress and exits successfully only if both files arrived. Add `-break` to exercise a lost connection.
+
+Android has no command that records, so `helper` doesn't listen to the microphone. After a change of the class `Microphone`, use an app that records.
 
 Look for `ANDROID-GATE-OK STAGE` on the last line. On failure, inspect the sandbox log before removing the work directory. If the socket path exceeds 100 bytes, point `TMPDIR` at a shorter directory. The script allows about 300 seconds for guest startup and 30 seconds for shutdown before killing the process.
 
@@ -43,7 +46,7 @@ The VNC gate checks the US key map and basic input. It doesn't cover these layou
 - A chord uses the US position of a key. On a German layout, Ctrl+Z sends Ctrl+Y.
 - On macOS, an IME that consumes a key also sends it.
 - The marked text of an IME is not drawn. A Korean syllable appears when it is complete.
-- The clipboard exchange is Latin-1.
+- Without `-android`, the clipboard exchange is Latin-1.
 - On macOS, Option text (for example `@` on a German layout) is not sent.
 - On X11, AltGr sends a short Alt press.
 - At most 1024 runes of one text event are sent. The rest of the event is dropped.

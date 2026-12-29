@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -43,9 +44,10 @@ func TestShowDevice(t *testing.T) {
 		closes   int
 		waits    bool // the terminal tells about the wait for the panel
 		took     time.Duration
+		mute     bool // the device plays no sound and shares the clipboard text
 	}{
 		{name: "a window", interval: 5 * time.Second, panel: 30 * time.Second, closes: 1, waits: true, took: 30 * time.Second},
-		{name: "a panel that does not end", interval: 5 * time.Second, panel: time.Hour, closes: 1, waits: true, took: 7*time.Second + panelLimit},
+		{name: "a panel that does not end", mute: true, interval: 5 * time.Second, panel: time.Hour, closes: 1, waits: true, took: 7*time.Second + panelLimit},
 		{name: "before the window", early: true, interval: time.Hour, closes: 1, took: time.Second},
 		{name: "before the screen", refusals: 1000, interval: 5500 * time.Millisecond, code: 1, took: 5500 * time.Millisecond},
 	} {
@@ -72,7 +74,7 @@ func TestShowDevice(t *testing.T) {
 				}
 				var stderr bytes.Buffer
 				start := time.Now()
-				code := v.showDevice(ctx, "Phone", at, &stderr)
+				code := v.showDevice(ctx, "Phone", device.Device{Mute: tt.mute, Clipboard: tt.mute}, at, &stderr)
 				if took := time.Since(start); code != tt.code || took != tt.took {
 					t.Errorf("the code is %d after %v, want %d after %v; stderr %q", code, took, tt.code, tt.took, stderr.String())
 				}
@@ -87,6 +89,13 @@ func TestShowDevice(t *testing.T) {
 				}
 				if w := d.host.win; w.closes != tt.closes {
 					t.Errorf("the viewer closed the window %d times, want %d", w.closes, tt.closes)
+				}
+				want := "helper sound"
+				if tt.mute {
+					want = "helper clipboard"
+				}
+				if calls := d.sharing.calls; !tt.early && !slices.Contains(calls, want) {
+					t.Errorf("the calls for the sound and the clipboard are %q, want %q in them", calls, want)
 				}
 				synctest.Wait()
 				d.g.wantClosed(t)

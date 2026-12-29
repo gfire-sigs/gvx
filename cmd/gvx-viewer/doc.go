@@ -77,6 +77,27 @@
 // a pause, run rungvx unpause. The next panel session removes guest recordings
 // older than a day.
 //
+// # Sound, clipboard and microphone
+//
+// With -android, the viewer plays the sound of Android. It leaves the sound
+// alone with -mute, and it stops with the window.
+//
+// -clipboard shares text in both directions, including Korean text and emoji.
+// Android shows its preview for each text from the computer, and it says that
+// Shell pasted from your clipboard after a copy in Android. A text of the
+// computer goes to Android when the window has the focus. A text above 500 KB, which
+// is about 160,000 Korean characters, isn't shared.
+//
+// The Microphone button of the panel gives the voice of the user to each app
+// that records. The browser asks for permission first, and it can ask again for
+// each new panel. A reload of the page turns the microphone off.
+//
+// Android has no commands for these functions. The viewer starts a small program
+// in the guest for them, as the user shell and without an installed app. The
+// program takes about 80 MB of guest memory and ends with the viewer. With -mute
+// and without -clipboard, it doesn't start. The microphone has its own copy while
+// it is on.
+//
 // # Saved devices
 //
 // The device command keeps Android devices for later starts:
@@ -127,7 +148,7 @@
 //   - A chord uses the US position of a key. On a German layout, Ctrl+Z sends Ctrl+Y.
 //   - On macOS, an IME that consumes a key also sends it.
 //   - The marked text of an IME is not drawn. A Korean syllable appears when it is complete.
-//   - The clipboard exchange is Latin-1.
+//   - Without -android, the clipboard exchange is Latin-1.
 //   - On macOS, Option text (for example @ on a German layout) is not sent.
 //   - On X11, AltGr sends a short Alt press.
 //   - At most 1024 runes of one text event are sent. The rest of the event is dropped.
@@ -144,4 +165,8 @@
 //   - Closing the panel cancels a bug report. Android can still finish its own
 //     copy, which then stays in the guest.
 //   - The thermal state changes what apps read. It doesn't slow the guest down.
+//   - The voice can have a gap of 0.2 seconds when an app starts to record, or when
+//     the sound of a viewer starts or ends.
+//   - The sound needs an output device on the computer when it starts. After about
+//     10 seconds without any device, it ends until the next start of the viewer.
 package main

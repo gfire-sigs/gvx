@@ -42,10 +42,15 @@ const (
 // errGoingAway tells that the server sent GOAWAY. The request then sends nothing.
 var errGoingAway = errors.New("ctrl: the server ends the connection and takes no new request")
 
-// ExecRequest is one command for the guest. It runs as the user of the sandbox.
+// ExecRequest is one command for the guest.
 type ExecRequest struct {
 	// Argv holds the program and its arguments.
 	Argv []string
+	// Env adds variables to the environment of the sandbox, as NAME=VALUE.
+	Env []string
+	// User is the user and the group of the process, as UID:GID. An empty User is the
+	// user of the sandbox.
+	User string
 	// Stdin is the standard input of the process. A nil Stdin is an empty input.
 	// Exec reads nothing from Stdin before the server accepts the command. When
 	// the process ends before the input, one Read can still run after Exec
@@ -70,6 +75,8 @@ type ExecResult struct {
 // execParams is the params object of exec.start.
 type execParams struct {
 	Argv  []string `json:"argv"`
+	Env   []string `json:"env,omitempty"`
+	User  string   `json:"user,omitempty"`
 	Stdin bool     `json:"stdin,omitempty"`
 }
 
@@ -101,7 +108,7 @@ func (c *Client) Exec(ctx context.Context, req ExecRequest) (ExecResult, error) 
 	if x.stdout == nil {
 		x.stdout = io.Discard
 	}
-	params := execParams{Argv: req.Argv, Stdin: req.Stdin != nil}
+	params := execParams{Argv: req.Argv, Env: req.Env, User: req.User, Stdin: req.Stdin != nil}
 	var interrupted chan struct{}
 	err := c.do(ctx, methodExec, params, func(ctx context.Context, r *request) error {
 		if req.Interrupt != nil {

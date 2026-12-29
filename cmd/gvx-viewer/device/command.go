@@ -45,7 +45,7 @@ The flag -h after a command shows its flags.
 var errUse = errors.New("wrong use")
 
 // View shows the window of a device until the window closes or ctx ends. It returns an exit code.
-type View func(ctx context.Context, name string, at Address) int
+type View func(ctx context.Context, name string, d Device, at Address) int
 
 // command is a command of Main. It returns the exit code of the program.
 type command struct {
@@ -136,6 +136,8 @@ func (c *command) create(_ context.Context, fs *flag.FlagSet, args []string) (in
 	fs.IntVar(&d.CPUs, "cpus", 0, "the number of processors; the default is all")
 	fs.BoolVar(&d.GPU, "gpu", d.GPU, "draw with the GPU of this computer; needs rungvx with its GPU worker")
 	fs.BoolVar(&d.ADB, "adb", false, "let adb of this computer connect")
+	fs.BoolVar(&d.Clipboard, "clipboard", false, "share the clipboard text of this computer with the device")
+	fs.BoolVar(&d.Mute, "mute", false, "do not play the sound of the device")
 	fs.StringVar(&d.CacheDir, "cache-dir", "", "the folder for the image and the data; the default is the folder of rungvx")
 	name, err := c.parse(fs, args)
 	if err != nil {
@@ -255,6 +257,10 @@ func (c *command) start(ctx context.Context, fs *flag.FlagSet, args []string) (i
 	if err != nil {
 		return 0, err
 	}
+	d, err := c.host.Load(name)
+	if err != nil {
+		return 0, err
+	}
 	at, err := c.host.Start(ctx, name, c.stderr)
 	if err != nil {
 		return 0, err
@@ -266,7 +272,7 @@ func (c *command) start(ctx context.Context, fs *flag.FlagSet, args []string) (i
 	if !*window {
 		return 0, nil
 	}
-	code := c.view(ctx, name, at)
+	code := c.view(ctx, name, d, at)
 	if *keep {
 		return code, nil
 	}
@@ -290,7 +296,7 @@ func (c *command) show(ctx context.Context, fs *flag.FlagSet, args []string) (in
 	if err != nil {
 		return 0, err
 	}
-	return c.view(ctx, name, at), nil
+	return c.view(ctx, name, d, at), nil
 }
 
 func (c *command) stop(ctx context.Context, fs *flag.FlagSet, args []string) (int, error) {

@@ -232,12 +232,15 @@ func TestLife(t *testing.T) {
 	b := newBench(t, both)
 	out, _ := b.main(0, nil, "list")
 	b.has(out, "no device")
-	b.main(0, nil, "create", "Phone", "-adb", "-memory", "4g", "-cpus=3", "-gpu=true")
+	b.main(0, nil, "create", "Phone", "-adb", "-memory", "4g", "-cpus=3", "-gpu=true", "-mute", "-clipboard")
 	sock := b.h.Socket("Phone")
 
 	shown := 0
-	window := func(_ context.Context, name string, at Address) int {
+	window := func(_ context.Context, name string, d Device, at Address) int {
 		shown++
+		if !d.Mute || !d.Clipboard {
+			t.Errorf("the window gets the device %+v, want one without sound and with the clipboard", d)
+		}
 		if want := (Address{Control: sock, Screen: "127.0.0.1:41000", ADB: "127.0.0.1:41001"}); name != "Phone" || at != want {
 			t.Errorf("the window shows %s at %v, want %v", name, at, want)
 		}
@@ -381,7 +384,7 @@ func TestKeep(t *testing.T) {
 	t.Chdir(b.dir) // a later command can run in another folder
 	folder := filepath.Join(b.dir, "some folder")
 	b.main(0, nil, "create", "T", "-screen", "800x600@160", "-gpu=false", "-image", "a/b:c", "-cache-dir", "some folder")
-	b.main(0, func(context.Context, string, Address) int { return 0 }, "start", "T", "-keep")
+	b.main(0, func(context.Context, string, Device, Address) int { return 0 }, "start", "T", "-keep")
 	want := []string{"run --name android-T -S " + b.h.Socket("T") + " -cache-dir " + folder + " -android-devices -v android-T:/data -p 127.0.0.1::5900" +
 		" a/b:c androidboot.use_memfd=true androidboot.use_redroid_stream=1 androidboot.use_redroid_vnc=1" +
 		" androidboot.redroid_width=800 androidboot.redroid_height=600 androidboot.redroid_dpi=160"}
@@ -466,7 +469,7 @@ func TestGuestNamesPort(t *testing.T) {
 	b := newBench(t, "rungvx: publishing 127.0.0.1:41000 -> 5900/tcp\nrungvx: publishing 127.0.0.1:41666 -> 5555/tcp\n")
 	b.main(0, nil, "create", "A")
 	var at Address
-	out, _ := b.main(0, func(_ context.Context, _ string, shown Address) int { at = shown; return 0 }, "start", "A", "-keep")
+	out, _ := b.main(0, func(_ context.Context, _ string, _ Device, shown Address) int { at = shown; return 0 }, "start", "A", "-keep")
 	list, _ := b.main(0, nil, "list")
 	if strings.Contains(out+list, "41666") || at.ADB != "" {
 		t.Errorf("a device without -adb shows the address of the guest: %s%s%v", out, list, at)
@@ -477,7 +480,7 @@ func TestGuestNamesPort(t *testing.T) {
 func TestControlCharacters(t *testing.T) {
 	b := newBench(t, "rungvx: publishing 127.0.0.1:41000 -> 5900/tcp\n\x1b]52;c;eA==\x07\u009b2Jend\n")
 	b.main(0, nil, "create", "A")
-	_, errs := b.main(0, func(context.Context, string, Address) int { return 0 }, "start", "A")
+	_, errs := b.main(0, func(context.Context, string, Device, Address) int { return 0 }, "start", "A")
 	b.has(errs, "tcp\n]52;c;eA==2Jend\n")
 	b.write("d/B.json", `{"image":"x\u001b]52;c;eA==\u0007\nZ   runs"}`)
 	out, _ := b.main(0, nil, "list")
@@ -515,7 +518,7 @@ func TestStopAfterInterrupt(t *testing.T) {
 	b.main(0, nil, "create", "A")
 	ctx, cancel := context.WithCancel(t.Context())
 	var out, errs bytes.Buffer
-	code := Main(ctx, []string{"start", "A"}, &out, &errs, func(context.Context, string, Address) int { cancel(); return 0 })
+	code := Main(ctx, []string{"start", "A"}, &out, &errs, func(context.Context, string, Device, Address) int { cancel(); return 0 })
 	if code != 0 || b.h.Running("A") {
 		t.Errorf("the code is %d, the device runs: %v, and the errors are %q", code, b.h.Running("A"), errs.String())
 	}
@@ -635,7 +638,7 @@ func TestStopWithoutTime(t *testing.T) {
 func TestStopDuringWindow(t *testing.T) {
 	b := newBench(t, both)
 	b.main(0, nil, "create", "A")
-	b.main(0, func(context.Context, string, Address) int { b.write("d/A.json", "{"); return 0 }, "start", "A")
+	b.main(0, func(context.Context, string, Device, Address) int { b.write("d/A.json", "{"); return 0 }, "start", "A")
 	if b.h.Running("A") {
 		t.Error("the device runs after its window closed")
 	}
@@ -643,7 +646,7 @@ func TestStopDuringWindow(t *testing.T) {
 	b.has(errs, b.h.file("A", definition))
 
 	b.main(0, nil, "create", "B")
-	b.main(4, func(context.Context, string, Address) int { b.main(0, nil, "stop", "B"); return 4 }, "start", "B")
+	b.main(4, func(context.Context, string, Device, Address) int { b.main(0, nil, "stop", "B"); return 4 }, "start", "B")
 }
 
 func TestWrongCommands(t *testing.T) {

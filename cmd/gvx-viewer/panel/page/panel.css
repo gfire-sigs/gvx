@@ -163,18 +163,18 @@ button.lever:focus-visible { outline: 0; text-decoration: underline 2px; text-un
 .lines p:empty { display: none; }
 .status { color: var(--ink); }
 
-/* The keys, the screenshot, the recording, and the bug report. */
+/* The keys, the screenshot, the recording, the microphone, and the bug report. */
 .top {
   display: grid;
-  grid-template: repeat(3, 1fr) / 1fr 93px;
-  gap: 8px 6px;
+  grid-template: repeat(4, 1fr) / 1fr 93px;
+  gap: 6px;
   height: 132px;
   margin: 0 16px;
 }
 
 .honeycomb {
   position: relative;
-  grid-row: 1 / 4;
+  grid-row: 1 / 5;
 }
 
 .honeycomb button {
@@ -212,21 +212,23 @@ button.lever:focus-visible { outline: 0; text-decoration: underline 2px; text-un
 .honeycomb button:focus-visible { outline: 0; background: var(--sky); }
 .honeycomb button:focus-visible::before { inset: 3px; }
 
-[name=screenshot] button, [name=record] button, [name=report] button {
+:is([name=screenshot], [name=record], [name=microphone], [name=report]) button {
   justify-content: start;
   width: 100%;
   height: 100%;
-  padding-left: 7px;
+  padding-left: 5px;
+  gap: 3px;
   text-align: left;
 }
 
-[name=screenshot] svg, [name=record] svg, [name=report] svg { width: 18px; height: 18px; }
+:is([name=screenshot], [name=record], [name=microphone], [name=report]) svg { width: 18px; height: 18px; }
 
 [name=record] svg > * { display: none; fill: var(--live); stroke: var(--live); }
 [name=record] .save { fill: none; }
 [data-text="Record"] .start, [data-text="Stop"] .stop, [data-text="Save again"] .save { display: inline; }
 [data-text="Stop"]:enabled { border-color: var(--live); }
 [name=record] button:disabled svg > * { fill: none; stroke: currentColor; }
+[name=microphone] [aria-pressed=true]:enabled { color: var(--live); border-color: var(--live); }
 
 [name=rotation] {
   display: grid;

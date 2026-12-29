@@ -166,6 +166,11 @@ type app struct {
 	// The control panel, see controls.go.
 	controls controls
 
+	focused bool // the window has the focus
+
+	// The sound and the clipboard of an Android guest, see sharing.go.
+	sharing sharing
+
 	// The dropped files, see package drop. drops is nil when the viewer takes no files.
 	drops   *drop.Sender
 	dropped int // the number of the last message of drops
@@ -240,7 +245,7 @@ func (a *app) onStart() error {
 	}
 	a.win = win
 	var cut func(string)
-	if a.cfg.clipboard {
+	if a.cfg.clipboard && !a.cfg.android {
 		cut = a.receiveClipboard
 	}
 	if a.snapshotOn() {
@@ -332,6 +337,7 @@ func (a *app) onWake() {
 	}
 	if err := a.s.ended(); err != nil && !a.dead && !a.closing {
 		a.dead = true
+		a.sharing.stop()
 		a.win.SetTitle(android.CleanText("gvx-viewer: disconnected: " + err.Error()))
 	}
 	if a.follow != nil && !a.closing {
@@ -408,6 +414,9 @@ func (a *app) applyGuest(g guestState) {
 	}
 	if (g.state == android.Ready || g.state == android.NotAndroid) && !a.snapshotOn() && !a.dead {
 		a.startTouch()
+	}
+	if g.state == android.Ready {
+		a.startSharing()
 	}
 	a.turnWindow()
 	a.openControls()
@@ -709,6 +718,7 @@ func (a *app) liftTouches() {
 // that session. When the window gains the focus, it sends the clipboard text of
 // the desktop, if the clipboard is shared.
 func (a *app) onFocus(ev ggwd.FocusEvent) {
+	a.focused = ev.Focused
 	if !ev.Focused {
 		a.liftTouches()
 		a.drag = nil
@@ -728,9 +738,12 @@ func (a *app) onFocus(ev ggwd.FocusEvent) {
 
 // sendClipboard applies any queued guest clipboard text first, then sends the
 // clipboard text of the desktop when it differs from the last text sent or applied.
-// It runs only on the event goroutine.
+// Android gets no text before its program starts. It runs only on the event goroutine.
 func (a *app) sendClipboard() {
 	a.applyPendingClipboard()
+	if a.cfg.android && a.sharing.helper == nil {
+		return
+	}
 	text, err := a.host.ClipboardText()
 	if err != nil || text == "" {
 		return
@@ -739,11 +752,16 @@ func (a *app) sendClipboard() {
 		return
 	}
 	a.clip = text
+	if a.cfg.android {
+		a.sharing.helper.SetText(text)
+		return
+	}
 	a.s.send([]message{{kind: msgText, text: text}})
 }
 
-// receiveClipboard queues the clipboard text of the server for the event goroutine
-// and wakes the app. It runs on the reader goroutine of the session.
+// receiveClipboard queues the clipboard text of the guest for the event goroutine
+// and wakes the app. It runs on the reader goroutine of the session or on a goroutine
+// of the helper.
 func (a *app) receiveClipboard(text string) {
 	a.clipMu.Lock()
 	a.clipPending = text
@@ -772,8 +790,8 @@ func (a *app) applyPendingClipboard() {
 }
 
 // onClosed records that the window closed. The loop of ggwd ends after this event, so no
-// later wake calls it. onClosed lifts the touches, and it stops the follower, the drop, and
-// the snapshot timers. It keeps the error of the session, and then it closes the session.
+// later wake calls it. onClosed lifts the touches, and it stops the follower, the drop, the
+// sound, and the snapshot timers. It keeps the error of the session, and then it closes the session.
 // The sender sends the last touch list after ggwd.Run returns.
 func (a *app) onClosed() {
 	a.liftTouches()
@@ -783,6 +801,7 @@ func (a *app) onClosed() {
 	if a.drops != nil {
 		a.drops.Stop()
 	}
+	a.sharing.stop()
 	a.closing = true
 	a.woken.Store(true)
 	a.stopTimers()
@@ -845,6 +864,7 @@ func (a *app) finish() (line string) {
 	a.woken.Store(true) // the loop of ggwd can also end without a ClosedEvent
 	a.stopTimers()
 	a.closeControls()
+	a.sharing.close()
 	if a.follow != nil {
 		a.follow.close()
 	}

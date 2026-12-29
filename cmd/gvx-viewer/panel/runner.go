@@ -52,7 +52,7 @@ var errNoRotation = errors.New("the guest gave no rotation")
 type Control int
 
 // names are the names of the groups in the page.
-var names = [controls]string{"keys", "rotation", "screenshot", "record", "profile", "location", "route", "battery", "heat", "network", "report", "sandbox"}
+var names = [controls]string{"keys", "rotation", "screenshot", "record", "microphone", "profile", "location", "route", "battery", "heat", "network", "report", "sandbox"}
 
 // The groups of controls.
 const (
@@ -60,6 +60,7 @@ const (
 	ControlRotation
 	ControlScreenshot
 	ControlRecord
+	ControlMicrophone
 	ControlProfile
 	ControlLocation
 	ControlRoute
@@ -87,19 +88,20 @@ func (s Switches) MarshalJSON() ([]byte, error) {
 
 // View is what the page of the panel shows. The page reads its JSON form.
 type View struct {
-	Mode    string    `json:"mode"`            // starting, ready, paused, foreign, or lost
-	State   string    `json:"state"`           // why the actions are off, or empty
-	Status  string    `json:"status"`          // the result of the last action
-	File    string    `json:"file"`            // the file of the last action, or empty
-	On      Switches  `json:"on"`              // the controls that the user can use
-	Record  string    `json:"record"`          // the text of the record button
-	Began   time.Time `json:"began,omitzero"`  // the start of the recording that runs, or zero
-	Sandbox string    `json:"sandbox"`         // the text of the pause button
-	Profile string    `json:"profile"`         // the last profile that the panel set, or empty
-	Posture string    `json:"posture"`         // the posture of a device that folds, or empty
-	Route   string    `json:"route"`           // the text of the route button
-	Played  int       `json:"played"`          // the part of the route that is over, in percent
-	Report  time.Time `json:"report,omitzero"` // the start of the bug report that runs, or zero
+	Mode       string    `json:"mode"`            // starting, ready, paused, foreign, or lost
+	State      string    `json:"state"`           // why the actions are off, or empty
+	Status     string    `json:"status"`          // the result of the last action
+	File       string    `json:"file"`            // the file of the last action, or empty
+	On         Switches  `json:"on"`              // the controls that the user can use
+	Record     string    `json:"record"`          // the text of the record button
+	Began      time.Time `json:"began,omitzero"`  // the start of the recording that runs, or zero
+	Sandbox    string    `json:"sandbox"`         // the text of the pause button
+	Profile    string    `json:"profile"`         // the last profile that the panel set, or empty
+	Posture    string    `json:"posture"`         // the posture of a device that folds, or empty
+	Route      string    `json:"route"`           // the text of the route button
+	Played     int       `json:"played"`          // the part of the route that is over, in percent
+	Report     time.Time `json:"report,omitzero"` // the start of the bug report that runs, or zero
+	Microphone bool      `json:"microphone"`      // the microphone of Android is on
 }
 
 // modes are the names of the states of the guest in the page.
@@ -149,6 +151,7 @@ type Runner struct {
 	keys    []android.Key // the running key press and the waiting ones
 	rec     recording
 	route   playing
+	voice   speaking
 	reports time.Time // the start of the bug report that runs, or zero
 	posture string    // the name of the posture, or empty for a guest that does not fold
 	fold    android.Fold
@@ -173,7 +176,7 @@ func (r *Runner) View() View {
 	v := View{
 		Mode: "lost", State: r.lost, Status: r.status, File: r.file,
 		Record: r.rec.text(), Began: r.rec.began, Sandbox: "Pause", Profile: r.profile, Posture: r.posture,
-		Route: r.route.text(), Played: r.route.played, Report: r.reports,
+		Route: r.route.text(), Played: r.route.played, Report: r.reports, Microphone: r.voice.stop != nil,
 	}
 	if v.State == "" {
 		v.Mode, v.State = modes[r.state], r.state.Message()
@@ -194,6 +197,8 @@ func (r *Runner) on(c Control) bool {
 		return false
 	case c == ControlSandbox:
 		return r.pauses && (r.state == android.Paused || r.rec.phase == recordIdle && r.route.stop == nil)
+	case c == ControlMicrophone && r.voice.stop != nil:
+		return true // also during a pause
 	case c == ControlRecord && (r.rec.phase == recordSaves || r.busy[ControlSandbox]):
 		return false
 	case c == ControlLocation && r.route.stop != nil, c == ControlRoute && (r.busy[ControlLocation] || r.busy[ControlSandbox]):

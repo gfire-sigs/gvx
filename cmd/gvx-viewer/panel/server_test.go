@@ -204,6 +204,7 @@ type shown struct {
 	Played        int
 	At            *Rect
 	End           bool
+	Microphone    bool
 }
 
 // stream is the reply to one request for the view.
@@ -388,7 +389,7 @@ func TestView(t *testing.T) {
 				t.Errorf("%s, the view is\n%s, want\n%s", when, a, b)
 			}
 		}
-		all := []string{"keys", "rotation", "screenshot", "record", "profile", "location", "route", "battery", "heat", "network", "report", "sandbox"}
+		all := []string{"keys", "rotation", "screenshot", "record", "microphone", "profile", "location", "route", "battery", "heat", "network", "report", "sandbox"}
 		ready := shown{Mode: "ready", Record: "Record", Route: "Play a route", Sandbox: "Pause", On: all}
 		see("at the start", shown{Mode: "starting", State: "Android starts", Record: "Record", Route: "Play a route", Sandbox: "Pause", On: []string{"sandbox"}})
 		s.setBoot("1\n")
@@ -586,6 +587,8 @@ func TestRefusals(t *testing.T) {
 		{"a route for another host", http.MethodPost, "/route?speed=1", "example.com:4000", "KEY", points, http.StatusForbidden},
 		{"a route with an unknown speed", http.MethodPost, "/route?speed=3", host, "KEY", points, http.StatusBadRequest},
 		{"a route without a speed", http.MethodPost, "/route", host, "KEY", points, http.StatusBadRequest},
+		{"a voice without a key", http.MethodPost, "/microphone", host, "", "ab", http.StatusForbidden},
+		{"a voice for another host", http.MethodPost, "/microphone", "example.com:4000", "KEY", "ab", http.StatusForbidden},
 		{"no JSON", http.MethodPost, "/press", host, "KEY", "Home", http.StatusBadRequest},
 		{"trailing JSON", http.MethodPost, "/press", host, "KEY", home + home, http.StatusBadRequest},
 		{"a long body", http.MethodPost, "/press", host, "KEY", `{"latitude":"` + strings.Repeat("1", pressBytes) + `","button":"Home"}`, http.StatusBadRequest},
@@ -674,25 +677,28 @@ func TestBrowserRequestHeaders(t *testing.T) {
 	}
 }
 
-func TestForeignRoute(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		p := newPanel(t, newServer(), nil, nil)
-		_, key := p.open()
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://127.0.0.1:4000/route?speed=1", strings.NewReader("no route"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		req.Header.Set("Authorization", "Bearer "+key)
-		req.Header.Set("Origin", "https://example.test")
-		res, err := p.web.Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		res.Body.Close()
-		if res.StatusCode != http.StatusForbidden {
-			t.Errorf("the foreign route returned %d, want 403", res.StatusCode)
-		}
-	})
+// Another site cannot send a route or a voice.
+func TestForeignRequest(t *testing.T) {
+	for _, path := range []string{"/route?speed=1", "/microphone"} {
+		synctest.Test(t, func(t *testing.T) {
+			p := newPanel(t, newServer(), nil, nil)
+			_, key := p.open()
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "http://127.0.0.1:4000"+path, strings.NewReader("no route"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer "+key)
+			req.Header.Set("Origin", "https://example.test")
+			res, err := p.web.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res.Body.Close()
+			if res.StatusCode != http.StatusForbidden {
+				t.Errorf("the foreign request for %s returned %d, want 403", path, res.StatusCode)
+			}
+		})
+	}
 }
 
 func TestForeignViewKeepsTicket(t *testing.T) {

@@ -70,6 +70,7 @@ type fakeCommand func(p *process) (code int, stderr string)
 // process is one run of a program.
 type process struct {
 	argv   []string
+	stdin  io.Reader
 	stdout io.Writer
 	sigint <-chan struct{}
 	killed <-chan struct{}
@@ -264,7 +265,7 @@ func (c *fakeConn) Exec(ctx context.Context, req ctrl.ExecRequest) (ctrl.ExecRes
 		return ctrl.ExecResult{}, err
 	}
 	killed := make(chan struct{})
-	p := &process{argv: req.Argv, stdout: req.Stdout, sigint: req.Interrupt, killed: killed}
+	p := &process{argv: req.Argv, stdin: req.Stdin, stdout: req.Stdout, sigint: req.Interrupt, killed: killed}
 	var res ctrl.ExecResult
 	exited := make(chan struct{})
 	go func() {

@@ -321,6 +321,22 @@ func TestExecReturnsOutputAndExitCode(t *testing.T) {
 	})
 }
 
+// The user and the variables go to the server only when the caller sets them.
+func TestExecUser(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, s := session(t, recordedHello(t))
+		done := run(func() (ExecResult, error) {
+			return c.Exec(t.Context(), ExecRequest{Argv: []string{"true"}, Env: []string{"A=1", "B=x y"}, User: "2000:2000"})
+		})
+		s.want(t, frameRequest, 1, `{"method":"exec.start","params":{"argv":["true"],"env":["A=1","B=x y"],"user":"2000:2000"}}`)
+		s.started(t, 1)
+		s.exit(t, 1, 0)
+		if o := result(t, done); o.err != nil {
+			t.Error(o.err)
+		}
+	})
+}
+
 func TestExecRefusal(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c, s := session(t, recordedHello(t))

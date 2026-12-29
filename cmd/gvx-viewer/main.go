@@ -30,6 +30,7 @@ import (
 	"z.gfire.dev/gvx/cmd/gvx-viewer/android"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/ctrl"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/drop"
+	"z.gfire.dev/gvx/cmd/gvx-viewer/helper"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/panel"
 )
 
@@ -60,6 +61,8 @@ type viewer struct {
 	host    host
 	panel   startFunc // starts the control panel
 	panels  *panels   // the control panels that run
+	helper  func(helper.Config) exchange
+	player  func(problem func(line string)) player
 }
 
 // newViewer returns the viewer of the program.
@@ -78,6 +81,8 @@ func newViewer() viewer {
 		host:   ggwdHost{},
 		panel:  started.start,
 		panels: started,
+		helper: startHelper,
+		player: newPlayer,
 	}
 }
 
@@ -138,7 +143,7 @@ func (v viewer) open(ctx context.Context, a *app, stderr io.Writer) error {
 		if err := v.dialTouch(a); err != nil {
 			return err
 		}
-		g := guest{dial: func(ctx context.Context) (control, error) { return v.control(ctx, a.cfg.control, ctrl.CapExec) }}
+		g := guest{dial: func(ctx context.Context) (control, error) { return v.dialExec(ctx, a.cfg.control) }}
 		s, state, err := v.waitScreen(ctx, a.cfg.addr, g, stderr)
 		if err != nil {
 			return err
@@ -148,6 +153,7 @@ func (v viewer) open(ctx context.Context, a *app, stderr io.Writer) error {
 		a.follow.wait = a.cfg.snapshotAfter // the snapshot has the rotation at its own time
 		if !a.snapshotOn() {
 			a.controls = newControls(v.panel, stderr)
+			a.sharing = v.newSharing(a, stderr)
 			a.drops = drop.New(func(capabilities ...string) (drop.Conn, error) {
 				return v.control(context.Background(), a.cfg.control, capabilities...)
 			}, a.wake)
@@ -167,6 +173,11 @@ func (v viewer) open(ctx context.Context, a *app, stderr io.Writer) error {
 	}
 	a.startTouch()
 	return nil
+}
+
+// dialExec opens a connection that allows commands.
+func (v viewer) dialExec(ctx context.Context, path string) (control, error) {
+	return v.control(ctx, path, ctrl.CapExec)
 }
 
 // dialTouch opens the touch connection of a and sends nothing on it.

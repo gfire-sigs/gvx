@@ -90,7 +90,8 @@ func openPage(t *testing.T, program, address, settings string) *webPage {
 	in, to := pipe(t)
 	from, out := pipe(t)
 	cmd := exec.Command(program, "--headless", "--remote-debugging-pipe", "--user-data-dir="+profile,
-		"--no-first-run", "--no-default-browser-check", "--disable-gpu", "--screen-info={1600x900}", "--app="+address)
+		"--no-first-run", "--no-default-browser-check", "--disable-gpu", "--screen-info={1600x900}",
+		"--use-fake-device-for-media-stream", "--app="+address)
 	givePipes(cmd, in, out)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)

@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"z.gfire.dev/gvx/cmd/gvx-viewer/android"
+	"z.gfire.dev/gvx/cmd/gvx-viewer/helper"
 )
 
 // pages holds the files of the page in the folder page.
@@ -125,6 +126,7 @@ func (s *site) run(l net.Listener, show func(address string) (clean func(), err 
 	mux.HandleFunc("GET /view", s.sameOrigin(s.serveView))
 	mux.HandleFunc("POST /press", s.sameOrigin(s.servePress))
 	mux.HandleFunc("POST /route", s.sameOrigin(s.serveRoute))
+	mux.HandleFunc("POST /microphone", s.sameOrigin(s.serveVoice))
 	web := &http.Server{Handler: s.guard(mux), ReadTimeout: netLimit, WriteTimeout: netLimit}
 	go web.Serve(l)
 	defer func() {
@@ -428,6 +430,25 @@ func (s *site) serveRoute(w http.ResponseWriter, req *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// serveVoice gives the voice in the body of the request to Android, see [Runner.Voice]. While the
+// microphone is off, the reply has a text, and the page then ends its voice. This is not an error.
+func (s *site) serveVoice(w http.ResponseWriter, req *http.Request) {
+	if !knows(req, s.token) {
+		http.Error(w, "wrong key", http.StatusForbidden)
+		return
+	}
+	pcm, err := io.ReadAll(http.MaxBytesReader(w, req.Body, helper.MaxVoice))
+	if err != nil || len(pcm)%2 != 0 {
+		http.Error(w, "wrong voice", http.StatusBadRequest)
+		return
+	}
+	if !s.r.Voice(pcm) {
+		io.WriteString(w, "the microphone is off")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 // buttons returns the action of each button of the page.
 func buttons(r *Runner) map[string]func(f fields) {
 	turn := func(name string, t android.Turn) func(fields) {
@@ -439,6 +460,7 @@ func buttons(r *Runner) map[string]func(f fields) {
 		"Automatic":               func(fields) { r.Automatic() },
 		"Screenshot":              func(fields) { r.Screenshot() },
 		"Record":                  func(fields) { r.Record() },
+		"Microphone":              func(fields) { r.Microphone() }, // see serveVoice for the voice
 		"Set the location":        func(f fields) { r.SetLocation(f.Latitude, f.Longitude) },
 		"Clear the location":      func(fields) { r.ClearLocation() },
 		"Set the battery":         func(f fields) { r.SetBattery(f.Level, f.Charge.Charge) },

@@ -662,6 +662,8 @@ Linux does not copy the buffer map on `fork`. The Sentry copies the map. Only th
 | `cmd/gvx-viewer/android` | Build guest commands and parse Android responses. |
 | `cmd/gvx-viewer/request` | Bound command output, deadlines and time without progress. |
 | `cmd/gvx-viewer/panel` | Serve the browser controls and run each action on its own connection. |
+| `cmd/gvx-viewer/helper` | Run a small program in Android for sound, clipboard text and the microphone, and exchange messages with it. |
+| `cmd/gvx-viewer/sound` | Play the sound of Android with `oto`, and keep a short reserve for late parts. |
 | `cmd/gvx-viewer/device` | Keep device definitions and start and stop their sandboxes with `rungvx`. |
 | `cmd/gvx-viewer/route` | Read the places and times of a GPX or KML file, up to 32 MB and 200,000 places. |
 | `cmd/gvx-viewer/drop` | Validate dropped files and transfer them one at a time. |
@@ -691,6 +693,16 @@ The panel serves static files on `127.0.0.1` and checks the HTTP `Host`. The bro
 
 A page reload has three seconds to reconnect. Closing the viewer closes the panel's standard input. The panel runs in its own process so it can finish saving a recording and resume a sandbox it paused, even if the viewer exits first. If the panel itself crashes, use `rungvx unpause`. Failed recording transfers leave the guest copy available for another attempt. The panel cleans up recordings older than a day at startup.
 
+#### Sound, clipboard and microphone
+
+Android has no commands for these functions, so the viewer embeds `helper.dex`, a small program built from [`Helper.java`](../cmd/gvx-viewer/helper/src/dev/gfire/gvx/viewer/Helper.java). It passes the program in the arguments of `exec.start`, and `app_process` runs it as the user `shell`. That user's package already holds the permissions for the output, the microphone and the clipboard. The shell removes the program's file before the program runs, and the program ends with its input, so nothing stays in the guest. It also ends with the system server of Android, because its listeners don't survive a restart. The viewer then starts it again. The wait before a start doubles from 2 seconds up to a minute, until a program works for a minute. A program with the microphone doesn't start again.
+
+The program records the remote submix, which is Android's own device for its output. While it records, Android plays no sound itself. It sends nothing during silence. For the microphone, it registers an audio policy that connects each recorder with a track of the program. A change of the audio devices breaks such a policy, so the program registers a new one after each gap in the voice.
+
+The browser captures the microphone and sends parts of at most 200 ms to the panel with the bearer key. The panel turns the microphone off when no part arrives for 2 seconds, and the page closes the user's microphone when the audio stops for the same time. The clipboard shares texts of up to 500 KB. Android itself takes about 1 MB, but such a text fills the message buffer of its system server, and other programs of Android then fail.
+
+The viewer treats messages from the guest as untrusted: it limits their size and the number of its errors in the terminal, and a wrong message ends the program.
+
 #### File drops
 
 The viewer accepts up to 100 files per drop and queues one additional drop. APKs stream to the package installer. Other files go through `fs.import` into `/data/local/tmp` before a guest command moves them into `/sdcard/Download`. The command receives the file name as an argument, not shell source. The final rename publishes a complete file without overwriting an existing download.
@@ -699,7 +711,7 @@ Import can continue while the sandbox is paused, but installation and placement 
 
 A failed file doesn't stop the rest of the drop unless the connection breaks. Closing the window cancels the transfer and allows up to 4.5 seconds for cleanup. Android can still complete an install if it already received the data. A later drop removes stale temporary files older than a day.
 
-The [viewer gates](../cmd/gvx-viewer/gate/README.md) cover the VNC display, control protocol, rotation, early startup, panel actions and file transfers.
+The [viewer gates](../cmd/gvx-viewer/gate/README.md) cover the VNC display, control protocol, rotation, early startup, panel actions, sound, clipboard text and file transfers.
 
 ---
 

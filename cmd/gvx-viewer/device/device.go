@@ -36,16 +36,18 @@ const DefaultImage = "redroid/redroid:16.0.0_64only-latest"
 
 // Device is the definition of a device. The name of its file is the name of the device.
 type Device struct {
-	Image    string `json:"image"`
-	Memory   string `json:"memory,omitempty"` // the limit of the memory, such as 4g, or empty for no limit
-	CPUs     int    `json:"cpus,omitempty"`   // the number of processors, or 0 for all
-	Width    int    `json:"width,omitempty"`  // the size of the screen in pixels, or 0 for the size of the image
-	Height   int    `json:"height,omitempty"`
-	Density  int    `json:"density,omitempty"`  // the density of the screen in DPI, or 0
-	GPU      bool   `json:"gpu,omitempty"`      // Android draws with the GPU of this computer
-	ADB      bool   `json:"adb,omitempty"`      // adb of this computer can connect
-	Fold     bool   `json:"fold,omitempty"`     // the device folds, and the screen is the one of the open device
-	CacheDir string `json:"cacheDir,omitempty"` // the folder for the image and the data, or empty for the folder of rungvx
+	Image     string `json:"image"`
+	Memory    string `json:"memory,omitempty"` // the limit of the memory, such as 4g, or empty for no limit
+	CPUs      int    `json:"cpus,omitempty"`   // the number of processors, or 0 for all
+	Width     int    `json:"width,omitempty"`  // the size of the screen in pixels, or 0 for the size of the image
+	Height    int    `json:"height,omitempty"`
+	Density   int    `json:"density,omitempty"`   // the density of the screen in DPI, or 0
+	GPU       bool   `json:"gpu,omitempty"`       // Android draws with the GPU of this computer
+	ADB       bool   `json:"adb,omitempty"`       // adb of this computer can connect
+	Fold      bool   `json:"fold,omitempty"`      // the device folds, and the screen is the one of the open device
+	Clipboard bool   `json:"clipboard,omitempty"` // the window shares the clipboard text of this computer
+	Mute      bool   `json:"mute,omitempty"`      // the window plays no sound
+	CacheDir  string `json:"cacheDir,omitempty"`  // the folder for the image and the data, or empty for the folder of rungvx
 }
 
 var (

@@ -398,7 +398,7 @@ func TestPage(t *testing.T) {
 		p.text("h1", step.word)
 		p.text(".lever", step.text)
 		p.lever(step.lift)
-		p.until("[...document.querySelectorAll('fieldset:enabled')].length", map[string]any{"Paused": 1., "Running": 12.}[step.word])
+		p.until("[...document.querySelectorAll('fieldset:enabled')].length", map[string]any{"Paused": 1., "Running": 13.}[step.word])
 		p.asked(step.call)
 	}
 
@@ -435,7 +435,7 @@ func TestPage(t *testing.T) {
 	p.until("window.drawn === undefined && document.querySelector('h1').textContent", "Running")
 	p.lever(1)
 	name, seen := any(nil), map[string]bool{p.picture(): true}
-	for range 34 {
+	for range 35 {
 		p.key("Tab", 9, "")
 		name = p.eval("document.activeElement.value")
 		shot := p.picture()
@@ -445,7 +445,7 @@ func TestPage(t *testing.T) {
 		seen[shot] = true
 	}
 	if name != "Reset the network" {
-		t.Errorf("after 34 steps, the focus is on %q, want the last button", name)
+		t.Errorf("after 35 steps, the focus is on %q, want the last button", name)
 	}
 	p.click("[value=Home]")
 	p.status("Home: done")

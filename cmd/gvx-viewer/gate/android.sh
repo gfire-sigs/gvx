@@ -16,8 +16,9 @@
 # Runs one stage of the guest tests of gvx-viewer. The stage client starts a small
 # Linux guest and runs execprobe against it. The other stages start Android. The stage
 # panel runs each action of the control panel without a window. The stage drop sends files as
-# a drop on the window of the viewer, also without a window. The stages rotation and early
-# open viewer windows. They need Windows, because they close a window as the user
+# a drop on the window of the viewer, also without a window. The stage helper tests the
+# sound, the clipboard, and the microphone, also without a window. The stages rotation and
+# early open viewer windows. They need Windows, because they close a window as the user
 # does.
 #
 # Run it from the root of the repository: bash cmd/gvx-viewer/gate/android.sh STAGE
@@ -156,13 +157,13 @@ trap 'exit 130' INT TERM
 
 stage=${1:-}
 case "$stage" in
-client | panel | drop) ;;
+client | panel | drop | helper) ;;
 rotation | early)
 	if [ -z "$exe" ]; then
 		fail "the stage $stage needs Windows"
 	fi
 	;;
-*) fail "the stage is '$stage', want client, rotation, early, panel, or drop" ;;
+*) fail "the stage is '$stage', want client, rotation, early, panel, drop, or helper" ;;
 esac
 if [ -z "${GVX_RUNGVX:-}" ]; then
 	fail "GVX_RUNGVX is empty, and it must name the program rungvx"
@@ -1090,6 +1091,12 @@ drop)
 	start_android
 	wait_started
 	drop_stage
+	;;
+helper)
+	(cd "$mod" && go build -o "$TMP/helper$exe" ./gate/helper)
+	start_android
+	wait_started
+	"$TMP/helper$exe" -control "$sock" || fail "helper failed"
 	;;
 *)
 	need_no_panel

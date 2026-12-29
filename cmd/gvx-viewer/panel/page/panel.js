@@ -1,6 +1,7 @@
 // The script of the control panel, see ../server.go. The server gives the view of the panel as
 // lines of JSON. A button sends its value and the fields of its form.
 
+import { listen } from './microphone.js';
 import { Scene, center, travel } from './scene.js';
 
 // Each mode has its word, the lift of the cube, and its light.
@@ -17,6 +18,7 @@ const find = selector => document.querySelector(selector);
 const lever = find('.lever');
 const record = find('[value=Record]');
 const [word, time] = record.querySelectorAll('span span');
+const microphone = find('[value=Microphone]');
 const reportTime = find('[name=report] span span');
 const route = find('[value=Route]');
 const [routeWord, part] = route.querySelectorAll('span span');
@@ -59,6 +61,7 @@ function show(next) {
   write(lever, view.sandbox);
   record.dataset.text = view.record;
   write(word, view.record);
+  microphone.ariaPressed = Boolean(view.microphone);
   route.dataset.text = view.route;
   write(routeWord, view.route);
   write(part, view.route === 'Stop' ? ` ${view.played}%` : '');
@@ -199,13 +202,30 @@ async function run() {
 function press(button) {
   const fields = button.form ? Object.fromEntries(new FormData(button.form)) : {};
   const body = JSON.stringify({ ...fields, button: button.value });
-  ask('/press', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body }).catch(settle);
+  return ask('/press', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body }).catch(settle);
+}
+
+// speak gives Android the voice of the user. The press turns the microphone of Android on. When the
+// server does not take the voice any more, the page closes the microphone of the user.
+let speaks = false;
+async function speak() {
+  if (speaks) return;
+  speaks = true;
+  try {
+    const voice = await listen();
+    await press(microphone);
+    await voice(async body => (await ask('/microphone', { method: 'POST', body })).status === 204);
+  } catch {
+    write(find('.status'), 'Microphone: the browser gives no microphone');
+  }
+  speaks = false;
 }
 
 document.addEventListener('submit', event => event.preventDefault());
 document.addEventListener('click', event => {
   const button = event.target.closest('button');
   if (button === route && view.route !== 'Stop') file.click();
+  else if (button === microphone && !view.microphone) speak();
   else if (button && button !== lever) press(button);
 });
 
