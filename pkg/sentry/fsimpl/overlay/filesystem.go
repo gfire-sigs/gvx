@@ -1787,6 +1787,9 @@ func (fs *filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 	defer rp.Mount().EndWrite()
 	vfsObj := rp.VirtualFilesystem()
 	mntns := vfs.MountNamespaceFromContext(ctx)
+	if mntns == nil {
+		return linuxerr.EINVAL
+	}
 	defer mntns.DecRef(ctx)
 	parentDirIdx := parent.dirLockIndex(dirLockD1)
 	parent.dirMu.NestedLock(parentDirIdx)
@@ -2142,6 +2145,9 @@ func (fs *filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 	defer rp.Mount().EndWrite()
 	vfsObj := rp.VirtualFilesystem()
 	mntns := vfs.MountNamespaceFromContext(ctx)
+	if mntns == nil {
+		return linuxerr.EINVAL
+	}
 	defer mntns.DecRef(ctx)
 	dirIdx := parent.dirLockIndex(dirLockD1)
 	parent.dirMu.NestedLock(dirIdx)

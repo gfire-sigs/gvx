@@ -44,6 +44,7 @@ func (fixedClock) NewTimer(ktime.Listener) ktime.Timer { panic("fixedClock has n
 // through the VFS the way the guest kernel drives it.
 type sysfsEnv struct {
 	t     *testing.T
+	base  gvcontext.Context // no mount namespace
 	ctx   gvcontext.Context
 	creds *auth.Credentials
 	vfs   *vfs.VirtualFilesystem
@@ -70,7 +71,7 @@ func newSysfsEnv(t *testing.T) *sysfsEnv {
 	if err != nil {
 		t.Fatalf("NewMountNamespace(sysfs): %v", err)
 	}
-	e := &sysfsEnv{t: t, ctx: vfs.WithMountNamespace(ctx, mntns), creds: creds, vfs: v, root: mntns.Root(ctx)}
+	e := &sysfsEnv{t: t, base: ctx, ctx: vfs.WithMountNamespace(ctx, mntns), creds: creds, vfs: v, root: mntns.Root(ctx)}
 	t.Cleanup(func() {
 		e.root.DecRef(ctx)
 		mntns.DecRef(ctx)
@@ -189,6 +190,48 @@ func TestBPFFSHoldsDirectoriesOnly(t *testing.T) {
 	}
 	if _, err := e.stat("/fs/bpf/a"); !errors.Is(err, linuxerr.ENOENT) {
 		t.Errorf("stat removed directory = %v, want ENOENT", err)
+	}
+}
+
+func TestBPFFSRmdirWithoutMountNamespace(t *testing.T) {
+	e := newSysfsEnv(t)
+	if err := e.mountBPF("/fs/bpf"); err != nil {
+		t.Fatal(err)
+	}
+	const dir = "/fs/bpf/transient"
+	if err := e.mkdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.vfs.RmdirAt(e.base, e.creds, e.pop(dir)); err != nil {
+		t.Fatalf("rmdir without a mount namespace: %v", err)
+	}
+	_, err := e.stat(dir)
+	requireErrno(t, "stat after rmdir", err, linuxerr.ENOENT)
+}
+
+func TestBPFFSRmdirPreservesMountInCallerNamespace(t *testing.T) {
+	e := newSysfsEnv(t)
+	if err := e.mountBPF("/fs/bpf"); err != nil {
+		t.Fatal(err)
+	}
+	const dir = "/fs/bpf/mounted"
+	if err := e.mkdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.mountBPF(dir); err != nil {
+		t.Fatal(err)
+	}
+	requireErrno(t, "rmdir mountpoint", e.vfs.RmdirAt(e.ctx, e.creds, e.pop(dir)), linuxerr.EBUSY)
+	if err := e.mkdir(dir + "/inside"); err != nil {
+		t.Fatalf("create within preserved mount: %v", err)
+	}
+	if err := e.vfs.UmountAt(e.ctx, e.creds, e.pop(dir), &vfs.UmountOptions{}); err != nil {
+		t.Fatalf("unmount child: %v", err)
+	}
+	_, err := e.stat(dir + "/inside")
+	requireErrno(t, "mounted child after unmount", err, linuxerr.ENOENT)
+	if err := e.vfs.RmdirAt(e.ctx, e.creds, e.pop(dir)); err != nil {
+		t.Fatalf("rmdir after unmount: %v", err)
 	}
 }
 

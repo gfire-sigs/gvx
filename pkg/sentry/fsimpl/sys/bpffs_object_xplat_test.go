@@ -89,6 +89,10 @@ func TestBPFPinNodeOwnsReference(t *testing.T) {
 	if err == nil {
 		fd.DecRef(e.ctx)
 	}
+	requireErrno(t, "unlink without namespace", e.vfs.UnlinkAt(e.base, e.creds, e.pop("/fs/bpf/m")), linuxerr.EINVAL)
+	if ref.refs != 1 || ref.dropped != 0 {
+		t.Fatalf("refused unlink changed pin: refs = %d, dropped = %d", ref.refs, ref.dropped)
+	}
 	if err := e.vfs.UnlinkAt(e.ctx, e.creds, e.pop("/fs/bpf/m")); err != nil {
 		t.Fatalf("unlink: %v", err)
 	}

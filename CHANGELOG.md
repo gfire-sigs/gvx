@@ -2,6 +2,14 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [Unreleased]
+
+Finish or restart workloads before upgrading. Changes to the cgroup registry's saved layout prevent this build from restoring older checkpoints, even if the workload didn't use cgroup v1.
+
+Updated gVisor to `release-20261229.0` (`bd9b8da28e`). Removing an empty `kernfs` directory from a context without a mount namespace no longer panics. A mount point in the caller's namespace still blocks removal with `EBUSY`.
+
+For embedders that register cgroup v1, children inherit named hierarchies even when no controller is attached. If a hierarchy retires during task creation, a child that doesn't join it no longer counts toward its PID limit.
+
 ## [v0.45.10002026122600] - 2026-12-28
 
 Checkpoints from earlier builds won't load in this release. The saved state of `io_uring` rings and poll requests changed. Finish or restart those workloads before upgrading.

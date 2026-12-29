@@ -189,6 +189,14 @@ func (fs *filesystem) RootCgroup() kernel.Cgroup {
 	}
 }
 
+// EffectiveRootCgroup implements kernel.cgroupFS.EffectiveRootCgroup.
+func (fs *filesystem) EffectiveRootCgroup() kernel.Cgroup {
+	return kernel.Cgroup{
+		Dentry:     fs.effectiveRoot,
+		CgroupImpl: fs.effectiveRoot.Inode().(kernel.CgroupImpl),
+	}
+}
+
 // Name implements vfs.FilesystemType.Name.
 func (FilesystemType) Name() string {
 	return Name
@@ -398,7 +406,7 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	}
 
 	// Move all existing tasks to the root of the new hierarchy.
-	k.PopulateNewCgroupHierarchy(fs.effectiveRootCgroup())
+	k.PopulateNewCgroupHierarchy(fs.EffectiveRootCgroup())
 
 	return fs.VFSFilesystem(), rootD.VFSDentry(), nil
 }
@@ -454,13 +462,6 @@ func (fs *filesystem) prepareInitialCgroup(ctx context.Context, vfsObj *vfs.Virt
 	}
 	fs.effectiveRoot = initDentry // Reference from WalkDentryTree transferred here.
 	return nil
-}
-
-func (fs *filesystem) effectiveRootCgroup() kernel.Cgroup {
-	return kernel.Cgroup{
-		Dentry:     fs.effectiveRoot,
-		CgroupImpl: fs.effectiveRoot.Inode().(kernel.CgroupImpl),
-	}
 }
 
 // Release implements vfs.FilesystemImpl.Release.

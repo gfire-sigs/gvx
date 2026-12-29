@@ -197,6 +197,18 @@ func (ts *TaskSet) NewTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 // +checklocksexclude:ts.mu
 // +checklocksexclude:cfg.ThreadGroup.signalHandlers.mu
 func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) {
+	// An explicit initial set must assign at most one node per hierarchy,
+	// including named hierarchies without controllers.
+	if len(cfg.InitialCgroups) > 1 {
+		seen := make(map[uint32]struct{}, len(cfg.InitialCgroups))
+		for cg := range cfg.InitialCgroups {
+			id := cg.HierarchyID()
+			if _, ok := seen[id]; ok {
+				return nil, linuxerr.EINVAL
+			}
+			seen[id] = struct{}{}
+		}
+	}
 	srcT := TaskFromContext(ctx)
 	tg := cfg.ThreadGroup
 	image := cfg.TaskImage
@@ -451,7 +463,13 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 	// be placed in the srcT's cgroups. If neither is specified, the new task
 	// will be in the root cgroups.
 	t.EnterInitialV1Cgroups(srcT, cfg.InitialCgroups)
-	committed = true
+	if charged {
+		// FindHierarchy can prune a retiring hierarchy before its tasks
+		// leave. Only Enter on the charged cgroup consumes the reservation.
+		t.mu.Lock()
+		_, committed = t.cgroups[cg]
+		t.mu.Unlock()
+	}
 
 	if isFirstTask = tg.leader == nil; isFirstTask {
 		// New thread group.
