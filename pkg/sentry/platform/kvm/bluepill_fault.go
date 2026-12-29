@@ -111,7 +111,13 @@ func (m *machine) mapMemorySlot(virtualStart, physicalStart, length uintptr, rea
 		// because this must have been satisfied by some other vCPU.
 		return
 	case unix.EINVAL:
-		throw("set memory region failed; out of slots")
+		if int(slot) >= m.maxSlots {
+			throw("set memory region failed; out of slots")
+		}
+		printHex([]byte("invalid memory slot:"), uint64(slot))
+		printHex([]byte("guest physical address:"), uint64(physicalStart))
+		printHex([]byte("region length:"), uint64(length))
+		throw("set memory region failed: invalid region")
 	case unix.ENOMEM:
 		throw("set memory region failed: out of memory")
 	case unix.EFAULT:

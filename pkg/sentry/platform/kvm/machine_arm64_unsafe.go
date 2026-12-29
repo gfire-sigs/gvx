@@ -23,6 +23,7 @@ import (
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
 	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/cpuid"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/hostsyscall"
 	"z.gfire.dev/gvx/pkg/log"
@@ -30,6 +31,7 @@ import (
 	"z.gfire.dev/gvx/pkg/ring0/pagetables"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
 	"z.gfire.dev/gvx/pkg/sentry/platform"
+	"z.gfire.dev/gvx/pkg/sentry/platform/hvcommon"
 	ktime "z.gfire.dev/gvx/pkg/sentry/time"
 )
 
@@ -490,13 +492,70 @@ func (c *vCPU) switchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo)
 			Code:  2, // BUS_ADRERR (physical address does not exist).
 		}
 		return hostarch.NoAccess, platform.ErrContextSignal
-	case ring0.El0SyncSys,
-		ring0.El0SyncWfx:
-		return hostarch.NoAccess, nil // skip for now.
+	case ring0.El0SyncSys, ring0.El0SyncWfx:
+		bluepill(c)
+		esr, user := c.ErrorCode()
+		if !user {
+			// A kernel fault replaced the syndrome. Retry at the same PC.
+			return hostarch.NoAccess, platform.ErrContextInterrupt
+		}
+		return hostarch.NoAccess, handleUserTrap(vector, uint64(esr), appRegs, info)
 	default:
 		panic(fmt.Sprintf("unexpected vector: 0x%x", vector))
 	}
 
+}
+
+// Unlike SVC, SYS and WFx leave the PC at the trapped instruction. A nil
+// result would dispatch a syscall using whatever the guest left in X8.
+func handleUserTrap(vector ring0.Vector, esr uint64, regs *arch.Registers, info *linux.SignalInfo) error {
+	if vector == ring0.El0SyncSys {
+		iss := hvcommon.DecodeSysRegISS(esr)
+		value, ok := guestIDRegisters(cpuid.HostFeatureSet()).EmulateSysRegRead(iss)
+		if !ok || iss.Op1 != 0 {
+			*info = linux.SignalInfo{Signo: int32(unix.SIGILL), Code: 1} // ILL_ILLOPC
+			info.SetAddr(regs.Pc)
+			return platform.ErrContextSignal
+		}
+		if iss.Rt != 31 { // XZR discards the result.
+			regs.Regs[iss.Rt] = value
+		}
+	}
+	// WFI and WFE are hints. Resume after them without blocking the vCPU.
+	regs.Pc += arch.SyscallWidth
+	return platform.ErrContextInterrupt
+}
+
+// Use the same CPU signature as /proc/cpuinfo. The shared default ISAR
+// values assume optional instructions that not every KVM guest can run.
+func guestIDRegisters(fs cpuid.FeatureSet) hvcommon.IDRegisters {
+	ids := hvcommon.IDRegisters{
+		MIDR: uint64(fs.CPUImplementer())<<24 | uint64(fs.CPUVariant()&15)<<20 |
+			0xf<<16 | uint64(fs.CPUPartnum()&0xfff)<<4 | uint64(fs.CPURevision()&15),
+	}
+	if fs.CPUImplementer() == 0 {
+		ids.MIDR = hvcommon.DefaultMIDREL1
+	}
+	caps := fs.AllowedHWCap1()
+	if caps&cpuid.HWCAP_AES != 0 {
+		ids.ISAR0 |= 1 << 4
+		if caps&cpuid.HWCAP_PMULL != 0 {
+			ids.ISAR0 += 1 << 4
+		}
+	}
+	if caps&cpuid.HWCAP_SHA1 != 0 {
+		ids.ISAR0 |= 1 << 8
+	}
+	if caps&cpuid.HWCAP_SHA2 != 0 {
+		ids.ISAR0 |= 1 << 12
+	}
+	if caps&cpuid.HWCAP_CRC32 != 0 {
+		ids.ISAR0 |= 1 << 16
+	}
+	if caps&cpuid.HWCAP_ATOMICS != 0 {
+		ids.ISAR0 |= 2 << 20
+	}
+	return ids
 }
 
 //go:nosplit
