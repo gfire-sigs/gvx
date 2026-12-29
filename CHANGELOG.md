@@ -2,7 +2,7 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
-## [Unreleased]
+## [v0.45.10012026122900] - 2026-12-29
 
 Finish or restart workloads before upgrading. Changes to the cgroup registry's saved layout prevent this build from restoring older checkpoints, even if the workload didn't use cgroup v1.
 
