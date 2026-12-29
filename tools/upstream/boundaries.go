@@ -886,7 +886,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/tcpip/transport/packet",
 		tier:      Tier2Sibling,
-		allowed:   []string{"internal/weakmap", "pkg/atomicbitops", "pkg/buffer", "pkg/errors/linuxerr", "pkg/state", "pkg/sync", "pkg/tcpip/*"},
+		allowed:   []string{"internal/weakmap", "pkg/atomicbitops", "pkg/buffer", "pkg/errors/linuxerr", "pkg/state", "pkg/sync", "pkg/tcpip/*", "pkg/waiter"},
 		forbidden: lowLevelTier2Bans,
 	},
 	{
