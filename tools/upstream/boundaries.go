@@ -1306,6 +1306,10 @@ var boundaryExceptions = []importException{
 
 // boundaryTestExceptions apply to _test.go files only.
 var boundaryTestExceptions = []importException{
+	{[]string{"pkg/sentry/platform/kvm"}, "pkg/abi/linux", "arm64 trap tests check SIGILL metadata"},
+	{[]string{"pkg/sentry/platform/kvm"}, "pkg/context", "arm64 trap tests supply the task CPU profile"},
+	{[]string{"pkg/sentry/platform/kvm"}, "pkg/sentry/arch", "arm64 trap tests check guest register updates"},
+	{[]string{"pkg/sentry/platform/kvm"}, "pkg/sentry/platform", "arm64 trap tests distinguish resume and signal exits from syscalls"},
 	{[]string{"pkg/sentry/kernel"}, "pkg/bpf", "seccomp order tests build a syscall filter"},
 	{[]string{"pkg/sentry/kernel"}, "pkg/cpuid", "seccomp order tests initialize the CPU features of the arch context"},
 	{[]string{"pkg/sentry/kernel"}, "pkg/sentry/arch", "seccomp order tests build the registers of a task"},
