@@ -2,7 +2,7 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
-## [Unreleased]
+## [v0.45.10022026122900] - 2026-12-29
 
 - On arm64, KVM no longer repeats a system call when a guest reads a CPU ID register or executes a trapped `WFI` or `WFE`. Unsupported system register accesses raise `SIGILL` at the faulting instruction.
 - A signal during KVM startup on arm64 no longer causes a spurious "out of slots" crash.
