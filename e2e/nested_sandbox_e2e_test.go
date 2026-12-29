@@ -63,7 +63,7 @@ func TestE2ENestedSandbox(t *testing.T) {
 			}
 			out := mustRunGuest(t, guestSpec{
 				plat: b.plat, image: "alpine:3.20", argv: []string{"sh", "-c", nestScript}, workspace: dir,
-				net: gvx.NetModeNAT, netRaw: true, nftables: true, timeout: 3 * time.Minute,
+				net: gvx.NetModeNAT, netRaw: true, packetWrite: true, nftables: true, timeout: 3 * time.Minute,
 			})
 			requireContains(t, "guest output", out, "PASS install\n", "PASS redirect\n", "PASS reject\n", "PASS keyrings\n", "PASS attributes\n", "PASS devices\n", "PASS packets\n", "PASS overlay\n")
 		})
