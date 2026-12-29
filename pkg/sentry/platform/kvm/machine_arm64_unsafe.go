@@ -23,6 +23,7 @@ import (
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
 	"z.gfire.dev/gvx/pkg/abi/linux"
+	pkgcontext "z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/cpuid"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/hostsyscall"
@@ -431,11 +432,11 @@ func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo)
 	if !checkUserRegs(switchOpts.Registers, info) {
 		return hostarch.NoAccess, platform.ErrContextSignal
 	}
-	return c.switchToUser(switchOpts, info)
+	return c.switchToUser(pkgcontext.Background(), switchOpts, info)
 }
 
 // switchToUser switches to user mode. User registers must pass checkUserRegs.
-func (c *vCPU) switchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo) (hostarch.AccessType, error) {
+func (c *vCPU) switchToUser(ctx pkgcontext.Context, switchOpts ring0.SwitchOpts, info *linux.SignalInfo) (hostarch.AccessType, error) {
 	// Assign PCIDs.
 	if c.PCIDs != nil {
 		var requireFlushPCID bool // Force a flush?
@@ -499,7 +500,7 @@ func (c *vCPU) switchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo)
 			// A kernel fault replaced the syndrome. Retry at the same PC.
 			return hostarch.NoAccess, platform.ErrContextInterrupt
 		}
-		return hostarch.NoAccess, handleUserTrap(vector, uint64(esr), appRegs, info)
+		return hostarch.NoAccess, handleUserTrap(ctx, vector, uint64(esr), appRegs, info)
 	default:
 		panic(fmt.Sprintf("unexpected vector: 0x%x", vector))
 	}
@@ -508,10 +509,11 @@ func (c *vCPU) switchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo)
 
 // Unlike SVC, SYS and WFx leave the PC at the trapped instruction. A nil
 // result would dispatch a syscall using whatever the guest left in X8.
-func handleUserTrap(vector ring0.Vector, esr uint64, regs *arch.Registers, info *linux.SignalInfo) error {
+func handleUserTrap(ctx pkgcontext.Context, vector ring0.Vector, esr uint64, regs *arch.Registers, info *linux.SignalInfo) error {
 	if vector == ring0.El0SyncSys {
 		iss := hvcommon.DecodeSysRegISS(esr)
-		value, ok := guestIDRegisters(cpuid.HostFeatureSet()).EmulateSysRegRead(iss)
+		// A restored task can have a narrower CPU profile than this host.
+		value, ok := guestIDRegisters(cpuid.FromContext(ctx)).EmulateSysRegRead(iss)
 		if !ok || iss.Op1 != 0 {
 			*info = linux.SignalInfo{Signo: int32(unix.SIGILL), Code: 1} // ILL_ILLOPC
 			info.SetAddr(regs.Pc)

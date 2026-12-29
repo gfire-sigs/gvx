@@ -21,6 +21,7 @@ import (
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
 	"z.gfire.dev/gvx/pkg/abi/linux"
+	pkgcontext "z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/cpuid"
 	"z.gfire.dev/gvx/pkg/ring0"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
@@ -53,6 +54,7 @@ func TestCreateProbeVM(t *testing.T) {
 
 func TestUserTrapResume(t *testing.T) {
 	cpuid.Initialize()
+	ctx := pkgcontext.WithValue(pkgcontext.Background(), cpuid.CtxFeatureSet, cpuid.HostFeatureSet())
 	ids := guestIDRegisters(cpuid.HostFeatureSet())
 	if minimal := guestIDRegisters(cpuid.FeatureSet{}); minimal.ISAR0 != 0 || minimal.ISAR1 != 0 {
 		t.Fatalf("optional instructions advertised without capabilities: %+v", minimal)
@@ -78,10 +80,29 @@ func TestUserTrapResume(t *testing.T) {
 			want := regs
 			want.Pc += 4
 			want.Regs[9] = tc.wantX9
-			if err := handleUserTrap(tc.vector, tc.esr, &regs, &linux.SignalInfo{}); err != platform.ErrContextInterrupt || regs != want {
+			if err := handleUserTrap(ctx, tc.vector, tc.esr, &regs, &linux.SignalInfo{}); err != platform.ErrContextInterrupt || regs != want {
 				t.Fatalf("trap = (%v, %+v), want resume with %+v", err, regs, want)
 			}
 		})
+	}
+}
+
+func TestUserTrapPortableProfile(t *testing.T) {
+	cpuid.Initialize()
+	profile, ok := cpuid.LookupProfile(cpuid.PortableProfileName)
+	if !ok {
+		t.Fatal("missing portable CPU profile")
+	}
+	fs, err := cpuid.HostFeatureSet().RestrictToProfile(profile)
+	if err != nil {
+		t.Skipf("host lacks the portable baseline: %v", err)
+	}
+	ctx := pkgcontext.WithValue(pkgcontext.Background(), cpuid.CtxFeatureSet, fs)
+	var regs arch.Registers
+	// MRS X9, ID_AA64ISAR0_EL1: AES+PMULL, SHA1, SHA2, CRC32, but no LSE.
+	err = handleUserTrap(ctx, ring0.El0SyncSys, 0x6230012d, &regs, &linux.SignalInfo{})
+	if err != platform.ErrContextInterrupt || regs.Regs[9] != 0x11120 {
+		t.Fatalf("portable ISAR0 = %#x, %v; want 0x11120 and resume", regs.Regs[9], err)
 	}
 }
 
@@ -98,7 +119,7 @@ func TestUserTrapIllegal(t *testing.T) {
 			regs.Pc, regs.Regs[8] = 0x4000, 64
 			before := regs
 			var info linux.SignalInfo
-			err := handleUserTrap(ring0.El0SyncSys, esr, &regs, &info)
+			err := handleUserTrap(pkgcontext.Background(), ring0.El0SyncSys, esr, &regs, &info)
 			if err != platform.ErrContextSignal || regs != before || info.Signo != int32(unix.SIGILL) || info.Code != 1 || info.Addr() != before.Pc {
 				t.Fatalf("trap = (%v, %+v, %+v), want SIGILL at unchanged PC", err, regs, info)
 			}

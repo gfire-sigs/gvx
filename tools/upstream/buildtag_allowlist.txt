@@ -431,6 +431,9 @@ seam pkg/sentry/platform/kvm/kvm_arm64_unsafe.go
 seam pkg/sentry/platform/kvm/bluepill_fault.go
 # Resume arm64 EL0 system-register and wait traps without dispatching syscalls.
 seam pkg/sentry/platform/kvm/machine_arm64_unsafe.go
+# Pass the task context to the architecture switch for guest CPU profile lookup.
+seam pkg/sentry/platform/kvm/context.go
+seam pkg/sentry/platform/kvm/machine_amd64.go
 linux-only pkg/sentry/platform/ptrace/
 linux-only pkg/sentry/platform/slimvm/ amd64
 # systrap: imports pkg/hostsyscall. The _windows, _darwin, and _xplat siblings supply the other hosts.

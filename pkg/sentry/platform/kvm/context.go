@@ -121,7 +121,7 @@ restart:
 	}
 
 	// Take the blue pill.
-	at, err := cpu.switchToUser(switchOpts, &c.info)
+	at, err := cpu.switchToUser(ctx, switchOpts, &c.info)
 
 	// Clear the address space.
 	cpu.active.set(nil)
