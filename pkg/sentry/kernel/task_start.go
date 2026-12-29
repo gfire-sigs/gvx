@@ -451,7 +451,13 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 	// be placed in the srcT's cgroups. If neither is specified, the new task
 	// will be in the root cgroups.
 	t.EnterInitialV1Cgroups(srcT, cfg.InitialCgroups)
-	committed = true
+	if charged {
+		// FindHierarchy can prune a retiring hierarchy before its tasks
+		// leave. Only Enter on the charged cgroup consumes the reservation.
+		t.mu.Lock()
+		_, committed = t.cgroups[cg]
+		t.mu.Unlock()
+	}
 
 	if isFirstTask = tg.leader == nil; isFirstTask {
 		// New thread group.

@@ -176,6 +176,8 @@ seam pkg/sentry/kernel/task.go
 # to its caller.
 seam pkg/sentry/kernel/task_run.go
 seam pkg/sentry/kernel/task_sched.go
+# A child commits its PID reservation only if it joined the charged v1 cgroup.
+seam pkg/sentry/kernel/task_start.go
 # Timekeeper tracks lastRefreshResets and resetCounter across update and
 # endRestore and invokes prepareClockUpdate, clockVDSOEnabled, and
 # maybeRefreshAfterClockReset (pkg/sentry/kernel/timekeeper_s2idle_xplat.go).
