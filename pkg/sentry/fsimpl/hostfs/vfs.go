@@ -526,7 +526,8 @@ func (i *inode) isRegular() bool {
 
 func (i *inode) checkPermissions(creds *auth.Credentials, ats vfs.AccessTypes) error {
 	e := i.snapshot()
-	return vfs.GenericCheckPermissions(creds, ats, linux.FileMode(e.attr.Mode), nil, auth.KUID(e.attr.UID), auth.KGID(e.attr.GID))
+	uid, gid := i.owner(creds, e)
+	return vfs.GenericCheckPermissions(creds, ats, linux.FileMode(e.attr.Mode), nil, uid, gid)
 }
 
 func (i *inode) isVirtual() bool {

@@ -29,7 +29,6 @@ import (
 	"z.gfire.dev/gvx/pkg/syserr"
 	"z.gfire.dev/gvx/pkg/tcpip"
 	"z.gfire.dev/gvx/pkg/tcpip/header"
-	"z.gfire.dev/gvx/pkg/tcpip/nftables"
 	"z.gfire.dev/gvx/pkg/tcpip/stack"
 )
 
@@ -134,7 +133,7 @@ func (p *Protocol) processXplat(ctx context.Context, s *netlink.Socket, msg *nlm
 			return processULog(msg), true
 		}
 	case linux.NFNL_SUBSYS_NFTABLES, linux.NFNL_SUBSYS_NFT_COMPAT:
-		if nftables.IsNFTablesEnabled() {
+		if socketStack(s) != nil {
 			return nil, false
 		}
 		logNFTablesDisabledOnce(s)
@@ -143,11 +142,26 @@ func (p *Protocol) processXplat(ctx context.Context, s *netlink.Socket, msg *nlm
 	return syserr.ErrInvalidArgument, true
 }
 
+// socketStack returns the network stack of the namespace that s was opened in,
+// or nil when nftables is off in it. Linux also takes the namespace from the
+// socket (sock_net), not from the calling task: a client can open the socket in
+// another namespace, return to its own, and then send the rules.
+func socketStack(s *netlink.Socket) *stack.Stack {
+	if s == nil || s.NetworkNamespace() == nil {
+		return nil
+	}
+	ns, ok := s.Stack().(*netstack.Stack)
+	if !ok || ns == nil || ns.Stack == nil || ns.Stack.NFTables() == nil {
+		return nil
+	}
+	return ns.Stack
+}
+
 // rejectBatch answers a batch whose subsystem is not on. It reports false when
 // the batch goes to the nftables code. Linux answers a batch of an absent
 // subsystem with EOPNOTSUPP.
 func (p *Protocol) rejectBatch(ctx context.Context, s *netlink.Socket, hdr linux.NetlinkMessageHeader, buf []byte) (*syserr.Error, bool) {
-	if hdr.Type != linux.NFNL_MSG_BATCH_BEGIN || nftables.IsNFTablesEnabled() {
+	if hdr.Type != linux.NFNL_MSG_BATCH_BEGIN || socketStack(s) != nil {
 		return nil, false
 	}
 	logNFTablesDisabledOnce(s)

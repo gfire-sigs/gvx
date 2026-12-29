@@ -361,7 +361,8 @@ func (d *dentry) getXattr(creds *auth.Credentials, opts *vfs.GetXattrOptions, h 
 	d.fs.ws.maybeRefreshMeta(false)
 	_ = d.refresh()
 	e := d.inode.snapshot()
-	mode, uid, gid := linux.FileMode(e.attr.Mode), auth.KUID(e.attr.UID), auth.KGID(e.attr.GID)
+	mode := linux.FileMode(e.attr.Mode)
+	uid, gid := d.inode.owner(creds, e)
 	if err := fsutilx.CheckGetXattr(creds, mode, uid, gid, opts.Name); err != nil {
 		return "", err
 	}
@@ -374,7 +375,8 @@ func (d *dentry) getXattr(creds *auth.Credentials, opts *vfs.GetXattrOptions, h 
 
 func (d *dentry) setXattr(creds *auth.Credentials, mnt *vfs.Mount, opts *vfs.SetXattrOptions, h *hostHandle) error {
 	e := d.inode.snapshot()
-	mode, uid, gid := linux.FileMode(e.attr.Mode), auth.KUID(e.attr.UID), auth.KGID(e.attr.GID)
+	mode := linux.FileMode(e.attr.Mode)
+	uid, gid := d.inode.owner(creds, e)
 	if err := fsutilx.CheckSetXattr(creds, mode, uid, gid, opts.Name); err != nil {
 		return err
 	}
@@ -393,7 +395,8 @@ func (d *dentry) setXattr(creds *auth.Credentials, mnt *vfs.Mount, opts *vfs.Set
 
 func (d *dentry) removeXattr(creds *auth.Credentials, mnt *vfs.Mount, name string, h *hostHandle) error {
 	e := d.inode.snapshot()
-	mode, uid, gid := linux.FileMode(e.attr.Mode), auth.KUID(e.attr.UID), auth.KGID(e.attr.GID)
+	mode := linux.FileMode(e.attr.Mode)
+	uid, gid := d.inode.owner(creds, e)
 	if err := fsutilx.CheckRemoveXattr(creds, mode, uid, gid, name); err != nil {
 		return err
 	}

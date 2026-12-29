@@ -24,11 +24,9 @@ import (
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/log"
 	"z.gfire.dev/gvx/pkg/marshal/primitive"
-	"z.gfire.dev/gvx/pkg/sentry/inet"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/socket/netlink"
 	"z.gfire.dev/gvx/pkg/sentry/socket/netlink/nlmsg"
-	"z.gfire.dev/gvx/pkg/sentry/socket/netstack"
 	"z.gfire.dev/gvx/pkg/syserr"
 	"z.gfire.dev/gvx/pkg/tcpip/nftables"
 	"z.gfire.dev/gvx/pkg/tcpip/stack"
@@ -87,7 +85,7 @@ func (p *Protocol) Receive(ctx context.Context, s *netlink.Socket, buf []byte) *
 
 		// At this point, the message set contains all the errors and acks that
 		// occurred during batch message processing.
-		return s.SendResponse(ctx, ms)
+		return s.SendResponseEach(ctx, ms)
 	}
 
 	return s.ProcessMessages(ctx, buf)
@@ -1213,7 +1211,10 @@ func (p *Protocol) ProcessMessage(ctx context.Context, s *netlink.Socket, msg *n
 	}
 
 	msgType := hdr.NetFilterMsgType()
-	st := inet.StackFromContext(ctx).(*netstack.Stack).Stack
+	st := socketStack(s)
+	if st == nil {
+		return syserr.ErrNotSupported
+	}
 	// Lock the nftables update mutex to prevent concurrent updates.
 	st.LockNFTablesUpdate()
 	defer st.UnlockNFTablesUpdate()
@@ -1351,7 +1352,10 @@ func (p *Protocol) processBatchMessage(ctx context.Context, s *netlink.Socket, b
 		return syserr.NewAnnotatedError(syserr.ErrNotSupported, fmt.Sprintf("Nftables: Unsupported subsystem id %d", subsysID))
 	}
 
-	st := inet.StackFromContext(ctx).(*netstack.Stack).Stack
+	st := socketStack(s)
+	if st == nil {
+		return syserr.NewAnnotatedError(syserr.ErrNotSupported, "Nftables: the network stack has no nftables")
+	}
 	// Lock the nftables update mutex to prevent concurrent updates.
 	st.LockNFTablesUpdate()
 	defer st.UnlockNFTablesUpdate()

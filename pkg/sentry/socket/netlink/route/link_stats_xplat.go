@@ -115,6 +115,9 @@ func writeLinkInfoWithStack(m *nlmsg.Message, idx int32, i inet.Interface, chang
 
 	m.PutAttrString(linux.IFLA_IFNAME, i.Name)
 	m.PutAttr(linux.IFLA_MTU, primitive.AllocateUint32(i.MTU))
+	// The defaults of Linux. runsc uses the size for the frames of its link.
+	m.PutAttr(linux.IFLA_GSO_MAX_SEGS, primitive.AllocateUint32(65535))
+	m.PutAttr(linux.IFLA_GSO_MAX_SIZE, primitive.AllocateUint32(65536))
 
 	operState := uint8(linux.IF_OPER_DOWN)
 	if i.Flags&linux.IFF_RUNNING != 0 {

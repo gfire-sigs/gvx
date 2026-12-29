@@ -32,6 +32,7 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/chunkcache"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/fsutilx"
 	"z.gfire.dev/gvx/pkg/sentry/fsutil"
+	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/limits"
 	"z.gfire.dev/gvx/pkg/sentry/memmap"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
@@ -272,7 +273,9 @@ func (fd *regularFD) Stat(ctx context.Context, opts vfs.StatOptions) (linux.Stat
 		e.attr.UID = info.uid
 		e.attr.GID = info.gid
 	}
-	return d.inode.statxFor(e, d.fs.devMinor), nil
+	stat := d.inode.statxFor(e, d.fs.devMinor)
+	d.inode.callerStat(auth.CredentialsFromContext(ctx), &stat)
+	return stat, nil
 }
 
 // PRead implements vfs.FileDescriptionImpl.PRead.

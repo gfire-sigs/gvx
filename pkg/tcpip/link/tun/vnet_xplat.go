@@ -434,6 +434,105 @@ func segmentTCPGSO(frame []byte, ethLen int, hdr header.VirtioNetHeaderFields, e
 	return nil
 }
 
+// checkVnetFrame validates the virtio_net_hdr of a frame and the length of the
+// frame. A frame without GSO holds at most mtu bytes after ethLen.
+func checkVnetFrame(hdr header.VirtioNetHeaderFields, frame []byte, ethLen, mtu int) error {
+	baseGSO := hdr.GSOType &^ virtioNetHdrGSOECN
+	gsoECN := hdr.GSOType&virtioNetHdrGSOECN != 0
+	switch baseGSO {
+	case virtioNetHdrGSONone:
+		if gsoECN {
+			return linuxerr.EINVAL
+		}
+	case virtioNetHdrGSOTCPv4, virtioNetHdrGSOTCPv6:
+		if hdr.GSOSize == 0 {
+			return linuxerr.EINVAL
+		}
+	default:
+		return linuxerr.EINVAL
+	}
+
+	if int(hdr.HdrLen) > len(frame) || (ethLen > 0 && hdr.HdrLen != 0 && int(hdr.HdrLen) < ethLen) {
+		return linuxerr.EINVAL
+	}
+	l3Len := len(frame) - ethLen
+	if l3Len == 0 {
+		return linuxerr.EINVAL
+	}
+
+	switch baseGSO {
+	case virtioNetHdrGSONone:
+		if l3Len > mtu {
+			return linuxerr.EMSGSIZE
+		}
+	case virtioNetHdrGSOTCPv4:
+		if l3Len > maxMTU {
+			return linuxerr.EMSGSIZE
+		}
+	case virtioNetHdrGSOTCPv6:
+		if l3Len > maxGSOIPv6Len {
+			return linuxerr.EMSGSIZE
+		}
+	}
+
+	if hdr.Flags&virtioNetHdrFNeedsCsum != 0 {
+		if err := validatePartialChecksum(frame, ethLen, hdr.CSumStart, hdr.CSumOffset); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// emitVnetFrame calls emit for each packet that a checked frame stands for,
+// with complete checksums. emit must not retain the slice.
+func emitVnetFrame(hdr header.VirtioNetHeaderFields, frame []byte, ethLen int, protocol tcpip.NetworkProtocolNumber, emit func([]byte)) error {
+	baseGSO := hdr.GSOType &^ virtioNetHdrGSOECN
+	if baseGSO != virtioNetHdrGSONone {
+		wantProto := header.IPv4ProtocolNumber
+		if baseGSO == virtioNetHdrGSOTCPv6 {
+			wantProto = header.IPv6ProtocolNumber
+		}
+		if protocol != wantProto {
+			return linuxerr.EINVAL
+		}
+		if hdr.Flags&virtioNetHdrFNeedsCsum != 0 && hdr.CSumOffset != header.TCPChecksumOffset {
+			return linuxerr.EINVAL
+		}
+		if err := segmentTCPGSO(frame, ethLen, hdr, emit); err != nil {
+			return err
+		}
+		return nil
+	}
+
+	if hdr.Flags&virtioNetHdrFNeedsCsum != 0 {
+		frame = slices.Clone(frame)
+		if err := completePartialChecksum(frame, ethLen, hdr.CSumStart, hdr.CSumOffset); err != nil {
+			return err
+		}
+	}
+	emit(frame)
+	return nil
+}
+
+// MaxVnetFrameSize is the maximum length of a virtio_net_hdr and its Ethernet
+// frame.
+const MaxVnetFrameSize = header.VirtioNetHeaderSize + header.EthernetMinimumSize + maxGSOIPv6Len
+
+// SplitVnetFrame calls emit for each Ethernet frame that raw stands for. raw
+// is a virtio_net_hdr of 10 bytes and an Ethernet frame, as a packet socket
+// with PACKET_VNET_HDR sends it. emit must not retain the slice.
+func SplitVnetFrame(raw []byte, emit func([]byte)) error {
+	if len(raw) < header.VirtioNetHeaderSize+header.EthernetMinimumSize {
+		return linuxerr.EINVAL
+	}
+	hdr := parseVirtioNetHdr(raw)
+	frame := raw[header.VirtioNetHeaderSize:]
+	if err := checkVnetFrame(hdr, frame, header.EthernetMinimumSize, maxMTU); err != nil {
+		return err
+	}
+	return emitVnetFrame(hdr, frame, header.EthernetMinimumSize, header.Ethernet(frame).Type(), emit)
+}
+
 // writeVnet validates and injects an inbound write(2) payload when
 // IFF_VNET_HDR is enabled.
 func writeVnet(endpoint *tunEndpoint, flags Flags, data buffer.Buffer) (int64, error) {
@@ -461,21 +560,6 @@ func writeVnet(endpoint *tunEndpoint, flags Flags, data buffer.Buffer) (int64, e
 	hdr := parseVirtioNetHdr(raw[:header.VirtioNetHeaderSize])
 	frame := raw[vnetHdrSize:]
 
-	baseGSO := hdr.GSOType &^ virtioNetHdrGSOECN
-	gsoECN := hdr.GSOType&virtioNetHdrGSOECN != 0
-	switch baseGSO {
-	case virtioNetHdrGSONone:
-		if gsoECN {
-			return 0, linuxerr.EINVAL
-		}
-	case virtioNetHdrGSOTCPv4, virtioNetHdrGSOTCPv6:
-		if hdr.GSOSize == 0 {
-			return 0, linuxerr.EINVAL
-		}
-	default:
-		return 0, linuxerr.EINVAL
-	}
-
 	ethLen := 0
 	if flags.TAP {
 		if len(frame) < header.EthernetMinimumSize {
@@ -483,34 +567,8 @@ func writeVnet(endpoint *tunEndpoint, flags Flags, data buffer.Buffer) (int64, e
 		}
 		ethLen = header.EthernetMinimumSize
 	}
-	if int(hdr.HdrLen) > len(frame) || (ethLen > 0 && hdr.HdrLen != 0 && int(hdr.HdrLen) < ethLen) {
-		return 0, linuxerr.EINVAL
-	}
-	l3Len := len(frame) - ethLen
-	if l3Len == 0 {
-		return 0, linuxerr.EINVAL
-	}
-
-	mtu := int(endpoint.MTU())
-	switch baseGSO {
-	case virtioNetHdrGSONone:
-		if l3Len > mtu {
-			return 0, linuxerr.EMSGSIZE
-		}
-	case virtioNetHdrGSOTCPv4:
-		if l3Len > maxMTU {
-			return 0, linuxerr.EMSGSIZE
-		}
-	case virtioNetHdrGSOTCPv6:
-		if l3Len > maxGSOIPv6Len {
-			return 0, linuxerr.EMSGSIZE
-		}
-	}
-
-	if hdr.Flags&virtioNetHdrFNeedsCsum != 0 {
-		if err := validatePartialChecksum(frame, ethLen, hdr.CSumStart, hdr.CSumOffset); err != nil {
-			return 0, err
-		}
+	if err := checkVnetFrame(hdr, frame, ethLen, int(endpoint.MTU())); err != nil {
+		return 0, err
 	}
 
 	var protocol tcpip.NetworkProtocolNumber
@@ -542,30 +600,9 @@ func writeVnet(endpoint *tunEndpoint, flags Flags, data buffer.Buffer) (int64, e
 		endpoint.InjectInbound(protocol, pkt)
 	}
 
-	if baseGSO != virtioNetHdrGSONone {
-		wantProto := header.IPv4ProtocolNumber
-		if baseGSO == virtioNetHdrGSOTCPv6 {
-			wantProto = header.IPv6ProtocolNumber
-		}
-		if protocol != wantProto {
-			return 0, linuxerr.EINVAL
-		}
-		if hdr.Flags&virtioNetHdrFNeedsCsum != 0 && hdr.CSumOffset != header.TCPChecksumOffset {
-			return 0, linuxerr.EINVAL
-		}
-		if err := segmentTCPGSO(frame, ethLen, hdr, inject); err != nil {
-			return 0, err
-		}
-		return origLen, nil
+	if err := emitVnetFrame(hdr, frame, ethLen, protocol, inject); err != nil {
+		return 0, err
 	}
-
-	if hdr.Flags&virtioNetHdrFNeedsCsum != 0 {
-		frame = slices.Clone(frame)
-		if err := completePartialChecksum(frame, ethLen, hdr.CSumStart, hdr.CSumOffset); err != nil {
-			return 0, err
-		}
-	}
-	inject(frame)
 	return origLen, nil
 }
 

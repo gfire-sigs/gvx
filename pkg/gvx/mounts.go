@@ -138,22 +138,34 @@ const (
 	// to the host Unix filesystem without reading or writing .gvx_meta.
 	// Unsupported on Windows and single-file mounts.
 	HostPermHost HostPermMode = "host"
+
+	// HostPermCaller is HostPermHost for modes, but every guest user owns every
+	// file, and chown succeeds without an effect. Host files keep the owner of
+	// the sandbox process, as with the shared folders of desktop virtual
+	// machines. Unsupported on Windows and single-file mounts.
+	HostPermCaller HostPermMode = "caller"
 )
+
+// onHost reports whether the host files hold the modes.
+func (m HostPermMode) onHost() bool { return m == HostPermHost || m == HostPermCaller }
 
 func parseHostPermMode(mode HostPermMode) (HostPermMode, error) {
 	switch mode {
 	case "", HostPermVirtual:
 		return HostPermVirtual, nil
-	case HostPermHost:
-		return HostPermHost, nil
+	case HostPermHost, HostPermCaller:
+		return mode, nil
 	default:
-		return "", fmt.Errorf("unsupported PermMode %q (use %q or %q)", mode, HostPermVirtual, HostPermHost)
+		return "", fmt.Errorf("unsupported PermMode %q (use %q, %q, or %q)", mode, HostPermVirtual, HostPermHost, HostPermCaller)
 	}
 }
 
 func hostfsPermMode(mode HostPermMode) hostfs.PermMode {
-	if mode == HostPermHost {
+	switch mode {
+	case HostPermHost:
 		return hostfs.PermHost
+	case HostPermCaller:
+		return hostfs.PermCaller
 	}
 	return hostfs.PermVirtual
 }
@@ -582,12 +594,12 @@ func ParseMount(spec string) (Mount, error) {
 			return Mount{}, fmt.Errorf("gvx: invalid mount %q: symlinks, perms, and meta-dir apply to directory bind mounts and hostfs volumes only", spec)
 		}
 	}
-	if HostPermMode(perms) == HostPermHost {
+	if HostPermMode(perms).onHost() {
 		if hasMetaDir {
-			return Mount{}, fmt.Errorf("gvx: invalid mount %q: perms=host cannot be combined with meta-dir", spec)
+			return Mount{}, fmt.Errorf("gvx: invalid mount %q: perms=%s cannot be combined with meta-dir", spec, perms)
 		}
 		if SymlinkMode(symlinks) == SymlinkVirtual {
-			return Mount{}, fmt.Errorf("gvx: invalid mount %q: perms=host cannot be combined with symlinks=virtual", spec)
+			return Mount{}, fmt.Errorf("gvx: invalid mount %q: perms=%s cannot be combined with symlinks=virtual", spec, perms)
 		}
 	}
 	m := Mount{
@@ -870,15 +882,15 @@ func (c *Config) validateMounts() error {
 		if _, err := parseHostPermMode(c.WorkspacePermMode); err != nil {
 			return fmt.Errorf("%w: WorkspacePermMode: %w", ErrInvalidConfig, err)
 		}
-		if c.WorkspacePermMode == HostPermHost {
+		if c.WorkspacePermMode.onHost() {
 			if runtime.GOOS == "windows" {
-				return fmt.Errorf("%w: WorkspacePermMode %q is unsupported on Windows", ErrInvalidConfig, HostPermHost)
+				return fmt.Errorf("%w: WorkspacePermMode %q is unsupported on Windows", ErrInvalidConfig, c.WorkspacePermMode)
 			}
 			if c.WorkspaceMetaDir != "" {
-				return fmt.Errorf("%w: WorkspacePermMode %q cannot be combined with WorkspaceMetaDir", ErrInvalidConfig, HostPermHost)
+				return fmt.Errorf("%w: WorkspacePermMode %q cannot be combined with WorkspaceMetaDir", ErrInvalidConfig, c.WorkspacePermMode)
 			}
 			if c.WorkspaceSymlinkMode == SymlinkVirtual {
-				return fmt.Errorf("%w: WorkspacePermMode %q cannot be combined with WorkspaceSymlinkMode %q", ErrInvalidConfig, HostPermHost, SymlinkVirtual)
+				return fmt.Errorf("%w: WorkspacePermMode %q cannot be combined with WorkspaceSymlinkMode %q", ErrInvalidConfig, c.WorkspacePermMode, SymlinkVirtual)
 			}
 		}
 	}
@@ -1194,15 +1206,15 @@ func (m Mount) validate() error {
 		default:
 			return errors.New("PermMode applies to directory bind mounts and hostfs volumes only")
 		}
-		if m.PermMode == HostPermHost {
+		if m.PermMode.onHost() {
 			if runtime.GOOS == "windows" {
-				return fmt.Errorf("PermMode %q is unsupported on Windows", HostPermHost)
+				return fmt.Errorf("PermMode %q is unsupported on Windows", m.PermMode)
 			}
 			if m.MetaDir != "" {
-				return fmt.Errorf("PermMode %q cannot be combined with MetaDir", HostPermHost)
+				return fmt.Errorf("PermMode %q cannot be combined with MetaDir", m.PermMode)
 			}
 			if m.SymlinkMode == SymlinkVirtual {
-				return fmt.Errorf("PermMode %q cannot be combined with SymlinkMode %q", HostPermHost, SymlinkVirtual)
+				return fmt.Errorf("PermMode %q cannot be combined with SymlinkMode %q", m.PermMode, SymlinkVirtual)
 			}
 		}
 	}
@@ -1708,15 +1720,15 @@ func (s *Sandbox) validateHostMountPlacements(mounts []Mount) (map[int]string, e
 		if err != nil {
 			return nil, fmt.Errorf("gvx: mount %s: %w: %w", m.GuestPath, err, ErrInvalidConfig)
 		}
-		if effPermMode == HostPermHost {
+		if effPermMode.onHost() {
 			if runtime.GOOS == "windows" {
-				return nil, fmt.Errorf("gvx: mount %s: PermMode %q is unsupported on Windows: %w", m.GuestPath, HostPermHost, ErrInvalidConfig)
+				return nil, fmt.Errorf("gvx: mount %s: PermMode %q is unsupported on Windows: %w", m.GuestPath, effPermMode, ErrInvalidConfig)
 			}
 			if m.MetaDir != "" {
-				return nil, fmt.Errorf("gvx: mount %s: PermMode %q cannot be combined with MetaDir: %w", m.GuestPath, HostPermHost, ErrInvalidConfig)
+				return nil, fmt.Errorf("gvx: mount %s: PermMode %q cannot be combined with MetaDir: %w", m.GuestPath, effPermMode, ErrInvalidConfig)
 			}
 			if m.SymlinkMode == SymlinkVirtual {
-				return nil, fmt.Errorf("gvx: mount %s: PermMode %q cannot be combined with SymlinkMode %q: %w", m.GuestPath, HostPermHost, SymlinkVirtual, ErrInvalidConfig)
+				return nil, fmt.Errorf("gvx: mount %s: PermMode %q cannot be combined with SymlinkMode %q: %w", m.GuestPath, effPermMode, SymlinkVirtual, ErrInvalidConfig)
 			}
 		}
 		effSymlinkMode, err := parseSymlinkMode(m.SymlinkMode)
@@ -1726,7 +1738,7 @@ func (s *Sandbox) validateHostMountPlacements(mounts []Mount) (map[int]string, e
 		if err := checkSymlinkModeHost(effSymlinkMode); err != nil {
 			return nil, fmt.Errorf("gvx: mount %s: %w: %w", m.GuestPath, err, ErrInvalidConfig)
 		}
-		if effPermMode == HostPermHost && m.SymlinkMode == "" {
+		if effPermMode.onHost() && m.SymlinkMode == "" {
 			effSymlinkMode = SymlinkContained
 		}
 
@@ -1756,7 +1768,7 @@ func (s *Sandbox) validateHostMountPlacements(mounts []Mount) (map[int]string, e
 		}
 
 		ignoreMeta := m.isOverlayHostLower()
-		usesMeta := !ignoreMeta && effPermMode != HostPermHost
+		usesMeta := !ignoreMeta && !effPermMode.onHost()
 		if ignoreMeta && isFile {
 			return nil, fmt.Errorf("gvx: overlay lower %q must be a directory: %w", hostPath, ErrInvalidConfig)
 		}
@@ -1944,7 +1956,7 @@ func (s *Sandbox) openMountsWithMode(forRestore bool) error {
 				}
 				effSymlinkMode := m.SymlinkMode
 				if effSymlinkMode == "" {
-					if effPermMode == HostPermHost {
+					if effPermMode.onHost() {
 						effSymlinkMode = SymlinkContained
 					} else {
 						effSymlinkMode = SymlinkVirtual
@@ -2094,7 +2106,7 @@ func (s *Sandbox) openMountsWithMode(forRestore bool) error {
 			if !isFile {
 				if m.SymlinkMode != "" {
 					effSymlinkMode = m.SymlinkMode
-				} else if effPermMode == HostPermHost {
+				} else if effPermMode.onHost() {
 					effSymlinkMode = SymlinkContained
 				} else {
 					effSymlinkMode = SymlinkVirtual

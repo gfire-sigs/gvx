@@ -109,6 +109,8 @@ type endpoint struct {
 	packetMMapReserve int
 	// +checklocks:packetMmapMu
 	packetMMapEp stack.PacketMMapEndpoint
+
+	packetOptions
 }
 
 // NewEndpoint returns a new packet endpoint.
@@ -151,6 +153,7 @@ func (ep *endpoint) Close() {
 		return
 	}
 	ep.stack.UnregisterPacketEndpoint(ep.boundNIC, ep.boundNetProto, ep)
+	ep.leaveFanout()
 
 	ep.packetMmapMu.Lock()
 	if ep.packetMMapEp != nil {
@@ -259,7 +262,7 @@ func (ep *endpoint) Write(p tcpip.Payloader, opts tcpip.WriteOptions) (int64, tc
 	}
 
 	// Prevents giant buffer allocations.
-	if p.Len() > header.DatagramMaximumSize {
+	if p.Len() > ep.maxWriteSize() {
 		return 0, &tcpip.ErrMessageTooLong{}
 	}
 
@@ -271,6 +274,9 @@ func (ep *endpoint) Write(p tcpip.Payloader, opts tcpip.WriteOptions) (int64, tc
 
 	mark := ep.ops.GetMark()
 	if err := func() tcpip.Error {
+		if ep.VnetHdr() {
+			return ep.writeVnet(nicID, proto, payload, mark)
+		}
 		if ep.cooked {
 			return ep.stack.WritePacketToRemoteWithMark(nicID, remote, proto, payload, mark)
 		}
@@ -563,6 +569,7 @@ func (ep *endpoint) handlePacketInner(nicID tcpip.NICID, netProto tcpip.NetworkP
 		pktBuf = stack.BufferSince(pkt.NetworkHeader())
 	} else {
 		pktBuf = pkt.ToBuffer()
+		ep.prependVnetHdr(&pktBuf)
 	}
 	rcvdPkt.data = stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: pktBuf})
 

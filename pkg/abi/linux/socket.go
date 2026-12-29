@@ -156,6 +156,8 @@ const (
 	PACKET_VERSION        = 10
 	PACKET_HDRLEN         = 11
 	PACKET_RESERVE        = 12
+	PACKET_VNET_HDR       = 15
+	PACKET_FANOUT         = 18
 )
 
 // Statuses for a frame in a packet_mmap ring buffer from <linux/if_packet.h>.

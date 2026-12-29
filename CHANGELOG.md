@@ -2,6 +2,32 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [Unreleased]
+
+### Features
+
+- `-nftables` (and `Config.NFTables`) serves `nftables` beside legacy `iptables`, including the `redir` and `reject` expressions. `SO_ORIGINAL_DST` reports connections that an `nftables` rule redirected. A sandbox with this option refuses checkpoints.
+- `-protect-init` (and `Config.ProtectInit`) protects the first process of each PID namespace from signals of its own namespace, as Linux does. `runsc` can then start its sandboxes inside a `gvx` guest.
+- `perms=caller` for host directory mounts (`HostPermCaller`) makes each guest user the owner of all files, while host files keep the owner of the sandbox process. `rungvx mount add --type bind` has `--perms` to select a mode for a mount in a running sandbox.
+
+### Fixes
+
+- A netfilter batch gets one datagram for each acknowledgement, as on Linux. Clients that use `github.com/google/nftables` no longer wait forever.
+- Session keyrings that no task uses are freed when their set is full, and root may hold as many as on Linux. A guest no longer refuses containers with `Quota exceeded` after 200 containers or commands in them.
+- Extended attributes work through an open directory of `cgroup2`, not only by path. `runsc` stores its device rules there.
+- A signal that a task causes itself, such as `SIGSYS` from `seccomp`, is delivered before other pending signals, as on Linux. Programs in a nested `runsc` crashed when `SIGCHLD` overtook it.
+- `bpf(2)` can replace the device filter of a cgroup: `BPF_OBJ_GET_INFO_BY_FD`, `BPF_PROG_GET_FD_BY_ID`, and `BPF_PROG_ATTACH` with `BPF_F_REPLACE` work for device programs. `runsc` changes its device rules in this way.
+- `AF_PACKET` sockets accept `PACKET_VNET_HDR` and `PACKET_FANOUT` (with one socket in each group), and links report `IFLA_GSO_MAX_SIZE` and `IFLA_GSO_MAX_SEGS`. The network of a `runsc` sandbox needs them.
+- An overlay created with `fsconfig(2)` accepts `lowerdir+` for each lower directory, up to 500 as on Linux.
+- `SO_ORIGINAL_DST` finds IPv4 connections that an IPv6 socket accepted.
+- `nftables` messages apply to the network namespace in which the netlink socket was opened, not to the namespace of the sending task.
+- `NETLINK_ROUTE` link, address, and route dumps (`RTM_GETLINK`, `RTM_GETADDR`, `RTM_GETROUTE` with `NLM_F_DUMP`) are sent in chunks, one datagram for each read, as Linux does. They were one datagram, so a reader with a one-page buffer got a truncated answer once the links took more than a page. Go's `net.Interfaces()` then failed with `route ip+net: netlinkrib: invalid argument`, and `tailscaled` exited at start on a `k3s` node with about 60 `veth` links.
+- `ipset` list and header replies write the inner address (`IPSET_ATTR_IPADDR_IPV4`, `IPSET_ATTR_IPADDR_IPV6`) without `NLA_F_NET_BYTEORDER`, as Linux does (`nla_put_in_addr`). With the flag, `vishvananda/netlink` dropped every listed address, and Istio's ambient CNI agent failed to remove pods with `failed to delete IP <nil> from ipset istio-inpod-probes-v4: invalid protocol`. Requests still need the flag.
+
+### Fixes and Tooling
+
+- Update `golang.org/x/net` to v0.64.0, `google.golang.org/grpc` to v1.83.1 and containerd to v2.1.9 for published security fixes. containerd stays on 2.1 because 2.2 changes the shim and runtime-spec APIs that `pkg/shim` and `runsc/cgroup` use.
+
 ## [v0.45.10022026122900] - 2026-12-29
 
 - On arm64, KVM no longer repeats a system call when a guest reads a CPU ID register or executes a trapped `WFI` or `WFE`. Unsupported system register accesses raise `SIGILL` at the faulting instruction.

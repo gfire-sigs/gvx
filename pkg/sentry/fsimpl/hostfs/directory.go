@@ -92,6 +92,7 @@ func (fd *dirFD) Stat(ctx context.Context, opts vfs.StatOptions) (linux.Statx, e
 	}
 	e := d.inode.snapshot()
 	stat := d.inode.statxFor(e, d.fs.devMinor)
+	d.inode.callerStat(auth.CredentialsFromContext(ctx), &stat)
 	if d.fs.ws.countsDirLinks {
 		if opts.Mask&linux.STATX_NLINK != 0 {
 			stat.Nlink = d.dirLinks(e, stat.Nlink)

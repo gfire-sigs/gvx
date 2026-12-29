@@ -878,6 +878,18 @@ var boundaryRules = []importRule{
 		forbidden: lowLevelTier2Bans,
 	},
 	{
+		pkg:       "pkg/tcpip/nftables",
+		tier:      Tier2Sibling,
+		allowed:   []string{"pkg/abi/linux", "pkg/syserr", "pkg/tcpip", "pkg/tcpip/*", "pkg/sentry/socket/netlink/nlmsg"},
+		forbidden: append([]string{xSysWindows}, tier2UpperBans...),
+	},
+	{
+		pkg:       "pkg/tcpip/transport/packet",
+		tier:      Tier2Sibling,
+		allowed:   []string{"internal/weakmap", "pkg/atomicbitops", "pkg/buffer", "pkg/errors/linuxerr", "pkg/state", "pkg/sync", "pkg/tcpip/*", "pkg/waiter"},
+		forbidden: lowLevelTier2Bans,
+	},
+	{
 		pkg:       "pkg/tcpip/transport/tcp",
 		tier:      Tier2Sibling,
 		allowed:   []string{"internal/weakmap", "pkg/state", "pkg/sync", "pkg/tcpip/*", "pkg/waiter"},
@@ -928,6 +940,13 @@ var boundaryRules = []importRule{
 		forbiddenProd: []string{"pkg/sentry/platform/*"},
 	},
 	{
+		pkg:           "pkg/sentry/fsimpl/kernfs",
+		tier:          Tier2Sibling,
+		allowed:       []string{"pkg/context", "pkg/errors/linuxerr", "pkg/sentry/kernel/auth", "pkg/sentry/vfs"},
+		forbidden:     append([]string{xSysWindows}, append(slices.Clone(platformSiblings), tier2UpperBans...)...),
+		forbiddenProd: []string{"pkg/sentry/platform/*"},
+	},
+	{
 		pkg:           "pkg/sentry/fsimpl/devpts",
 		tier:          Tier2Sibling,
 		allowed:       []string{"pkg/abi/linux", "pkg/context", "pkg/errors/linuxerr", "pkg/sentry/fsimpl/fsutilx", "pkg/sentry/kernel", "pkg/sentry/vfs", "pkg/usermem", "pkg/waiter"},
@@ -945,6 +964,12 @@ var boundaryRules = []importRule{
 		pkg:       "pkg/sentry/fsimpl/eventfd",
 		tier:      Tier2Sibling,
 		allowed:   []string{"pkg/errors/linuxerr", "pkg/waiter"},
+		forbidden: append([]string{xSysWindows, "pkg/sentry/platform/*"}, tier2UpperBans...),
+	},
+	{
+		pkg:       "pkg/sentry/fsimpl/fsconfigfd",
+		tier:      Tier2Sibling,
+		allowed:   []string{"pkg/errors/linuxerr"},
 		forbidden: append([]string{xSysWindows, "pkg/sentry/platform/*"}, tier2UpperBans...),
 	},
 	{
@@ -988,6 +1013,11 @@ var boundaryRules = []importRule{
 		tier:      Tier2Sibling,
 		subtree:   true,
 		allowed:   []string{"internal/weakmap", "pkg/abi/linux", "pkg/atomicbitops", "pkg/context", "pkg/sentry/platform", "pkg/sentry/vfs", "pkg/state", "pkg/sync"},
+		forbidden: append([]string{xSysWindows}, tier2UpperBans...),
+	},
+	{
+		pkg:       "pkg/sentry/kernel/auth",
+		tier:      Tier2Sibling,
 		forbidden: append([]string{xSysWindows}, tier2UpperBans...),
 	},
 	{
@@ -1116,7 +1146,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/sentry/socket/netstack",
 		tier:      Tier2Sibling,
-		allowed:   []string{"pkg/abi/linux", "pkg/abi/linux/errno", "pkg/atomicbitops", "pkg/context", "pkg/errors", "pkg/errors/linuxerr", "pkg/hostarch", "pkg/log", "pkg/marshal/primitive", "pkg/refs", "pkg/sentry/fsimpl/nsfs", "pkg/sentry/inet", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/socket/netfilter", "pkg/sentry/socket/netlink/nlmsg", "pkg/sentry/socket/unix/transport", "pkg/state", "pkg/sync", "pkg/syserr", "pkg/tcpip/*"},
+		allowed:   []string{"pkg/abi/linux", "pkg/abi/linux/errno", "pkg/atomicbitops", "pkg/context", "pkg/errors", "pkg/errors/linuxerr", "pkg/hostarch", "pkg/log", "pkg/marshal", "pkg/marshal/primitive", "pkg/refs", "pkg/sentry/fsimpl/nsfs", "pkg/sentry/inet", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/socket/netfilter", "pkg/sentry/socket/netlink/nlmsg", "pkg/sentry/socket/unix/transport", "pkg/state", "pkg/sync", "pkg/syserr", "pkg/tcpip/*"},
 		forbidden: append([]string{xSysWindows, "pkg/sentry/platform/*"}, tier2UpperBans...),
 	},
 	{
@@ -1140,7 +1170,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/sentry/syscalls/linux",
 		tier:      Tier2Sibling,
-		allowed:   []string{"internal/weakmap", "pkg/abi/linux", "pkg/bits", "pkg/context", "pkg/errors/linuxerr", "pkg/fspath", "pkg/hostarch", "pkg/marshal/primitive", "pkg/sentry/arch", "pkg/sentry/bpfmap", "pkg/sentry/fsimpl/pipefs", "pkg/sentry/fsimpl/sys", "pkg/sentry/iouring", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/kernel/futex", "pkg/sentry/kernel/pipe", "pkg/sentry/kernel/version", "pkg/sentry/ktime", "pkg/sentry/limits", "pkg/sentry/mm", "pkg/sentry/socket", "pkg/sentry/socket/control", "pkg/sentry/syscalls", "pkg/sentry/usage", "pkg/sentry/vfs", "pkg/state", "pkg/syserr", "pkg/usermem", "pkg/waiter"},
+		allowed:   []string{"internal/weakmap", "pkg/abi/linux", "pkg/bits", "pkg/context", "pkg/errors/linuxerr", "pkg/fspath", "pkg/ebpf", "pkg/hostarch", "pkg/marshal/primitive", "pkg/sentry/arch", "pkg/sentry/bpfmap", "pkg/sentry/fsimpl/ebpffd", "pkg/sentry/fsimpl/pipefs", "pkg/sentry/fsimpl/sys", "pkg/sentry/iouring", "pkg/sentry/kernel", "pkg/sentry/kernel/auth", "pkg/sentry/kernel/futex", "pkg/sentry/kernel/pipe", "pkg/sentry/kernel/version", "pkg/sentry/ktime", "pkg/sentry/limits", "pkg/sentry/mm", "pkg/sentry/socket", "pkg/sentry/socket/control", "pkg/sentry/syscalls", "pkg/sentry/usage", "pkg/sentry/vfs", "pkg/state", "pkg/syserr", "pkg/usermem", "pkg/waiter"},
 		forbidden: append([]string{xSysWindows}, tier2UpperBans...),
 	},
 	{

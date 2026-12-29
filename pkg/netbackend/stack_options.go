@@ -61,6 +61,9 @@ type StackOptions struct {
 	// between tcp.MaxBufferSize (4 MiB) and the stack default (32 MiB).
 	MemoryBytes uint64
 
+	// NFTables serves nftables on the stack beside iptables. It needs RawSockets.
+	NFTables bool
+
 	// Clock supplies monotonic time and timers for the stack. When nil,
 	// stack.New allocates a new hostClock.
 	Clock tcpip.Clock
@@ -90,7 +93,10 @@ func newStack(opts StackOptions) (*stack.Stack, error) {
 		sopts.RawFactory = raw.EndpointFactory{}
 	}
 	s := stack.New(sopts)
-	if opts.RawSockets && nftables.IsNFTablesEnabled() {
+	if opts.RawSockets && opts.NFTables {
+		// The hooks of every stack read this process-wide switch. A stack
+		// without an NFTables object stays without nftables.
+		nftables.EnableNFTables()
 		s.SetNFTables(nftables.NewNFTables(s, s.Clock(), s.SecureRNG()))
 	}
 	sack := tcpip.TCPSACKEnabled(true)

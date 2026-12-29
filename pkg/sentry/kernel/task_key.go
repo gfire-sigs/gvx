@@ -25,9 +25,8 @@ import (
 // Preconditions: t.mu is held.
 //
 // +checklocks:t.mu
-func (t *Task) joinNewSessionKeyringLocked(newKeyDesc string, newKeyPerms auth.KeyPermissions) (*auth.Key, error) {
+func (t *Task) joinNewSessionKeyringLocked(newKeyDesc string, newKeyPerms auth.KeyPermissions, maxKeys int) (*auth.Key, error) {
 	creds := t.Credentials()
-	maxKeys := int(t.Kernel().MaxKeySetSize.Load())
 	sessionKeyring, err := t.UserNamespace().Keys.Add(newKeyDesc, creds, newKeyPerms, maxKeys)
 	if err != nil {
 		return nil, err
@@ -37,11 +36,11 @@ func (t *Task) joinNewSessionKeyringLocked(newKeyDesc string, newKeyPerms auth.K
 	return sessionKeyring, nil
 }
 
-// JoinSessionKeyring causes the task to join a keyring with the given
+// joinSessionKeyring causes the task to join a keyring with the given
 // key description (not ID).
 // If `keyDesc` is nil, then the task joins a newly-instantiated session
 // keyring instead.
-func (t *Task) JoinSessionKeyring(keyDesc *string) (*auth.Key, error) {
+func (t *Task) joinSessionKeyring(keyDesc *string, maxKeys int) (*auth.Key, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	creds := t.Credentials()
@@ -65,7 +64,7 @@ func (t *Task) JoinSessionKeyring(keyDesc *string) (*auth.Key, error) {
 		newKeyDesc = *keyDesc
 		newKeyPerms = auth.DefaultNamedSessionKeyringPermissions
 	}
-	return t.joinNewSessionKeyringLocked(newKeyDesc, newKeyPerms)
+	return t.joinNewSessionKeyringLocked(newKeyDesc, newKeyPerms, maxKeys)
 }
 
 // lookupKeyLocked resolves a key ID without checking permissions. The caller
@@ -78,7 +77,7 @@ func (t *Task) JoinSessionKeyring(keyDesc *string) (*auth.Key, error) {
 func (t *Task) lookupKeyLocked(keyID auth.KeySerial) (*auth.Key, error) {
 	if keyID == linux.KEY_SPEC_SESSION_KEYRING {
 		if t.sessionKeyring == nil {
-			return t.joinNewSessionKeyringLocked(auth.DefaultSessionKeyringName, auth.DefaultUnnamedSessionKeyringPermissions)
+			return t.joinNewSessionKeyringLocked(auth.DefaultSessionKeyringName, auth.DefaultUnnamedSessionKeyringPermissions, int(t.Kernel().MaxKeySetSize.Load()))
 		}
 		return t.sessionKeyring, nil
 	}

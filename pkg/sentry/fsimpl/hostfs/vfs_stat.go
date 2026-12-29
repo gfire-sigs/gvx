@@ -52,7 +52,8 @@ func (fs *filesystem) SetStatAt(ctx context.Context, rp *vfs.ResolvingPath, opts
 // Preconditions: fs.mu is not held.
 func (d *dentry) setStat(ctx context.Context, creds *auth.Credentials, mnt *vfs.Mount, opts *vfs.SetStatOptions, h *hostHandle) error {
 	e := d.inode.snapshot()
-	if err := vfs.CheckSetStat(ctx, creds, opts, linux.FileMode(e.attr.Mode), nil, auth.KUID(e.attr.UID), auth.KGID(e.attr.GID)); err != nil {
+	uid, gid := d.inode.owner(creds, e)
+	if err := vfs.CheckSetStat(ctx, creds, opts, linux.FileMode(e.attr.Mode), nil, uid, gid); err != nil {
 		return err
 	}
 	if err := mnt.CheckBeginWrite(); err != nil {
@@ -303,6 +304,7 @@ func (fs *filesystem) StatAt(ctx context.Context, rp *vfs.ResolvingPath, opts vf
 		d = found
 		e := found.inode.snapshot()
 		stat = found.inode.statxFor(e, fs.devMinor)
+		found.inode.callerStat(rp.Credentials(), &stat)
 		if e.isDir() && fs.ws.countsDirLinks {
 			if opts.Mask&linux.STATX_NLINK != 0 {
 				stat.Nlink = found.dirLinks(e, stat.Nlink)

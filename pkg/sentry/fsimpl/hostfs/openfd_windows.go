@@ -19,6 +19,6 @@ package hostfs
 import "errors"
 
 // OpenWorkspaceFromDirFD is unsupported on Windows.
-func OpenWorkspaceFromDirFD(int, string, string, bool) (*Workspace, error) {
+func OpenWorkspaceFromDirFD(int, string, string, bool, PermMode) (*Workspace, error) {
 	return nil, errors.New("hostfs: descriptor-based bind attach is unsupported on Windows")
 }

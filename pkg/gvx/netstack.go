@@ -31,6 +31,7 @@ func (s *Sandbox) stackOptions() netbackend.StackOptions {
 		RawSockets:        s.cfg.NetRaw,
 		IPTables:          netfilter.DefaultLinuxTables,
 		PacketSocketWrite: s.cfg.AllowPacketSocketWrite,
+		NFTables:          s.cfg.NFTables,
 		MemoryBytes:       reportedMemory(s.cfg.Resources.MemoryBytes, hostRAM),
 	}
 }

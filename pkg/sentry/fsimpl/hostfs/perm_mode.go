@@ -14,7 +14,12 @@
 
 package hostfs
 
-import "fmt"
+import (
+	"fmt"
+
+	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
+)
 
 // PermMode selects how hostfs persists file permissions and ownership.
 type PermMode string
@@ -30,18 +35,41 @@ const (
 	// is always stripped; S_ISGID and sticky are permitted only on
 	// directories. Unsupported on Windows and single-file mounts.
 	PermHost PermMode = "host"
+
+	// PermCaller is PermHost for modes, but every guest user owns every file:
+	// stat reports the caller as the owner, permission checks use the owner
+	// bits, and chown succeeds without an effect. The host files keep the
+	// owner of the sandbox process. Containers that run as any user can then
+	// share a directory with the host user.
+	PermCaller PermMode = "caller"
 )
 
+// owner returns the owner of e for creds.
+func (i *inode) owner(creds *auth.Credentials, e entry) (auth.KUID, auth.KGID) {
+	if i.fs.ws.callerOwns {
+		return creds.EffectiveKUID, creds.EffectiveKGID
+	}
+	return auth.KUID(e.attr.UID), auth.KGID(e.attr.GID)
+}
+
+// callerStat replaces the owner in stat if every guest user owns every file.
+func (i *inode) callerStat(creds *auth.Credentials, stat *linux.Statx) {
+	if i.fs.ws.callerOwns {
+		stat.UID, stat.GID = uint32(creds.EffectiveKUID), uint32(creds.EffectiveKGID)
+	}
+}
+
 // parsePermMode validates and normalizes mode. An empty mode selects
-// PermVirtual.
+// PermVirtual. PermCaller stores permissions as PermHost does;
+// Workspace.callerOwns keeps the difference.
 func parsePermMode(mode PermMode) (PermMode, error) {
 	switch mode {
 	case "", PermVirtual:
 		return PermVirtual, nil
-	case PermHost:
+	case PermHost, PermCaller:
 		return PermHost, nil
 	default:
-		return "", fmt.Errorf("hostfs: unsupported PermMode %q (want %q or %q)", mode, PermVirtual, PermHost)
+		return "", fmt.Errorf("hostfs: unsupported PermMode %q (want %q, %q, or %q)", mode, PermVirtual, PermHost, PermCaller)
 	}
 }
 

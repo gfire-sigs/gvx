@@ -475,8 +475,12 @@ func (s *Sandbox) openExtensionDevices(devices deviceGrants, alreadyLocked bool)
 }
 
 // checkExtensionCheckpointGuard refuses a checkpoint while a bound extension
-// refuses it. The error names the first refusing extension.
+// refuses it. The error names the first refusing extension. nftables refuses it
+// too, because its rules are not saved.
 func (s *Sandbox) checkExtensionCheckpointGuard() error {
+	if s.cfg.NFTables {
+		return fmt.Errorf("%w: Config.NFTables", ErrCheckpointExtensionUnsupported)
+	}
 	s.mu.Lock()
 	blocked := s.extCheckpointBlocked
 	reason := s.extCheckpointReason

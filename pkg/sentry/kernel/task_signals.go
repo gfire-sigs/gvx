@@ -175,6 +175,9 @@ var StopSignals = linux.MakeSignalSet(linux.SIGSTOP, linux.SIGTSTP, linux.SIGTTI
 //
 // +checklocks:t.tg.signalHandlers.mu
 func (t *Task) dequeueSignalLocked(mask linux.SignalSet) *linux.SignalInfo {
+	if info := t.pendingSignals.dequeueSynchronous(mask); info != nil {
+		return info
+	}
 	if info := t.pendingSignals.dequeue(mask); info != nil {
 		return info
 	}

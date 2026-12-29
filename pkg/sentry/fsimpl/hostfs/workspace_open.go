@@ -608,7 +608,7 @@ func (w *Workspace) setHostAttrLocked(rel string, mode, uid, gid *uint32, openH 
 			leaf = probe.leaf
 		}
 	}
-	if uid != nil || gid != nil {
+	if (uid != nil || gid != nil) && !w.callerOwns {
 		hostUID, hostGID := -1, -1
 		if uid != nil {
 			hostUID = int(*uid)
@@ -664,7 +664,7 @@ func (w *Workspace) setHandleAttr(openH *hostHandle, mode, uid, gid *uint32) (ho
 		return hostInfo{}, err
 	}
 	defer openH.release()
-	if uid != nil || gid != nil {
+	if (uid != nil || gid != nil) && !w.callerOwns {
 		hostUID, hostGID := -1, -1
 		if uid != nil {
 			hostUID = int(*uid)

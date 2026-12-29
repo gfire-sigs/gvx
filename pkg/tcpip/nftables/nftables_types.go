@@ -842,6 +842,10 @@ const (
 	OpTypeMatch
 	// OpTypeTarget is the xtables target operation type.
 	OpTypeTarget
+	// OpTypeRedir is the redirect operation type.
+	OpTypeRedir
+	// OpTypeReject is the reject operation type.
+	OpTypeReject
 	// OpTypeUnknown is the unknown operation type.
 	OpTypeUnknown
 )
@@ -864,6 +868,8 @@ var opTypeStrings = []string{
 	OpTypeMasq:       "masq",
 	OpTypeMatch:      "match",
 	OpTypeTarget:     "target",
+	OpTypeRedir:      "redir",
+	OpTypeReject:     "reject",
 	OpTypeUnknown:    "unknown",
 }
 

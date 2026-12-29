@@ -139,6 +139,9 @@ func (p *Protocol) processXplatMessage(ctx context.Context, s *netlink.Socket, m
 	if isRuleMessage(typ) {
 		return true, p.processRule(ctx, s, msg, ms)
 	}
+	if isChunkedRouteDump(msg) {
+		return true, p.dumpRouteInChunks(ctx, s, msg, ms)
+	}
 	return false, nil
 }
 
