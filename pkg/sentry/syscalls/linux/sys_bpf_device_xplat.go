@@ -163,20 +163,29 @@ func bpfReplaceDevice(t *kernel.Task, attr []byte, flags uint32) error {
 	if err != nil {
 		return err
 	}
-	return target.WriteBPF(func(bpf *kernel.Cgroup2BPF, _ []*kernel.Cgroup2BPF) error {
-		slot := &bpf.Slots[ebpf.CGROUP_DEVICE]
-		if len(slot.Progs) > 0 && uint32(slot.Flags) != linux.BPF_F_ALLOW_MULTI {
-			return linuxerr.EPERM
-		}
-		at := slices.IndexFunc(slot.Progs, func(p *kernel.Cgroup2BPFProgram) bool { return p.Prog == old })
-		if at < 0 {
-			return linuxerr.ENOENT
-		}
-		if slices.ContainsFunc(slot.Progs, func(p *kernel.Cgroup2BPFProgram) bool { return p.Prog == prog }) {
-			return linuxerr.EINVAL
-		}
-		slot.Progs[at] = &kernel.Cgroup2BPFProgram{Prog: prog, Flags: linux.BPF_F_ALLOW_MULTI}
-		slot.Revision++
-		return nil
+	return target.WriteBPF(func(bpf *kernel.Cgroup2BPF, ancestors []*kernel.Cgroup2BPF) error {
+		return replaceDevice(bpf, ancestors, old, prog)
 	})
+}
+
+// replaceDevice puts prog in the place of old in the device slot of bpf. As in
+// Linux, the ancestors must allow it, as they must for a new program.
+func replaceDevice(bpf *kernel.Cgroup2BPF, ancestors []*kernel.Cgroup2BPF, old, prog *ebpf.Program) error {
+	if err := cgroupBPFAttachCheckAncestors(ancestors, ebpf.CGROUP_DEVICE); err != nil {
+		return err
+	}
+	slot := &bpf.Slots[ebpf.CGROUP_DEVICE]
+	if len(slot.Progs) > 0 && uint32(slot.Flags) != linux.BPF_F_ALLOW_MULTI {
+		return linuxerr.EPERM
+	}
+	at := slices.IndexFunc(slot.Progs, func(p *kernel.Cgroup2BPFProgram) bool { return p.Prog == old })
+	if at < 0 {
+		return linuxerr.ENOENT
+	}
+	if slices.ContainsFunc(slot.Progs, func(p *kernel.Cgroup2BPFProgram) bool { return p.Prog == prog }) {
+		return linuxerr.EINVAL
+	}
+	slot.Progs[at] = &kernel.Cgroup2BPFProgram{Prog: prog, Flags: linux.BPF_F_ALLOW_MULTI}
+	slot.Revision++
+	return nil
 }

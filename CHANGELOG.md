@@ -18,7 +18,7 @@ This file records the observable changes of each `gvx` release. The release work
 - A signal that a task causes itself, such as `SIGSYS` from `seccomp`, is delivered before other pending signals, as on Linux. Programs in a nested `runsc` crashed when `SIGCHLD` overtook it.
 - `bpf(2)` can replace the device filter of a cgroup: `BPF_OBJ_GET_INFO_BY_FD`, `BPF_PROG_GET_FD_BY_ID`, and `BPF_PROG_ATTACH` with `BPF_F_REPLACE` work for device programs. `runsc` changes its device rules in this way.
 - `AF_PACKET` sockets accept `PACKET_VNET_HDR` and `PACKET_FANOUT` (with one socket in each group), and links report `IFLA_GSO_MAX_SIZE` and `IFLA_GSO_MAX_SEGS`. The network of a `runsc` sandbox needs them.
-- An overlay created with `fsconfig(2)` accepts `lowerdir+` for each lower directory.
+- An overlay created with `fsconfig(2)` accepts `lowerdir+` for each lower directory, up to 500 as on Linux.
 - `SO_ORIGINAL_DST` finds IPv4 connections that an IPv6 socket accepted.
 - `nftables` messages apply to the network namespace in which the netlink socket was opened, not to the namespace of the sending task.
 - `NETLINK_ROUTE` link, address, and route dumps (`RTM_GETLINK`, `RTM_GETADDR`, `RTM_GETROUTE` with `NLM_F_DUMP`) are sent in chunks, one datagram for each read, as Linux does. They were one datagram, so a reader with a one-page buffer got a truncated answer once the links took more than a page. Go's `net.Interfaces()` then failed with `route ip+net: netlinkrib: invalid argument`, and `tailscaled` exited at start on a `k3s` node with about 60 `veth` links.

@@ -196,7 +196,7 @@ flowchart TD
 ### Known Limits and Benchmarks
 
 - **Same-architecture only**: Guest binaries must match the host CPU (`linux/arm64` or `linux/amd64`); Intel Macs (`darwin/amd64`) are unsupported.
-- **Omitted kernel interfaces**: Loadable kernel modules (`insmod`), eBPF, and `nftables` are unsupported (use `IPTABLES_MODE=legacy`).
+- **Omitted kernel interfaces**: Loadable kernel modules (`insmod`), and eBPF are unsupported. `nftables` needs `-nftables`; without it, use `IPTABLES_MODE=legacy`.
 - **Opt-in `io_uring`**: Enable `io_uring` with `-io-uring` or `gvx.Config.IOUring` (default returns `ENOSYS`). Opcodes 0 through 62 are registered except `URING_CMD` and `RECV_ZC`. Open rings, armed requests, timers, futex waits, and `SQPOLL` rings save and restore across checkpoints. `IOPOLL`, `SQE128`, `CQE32`, `NO_MMAP`, `URING_CMD`, and `RECV_ZC` return `EINVAL`.
 - **Windows `systrap` scope**: `--backend=systrap` serves trusted workloads only; AddressSanitizer and 64-bit Wine require `whpx`.
 - CI doesn't cover PostgreSQL or SQLite.

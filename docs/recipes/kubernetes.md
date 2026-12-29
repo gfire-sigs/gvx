@@ -12,7 +12,7 @@ The commands below pin `rancher/k3s:v1.31.4-k3s1` and Calico `v3.28.2` matching 
 
 | Argument | Purpose |
 | :--- | :--- |
-| `-e IPTABLES_MODE=legacy` | Selects legacy `iptables`, because the Sentry guest kernel omits `nftables`. |
+| `-e IPTABLES_MODE=legacy` | Selects legacy `iptables`, because the Sentry guest kernel serves `nftables` only with `-nftables`. |
 | `-v k3s:/var/lib/rancher` | Stores cluster state, images, and container layers in `k3s.ext4` for `containerd`'s `overlayfs` snapshotter. |
 | `-p 127.0.0.1:6443:6443` | Exposes the Kubernetes API server on host loopback. |
 | `--write-kubeconfig` | Writes the cluster kubeconfig into a bind-mounted host directory for host `kubectl`. |
