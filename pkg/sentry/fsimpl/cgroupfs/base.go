@@ -87,11 +87,6 @@ func (c *controllerCommon) Enabled() bool {
 	return true
 }
 
-// EffectiveRootCgroup implements kernel.CgroupController.EffectiveRootCgroup.
-func (c *controllerCommon) EffectiveRootCgroup() kernel.Cgroup {
-	return c.fs.effectiveRootCgroup()
-}
-
 // controller is an interface for common functionality related to all cgroups.
 // It is an extension of the public cgroup interface, containing cgroup
 // functionality private to cgroupfs.
