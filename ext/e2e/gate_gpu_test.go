@@ -69,26 +69,48 @@ const (
 //go:embed testdata/gpu
 var gpuAssets embed.FS
 
-// requireGPUGate skips the calling test unless the user asked for the GPU
-// gates and the host can run them. With the opt-in set, a missing renderer
-// is a failure, not a skip.
-func requireGPUGate(t *testing.T) {
+// requireGPUOptIn skips the calling GPU gate unless the user asked for the
+// GPU gates with GVX_E2E_GPU=1. The hardware gates are opt-in because they
+// need a built gvx-gpu-renderer bundle and a host GPU.
+func requireGPUOptIn(t *testing.T) {
 	t.Helper()
 	if os.Getenv(gpuGateEnv) != "1" {
 		t.Skipf("the GPU gates need a built gvx-gpu-renderer bundle; set %s=1", gpuGateEnv)
 	}
+}
+
+// requireGPURendererPath fails the calling opt-in gate when
+// GVX_GPU_RENDERER does not name a regular renderer binary. It is a failure,
+// not a skip, because the operator explicitly asked for the hardware run.
+// The rungv child process inherits the variable and gvx.New reads it.
+func requireGPURendererPath(t *testing.T) {
+	t.Helper()
+	path := os.Getenv(gpuRendererEnv)
+	if path == "" {
+		if runtime.GOOS == "darwin" {
+			t.Fatalf("%s=1 needs %s: run scripts/gpu/build-renderer.sh and export %s=$PWD/build/gpu/gvx-gpu-renderer/bin/gvx-gpu-renderer", gpuGateEnv, gpuRendererEnv, gpuRendererEnv)
+		}
+		t.Fatalf("%s=1 needs %s: build the gvx-gpu-renderer worker for Linux (meson in ext/workers/gpu-renderer) and export %s to the worker binary; see docs/components/gpu-extension.md and docs/cli.md", gpuGateEnv, gpuRendererEnv, gpuRendererEnv)
+	}
+	if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("%s=%s is not a regular file: %v", gpuRendererEnv, path, err)
+	}
+}
+
+// requireGPUGate skips the calling macOS GPU gate unless the user asked for
+// the GPU gates and the darwin/arm64 hvf host can run them. The Venus and
+// macOS-only gates G1/G2, guard, kill, and WebGL CTS use it; the virgl GL gate
+// G3 also runs on Linux KVM and uses requireG3Gate. With the opt-in set, a
+// missing renderer is a failure, not a skip.
+func requireGPUGate(t *testing.T) {
+	t.Helper()
+	requireGPUOptIn(t)
 	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
 		t.Skipf("-gpu=venus needs darwin/arm64, not %s/%s", runtime.GOOS, runtime.GOARCH)
 	}
 	requireAutoPlatform(t)
 	requireRegistry(t)
-	path := os.Getenv(gpuRendererEnv)
-	if path == "" {
-		t.Fatalf("%s=1 needs %s: run scripts/gpu/build-renderer.sh and export %s=$PWD/build/gpu/gvx-gpu-renderer/bin/gvx-gpu-renderer", gpuGateEnv, gpuRendererEnv, gpuRendererEnv)
-	}
-	if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
-		t.Fatalf("%s=%s is not a regular file: %v", gpuRendererEnv, path, err)
-	}
+	requireGPURendererPath(t)
 }
 
 // gpuArtifactDir returns an empty directory for the record of gate. It
@@ -140,6 +162,7 @@ func gpuModeEnabled(mode string) bool {
 type gpuRun struct {
 	gpu         bool              // -gpu=venus when true and mode is empty, -gpu=off otherwise (kept for G1)
 	mode        string            // -gpu value when not empty: "venus", "virgl", or "off"
+	backend     string            // --backend value when non-empty
 	image       string            // OCI image reference
 	net         string            // -net value
 	workspace   string            // host directory at /workspace
@@ -224,6 +247,9 @@ func rungvArgs(t *testing.T, r gpuRun) []string {
 	}
 	args := []string{"run", "-gpu=" + mode, "-net=" + r.net, "-cache-dir", sharedCacheDir(t),
 		"-workspace", r.workspace, "-v", r.out + ":" + gpuOutGuestPath}
+	if r.backend != "" {
+		args = append(args, "--backend="+r.backend)
+	}
 	hosts := make([]string, 0, len(r.readOnly))
 	for host := range r.readOnly {
 		hosts = append(hosts, host)
@@ -477,11 +503,16 @@ func newGPUHostRecord(start time.Time) gpuHostRecord {
 	if commandText("git", "status", "--porcelain", "--untracked-files=no") != "" {
 		commit += "+dirty"
 	}
+	var cpu, osVersion string
+	if runtime.GOOS == "darwin" {
+		cpu = commandText("sysctl", "-n", "machdep.cpu.brand_string")
+		osVersion = commandText("sw_vers", "-productVersion")
+	}
 	return gpuHostRecord{
 		GOOS:       runtime.GOOS,
 		GOARCH:     runtime.GOARCH,
-		CPU:        commandText("sysctl", "-n", "machdep.cpu.brand_string"),
-		OSVersion:  commandText("sw_vers", "-productVersion"),
+		CPU:        cpu,
+		OSVersion:  osVersion,
 		GVXCommit:  commit,
 		Renderer:   renderer,
 		BuildInfo:  strings.TrimSpace(string(buildInfo)),

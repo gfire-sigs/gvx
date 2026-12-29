@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -42,7 +43,6 @@ func TestExtRungvxBuildTagsAndVersionOutput(t *testing.T) {
 			wantLines: []string{
 				"rungvx ",
 				"build options: cgo=0 tags=none extensions=none",
-				"spi: 2",
 			},
 		},
 		{
@@ -51,7 +51,6 @@ func TestExtRungvxBuildTagsAndVersionOutput(t *testing.T) {
 			wantLines: []string{
 				"rungvx ",
 				"build options: cgo=0 tags=ext_gpu extensions=gpu",
-				"spi: 2",
 				"extension gpu: modes=venus,virgl",
 			},
 		},
@@ -61,7 +60,6 @@ func TestExtRungvxBuildTagsAndVersionOutput(t *testing.T) {
 			wantLines: []string{
 				"rungvx ",
 				"build options: cgo=0 tags=ext_all extensions=gpu\n",
-				"spi: 2",
 				"extension gpu: modes=venus,virgl",
 			},
 			notWant: []string{"extension nvproxy"},
@@ -72,7 +70,6 @@ func TestExtRungvxBuildTagsAndVersionOutput(t *testing.T) {
 			wantLines: []string{
 				"rungvx ",
 				"build options: cgo=0 tags=ext_nvproxy extensions=none",
-				"spi: 2",
 			},
 			notWant: []string{"extension nvproxy"},
 		},
@@ -83,7 +80,6 @@ func TestExtRungvxBuildTagsAndVersionOutput(t *testing.T) {
 			wantLines: []string{
 				"rungvx ",
 				"build options: cgo=0 tags=ext_nvproxy,nvproxy extensions=nvproxy",
-				"spi: 2",
 				"extension nvproxy: devices=nvidia",
 			},
 		},
@@ -94,7 +90,6 @@ func TestExtRungvxBuildTagsAndVersionOutput(t *testing.T) {
 			wantLines: []string{
 				"rungvx ",
 				"build options: cgo=0 tags=ext_all,nvproxy extensions=gpu,nvproxy",
-				"spi: 2",
 				"extension gpu: modes=venus,virgl",
 				"extension nvproxy: devices=nvidia",
 			},
@@ -122,7 +117,11 @@ func TestExtRungvxBuildTagsAndVersionOutput(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%s -V failed: %v\n%s", bin, err, out)
 			}
-			text := string(out)
+			text := strings.ReplaceAll(string(out), "\r\n", "\n")
+			const wantSPI = "spi: 3"
+			if !slices.Contains(strings.Split(text, "\n"), wantSPI) {
+				t.Fatalf("output =\n%s\nmissing line %q", text, wantSPI)
+			}
 			for _, want := range tc.wantLines {
 				if !strings.Contains(text, want) {
 					t.Fatalf("output =\n%s\nmissing %q", text, want)

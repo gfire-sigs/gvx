@@ -21,11 +21,19 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <vulkan/vulkan.h>
 
+/* The bundled Vulkan driver and vk_probe/self-test are Venus/macOS only. */
+#if defined(__APPLE__)
+#include <vulkan/vulkan.h>
+#endif
+
+#include "confine.h"
 #include "gvx_gpu_protocol.h"
 #include "virglrenderer.h"
 
+struct bundle;
+
+#if defined(__APPLE__)
 /* Real paths of the bundle that holds this executable. */
 struct bundle {
 	char root[PATH_MAX];    /* <root>/bin/gvx-gpu-renderer */
@@ -46,14 +54,6 @@ int bundle_locate(struct bundle *b);
  * stderr and returns -1 on failure.
  */
 int bundle_load_vulkan(struct bundle *b);
-
-/*
- * Applies the renderer Seatbelt profile and resource limits.
- * bundle_dir is the real path of the readable bundle directory.
- * Writes one line to err and returns -1 on failure.
- * The kernel keeps the profile until process exit.
- */
-int confine_apply(const char *bundle_dir, char *err, size_t err_len);
 
 /*
  * Creates a VkInstance and VkDevice with VK_EXT_external_memory_host (and
@@ -84,6 +84,7 @@ void vk_selftest(const struct bundle *b,
                  uint64_t *compile_ms,
                  char *err,
                  size_t err_len);
+#endif
 
 /*
  * Reads exactly len bytes from fd. Returns 1 on success, 0 on end of file
@@ -164,15 +165,24 @@ uint8_t confine_check_create(char *detail, size_t detail_len);
 uint8_t confine_check_connect(char *detail, size_t detail_len);
 
 /*
- * Reads the task phys_footprint in bytes into out_bytes.
+ * Reads the macOS task phys_footprint or Linux VmHWM in bytes into out_bytes.
  * Returns 0 on success or an errno value on failure.
  */
 int watchdog_sample_footprint(uint64_t *out_bytes);
 
+#if defined(__linux__)
 /*
- * Starts a detached thread that polls phys_footprint every
- * GVX_GPU_WATCHDOG_PERIOD_MILLIS. Exits with GVX_GPU_EXIT_MEMORY_LIMIT
- * once armed and above limit_bytes. A limit_bytes of 0 starts nothing.
+ * Sets the pinned /proc/self/status descriptor opened before confinement.
+ * Call before watchdog_start or watchdog_sample_footprint.
+ */
+void watchdog_set_status_fd(int fd);
+#endif
+
+/*
+ * Starts a detached thread that polls memory use every GVX_GPU_WATCHDOG_PERIOD_MILLIS.
+ * Once armed, it exits with GVX_GPU_EXIT_MEMORY_LIMIT if usage exceeds limit_bytes.
+ * On Linux, repeated sampling failures exit with GVX_GPU_EXIT_CONFINE.
+ * Call watchdog_set_status_fd first on Linux. A zero limit starts no thread.
  * Returns 0 on success or an errno value on failure.
  */
 int watchdog_start(uint64_t limit_bytes);
@@ -200,6 +210,16 @@ int gl_cgl_init(char *err, size_t err_len);
 
 /* Returns GL_RENDERER of the probe context, or "" before gl_cgl_init. */
 const char *gl_cgl_renderer(void);
+
+#if defined(__linux__)
+/*
+ * Returns the selected and validated DRM render-node descriptor opened by
+ * gl_cgl_init, or -1 before initialization. The Linux seccomp policy uses it
+ * to bind DRM ioctl grants to the selected device. Defined in egl_gbm_linux.c;
+ * the GPU-free confinement selftest links without that translation unit.
+ */
+int gl_cgl_linux_drm_fd(void);
+#endif
 
 /* vrend GL callbacks (struct virgl_renderer_callbacks v4). */
 virgl_renderer_gl_context gl_cgl_create_context(void *cookie,

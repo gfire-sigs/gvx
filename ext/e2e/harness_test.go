@@ -103,6 +103,8 @@ func requireBackend(t *testing.T, b gateBackend) {
 	switch b.plat {
 	case gvx.PlatformSystrap:
 		exttest.RequireSystrap(t)
+	case gvx.PlatformKVM:
+		exttest.RequireKVM(t)
 	case gvx.PlatformHVF, gvx.PlatformWHPX:
 		exttest.RequireHardwareHypervisor(t)
 	}
