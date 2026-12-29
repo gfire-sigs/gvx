@@ -23,9 +23,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -37,6 +37,7 @@ import (
 	"z.gfire.dev/gvx/pkg/coretag"
 	"z.gfire.dev/gvx/pkg/cpuid"
 	"z.gfire.dev/gvx/pkg/fd"
+	"z.gfire.dev/gvx/pkg/fsutil"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/log"
 	"z.gfire.dev/gvx/pkg/metric"
@@ -779,7 +780,22 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 		}
 		if b.procMountSyncFD != -1 {
 			// Call validateOpenFDs() before umounting /proc.
-			validateOpenFDs(bootArgs.PassFDs, procSelfFD)
+			selfFDDirFD := procSelfFD
+			if selfFDDirFD == -1 {
+				var err error
+				selfFDDirFD, err = unix.Open("/proc/self/fd", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+				if err != nil {
+					util.Fatalf("cannot open the FD directory: %v", err)
+				}
+			}
+			if err := validateOpenFDs(selfFDDirFD, bootArgs.PassFDs); err != nil {
+				util.Fatalf("validateOpenFDs failed: %v", err)
+			}
+			if selfFDDirFD != procSelfFD {
+				if err := unix.Close(selfFDDirFD); err != nil {
+					util.Fatalf("cannot close the FD directory: %v", err)
+				}
+			}
 			// This callback runs on the same goroutine as the rest of sandbox
 			// startup (for now at least...), so safe to record here.
 			timer.Reached("open FDs validated")
@@ -868,53 +884,54 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 }
 
 // validateOpenFDs checks that the sandbox process does not have any open
-// directory FDs other than procSelfFD.
-func validateOpenFDs(passFDs []sentryapi.FDMapping, procSelfFD int) {
-	passHostFDs := make(map[int]struct{})
-	for _, passFD := range passFDs {
-		passHostFDs[passFD.Host] = struct{}{}
+// directory FDs other than `selfFDDirFD` and the host FDs of `passFDs`.
+// `selfFDDirFD` is an FD of the `/proc/<pid>/fd` directory from procfs.
+func validateOpenFDs(selfFDDirFD int, passFDs []sentryapi.FDMapping) error {
+	names, err := fsutil.DirentNames(selfFDDirFD)
+	if err != nil {
+		return fmt.Errorf("cannot list the open FDs: %w", err)
 	}
-	const selfFDDir = "/proc/self/fd"
-	if err := filepath.WalkDir(selfFDDir, func(path string, d os.DirEntry, err error) error {
+	// A directory that does not list `selfFDDirFD` is not the FD directory
+	// of this process.
+	if !slices.Contains(names, strconv.Itoa(selfFDDirFD)) {
+		return fmt.Errorf("the FD directory (FD %d) does not list itself", selfFDDirFD)
+	}
+	for _, name := range names {
+		fdNo, err := strconv.Atoi(name)
 		if err != nil {
-			return err
+			return fmt.Errorf("cannot parse the FD directory entry: %w", err)
 		}
-		if d.Type() != os.ModeSymlink {
-			// All entries are symlinks. Ignore the callback for fd directory itself.
-			return nil
+		if fdNo == selfFDDirFD {
+			continue
 		}
-		if fdInfo, err := os.Stat(path); err != nil {
-			if os.IsNotExist(err) {
-				// Ignore FDs that are now closed. For example, the FD to selfFDDir that
-				// was opened by filepath.WalkDir() to read dirents.
-				return nil
-			}
-			return fmt.Errorf("os.Stat(%s) failed: %v", path, err)
-		} else if !fdInfo.IsDir() {
-			return nil
+		var stat unix.Stat_t
+		err = unix.Fstat(fdNo, &stat)
+		for errors.Is(err, unix.EINTR) {
+			err = unix.Fstat(fdNo, &stat)
+		}
+		if errors.Is(err, unix.EBADF) {
+			continue // Ignore FDs that are now closed.
+		} else if err != nil {
+			return fmt.Errorf("cannot stat FD %d: %w", fdNo, err)
+		}
+		if stat.Mode&unix.S_IFMT != unix.S_IFDIR {
+			continue
 		}
 		// Uh-oh. This is a directory FD.
-		fdNo, err := strconv.Atoi(d.Name())
+		link := make([]byte, unix.PathMax)
+		n, err := unix.Readlinkat(selfFDDirFD, name, link)
 		if err != nil {
-			return fmt.Errorf("strconv.Atoi(%s) failed: %v", d.Name(), err)
+			return fmt.Errorf("cannot read the link of FD %d: %w", fdNo, err)
 		}
-		if fdNo == procSelfFD {
-			return nil
-		}
-		dirLink, err := os.Readlink(path)
-		if err != nil {
-			return fmt.Errorf("os.Readlink(%s) failed: %v", path, err)
-		}
-		if _, ok := passHostFDs[fdNo]; ok {
+		if slices.ContainsFunc(passFDs, func(passFD sentryapi.FDMapping) bool { return passFD.Host == fdNo }) {
 			// Passed FDs are allowed to be directories. The user must be knowing
 			// what they are doing. Log a warning regardless.
-			log.Warningf("Sandbox has access to FD %d, which is a directory for %s", fdNo, dirLink)
-			return nil
+			log.Warningf("SECURITY: Sandbox has access to FD %d, which is a directory for %s", fdNo, link[:n])
+			continue
 		}
-		return fmt.Errorf("FD %d is a directory for %s", fdNo, dirLink)
-	}); err != nil {
-		util.Fatalf("WalkDir(%s) failed: %v", selfFDDir, err)
+		return fmt.Errorf("FD %d is a directory for %s", fdNo, link[:n])
 	}
+	return nil
 }
 
 // exportFinalMetrics exports all metrics to the given file.

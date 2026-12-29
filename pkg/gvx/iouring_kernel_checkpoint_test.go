@@ -373,6 +373,34 @@ func bootCkptIOUringKernel(t *testing.T, name string) *ckptTaskHarness {
 
 func spawnCkptPeerTask(t *testing.T, h *ckptTaskHarness) *ckptTaskHarness {
 	t.Helper()
+	peer := startCkptPeerTask(t, h, nil)
+	peer.run(t, func(task *kernel.Task) error {
+		addr, err := task.MemoryManager().MMap(task, memmap.MMapOpts{
+			Length:   4 * uint64(hostarch.PageSize),
+			Private:  true,
+			Perms:    hostarch.ReadWrite,
+			MaxPerms: hostarch.ReadWrite,
+		})
+		if err != nil {
+			return err
+		}
+		peer.scratch = addr
+		return nil
+	})
+	return peer
+}
+
+func startCkptPeerTask(t *testing.T, h *ckptTaskHarness, initialCgroups map[kernel.Cgroup]struct{}) *ckptTaskHarness {
+	t.Helper()
+	peer, err := tryStartCkptPeerTask(t, h, initialCgroups)
+	if err != nil {
+		t.Fatalf("CreateProcess(peer): %v", err)
+	}
+	return peer
+}
+
+func tryStartCkptPeerTask(t *testing.T, h *ckptTaskHarness, initialCgroups map[kernel.Cgroup]struct{}) (*ckptTaskHarness, error) {
+	t.Helper()
 	k := h.k
 	sctx := k.SupervisorContext()
 	plat := k.Platform.(*ckptTestPlatform)
@@ -399,31 +427,17 @@ func spawnCkptPeerTask(t *testing.T, h *ckptTaskHarness) *ckptTaskHarness {
 		UTSNamespace:         k.RootUTSNamespace(),
 		IPCNamespace:         k.RootIPCNamespace(),
 		PIDNamespace:         k.RootPIDNamespace(),
+		InitialCgroups:       initialCgroups,
 		Origin:               kernel.OriginExec,
 	})
 	if err != nil {
-		t.Fatalf("CreateProcess(peer): %v", err)
+		return nil, err
 	}
 	plat.mu.Lock()
 	pctx := plat.contexts[len(plat.contexts)-1]
 	plat.mu.Unlock()
 	tg.Leader().Start(tid)
-
-	peer := &ckptTaskHarness{k: k, task: tg.Leader(), pctx: pctx}
-	peer.run(t, func(task *kernel.Task) error {
-		addr, err := task.MemoryManager().MMap(task, memmap.MMapOpts{
-			Length:   4 * uint64(hostarch.PageSize),
-			Private:  true,
-			Perms:    hostarch.ReadWrite,
-			MaxPerms: hostarch.ReadWrite,
-		})
-		if err != nil {
-			return err
-		}
-		peer.scratch = addr
-		return nil
-	})
-	return peer
+	return &ckptTaskHarness{k: k, task: tg.Leader(), pctx: pctx}, nil
 }
 
 type ckptBytesReaderAt struct{ *bytes.Reader }

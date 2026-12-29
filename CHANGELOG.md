@@ -8,6 +8,14 @@ This file records the observable changes of each `gvx` release. The release work
 - `rungvx update` changes the link on a running sandbox with `--eth0-tx-bps`, `--eth0-rx-bps`, and `--eth0-delay`. The control protocol has the new feature `eth0_link` with the fields `eth0_tx_bps`, `eth0_rx_bps`, and `eth0_delay_usec`.
 - `-net=nat,capture=FILE` (and `Config.Eth0Capture`) records the packets of guest `eth0` in the `pcap` format, up to `1 GiB`. The record has no packets of published ports, and `rungvx` prints a warning when it ends early.
 
+## [v0.45.10012026122900] - 2026-12-29
+
+Finish or restart workloads before upgrading. Changes to the cgroup registry's saved layout prevent this build from restoring older checkpoints, even if the workload didn't use cgroup v1.
+
+Updated gVisor to `release-20261229.0` (`bd9b8da28e`). Removing an empty `kernfs` directory from a context without a mount namespace no longer panics. A mount point in the caller's namespace still blocks removal with `EBUSY`.
+
+For embedders that register cgroup v1, children inherit named hierarchies even when no controller is attached. If a hierarchy retires during task creation, a child that doesn't join it no longer counts toward its PID limit.
+
 ## [v0.45.10002026122600] - 2026-12-28
 
 Checkpoints from earlier builds won't load in this release. The saved state of `io_uring` rings and poll requests changed. Finish or restart those workloads before upgrading.

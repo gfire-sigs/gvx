@@ -100,12 +100,6 @@ type CgroupController interface {
 	// attached to. Returned value is valid for the lifetime of the controller.
 	HierarchyID() uint32
 
-	// EffectiveRootCgroup returns the effective root cgroup for this
-	// controller. This is either the actual root of the underlying cgroupfs
-	// filesystem, or the override root configured at sandbox startup. Returned
-	// value is valid for the lifetime of the controller.
-	EffectiveRootCgroup() Cgroup
-
 	// NumCgroups returns the number of cgroups managed by this controller.
 	// Returned value is a snapshot in time.
 	NumCgroups() uint64
@@ -241,6 +235,9 @@ type hierarchy struct {
 	// fs is not owned by hierarchy. The FS is responsible for unregistering the
 	// hierarchy on destruction, which removes this association.
 	fs *vfs.Filesystem
+	// dying is true once ReleaseCgroupHierarchy has begun tearing down this
+	// hierarchy, preventing new tasks from joining it before Unregister runs.
+	dying bool `state:"nosave"`
 }
 
 func (h *hierarchy) match(ctypes []CgroupControllerType) bool {
@@ -270,6 +267,9 @@ type cgroupFS interface {
 	// RootCgroup returns the root cgroup of this instance. This returns the
 	// actual root, and ignores any overrides setting an effective root.
 	RootCgroup() Cgroup
+
+	// EffectiveRootCgroup returns the effective root cgroup of this instance.
+	EffectiveRootCgroup() Cgroup
 }
 
 // CgroupRegistry tracks the active set of cgroup controllers on the system.
@@ -301,13 +301,13 @@ type CgroupRegistry struct {
 	// hierarchies on the system.
 	//
 	// +checklocks:mu
-	hierarchies map[uint32]hierarchy
+	hierarchies map[uint32]*hierarchy
 
 	// hierarchiesByName is a map of named hierarchies. Only named hierarchies
 	// are tracked on this map.
 	//
 	// +checklocks:mu
-	hierarchiesByName map[string]hierarchy
+	hierarchiesByName map[string]*hierarchy
 
 	// cgroups is the active set of cgroups. This contains all the cgroups
 	// on the system.
@@ -356,8 +356,8 @@ func toCgroup2Ctrl(cType CgroupControllerType) (Cgroup2Ctrl, bool) {
 func newCgroupRegistry() *CgroupRegistry {
 	return &CgroupRegistry{
 		controllers:       make(map[CgroupControllerType]CgroupController),
-		hierarchies:       make(map[uint32]hierarchy),
-		hierarchiesByName: make(map[string]hierarchy),
+		hierarchies:       make(map[uint32]*hierarchy),
+		hierarchiesByName: make(map[string]*hierarchy),
 		cgroups:           make(map[uint32]CgroupImpl),
 	}
 }
@@ -481,9 +481,9 @@ func (r *CgroupRegistry) FindCgroup(ctx context.Context, ctype CgroupControllerT
 // under it. Stealing a controller from the v2 hierarchy updates task state
 // under cgroup2fs locks, so the steal runs between two r.mu critical
 // sections: validate, steal, publish. This is safe because every registry
-// mutator (Register, Unregister, FindHierarchy) holds the v2 tree lock
-// exclusively for its full duration, so the registry cannot change between
-// the validation and the publication.
+// mutator that adds or removes entries (Register, Unregister, FindHierarchy)
+// holds the v2 tree lock exclusively for its full duration, so registered
+// keys cannot change between the validation and the publication.
 func (r *CgroupRegistry) Register(ctx context.Context, name string, cs []CgroupController, fs cgroupFS) error {
 	c2fs := r.v2fs.Impl().(Cgroup2FS)
 	c2fs.LockTree()
@@ -533,7 +533,7 @@ func (r *CgroupRegistry) Register(ctx context.Context, name string, cs []CgroupC
 
 	fs.InitializeHierarchyID(hid)
 
-	h := hierarchy{
+	h := &hierarchy{
 		id:          hid,
 		name:        name,
 		controllers: make(map[CgroupControllerType]CgroupController),
@@ -595,36 +595,47 @@ func (r *CgroupRegistry) unregisterLocked(hid uint32) []Cgroup2Ctrl {
 	return returns
 }
 
+// markHierarchyDying marks the hierarchy with the given id as tearing down so
+// computeInitialGroups will not enroll new tasks into it before Unregister.
+func (r *CgroupRegistry) markHierarchyDying(hid uint32) {
+	r.mu.Lock()
+	if h, ok := r.hierarchies[hid]; ok {
+		h.dying = true
+	}
+	r.mu.Unlock()
+}
+
 // computeInitialGroups takes a reference on each of the returned cgroups. The
 // caller takes ownership of this returned reference.
 func (r *CgroupRegistry) computeInitialGroups(inherit map[Cgroup]struct{}) map[Cgroup]struct{} {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	ctlSet := make(map[CgroupControllerType]CgroupController)
-	cgset := make(map[Cgroup]struct{})
+	seenHierarchies := make(map[uint32]struct{}, len(inherit))
+	cgset := make(map[Cgroup]struct{}, len(r.hierarchies))
 
-	// Remember controllers from the inherited cgroups set...
+	// Inherit cgroups from the provided set...
 	for cg := range inherit {
-		cg.IncRef() // Ref transferred to caller.
-		for _, ctl := range cg.Controllers() {
-			ctlSet[ctl.Type()] = ctl
-			cgset[cg] = struct{}{}
+		hid := cg.HierarchyID()
+		if h, ok := r.hierarchies[hid]; !ok || h.dying {
+			continue
 		}
+		cg.IncRef() // Ref transferred to caller.
+		cgset[cg] = struct{}{}
+		seenHierarchies[hid] = struct{}{}
 	}
 
-	// ... and add the root cgroups of all the missing controllers.
-	for name, ctl := range r.controllers {
-		if _, ok := ctlSet[name]; !ok {
-			cg := ctl.EffectiveRootCgroup()
-			// Multiple controllers may share the same hierarchy, so may have
-			// the same root cgroup. Grab a single ref per hierarchy root.
-			if _, ok := cgset[cg]; ok {
-				continue
-			}
-			cg.IncRef() // Ref transferred to caller.
-			cgset[cg] = struct{}{}
+	// ... and add the effective root cgroups of all the missing hierarchies.
+	for hid, h := range r.hierarchies {
+		if h.dying {
+			continue
 		}
+		if _, ok := seenHierarchies[hid]; ok {
+			continue
+		}
+		cg := h.fs.Impl().(cgroupFS).EffectiveRootCgroup()
+		cg.IncRef() // Ref transferred to caller.
+		cgset[cg] = struct{}{}
 	}
 	return cgset
 }

@@ -2665,7 +2665,7 @@ func (k *Kernel) PopulateNewCgroupHierarchy(root Cgroup) {
 			return
 		}
 		t.mu.Lock()
-		// A task can be in the cgroup if it has been created after the
+		// A task can be in the hierarchy if it has been created after the
 		// cgroup hierarchy was registered.
 		t.enterCgroupIfNotYetLocked(root)
 		t.mu.Unlock()
@@ -2680,6 +2680,7 @@ func (k *Kernel) ReleaseCgroupHierarchy(hid uint32) {
 	var releasedCGs []Cgroup
 
 	k.tasks.mu.RLock()
+	k.cgroupRegistry.markHierarchyDying(hid)
 	// We'll have one cgroup per hierarchy per task.
 	releasedCGs = make([]Cgroup, 0, len(k.tasks.Root.tids))
 	k.tasks.forEachTaskLocked(func(t *Task) {
