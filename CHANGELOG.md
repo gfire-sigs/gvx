@@ -8,6 +8,14 @@ This file records the observable changes of each `gvx` release. The release work
 - `rungvx update` changes the link on a running sandbox with `--eth0-tx-bps`, `--eth0-rx-bps`, and `--eth0-delay`. The control protocol has the new feature `eth0_link` with the fields `eth0_tx_bps`, `eth0_rx_bps`, and `eth0_delay_usec`.
 - `-net=nat,capture=FILE` (and `Config.Eth0Capture`) records the packets of guest `eth0` in the `pcap` format, up to `1 GiB`. The record has no packets of published ports, and `rungvx` prints a warning when it ends early.
 
+## [v0.45.10022026122900] - 2026-12-29
+
+- On arm64, KVM no longer repeats a system call when a guest reads a CPU ID register or executes a trapped `WFI` or `WFE`. Unsupported system register accesses raise `SIGILL` at the faulting instruction.
+- A signal during KVM startup on arm64 no longer causes a spurious "out of slots" crash.
+- If platform shutdown fails, `Sandbox.Close` still stops and waits for extension helpers. On Windows, concurrent calls to `HelperProcess.Close` now all wait for the job and process handles to close.
+
+You can restore checkpoints from `v0.45.10012026122900`.
+
 ## [v0.45.10012026122900] - 2026-12-29
 
 Finish or restart workloads before upgrading. Changes to the cgroup registry's saved layout prevent this build from restoring older checkpoints, even if the workload didn't use cgroup v1.

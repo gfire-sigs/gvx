@@ -1188,8 +1188,12 @@ func (s *Sandbox) Close() error {
 						}
 					}
 				}
-				// Retain backing memory and mounts when platform teardown fails.
-				s.closeErr = errors.Join(append(errs, err)...)
+				// Retain backing memory and mounts, but reap helpers even if
+				// their extension failed before binding. Close cannot retry.
+				s.mu.Unlock()
+				helperErr := s.closeExtensionHelpers()
+				s.mu.Lock()
+				s.closeErr = errors.Join(append(errs, err, helperErr)...)
 				return s.closeErr
 			}
 		}
