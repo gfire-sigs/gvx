@@ -15,6 +15,9 @@
 package packet
 
 import (
+	"weak"
+
+	"z.gfire.dev/gvx/internal/weakmap"
 	"z.gfire.dev/gvx/pkg/atomicbitops"
 	"z.gfire.dev/gvx/pkg/buffer"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
@@ -100,20 +103,20 @@ func (ep *endpoint) writeVnet(nicID tcpip.NICID, proto tcpip.NetworkProtocolNumb
 	return writeErr
 }
 
-type fanoutGroup struct {
-	stack *stack.Stack
-	id    uint16
-}
-
-// fanoutGroups has the fanout groups with their member. A restored socket
-// keeps its option value but does not reserve its identifier.
-var fanoutGroups = struct {
+// fanoutTable has the fanout groups of a stack with their member. The pointers
+// are weak, because an endpoint refers to its stack. A restored socket keeps
+// its option value but does not reserve its identifier.
+type fanoutTable struct {
 	mu sync.Mutex
 	// +checklocks:mu
-	members map[fanoutGroup]*endpoint
+	members map[uint16]weak.Pointer[endpoint]
 	// +checklocks:mu
 	next uint16
-}{members: make(map[fanoutGroup]*endpoint)}
+}
+
+// fanoutTables has a table for each stack, so that sandboxes in one process
+// share neither groups nor identifiers.
+var fanoutTables weakmap.Map[stack.Stack, *fanoutTable]
 
 // JoinFanout runs PACKET_FANOUT with the option value v. A group has one
 // member, which receives every packet. A second member gets ENOSPC, the error
@@ -131,26 +134,29 @@ func (ep *endpoint) JoinFanout(v uint32) error {
 	if ep.fanout.Load() != 0 {
 		return linuxerr.EALREADY
 	}
-	fanoutGroups.mu.Lock()
-	defer fanoutGroups.mu.Unlock()
-	group := fanoutGroup{ep.stack, uint16(v)}
+	table, _ := fanoutTables.LoadOrStore(ep.stack, func() *fanoutTable {
+		return &fanoutTable{members: make(map[uint16]weak.Pointer[endpoint])}
+	})
+	table.mu.Lock()
+	defer table.mu.Unlock()
+	id := uint16(v)
 	if flags&fanoutUniqueID != 0 {
-		if group.id != 0 {
+		if id != 0 {
 			return linuxerr.EINVAL
 		}
 		for range 1 << 16 {
-			group.id = fanoutGroups.next
-			fanoutGroups.next++
-			if fanoutGroups.members[group] == nil {
+			id = table.next
+			table.next++
+			if table.members[id].Value() == nil {
 				break
 			}
 		}
 	}
-	if fanoutGroups.members[group] != nil {
+	if table.members[id].Value() != nil {
 		return linuxerr.ENOSPC
 	}
-	fanoutGroups.members[group] = ep
-	v = uint32(group.id) | (kind|flags&^fanoutUniqueID)<<16
+	table.members[id] = weak.Make(ep)
+	v = uint32(id) | (kind|flags&^fanoutUniqueID)<<16
 	ep.fanout.Store(fanoutJoined | uint64(v))
 	return nil
 }
@@ -165,9 +171,13 @@ func (ep *endpoint) leaveFanout() {
 	if v == 0 {
 		return
 	}
-	fanoutGroups.mu.Lock()
-	defer fanoutGroups.mu.Unlock()
-	if group := (fanoutGroup{ep.stack, uint16(v)}); fanoutGroups.members[group] == ep {
-		delete(fanoutGroups.members, group)
+	table, ok := fanoutTables.Load(ep.stack)
+	if !ok {
+		return
+	}
+	table.mu.Lock()
+	defer table.mu.Unlock()
+	if table.members[uint16(v)] == weak.Make(ep) {
+		delete(table.members, uint16(v))
 	}
 }

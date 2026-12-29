@@ -86,7 +86,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/fsimpl/erofs/immutable_xplat.go` | ImmutableReadOnly reports that an EROFS image mapping is read-only and immutable for the lifetime of the filesystem instance. |
 | `pkg/sentry/fsimpl/erofs/xattr_xplat.go` | listXattr returns the extended attribute names visible to creds. |
 | `pkg/sentry/fsimpl/eventfd/eventfd_xplat.go` | IsHostBacked reports whether efd is backed by a host eventfd descriptor. |
-| `pkg/sentry/fsimpl/fsconfigfd/params_xplat.go` | addParam returns the parameter that replaces old for key. |
+| `pkg/sentry/fsimpl/fsconfigfd/params_xplat.go` | maxLowerDirs is OVL_MAX_STACK of fs/overlayfs/params.h, the most lower directories that Linux takes. |
 | `pkg/sentry/fsimpl/kernfs/fd_xattr_xplat.go` | xattrs returns the inode of fd if it supports extended attributes and the caller may access the attribute name. |
 | `pkg/sentry/fsimpl/overlay/dentry_cache_xplat.go` | defaultMaxUnusedDentries is the default number of unreferenced dentries that a filesystem keeps for later lookups. |
 | `pkg/sentry/fsimpl/overlay/dir_rwmutex_xplat.go` | dirRWMutex is a read-write lock replacing dirMutex so concurrent cached path-component lookups share d.dirMu while mutations take an exclusive write lock. |

@@ -886,7 +886,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/tcpip/transport/packet",
 		tier:      Tier2Sibling,
-		allowed:   []string{"pkg/atomicbitops", "pkg/buffer", "pkg/errors/linuxerr", "pkg/state", "pkg/sync", "pkg/tcpip/*"},
+		allowed:   []string{"internal/weakmap", "pkg/atomicbitops", "pkg/buffer", "pkg/errors/linuxerr", "pkg/state", "pkg/sync", "pkg/tcpip/*"},
 		forbidden: lowLevelTier2Bans,
 	},
 	{
@@ -969,7 +969,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/sentry/fsimpl/fsconfigfd",
 		tier:      Tier2Sibling,
-		allowed:   []string{},
+		allowed:   []string{"pkg/errors/linuxerr"},
 		forbidden: append([]string{xSysWindows, "pkg/sentry/platform/*"}, tier2UpperBans...),
 	},
 	{
