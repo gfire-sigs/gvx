@@ -79,7 +79,7 @@ Operations incompatible with active host containment fail with `LOCKDOWN_DENIED`
 | :--- | :--- | :--- |
 | `exec`, `pause`, `unpause`, `stop`, `kill` | Permitted; executes wholly inside the Sentry kernel. | None. |
 | `cp`, `export`, `checkpoint -o` | Permitted; the unlocked client performs all host disk I/O over tar streams. | None. |
-| `update` | Permitted; adjusts per-sandbox memory, CPU, PID, LAN, NAT bandwidth, and mutable tunables. | None. |
+| `update` | Permitted; adjusts per-sandbox memory, CPU, PID, LAN, NAT bandwidth, the link of `eth0`, and mutable tunables. | None. |
 | `net-policy` | Reads or replaces the host NAT policy in memory (client parses files outside lockdown). | NAT mode without a custom `StreamInterceptor`. |
 | `port-forward` (`net.dial`) | Permitted; unlocked client binds host sockets and tunnels TCP streams into guest Netstack. | None. |
 | `unix-forward` (`net.unix_forward`) | Permitted; sandbox listens on guest Unix socket and relays connections to the unlocked client. | None. |
@@ -111,7 +111,7 @@ Each `REQUEST` payload is a JSON object `{"method": "...", "params": {...}}`; ea
 | `fs.stat` | Unary | Stat a single guest path. |
 | `fs.export` | Server data stream | Stream a guest path or root overlay upper layer (`upper_only: true`) as tar on channel `0`. |
 | `fs.import` | Client data stream | Extract a client tar stream from channel `0` into a guest directory. |
-| `resource.update` | Unary | Update memory, CPU bandwidth, PIDs, LAN isolation, NAT rates (`net_tx_bps`, `net_rx_bps`), or mutable tunables. |
+| `resource.update` | Unary | Update memory, CPU bandwidth, PIDs, LAN isolation, NAT rates (`net_tx_bps`, `net_rx_bps`), the link of `eth0` (`eth0_tx_bps`, `eth0_rx_bps`, `eth0_delay_usec`), or mutable tunables. |
 | `port.list` | Unary | List static, auto-published, and dynamic port and guest Unix socket rules (`guest_socket`). |
 | `port.add` / `port.remove` | Unary | Add or remove host-to-guest NAT port rules and guest Unix socket rules. |
 | `net.dial` | Bidirectional stream | Dial a guest TCP endpoint inside Netstack and relay bytes on channel `0`. Closing the client stream ends the guest connection. A checkpoint closes the guest connection, so channel `0` reads EOF. |
@@ -125,6 +125,8 @@ Each `REQUEST` payload is a JSON object `{"method": "...", "params": {...}}`; ea
 | `input.touch` | Unary | Write one frame of touch contacts into the virtual touch screen of a sandbox that runs with `-android-devices`. |
 
 In `HELLO`, the `net_qos` feature advertises support for optional unsigned integer fields `net_tx_bps` and `net_rx_bps` on `resource.update` (requiring `resource.network`; omitted fields remain unchanged, `0` removes the limit, and both apply atomically).
+
+The `eth0_link` feature advertises support for the optional integer fields `eth0_tx_bps`, `eth0_rx_bps`, and `eth0_delay_usec` on `resource.update`. They also require `resource.network`. They simulate a slow link at `eth0`, and published ports keep their speed. The rates are in bits per second, and `0` removes a limit. The delay is between `0` and `10000000` microseconds, and it adds to each round trip. An omitted field stays unchanged.
 
 An `rpcfs.req` `create` request carries only the Linux `O_EXCL` (`0o200`) and `O_TRUNC` (`0o1000`) bits in `flags`. The sandbox always sends `O_EXCL` for `create` and retries lookup on `EEXIST` when the guest open omits `O_EXCL`. Racing host or guest creations therefore undergo symlink and guest VFS permission checks and stay compatible with older `rungvx mount serve` peers. When a wire `create` request omits `O_EXCL`, `rungvx mount serve` rejects symlinks and non-regular files before opening or truncating an existing regular file.
 

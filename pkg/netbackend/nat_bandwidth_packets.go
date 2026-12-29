@@ -317,11 +317,19 @@ func (nf *NATForwarder) newNATBandwidthLink(base stack.LinkEndpoint) *natBandwid
 	return link
 }
 
+// hostLink returns the host end of the link to the guest.
 func (nf *NATForwarder) hostLink(ep stack.LinkEndpoint) stack.LinkEndpoint {
+	return nf.cfg.Cable.Connect(ep, nf.gatedHostLink)
+}
+
+func (nf *NATForwarder) gatedHostLink(ep stack.LinkEndpoint) stack.LinkEndpoint {
 	if nf.cfg.Bandwidth == nil && nf.cfg.Policy == nil {
 		gate := &gatedPausableLink{LinkEndpoint: ep, paused: nf.paused}
 		if old := nf.hostGate.Swap(gate); old != nil {
 			old.close()
+		}
+		if nf.cfg.Cable != nil {
+			return inputGate{gate}
 		}
 		return gate
 	}

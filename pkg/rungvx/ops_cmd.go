@@ -165,6 +165,9 @@ func statusSubcommand(ctx context.Context, cmdName string, args []string, stdout
 			_, _ = fmt.Fprintf(tw, "Network TX:\t%s\n", formatBandwidth(info.Resources.NetTXBPS))
 			_, _ = fmt.Fprintf(tw, "Network RX:\t%s\n", formatBandwidth(info.Resources.NetRXBPS))
 		}
+		if info.NetworkMode == string(gvx.NetModeNAT) && client.HasFeature(control.FeatureEth0Link) {
+			_, _ = fmt.Fprintf(tw, "Link of eth0:\t%s\n", formatEth0Link(info.Resources))
+		}
 		_, _ = fmt.Fprintf(tw, "Memory:\t%s / %s\n", humanBytes(info.MemoryUsedBytes), formatLimitBytes(info.Resources.MemoryBytes))
 		_, _ = fmt.Fprintf(tw, "CPU:\t%d guest CPUs (quota=%dus period=%dus)\n", info.Resources.GuestCPUs, info.Resources.CPUQuotaUSec, info.Resources.CPUPeriodUSec)
 		_, _ = fmt.Fprintf(tw, "PIDs:\t%d (limit=%d)\n", info.PIDCount, info.Resources.PidsLimit)

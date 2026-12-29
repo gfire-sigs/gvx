@@ -34,7 +34,7 @@ Consult [`architecture.md`](architecture.md) for system internals, [`compatibili
   - [4.10 Host Root Certificates](#410-host-root-certificates)
   - [4.11 Checkpoint and Restore](#411-checkpoint-and-restore)
   - [4.12 Control Socket Subcommands](#412-control-socket-subcommands)
-  - [4.13 NAT Bandwidth Limits](#413-nat-bandwidth-limits)
+  - [4.13 NAT Bandwidth, Slow Links, and Packet Capture](#413-nat-bandwidth-slow-links-and-packet-capture)
   - [4.14 Host NAT Policy](#414-host-nat-policy)
   - [4.15 GPU Extension (`-tags ext_gpu`)](#415-gpu-extension--tags-ext_gpu)
   - [4.16 CPU Profiles (`--cpu-profile`)](#416-cpu-profiles---cpu-profile)
@@ -100,7 +100,7 @@ Use these subcommands over a control socket (`-S` or `--control`) to inspect, up
 | `events` | Stream filtered lifecycle events from a running sandbox. |
 | `ping` | Verify control socket readiness and advertised capabilities. |
 | `debug` | Adjust the active Sentry log level (`warning`, `info`, or `debug`). |
-| `update` | Modify live memory, CPU quota, PID limit, LAN isolation, NAT bandwidth, or mutable tunables. |
+| `update` | Modify live memory, CPU quota, PID limit, LAN isolation, NAT bandwidth, the link of `eth0`, or mutable tunables. |
 | `checkpoint` | Capture a checkpoint bundle for a running sandbox (alias: `snapshot`). |
 | `restore` | Resume a sandbox from a checkpoint bundle directory (alias: `resume`). |
 
@@ -224,7 +224,7 @@ These flags configure execution backends, volumes, host lockdown, networking lim
 | `-workspace DIR`, `-ro` | Mount an existing host directory at `/workspace` (optionally read-only). Unlike `-v`, `DIR` must exist. |
 | `--umask MASK\|host` | Set the initial guest `umask` in octal (such as `0002` or `0022`), or pass `host` to inherit the host process `umask`. |
 | `-rootfs-volume NAME\|PATH` | Mount a named `.ext4` volume or host `.ext4` file as the persistent root overlay. |
-| `-net SPEC` | Select network backend and options: `nat[,isolate-lan,policy=FILE,tx-bps=N,rx-bps=N]`, `wg[,conf=FILE]`, `none`, or `link,layer=l3,socket=PATH`. |
+| `-net SPEC` | Select network backend and options: `nat[,isolate-lan,policy=FILE,tx-bps=N,rx-bps=N,eth0-tx-bps=N,eth0-rx-bps=N,eth0-delay=DURATION,capture=FILE]`, `wg[,conf=FILE]`, `none`, or `link,layer=l3,socket=PATH`. |
 | `--link-nic SPEC` | Attach an extra L3 packet-link NIC alongside NAT `eth0`: `name=NAME,socket=PATH[,mtu=N]` (repeatable; NAT mode on `run` and `restore`). |
 | `-wg-conf FILE`, `-wg-config FILE`, `-isolate-lan`, `--nat-policy-file FILE`, `--net-tx-bps N`, `--net-rx-bps N` | Deprecated on `run` and `restore` (may be removed in a future release); use the corresponding `-net` options instead. |
 | `--privileged` | Enabled by default; turns on `--net-raw`, `--allow-packet-socket-write`, and `--allow-suid` (`=false` clears them). |
@@ -342,7 +342,7 @@ SSL_CERT_FILE=$PWD/corp-root.pem rungvx run --host-ca-certs alpine:3.20 wget -qO
 
 A checkpoint directory holds four files (`manifest.json`, `state.img`, `pages.meta`, `pages.img`). Pre-open `-checkpoint-dir` and `-control-socket` at startup (or stream with `rungvx checkpoint -o`), because lockdown blocks new host opens. `rungvx restore` validates host OS, architecture, backend, address holes, layer digests, mounts, `root_volume`, and network mode before re-applying lockdown. Restore requires each `ext4lite` volume mount to match the `noatime` flag saved in `manifest.json`.
 
-Bundles omit NAT bandwidth caps and NAT firewall rules: pass `-net=nat,tx-bps=N,rx-bps=N` or `-net=nat,policy=FILE` explicitly on restore. Restoring a link-mode bundle requires `-net=link,layer=l3,socket=PATH` to attach a new Unix stream socket. Checkpointing a sandbox with an active NAT policy requires supplying a policy file on restore. A checkpoint fails while a published UDP port has an open session. The refused checkpoint restores the prior pause state of the sandbox. The session ends after `net.udp.idle_timeout` passes without a datagram.
+Bundles omit NAT bandwidth caps, the link of `eth0`, the packet capture, and NAT firewall rules. Pass these `-net=nat` options again on `restore`. Restoring a link-mode bundle requires `-net=link,layer=l3,socket=PATH` to attach a new Unix stream socket. Checkpointing a sandbox with an active NAT policy requires supplying a policy file on restore. A checkpoint fails while a published UDP port has an open session. The refused checkpoint restores the prior pause state of the sandbox. The session ends after `net.udp.idle_timeout` passes without a datagram.
 
 > [!IMPORTANT]
 > Supply matching workspace, bind mounts, named volumes, and `-rootfs-volume` on `restore`. Pass `--serve HOST:GUEST[:ro|rw]` to reattach `rpcfs` mounts. A checkpoint closes open `port-forward` tunnels and published TCP connections.
@@ -374,14 +374,14 @@ Control commands accept `-S`/`--control-socket SPEC` (`GVX_CONTROL_SOCKET`), `-n
 | `exec` | `rungvx exec [-i] [-t] [-d] [-e K=V] [--env-file F] [-w DIR] [-u USER] [--privileged=BOOL] [--detach-keys K] [--pid-file F] [--] CMD [ARG...]` |
 | `pause` / `unpause` | `rungvx pause [--quiesce-net=true\|false]` and `rungvx unpause`. |
 | `cp` / `export` | `rungvx cp [-a] [-L] [-q] [-z] [--no-overwrite-dir] [--user USER] SRC DST` and `rungvx export [--upper-only] [-z] [-o FILE\|-] [PATH]`. Host I/O runs in the client. |
-| `update` | `rungvx update [-m SIZE] [--force-memory] [--cpus N] [--cpu-quota US] [--cpu-period US] [--pids-limit N] [--isolate-lan=BOOL] [--net-tx-bps N] [--net-rx-bps N] [--tune K=V]...` |
+| `update` | `rungvx update [-m SIZE] [--force-memory] [--cpus N] [--cpu-quota US] [--cpu-period US] [--pids-limit N] [--isolate-lan=BOOL] [--net-tx-bps N] [--net-rx-bps N] [--eth0-tx-bps N] [--eth0-rx-bps N] [--eth0-delay DURATION] [--tune K=V]...` |
 | `net-policy` | `rungvx net-policy get` and `rungvx net-policy replace --file FILE`. |
 | `port` / `port-forward` | `rungvx port <ls\|add\|rm>` (needs `--dynamic-ports` or `--auto-publish`) and `rungvx port-forward` (`pf`, tunnels over `net.dial`). |
 | `unix-forward` | `rungvx unix-forward [--replace] GUEST_PATH=HOST_SOCKET[,uid=N,gid=N,mode=0600]` (`uf`). |
 | `mount` | `rungvx mount <ls\|add\|remount\|rm\|serve>`. `mount serve HOST:GUEST` serves a pinned path via `rpcfs` with `inotify`. |
 | `status`, `stats`, `top`, `dmesg`, `events`, `kill`, `stop`, `ping`, `debug` | Inspect state, stream counters or logs, send signals, stop PID 1, or set verbosity. |
 
-### 4.13 NAT Bandwidth Limits
+### 4.13 NAT Bandwidth, Slow Links, and Packet Capture
 
 `-net=nat,tx-bps=N` (egress) and `-net=nat,rx-bps=N` (ingress) share one token bucket per direction (`256 KiB` burst; `0` unlimited; NAT only). The cap covers NAT relays, DNS, published ports, and `port-forward` tunnels. Stream relays throttle while full packet queues drop; Go callers cannot combine bandwidth caps with `Config.StreamInterceptor`.
 
@@ -389,6 +389,28 @@ Control commands accept `-S`/`--control-socket SPEC` (`GVX_CONTROL_SOCKET`), `-n
 rungvx run --net=nat,tx-bps=2000000,rx-bps=8000000 --name app --control alpine:3.20 sleep 600
 rungvx update -n app --net-tx-bps 4000000
 rungvx update -n app --net-rx-bps 0
+```
+
+The next options simulate a slow link at `eth0`, such as a mobile network. They do not apply to published ports, `port-forward` tunnels, `--link-nic` interfaces, and a `--dns-stub` on a loopback address, because these do not use `eth0`.
+
+| Option | `update` Flag | Effect |
+| :--- | :--- | :--- |
+| `eth0-tx-bps=N` | `--eth0-tx-bps N` | Sets the speed from the guest in bits per second. The value `0` is no limit. |
+| `eth0-rx-bps=N` | `--eth0-rx-bps N` | Sets the speed to the guest in bits per second. The value `0` is no limit. |
+| `eth0-delay=DURATION` | `--eth0-delay DURATION` | Adds a time between `0` and `10s` to each round trip. |
+
+A packet waits until the packets before it left. The link drops a new packet when 8 or more packets wait and the queue is longer than `500 ms`. It also drops a packet when `16 MiB` of packets wait in one direction. After a change to a lower speed, it drops the last packets of a queue that is too long now.
+
+`-net=nat,capture=FILE` records the packets of both directions in the `pcap` format. `rungvx` replaces an existing file at the start of the sandbox. Each packet has the time at which the guest sends or receives it. The record ends at `1 GiB` or at a write error. Then `rungvx` prints a warning, and the network continues.
+
+A capture has no packets of the connections that do not use `eth0`. It shows some transport checksums as wrong, because the two network stacks do not compute them. Turn off the checksum validation of the capture viewer.
+
+> [!WARNING]
+> A capture holds the unencrypted data of the guest, such as passwords in `http` requests. Delete the file when you do not need it.
+
+```sh
+rungvx run --net=nat,eth0-rx-bps=384000,eth0-delay=120ms,capture=./app.pcap --name app --control alpine:3.20 sleep 600
+rungvx update -n app --eth0-rx-bps 0 --eth0-delay 0
 ```
 
 ### 4.14 Host NAT Policy

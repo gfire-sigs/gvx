@@ -263,6 +263,18 @@ func TestSystemInfoDFPruneAndCompletionCommands(t *testing.T) {
 	}
 }
 
+// Each shell completes the network options of update.
+func TestCompletionOfUpdate(t *testing.T) {
+	for _, sh := range []string{"bash", "zsh", "fish", "powershell"} {
+		script := runCLIArgs(t, nil, "completion", sh).mustSucceed(t, "completion "+sh).stdout
+		for _, name := range []string{"net-tx-bps", "net-rx-bps", "eth0-tx-bps", "eth0-rx-bps", "eth0-delay"} {
+			if !strings.Contains(script, name) {
+				t.Errorf("the completion for %s has no %s", sh, name)
+			}
+		}
+	}
+}
+
 func TestRootfsVolumeWithVolumeAndSystemCLICommands(t *testing.T) {
 	platform := requireCheckpointCLIPlatform(t)
 

@@ -28,6 +28,7 @@ import (
 	"z.gfire.dev/gvx/pkg/gvx/tuning"
 	"z.gfire.dev/gvx/pkg/hostlockdown"
 	"z.gfire.dev/gvx/pkg/netbackend"
+	"z.gfire.dev/gvx/pkg/netbackend/cable"
 	"z.gfire.dev/gvx/pkg/sentry/inet"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
@@ -104,7 +105,23 @@ func (s *Sandbox) initNATStack(forRestore bool) error {
 		s.natPolicy = netbackend.NewNATPolicy(s.cfg.compiledNATPolicy, controlAddr)
 		controlAddr = netip.AddrPort{}
 	}
+	if err := s.initPortForwarder(); err != nil {
+		return err
+	}
+	// A start that fails for a port must not replace an earlier capture, so the
+	// cable comes after the ports.
+	if ln != nil || s.cfg.Eth0Link != (Eth0Link{}) || s.cfg.Eth0Capture != nil {
+		var err error
+		if s.cable, err = cable.New(s.cfg.Eth0Link, s.cfg.Eth0Capture, func(reason error) {
+			if s.cfg.Warnings != nil {
+				_, _ = fmt.Fprintf(s.cfg.Warnings, "gvx: warning: the capture of eth0 of sandbox %q ends: %v\n", s.cfg.Name, reason)
+			}
+		}); err != nil {
+			return err
+		}
+	}
 	natCfg := netbackend.NATConfig{
+		Cable:             s.cable,
 		IsolateLAN:        s.cfg.IsolateLAN,
 		IsolateLANAllow:   s.cfg.IsolateLANAllow,
 		DNSServers:        s.cfg.HostDNSServers,
@@ -130,9 +147,6 @@ func (s *Sandbox) initNATStack(forRestore bool) error {
 	s.netStack = st
 	s.natForwarder = fwd
 	s.guestResolvConf = fwd.GuestResolvConf()
-	if err := s.initPortForwarder(); err != nil {
-		return err
-	}
 	return s.initExtraLinks(forRestore)
 }
 

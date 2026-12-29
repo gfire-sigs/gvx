@@ -112,7 +112,7 @@ func dialEstablishedConn(ctx context.Context, nc net.Conn, network, address stri
 		Version:  ProtocolVersion,
 		Token:    opts.Token,
 		Client:   opts.ClientName,
-		Features: []string{"zstd", "scm_rights", FeatureNetQoS},
+		Features: []string{"zstd", "scm_rights", FeatureNetQoS, FeatureEth0Link},
 	}
 	reqBytes, err := json.Marshal(helloReq)
 	if err != nil {
@@ -215,7 +215,8 @@ func (c *Client) Close() error {
 
 // OpenStream opens a new multiplexed RPC stream, sends FrameRequest (plus any
 // SCM_RIGHTS fds), and returns the active stream before waiting for FrameResponse.
-// Bandwidth fields in resource.update require FeatureNetQoS.
+// Bandwidth fields in resource.update require FeatureNetQoS, and the fields of
+// eth0 require FeatureEth0Link.
 func (c *Client) OpenStream(ctx context.Context, method string, params any, fds ...int) (*Stream, error) {
 	var rawParams json.RawMessage
 	if params != nil {
@@ -225,13 +226,16 @@ func (c *Client) OpenStream(ctx context.Context, method string, params any, fds 
 		}
 		rawParams = b
 	}
-	if method == MethodResourceUpdate && len(rawParams) != 0 && !c.HasFeature(FeatureNetQoS) {
+	if method == MethodResourceUpdate && len(rawParams) != 0 {
 		var update ResourceUpdateRequest
 		if err := json.Unmarshal(rawParams, &update); err != nil {
 			return nil, NewErrorf(CodeInvalidArgument, "invalid resource.update params: %v", err)
 		}
-		if update.NetTXBPS != nil || update.NetRXBPS != nil {
+		if (update.NetTXBPS != nil || update.NetRXBPS != nil) && !c.HasFeature(FeatureNetQoS) {
 			return nil, NewError(CodeUnsupported, "control server does not support NAT bandwidth updates")
+		}
+		if update.HasEth0Link() && !c.HasFeature(FeatureEth0Link) {
+			return nil, NewError(CodeUnsupported, "control server does not support updates of the eth0 link")
 		}
 	}
 	payload, err := json.Marshal(RequestEnvelope{

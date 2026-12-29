@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"z.gfire.dev/gvx/pkg/gvx/tuning"
+	"z.gfire.dev/gvx/pkg/netbackend/cable"
 	"z.gfire.dev/gvx/pkg/tcpip"
 	"z.gfire.dev/gvx/pkg/tcpip/adapters/gonet"
 	"z.gfire.dev/gvx/pkg/tcpip/header"
@@ -132,6 +133,9 @@ type NATConfig struct {
 	// the egress filters, and StreamInterceptor. A prefix grants every address
 	// in it, so list the narrowest range that the guest needs.
 	IsolateLANAllow []netip.Prefix
+
+	// Cable limits, delays, or records the packets of eth0. Nil does nothing.
+	Cable *cable.Cable
 
 	// DialContext dials outbound host connections. When nil, a default
 	// net.Dialer is used.
@@ -1044,6 +1048,7 @@ func (nf *NATForwarder) Close() error {
 	if stubGate != nil {
 		stubGate.close()
 	}
+	nf.cfg.Cable.Close()
 	nf.wg.Wait()
 	if !wasClosed && nf.stack != nil {
 		nf.stack.Close()

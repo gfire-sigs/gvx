@@ -788,6 +788,34 @@ func TestCLIUpdateClearsOnlySpecifiedNATRate(t *testing.T) {
 	}
 }
 
+// The command update sends only the flags for eth0 that the user gives, and it shows the answer.
+func TestCLIUpdateEth0(t *testing.T) {
+	var last string
+	ep := startMockCLIServer(t, []string{control.CapResourceNetwork}, func(_ context.Context, stream *control.Stream, req control.RequestEnvelope) error {
+		last = string(req.Params)
+		return stream.Reply(json.RawMessage(`{"eth0_tx_bps":14400,"eth0_delay_usec":150500}`))
+	}, "eth0_link")
+	run := func(args ...string) (int, string) {
+		var stdout, stderr bytes.Buffer
+		code := executeCLI(t.Context(), append([]string{"update", "-S", "tcp://" + ep.Address}, args...), nil, &stdout, &stderr)
+		return code, stdout.String() + stderr.String()
+	}
+	for _, tc := range [][2]string{
+		{"--eth0-tx-bps=14400", `{"eth0_tx_bps":14400}`},
+		{"--eth0-rx-bps=0", `{"eth0_rx_bps":0}`},
+		{"--eth0-delay=150.5ms", `{"eth0_delay_usec":150500}`},
+	} {
+		if code, out := run(tc[0], "-f", "table"); code != 0 || last != tc[1] || !strings.Contains(out, "Link of eth0:   TX 14400 bps, RX unlimited, delay 150.5ms\n") {
+			t.Errorf("update %s sends %s, want %s; the code is %d and the text %q", tc[0], last, tc[1], code, out)
+		}
+	}
+	for _, arg := range []string{"--eth0-delay=-1ms", "--eth0-delay=11s", "--eth0-delay=5", "--eth0-tx-bps=-1", "--eth0-rx-bps=1000000000001"} {
+		if code, out := run(arg); code != 2 || !strings.Contains(out, "eth0") {
+			t.Errorf("update %s gives the code %d and the text %q", arg, code, out)
+		}
+	}
+}
+
 func TestCLIControlSubcommandsEndToEnd(t *testing.T) {
 	platform := requireCheckpointCLIPlatform(t)
 

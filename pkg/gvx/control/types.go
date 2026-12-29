@@ -314,6 +314,9 @@ func MethodAllowed(method string, caps []string) bool {
 // FeatureNetQoS advertises support for NAT bandwidth fields in resource updates.
 const FeatureNetQoS = "net_qos"
 
+// FeatureEth0Link advertises support for the speeds and the delay of eth0 in resource updates.
+const FeatureEth0Link = "eth0_link"
+
 // HelloRequest is sent by the client as the first v2 frame on StreamID 0.
 type HelloRequest struct {
 	Version  int      `json:"version"`
@@ -508,9 +511,19 @@ type ResourceUpdateRequest struct {
 	PidsLimit     *int64 `json:"pids_limit,omitempty"`
 	IsolateLAN    *bool  `json:"isolate_lan,omitempty"`
 	// Rates are guest-relative bits per second. Nil leaves a rate unchanged; zero clears it.
-	NetTXBPS *uint64           `json:"net_tx_bps,omitempty"`
-	NetRXBPS *uint64           `json:"net_rx_bps,omitempty"`
-	Tuning   map[string]string `json:"tuning,omitempty"`
+	NetTXBPS *uint64 `json:"net_tx_bps,omitempty"`
+	NetRXBPS *uint64 `json:"net_rx_bps,omitempty"`
+	// The next three fields simulate a slow link at eth0. They have no effect on published ports. The
+	// delay adds to each round trip. Nil leaves a field unchanged.
+	Eth0TXBPS     *uint64           `json:"eth0_tx_bps,omitempty"`
+	Eth0RXBPS     *uint64           `json:"eth0_rx_bps,omitempty"`
+	Eth0DelayUSec *int64            `json:"eth0_delay_usec,omitempty"`
+	Tuning        map[string]string `json:"tuning,omitempty"`
+}
+
+// HasEth0Link reports whether the request changes the link of eth0.
+func (r ResourceUpdateRequest) HasEth0Link() bool {
+	return r.Eth0TXBPS != nil || r.Eth0RXBPS != nil || r.Eth0DelayUSec != nil
 }
 
 // ResourceSnapshot describes active sandbox resource limits.
@@ -522,8 +535,11 @@ type ResourceSnapshot struct {
 	GuestCPUs     int               `json:"guest_cpus"`
 	PidsLimit     int64             `json:"pids_limit"`
 	IsolateLAN    bool              `json:"isolate_lan"`
-	NetTXBPS      uint64            `json:"net_tx_bps"` // Guest to host; zero is unlimited.
-	NetRXBPS      uint64            `json:"net_rx_bps"` // Host to guest; zero is unlimited.
+	NetTXBPS      uint64            `json:"net_tx_bps"`  // Guest to host; zero is unlimited.
+	NetRXBPS      uint64            `json:"net_rx_bps"`  // Host to guest; zero is unlimited.
+	Eth0TXBPS     uint64            `json:"eth0_tx_bps"` // From the guest; zero is unlimited.
+	Eth0RXBPS     uint64            `json:"eth0_rx_bps"` // To the guest; zero is unlimited.
+	Eth0DelayUSec int64             `json:"eth0_delay_usec"`
 	Tuning        map[string]string `json:"tuning,omitempty"`
 }
 

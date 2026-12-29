@@ -17,6 +17,7 @@ package rungvx
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -28,6 +29,8 @@ import (
 	"testing"
 	"time"
 
+	"z.gfire.dev/gvx/internal/hvtest"
+	"z.gfire.dev/gvx/internal/testelf"
 	"z.gfire.dev/gvx/pkg/gvx"
 )
 
@@ -369,6 +372,16 @@ func TestParseNATAndWireGuardNetworkSpecs(t *testing.T) {
 		{"nat,rx-bps=abc", `invalid nat network option rx-bps="abc"`},
 		{"nat,tx-bps=1,tx-bps=2", `duplicate nat network option "tx-bps"`},
 		{"nat,rx-bps=1,rx-bps=2", `duplicate nat network option "rx-bps"`},
+		{"nat,eth0-delay", `option "eth0-delay" must use key=value syntax`},
+		{"nat,eth0-delay=", `option "eth0-delay" must not be empty`},
+		{"nat,eth0-delay=100", `invalid nat network option eth0-delay="100": want a duration`},
+		{"nat,eth0-delay=1s,eth0-delay=2s", `duplicate nat network option "eth0-delay"`},
+		{"nat,eth0-tx-bps=-1", `invalid nat network option eth0-tx-bps="-1": want a non-negative integer`},
+		{"nat,eth0-rx-bps=1k", `invalid nat network option eth0-rx-bps="1k": want a non-negative integer`},
+		{"nat,eth0-tx-bps=1,eth0-tx-bps=1", `duplicate nat network option "eth0-tx-bps"`},
+		{"nat,capture", `option "capture" must use key=value syntax`},
+		{"nat,capture=", `option "capture" must not be empty`},
+		{"nat,capture=a,capture=b", `duplicate nat network option "capture"`},
 		{"nat,unknown=1", `unknown nat network option "unknown"`},
 		{"wg,conf", `option "conf" must use key=value syntax`},
 		{"wg,conf=", `option "conf" must not be empty`},
@@ -382,6 +395,54 @@ func TestParseNATAndWireGuardNetworkSpecs(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("parseNetworkSpec(%q) error = %q, want %q", tc.in, err, tc.want)
+		}
+	}
+}
+
+// The options for eth0 set its link and its capture on run and restore. A capture replaces the file at its first
+// write, so a command that fails before the start of the sandbox keeps the file.
+func TestEth0Options(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "a,b.pcap")
+	const old = "the old capture"
+	if err := os.WriteFile(file, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	arg := `-net=nat,eth0-tx-bps=1,eth0-rx-bps=2,eth0-delay=150ms,capture="` + file + `"`
+	verify := func(cfg gvx.Config, code int, done bool, stderr string) {
+		t.Helper()
+		if done || code != 0 || stderr != "" || cfg.Eth0Link != (gvx.Eth0Link{TXBPS: 1, RXBPS: 2, Delay: 150 * time.Millisecond}) || cfg.Eth0Capture == nil {
+			t.Fatalf("%s gives the code %d, done %t, the link %+v, and the capture %v; errors %q", arg, code, done, cfg.Eth0Link, cfg.Eth0Capture, stderr)
+		}
+		if got, err := os.ReadFile(file); string(got) != old {
+			t.Errorf("before the start, the capture file has %q, %v", got, err)
+		}
+		for _, text := range []string{"new ", "data"} {
+			if _, err := io.WriteString(cfg.Eth0Capture, text); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := cfg.Eth0Capture.(*captureFile).file.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.ReadFile(file); string(got) != "new data" {
+			t.Errorf("the capture file has %q, %v", got, err)
+		}
+		if err := os.WriteFile(file, []byte(old), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run, code, done, errs := parse(t, arg, "-image=x")
+	verify(run.cfg, code, done, errs)
+	var stderr bytes.Buffer
+	restore, code, done := parseRestoreArgs([]string{"-checkpoint-dir", t.TempDir(), arg}, nil, io.Discard, &stderr)
+	verify(restore.cfg, code, done, stderr.String())
+
+	for _, tc := range [][2]string{
+		{"-net=nat,eth0-delay=11s", "the delay of eth0 11s is not between 0 and 10s"},
+		{"-net=nat,eth0-tx-bps=1000000000001", "the TX speed of eth0 1000000000001 exceeds"},
+	} {
+		if _, code, done, stderr := parse(t, tc[0], "-image=x"); !done || code == 0 || !strings.Contains(stderr, tc[1]) {
+			t.Errorf("%s gives the code %d, done %t, and the errors %q; want %q", tc[0], code, done, stderr, tc[1])
 		}
 	}
 }
@@ -993,5 +1054,34 @@ func TestRunFlagsMountNoAtime(t *testing.T) {
 				t.Fatalf("parse(--mount %q) = (code=%d, done=%v, stderr=%q), want code 2 containing %q", tc.spec, code, done, stderr, tc.wantErr)
 			}
 		})
+	}
+}
+
+// A run whose published port is in use keeps the capture of an earlier run. That run can still write it.
+func TestCaptureStaysAfterFailedStart(t *testing.T) {
+	if runtime.GOOS == "darwin" { // the other systems have systrap
+		hvtest.Require(t)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	elf, err := testelf.BuildGuestELF64(runtime.GOARCH, 0, "hello\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	bin, file := filepath.Join(dir, "hello"), filepath.Join(dir, "a.pcap")
+	const old = "an earlier capture"
+	if err := errors.Join(os.WriteFile(bin, elf, 0o700), os.WriteFile(file, []byte(old), 0o600)); err != nil {
+		t.Fatal(err)
+	}
+	res := runCLIArgs(t, nil, "run", "--allow-unconfined-systrap", "-lockdown=false", "-net=nat,capture="+file, "-p", ln.Addr().String()+":80", "-bin", bin)
+	if res.code == 0 || !strings.Contains(res.stderr, "bind tcp "+ln.Addr().String()) {
+		t.Fatalf("the run gives the code %d and %q, want the port in use", res.code, res.stderr)
+	}
+	if got, err := os.ReadFile(file); string(got) != old || err != nil {
+		t.Errorf("after the failed start, the capture file has %q, %v", got, err)
 	}
 }

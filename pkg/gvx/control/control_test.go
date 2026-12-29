@@ -157,6 +157,19 @@ func TestV2HandshakeAuthAndPolicy(t *testing.T) {
 	}
 }
 
+// An old server ignores the fields of resource.update that it does not know. So the client refuses them.
+func TestUpdateNeedsFeature(t *testing.T) {
+	for field, other := range map[string]string{
+		"eth0_tx_bps": FeatureNetQoS, "eth0_rx_bps": FeatureNetQoS, "eth0_delay_usec": FeatureNetQoS,
+		"net_tx_bps": FeatureEth0Link, "net_rx_bps": FeatureEth0Link,
+	} {
+		c := &Client{features: []string{other}}
+		if _, err := c.OpenStream(t.Context(), MethodResourceUpdate, map[string]int{field: 1}); !IsCode(err, CodeUnsupported) {
+			t.Errorf("%s with only the feature %s gives %v, want %s", field, other, err, CodeUnsupported)
+		}
+	}
+}
+
 func TestLegacyV1CheckpointCompatibility(t *testing.T) {
 	handler := &testHandler{}
 	ep, _, _ := startTestServer(t, "127.0.0.1:0", ListenOptions{}, ServerConfig{
