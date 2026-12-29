@@ -321,14 +321,18 @@ func (a *attrBuilder) nest(typ uint16, fn func()) {
 	binary.NativeEndian.PutUint16(a.b[start:], uint16(len(a.b)-start))
 }
 
-// ipaddr adds an address as the nested attribute typ.
+// ipaddr adds an address as the nested attribute typ. Like Linux's
+// nla_put_ipaddr4 and nla_put_ipaddr6, which use nla_put_in_addr and
+// nla_put_in6_addr, the inner address carries no NLA_F_NET_BYTEORDER flag in a
+// reply, although a request must set it (parseIPAddr). Readers such as
+// vishvananda/netlink match the plain type and drop the address otherwise.
 func (a *attrBuilder) ipaddr(typ uint16, family uint8, addr ipset.Addr) {
 	a.nest(typ, func() {
 		if family == ipset.FamilyIPv6 {
-			a.put(ipsetAttrIPAddrV6|nlaFNetByteorder, addr[:])
+			a.put(ipsetAttrIPAddrV6, addr[:])
 			return
 		}
-		a.put(ipsetAttrIPAddrV4|nlaFNetByteorder, addr[:4])
+		a.put(ipsetAttrIPAddrV4, addr[:4])
 	})
 }
 
@@ -1023,10 +1027,10 @@ func putHead(a *attrBuilder, h *ipset.Head) {
 		if h.HasBitmask {
 			a.nest(ipsetAttrBitmask, func() {
 				if h.Bitmask[4]|h.Bitmask[5]|h.Bitmask[6]|h.Bitmask[7]|h.Bitmask[8] == 0 && h.Bitmask[15] == 0 && h.Bitmask[9] == 0 {
-					a.put(ipsetAttrIPAddrV4|nlaFNetByteorder, h.Bitmask[:4])
+					a.put(ipsetAttrIPAddrV4, h.Bitmask[:4])
 					return
 				}
-				a.put(ipsetAttrIPAddrV6|nlaFNetByteorder, h.Bitmask[:])
+				a.put(ipsetAttrIPAddrV6, h.Bitmask[:])
 			})
 		}
 		if h.Netmask != 0 {

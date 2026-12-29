@@ -22,6 +22,7 @@ This file records the observable changes of each `gvx` release. The release work
 - `SO_ORIGINAL_DST` finds IPv4 connections that an IPv6 socket accepted.
 - `nftables` messages apply to the network namespace in which the netlink socket was opened, not to the namespace of the sending task.
 - `NETLINK_ROUTE` link, address, and route dumps (`RTM_GETLINK`, `RTM_GETADDR`, `RTM_GETROUTE` with `NLM_F_DUMP`) are sent in chunks, one datagram for each read, as Linux does. They were one datagram, so a reader with a one-page buffer got a truncated answer once the links took more than a page. Go's `net.Interfaces()` then failed with `route ip+net: netlinkrib: invalid argument`, and `tailscaled` exited at start on a `k3s` node with about 60 `veth` links.
+- `ipset` list and header replies write the inner address (`IPSET_ATTR_IPADDR_IPV4`, `IPSET_ATTR_IPADDR_IPV6`) without `NLA_F_NET_BYTEORDER`, as Linux does (`nla_put_in_addr`). With the flag, `vishvananda/netlink` dropped every listed address, and Istio's ambient CNI agent failed to remove pods with `failed to delete IP <nil> from ipset istio-inpod-probes-v4: invalid protocol`. Requests still need the flag.
 
 ### Fixes and Tooling
 
