@@ -72,12 +72,12 @@ type HelperProcess struct {
 	name string
 	pid  int
 
-	mu      sync.Mutex
-	proc    windows.Handle
-	job     windows.Handle
-	closed  bool
-	doneCh  chan struct{}
-	waitErr error
+	mu        sync.Mutex
+	proc      windows.Handle
+	job       windows.Handle
+	closeOnce sync.Once
+	doneCh    chan struct{}
+	waitErr   error
 	// killed is set before Kill ends the process. A helper that exits with
 	// HelperKillExitCode by itself is not reported as killed.
 	killed atomic.Bool
@@ -576,36 +576,30 @@ func (h *HelperProcess) Kill() error {
 	return nil
 }
 
-// Close terminates the helper if still running, waits until exit, and closes
-// its Windows Job Object and process handles.
+// Close terminates the job, waits for the helper to exit, and closes its
+// handles. Concurrent callers wait for job teardown, not just helper exit.
 func (h *HelperProcess) Close() error {
 	if h == nil {
 		return nil
 	}
-	h.mu.Lock()
-	if h.closed {
-		h.mu.Unlock()
+	var killErr error
+	h.closeOnce.Do(func() {
+		killErr = h.Kill()
 		<-h.doneCh
-		return nil
-	}
-	h.closed = true
-	h.mu.Unlock()
 
-	killErr := h.Kill()
-	<-h.doneCh
+		h.mu.Lock()
+		job := h.job
+		proc := h.proc
+		h.job = 0
+		h.proc = 0
+		h.mu.Unlock()
 
-	h.mu.Lock()
-	job := h.job
-	proc := h.proc
-	h.job = 0
-	h.proc = 0
-	h.mu.Unlock()
-
-	if job != 0 {
-		_ = windows.CloseHandle(job)
-	}
-	if proc != 0 {
-		_ = windows.CloseHandle(proc)
-	}
+		if job != 0 {
+			_ = windows.CloseHandle(job)
+		}
+		if proc != 0 {
+			_ = windows.CloseHandle(proc)
+		}
+	})
 	return killErr
 }

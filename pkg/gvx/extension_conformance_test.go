@@ -548,6 +548,40 @@ func TestExtensionTeardownOutcomesAndClosingGuard(t *testing.T) {
 	}
 }
 
+func TestPlatformCloseFailureReapsExtensionHelpers(t *testing.T) {
+	for _, name := range []string{"unbound", "bound"} {
+		t.Run(name, func(t *testing.T) {
+			exe, env := testHelperBinary(t, "GVX_EXT_TEST_HELPER=1")
+			hp, err := spawnHelperProcess(t.Context(), HelperSpec{
+				Name: "close-failure", Path: exe, Env: env,
+				Args: []string{"-test.run=^TestExtensionHelperProcess$"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = hp.Close() })
+			sb := &Sandbox{}
+			if name == "bound" {
+				sb = makeTestSandboxWithExt("worker", true, nil)
+			}
+			failure := errors.New("platform teardown failed")
+			sb.plat = &fakeClosePlatform{err: failure}
+			sb.extHelpers = []*HelperProcess{hp}
+			if err := sb.Close(); !errors.Is(err, failure) {
+				t.Fatalf("Close = %v, want platform failure", err)
+			}
+			select {
+			case <-hp.Done():
+			default:
+				t.Fatal("Close returned with a live helper")
+			}
+			if err := sb.Close(); !errors.Is(err, failure) {
+				t.Fatalf("second Close = %v, want original failure", err)
+			}
+		})
+	}
+}
+
 type fakeClosePlatform struct {
 	platform.Platform
 	closeCalls atomic.Int32
