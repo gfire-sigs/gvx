@@ -392,6 +392,15 @@ func spawnCkptPeerTask(t *testing.T, h *ckptTaskHarness) *ckptTaskHarness {
 
 func startCkptPeerTask(t *testing.T, h *ckptTaskHarness, initialCgroups map[kernel.Cgroup]struct{}) *ckptTaskHarness {
 	t.Helper()
+	peer, err := tryStartCkptPeerTask(t, h, initialCgroups)
+	if err != nil {
+		t.Fatalf("CreateProcess(peer): %v", err)
+	}
+	return peer
+}
+
+func tryStartCkptPeerTask(t *testing.T, h *ckptTaskHarness, initialCgroups map[kernel.Cgroup]struct{}) (*ckptTaskHarness, error) {
+	t.Helper()
 	k := h.k
 	sctx := k.SupervisorContext()
 	plat := k.Platform.(*ckptTestPlatform)
@@ -422,13 +431,13 @@ func startCkptPeerTask(t *testing.T, h *ckptTaskHarness, initialCgroups map[kern
 		Origin:               kernel.OriginExec,
 	})
 	if err != nil {
-		t.Fatalf("CreateProcess(peer): %v", err)
+		return nil, err
 	}
 	plat.mu.Lock()
 	pctx := plat.contexts[len(plat.contexts)-1]
 	plat.mu.Unlock()
 	tg.Leader().Start(tid)
-	return &ckptTaskHarness{k: k, task: tg.Leader(), pctx: pctx}
+	return &ckptTaskHarness{k: k, task: tg.Leader(), pctx: pctx}, nil
 }
 
 type ckptBytesReaderAt struct{ *bytes.Reader }

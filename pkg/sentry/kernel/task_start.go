@@ -197,6 +197,18 @@ func (ts *TaskSet) NewTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 // +checklocksexclude:ts.mu
 // +checklocksexclude:cfg.ThreadGroup.signalHandlers.mu
 func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) {
+	// An explicit initial set must assign at most one node per hierarchy,
+	// including named hierarchies without controllers.
+	if len(cfg.InitialCgroups) > 1 {
+		seen := make(map[uint32]struct{}, len(cfg.InitialCgroups))
+		for cg := range cfg.InitialCgroups {
+			id := cg.HierarchyID()
+			if _, ok := seen[id]; ok {
+				return nil, linuxerr.EINVAL
+			}
+			seen[id] = struct{}{}
+		}
+	}
 	srcT := TaskFromContext(ctx)
 	tg := cfg.ThreadGroup
 	image := cfg.TaskImage

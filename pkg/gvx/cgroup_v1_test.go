@@ -19,6 +19,7 @@ import (
 	"slices"
 	"testing"
 
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/fspath"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/cgroupfs"
@@ -109,6 +110,10 @@ func TestNamedCgroupV1TaskMembership(t *testing.T) {
 	member, err = rootCG.Walk(ctx, vfsObj, fspath.Parse(memberPath))
 	if err != nil {
 		t.Fatalf("walk to %s: %v", memberPath, err)
+	}
+	conflict := map[kernel.Cgroup]struct{}{member: {}, effective: {}}
+	if _, err := tryStartCkptPeerTask(t, h, conflict); !linuxerr.Equals(linuxerr.EINVAL, err) {
+		t.Fatalf("initial nodes in the same hierarchy: got %v, want EINVAL", err)
 	}
 	for _, task := range []*kernel.Task{h.task, peer} {
 		if err := task.MigrateCgroup(member); err != nil {
