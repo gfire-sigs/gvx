@@ -28,6 +28,7 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/usermem"
+	"z.gfire.dev/gvx/pkg/waiter"
 )
 
 // registerFiles registers fds as the fixed files of the ring.
@@ -225,6 +226,7 @@ func newRingWatch(r *ringRig) (*ringWatch, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer efd.DecRef(r.task) // The task's FD table holds the reference used by ringWatch.
 	fd, err := r.task.NewFDFrom(0, efd, kernel.FDFlags{})
 	if err != nil {
 		return nil, err
@@ -260,6 +262,28 @@ func (w *ringWatch) wait() error {
 	}
 	if n != 1 {
 		return fmt.Errorf("epoll_wait on the ring = %d events, want 1", n)
+	}
+	return nil
+}
+
+// runTaskWorkNotify wakes ring pollers before signaling the eventfd. A second
+// level-triggered epoll_wait on the ring does not order the eventfd read.
+func (w *ringWatch) readNotification(task *kernel.Task) error {
+	entry, ch := waiter.NewChannelEntry(waiter.EventIn)
+	if err := w.eventFD.EventRegister(&entry); err != nil {
+		return fmt.Errorf("watch the eventfd: %w", err)
+	}
+	defer w.eventFD.EventUnregister(&entry)
+	if w.eventFD.Readiness(waiter.EventIn)&waiter.EventIn == 0 {
+		select {
+		case <-ch:
+		case <-time.After(2 * time.Second):
+			return fmt.Errorf("timed out waiting for the ring eventfd")
+		}
+	}
+	var count [8]byte
+	if _, err := w.eventFD.Read(task, usermem.BytesIOSequence(count[:]), vfs.ReadOptions{}); err != nil {
+		return fmt.Errorf("read the eventfd: %w", err)
 	}
 	return nil
 }
@@ -318,14 +342,12 @@ func TestIOUringDeferredTaskWorkNotifies(t *testing.T) {
 				return err
 			})
 			wg.Wait()
-			defer w.eventFD.DecRef(sctx)
 			h.run(t, func(task *kernel.Task) error {
 				if err := w.wait(); err != nil {
 					return err
 				}
-				var count [8]byte
-				if _, err := w.eventFD.Read(task, usermem.BytesIOSequence(count[:]), vfs.ReadOptions{}); err != nil {
-					return fmt.Errorf("read the eventfd: %w", err)
+				if err := w.readNotification(task); err != nil {
+					return err
 				}
 				return w.r.expectNext("READ", 1, cqeWant{res: 7})
 			})

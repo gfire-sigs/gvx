@@ -713,6 +713,13 @@ func validateSQPollForSave(sctx context.Context, r *Ring, sp *sqPoll) {
 
 func scrubRingMMsForSave(sctx context.Context, r *Ring, invalidated map[*mm.MemoryManager]struct{}, invalidatedMappables map[memmap.Mappable]struct{}) error {
 	var liveMMs []*mm.MemoryManager
+	// Keep r.account.mm intact even after the creator exits (users == 0) so
+	// two rings from the same exited process still match across checkpoint and
+	// restore; MemoryManager.DecUsers already cleared its mappings and AS.
+	if m := r.account.mm; m != nil && m.IncUsers() {
+		liveMMs = append(liveMMs, m)
+		m.DecUsers(sctx)
+	}
 	r.tableMu.Lock()
 	for _, slot := range r.bufs.slots {
 		if slot == nil || slot.buf == nil || slot.buf.mm == nil {

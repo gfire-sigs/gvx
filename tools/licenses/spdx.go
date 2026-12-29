@@ -44,6 +44,7 @@ var referenceFileIDs = []struct{ file, id string }{
 	{"ISC.txt", "ISC"},
 	{"MIT.txt", "MIT"},
 	{"MPL-2.0.txt", "MPL-2.0"},
+	{"Zlib.txt", "Zlib"},
 }
 
 // reference is one well-known license text in matching form.

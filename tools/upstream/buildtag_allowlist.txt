@@ -60,6 +60,11 @@ seam pkg/sentry/fsimpl/overlay/overlay.go
 # to an underlying layer mount.
 # RmdirAt and UnlinkAt check MayExec before lookup and MayWrite after lookup.
 seam pkg/sentry/fsimpl/overlay/filesystem.go
+# Only kernfs rmdir accepts a missing mount namespace. Reject it before
+# deleting an entry in callers that require a namespace reference.
+seam pkg/sentry/fsimpl/gofer/filesystem.go
+seam pkg/sentry/fsimpl/kernfs/filesystem.go
+seam pkg/sentry/fsimpl/tmpfs/filesystem.go
 seam pkg/sentry/fsimpl/overlay/regular_file.go
 # PrepareSave drains and latches fs.unused closed until BeforeResume
 # (pkg/sentry/fsimpl/overlay/dentry_cache_xplat.go).
@@ -176,6 +181,9 @@ seam pkg/sentry/kernel/task.go
 # to its caller.
 seam pkg/sentry/kernel/task_run.go
 seam pkg/sentry/kernel/task_sched.go
+# Reject multiple initial nodes in one hierarchy. A child commits its PID
+# reservation only if it joined the charged v1 cgroup.
+seam pkg/sentry/kernel/task_start.go
 # Timekeeper tracks lastRefreshResets and resetCounter across update and
 # endRestore and invokes prepareClockUpdate, clockVDSOEnabled, and
 # maybeRefreshAfterClockReset (pkg/sentry/kernel/timekeeper_s2idle_xplat.go).
@@ -418,6 +426,14 @@ linux-only pkg/sentry/platform/kvm/
 seam pkg/sentry/platform/kvm/bluepill_arm64.go
 seam pkg/sentry/platform/kvm/bluepill_arm64.s
 seam pkg/sentry/platform/kvm/kvm_arm64.go
+# Retry interrupted vvar probes and distinguish invalid regions from slot exhaustion.
+seam pkg/sentry/platform/kvm/kvm_arm64_unsafe.go
+seam pkg/sentry/platform/kvm/bluepill_fault.go
+# Resume arm64 EL0 system-register and wait traps without dispatching syscalls.
+seam pkg/sentry/platform/kvm/machine_arm64_unsafe.go
+# Pass the task context to the architecture switch for guest CPU profile lookup.
+seam pkg/sentry/platform/kvm/context.go
+seam pkg/sentry/platform/kvm/machine_amd64.go
 linux-only pkg/sentry/platform/ptrace/
 linux-only pkg/sentry/platform/slimvm/ amd64
 # systrap: imports pkg/hostsyscall. The _windows, _darwin, and _xplat siblings supply the other hosts.
@@ -560,6 +576,10 @@ seam pkg/sentry/kernel/shm/shm_state_autogen.go
 # ioctls to pkg/sentry/fsimpl/devpts/vmin_xplat.go.
 seam pkg/sentry/fsimpl/devpts/master.go
 seam pkg/sentry/fsimpl/devpts/replica.go
+
+# Content seam: Terminal.OpenTTY opens a replica from a context without a task,
+# such as an io_uring worker, and takes the credentials from that context.
+seam pkg/sentry/fsimpl/devpts/terminal.go
 
 # Host NVIDIA GPU proxy code is unused by gvx sandboxes on all platforms.
 # Gate it behind linux && nvproxy with Tier 2 xplat helpers in proc, nvconf,

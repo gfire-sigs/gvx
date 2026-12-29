@@ -917,10 +917,11 @@ func (s *Sandbox) closeWithExtensions(attempt *closeAttempt, stopTimeout time.Du
 					}
 				}
 				extErr := s.closeBoundExtensions(false)
+				helperErr := s.closeExtensionHelpers()
 				s.mu.Lock()
 				s.closed = true
 				s.closing = false
-				s.closeErr = errors.Join(append(errs, platErr, extErr)...)
+				s.closeErr = errors.Join(append(errs, platErr, extErr, helperErr)...)
 				err := s.closeErr
 				s.mu.Unlock()
 				attempt.err = err

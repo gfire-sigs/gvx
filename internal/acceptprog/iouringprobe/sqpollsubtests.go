@@ -22,11 +22,14 @@ import (
 	"math/rand/v2"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"z.gfire.dev/gvx/internal/acceptprog/guestcpu"
 )
 
 const sqPollWait = 3 * time.Second
@@ -108,6 +111,15 @@ func testSQPollNeedWakeup(g *opRig) error {
 }
 
 func testSQPollSQWait(g *opRig) error {
+	// A signal can end SQ_WAIT successfully while the queue is still full.
+	// This case tests the space wakeup, not Go's preemption interrupt.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	unblock, err := guestcpu.BlockSignals(syscall.SIGURG)
+	if err != nil {
+		return err
+	}
+	defer unblock()
 	// A sleeping poller does not consume the SQEs, so the SQ becomes full.
 	if err := waitNeedWakeup(g.probeRing, sqPollWait); err != nil {
 		return err

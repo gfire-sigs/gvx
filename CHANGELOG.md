@@ -28,6 +28,32 @@ This file records the observable changes of each `gvx` release. The release work
 
 - Update `golang.org/x/net` to v0.64.0, `google.golang.org/grpc` to v1.83.1 and containerd to v2.1.9 for published security fixes. containerd stays on 2.1 because 2.2 changes the shim and runtime-spec APIs that `pkg/shim` and `runsc/cgroup` use.
 
+## [v0.45.10022026122900] - 2026-12-29
+
+- On arm64, KVM no longer repeats a system call when a guest reads a CPU ID register or executes a trapped `WFI` or `WFE`. Unsupported system register accesses raise `SIGILL` at the faulting instruction.
+- A signal during KVM startup on arm64 no longer causes a spurious "out of slots" crash.
+- If platform shutdown fails, `Sandbox.Close` still stops and waits for extension helpers. On Windows, concurrent calls to `HelperProcess.Close` now all wait for the job and process handles to close.
+
+You can restore checkpoints from `v0.45.10012026122900`.
+
+## [v0.45.10012026122900] - 2026-12-29
+
+Finish or restart workloads before upgrading. Changes to the cgroup registry's saved layout prevent this build from restoring older checkpoints, even if the workload didn't use cgroup v1.
+
+Updated gVisor to `release-20261229.0` (`bd9b8da28e`). Removing an empty `kernfs` directory from a context without a mount namespace no longer panics. A mount point in the caller's namespace still blocks removal with `EBUSY`.
+
+For embedders that register cgroup v1, children inherit named hierarchies even when no controller is attached. If a hierarchy retires during task creation, a child that doesn't join it no longer counts toward its PID limit.
+
+## [v0.45.10002026122600] - 2026-12-28
+
+Checkpoints from earlier builds won't load in this release. The saved state of `io_uring` rings and poll requests changed. Finish or restart those workloads before upgrading.
+
+- `gvx-viewer` displays a guest VNC screen and supports Windows multi-touch through the sandbox control socket. With `-android`, you can start the viewer during boot, follow display rotation, open a browser control panel and drop files or APKs into the guest.
+- `IORING_REGISTER_CLONE_BUFFERS` accepts destination offsets and replacement ranges as in Linux 6.18.14. A ready multishot poll posts its first completion through task work unless it runs directly on the SQPOLL thread. Worker `OPENAT` requests can open `/dev/pts/N` without acquiring a controlling terminal.
+- The engine and guest benchmarks can measure `io_uring` separately or compare it with ordinary system calls. The comparison is opt-in.
+- Windows `systrap` on amd64 preserves AVX and AVX-512 registers across interrupts and signal returns. Forced stops no longer carry the single-step flag into a syscall trampoline's register save.
+- The viewer has its own third-party notices, including the B612 fonts under the SIL Open Font License 1.1. `rungvx license` continues to list runtime dependencies only.
+
 ## [v0.44.10022026122600] - 2026-12-27
 
 - Linux backing memfds are now created with `MFD_CLOEXEC`. SDK helpers and other children no longer inherit them across `exec`.

@@ -55,7 +55,7 @@ Three layouts were compared against the 5.0% audit gate (`touched=102/2544`, 4.0
 | (b) | New Tier 1 package `pkg/sentry/iouring`; syscalls rebound in `table_xplat.go`; opcode bodies in `pkg/sentry/syscalls/linux/iouring_ops_*_xplat.go`. | 0 | Selected. |
 | (c) | Whole engine in `pkg/sentry/syscalls/linux/*_xplat.go`. | 0 | Rejected. One upstream package would hold about 13,000 `gvx` lines, and its Tier 2 rule would admit nearly every Sentry package. |
 
-The only Tier 3 edit is a two-line seam in `pkg/sentry/kernel/task_run.go` (milestone M4). `tools/upstream/buildtag_allowlist.txt` already registers that file (`seam pkg/sentry/kernel/task_run.go`), so the audit count stays at 102. `iouringfs.go`, `sys_iouring.go`, `linux64.go`, and `pkg/abi/linux/iouring.go` stay pristine. The upstream `iouringfs` package and `IOUringSetup`/`IOUringEnter` remain compiled because `linux64.go` names them; no `gvx` path calls them after M1.
+Two Tier 3 files supply hooks outside the engine: `pkg/sentry/kernel/task_run.go` for task exit and exec, and `pkg/sentry/socket/control/control.go` for `DenySCMRights`. The upstream `iouringfs` package, `IOUringSetup` and `IOUringEnter` still compile because `linux64.go` references them. The gvx syscall table dispatches to the new engine.
 
 ### 2.2 File Map
 
@@ -71,7 +71,7 @@ The table lists every file the plan creates or edits. "Cost" counts audit budget
 | `pkg/sentry/iouring/{link,timeout,cancel}.go` | 1 | Chains, drain, timeouts, cancellation, sync cancel, clock. | M5 | 0 |
 | `pkg/sentry/iouring/poll.go` | 1 | `POLL_ADD`, `POLL_REMOVE`, multishot and level polls. | M6 | 0 |
 | `pkg/sentry/iouring/{files,rsrc}.go` | 1 | Fixed file table, direct descriptors, resource nodes and tags. | M7a | 0 |
-| `pkg/sentry/iouring/buffers.go` | 1 | Fixed buffers and buffer cloning. | M7b | 0 |
+| `pkg/sentry/iouring/{buffers,ring_account}.go` | 1 | Fixed buffers, creator accounts, and buffer cloning. | M7b | 0 |
 | `pkg/sentry/iouring/{personality,restrict,ringfd,iowq}.go` | 1 | Personalities, restrictions, registered ring descriptors, worker limits. | M7c | 0 |
 | `pkg/sentry/iouring/pbuf.go` | 1 | Legacy provided buffers and buffer rings. | M8 | 0 |
 | `pkg/sentry/iouring/msgring.go` | 1 | `MSG_RING` and `REGISTER_SEND_MSG_RING`. | M11 | 0 |
@@ -101,6 +101,8 @@ The table lists every file the plan creates or edits. "Cost" counts audit budget
 | `pkg/rungvx/run_flags.go`, `docs/cli.md` | 1 | `-io-uring` flag and its CLI row. | M2 | 0 |
 | `internal/acceptprog/iouringprobe/*`, `internal/acceptprog/acceptprog.go` | 1 | Guest probe and `BuildIOUringProbe`. | M2, then one file per milestone | 0 |
 | `e2e/iouring_*_e2e_test.go` | 1 | Backend-matrix tests and the conformance gate. | M2 to M14 | 0 |
+| `pkg/sentry/syscalls/linux/iouring_bench_*_test.go` | 2 | Engine benchmarks. | M14 | 0 |
+| `internal/acceptprog/microbench/{iouring,window}.go`, `scripts/bench/iouring-compare.sh` | 1 | Guest benchmarks and their report. | M14 | 0 |
 | `tools/upstream/{boundaries.go,file_mask.txt}`, `tools/gostateify/{packages.txt,stateify/tier.go}`, `.github/workflows/ci.yml` | 1 | Rules, prefixes, and CI package list. | M1, M3 | 0 |
 
 ### 2.3 Syscall Table Binding
@@ -271,6 +273,17 @@ On a pollable file without either flag, Linux also clears `REQ_F_APOLL_MULTISHOT
 
 Once armed, a pollable request keeps its `waiter.Entry` registered across task-work retries until finalization. Before each retry `Issue`, the engine clears its woken flag. On `ErrWouldBlock`, it republishes `Armed` and re-reads that flag without re-testing level `Readiness`.
 
+A multishot `POLL_ADD` can find its file ready while it arms or while `POLL_REMOVE` updates its events. `queueReadyPoll` then queues task work instead of posting the CQE, as Linux `__io_arm_poll_handler` does through `__io_poll_execute`. The CQE therefore follows the CQEs of its submission. On a `DEFER_TASKRUN` ring it appears only after `GETEVENTS`. The queued work sets `IORING_SQ_TASKRUN` and signals the registered eventfd at once.
+
+| State When Task Work Runs | Events in the CQE |
+| :--- | :--- |
+| No wake and no failed `POLL_REMOVE` or update since arming | The events of the arming, plus any that the file reports now. |
+| A wake or a failed `POLL_REMOVE` or update since arming | The events that the file reports now. Without one, the request posts no CQE and stays armed. |
+
+While task work for a request is queued, `POLL_REMOVE` fails with `EALREADY`, as in `io_poll_disarm`. This also applies to task work that a wake or a post-checkpoint rescan queued. On a `DEFER_TASKRUN` ring, an idle armed `POLL_ADD` is queued for that rescan after resume or restore (Section 9.1), so `POLL_REMOVE` returns `EALREADY` until `GETEVENTS` drains it. A failed removal or update clears the saved arming mask without touching `req.woken`, leaving the request armed so a removal after that task work succeeds. `ASYNC_CANCEL` completes it with `ECANCELED` and drops the pending CQE. A one-shot request that is ready completes during the submission.
+
+A ready multishot `POLL_ADD` or `POLL_REMOVE` update that runs directly on the SQPOLL poller posts its CQE while it arms or updates instead. One that runs off the poller (as a linked successor, behind `IOSQE_IO_DRAIN`, or via `IOSQE_ASYNC` on a `POLL_REMOVE` update) queues task work on the owner task. Section 11.7 records the difference from Linux.
+
 ### 3.3 Task Work Delivery Modes
 
 A readiness callback appends the request to the owner's `taskCtx.pending` list and registers one `kernel.TaskWorker` per task with `Task.RegisterWork`. The kernel runs that worker before the task returns to user space, as it does for Linux `task_work`. The setup flags choose whether the engine also interrupts the owner.
@@ -303,7 +316,7 @@ Each request captures an identity at submit time, which also satisfies `IORING_F
 
 The worker context implements `context.Context` and `context.Blocker`. `Value` returns the captured credentials, root, working directory, mount namespace, PID, UTS, IPC, and network namespaces, and limits, and delegates kernel-wide keys to `Kernel.SupervisorContext()`. `CtxCanTrace` returns `false` off-task, so `/proc/[pid]` files that require a ptrace decision fail on SQPOLL and `IOSQE_ASYNC` paths. It never reads the owner task, so a worker survives owner exit. `Block`, `BlockOn`, and `BlockWithTimeout` return `linuxerr.ErrInterrupted` when the request is cancelled, so a FIFO open or a blocked `rpcfs` call stops on cancellation. They also return it after a checkpoint quiesce interrupts the worker softly (Section 9.2).
 
-A held memory manager keeps the address space alive after the owner exits or calls `execve`. Task work compares the request's memory manager with `Task.MemoryManager()` and completes a mismatched request with `ECANCELED`, which covers `execve` without a kernel seam.
+A held memory manager keeps the address space alive after the owner exits or calls `execve`. Task work compares the request's memory manager with `Task.MemoryManager()` and completes a mismatched request with `ECANCELED`. The exec hooks in Section 3.6 also revoke requests before the descriptor table changes.
 
 ### 3.5 Worker Pool
 
@@ -465,6 +478,35 @@ Linux pins registered buffer pages. The engine instead records `(memory manager,
 
 While the registering memory manager stays live, `fork` sharers resolve fixed buffers through it, matching Linux pinned pages. After `munmap`, or after exit or `execve` drops that memory manager to zero users, later fixed I/O returns `EFAULT`. `REGISTER_CLONE_BUFFERS` shares buffer entries across rings without duplicating byte accounting.
 
+A clone follows `io_clone_buffers` in Linux v6.18.14. Cloning with a nonzero destination offset into a ring without buffers creates a table with empty leading slots. With `IORING_REGISTER_DST_REPLACE` (`DST_REPLACE`), cloning past the end of the destination table grows it. All slots, including empty ones, count against `Limits.MaxFixedBuffers`. An error leaves both the table and the slot count unchanged.
+
+`DST_REPLACE` releases only the nodes inside the destination range and posts their tag CQEs in descending slot order. An in-flight request keeps its node, so its tag CQE posts after the request completes. Slots outside the destination range keep their nodes and tags. Linux v6.18.0 to v6.18.2 dropped nodes above the range, which v6.18.3 fixed.
+
+`io_uring_register` requires `nr_args == 1` and a nonzero `arg` (`EINVAL` otherwise), and returns `EFAULT` if copying `io_uring_clone_buffers` fails. Validation then runs in this order:
+
+| Order | Condition | Error |
+| ---: | :--- | :--- |
+| 1 | Unknown flag | `EINVAL` |
+| 2 | Destination already has buffers and `DST_REPLACE` is unset | `EBUSY` |
+| 3 | Nonzero padding | `EINVAL` |
+| 4 | Registered source index out of range (`IORING_REGISTER_SRC_REGISTERED`) | `EINVAL` |
+| 5 | No usable open file at the descriptor or registered index, including `O_PATH` descriptors | `EBADF` |
+| 6 | Source descriptor is not an `io_uring` file | `EOPNOTSUPP` |
+| 7 | Another task owns the `SINGLE_ISSUER` source ring | `EEXIST` |
+| 8 | Source and destination rings have different creator accounts (user or address space) | `EINVAL` |
+| 9 | Nonzero `src_off` or `dst_off` with `nr == 0` | `EINVAL` |
+| 10 | Source ring has no fixed buffer table | `ENXIO` |
+| 11 | Count `nr` exceeds the source table length | `EINVAL` |
+| 12 | Source range exceeds the source table or wraps `uint32`, or destination range wraps `uint32` | `EOVERFLOW` |
+| 13 | Destination range exceeds 16,384 slots | `EINVAL` |
+| 14 | Sandbox has too few free slots in `Limits.MaxFixedBuffers` | `ENOMEM` |
+
+Linux releases before v6.18.14 check the destination range (rows 12 and 13) before checking the source table and source range (rows 10 to 12). When `IORING_REGISTER_SRC_REGISTERED` is set and the calling task has no registered ring table, `LookupRegisteredRing` returns `EBADF` rather than Linux's `EINVAL` (Section 11.7).
+
+`Ring.account` records the creator for row 8: the address space, and the real user unless the creator held `CAP_IPC_LOCK` in the root user namespace. It never changes. Cloning between a ring created before `execve` and one created after it therefore fails because `execve` replaces the address space. Two rings created by processes or threads sharing an address space and a matching user account can clone, regardless of which process calls `REGISTER_CLONE_BUFFERS`. The engine still charges each buffer to the task that registers it.
+
+A clone between two rings snapshots the source table under the source ring's `tableMu` and updates the destination table under the destination ring's `tableMu` (Invariant I8). A self-clone holds `Ring.tableMu` across both steps, so a concurrent `UNREGISTER_BUFFERS` runs either before or after it.
+
 ### 5.3 Provided Buffers
 
 Legacy groups (`PROVIDE_BUFFERS`, `REMOVE_BUFFERS`) store `(addr, len, bid)` lists. Buffer rings (`REGISTER_PBUF_RING`) use guest memory at `ring_addr`, or engine-allocated memory mapped at the `IORING_OFF_PBUF_RING` offset when `IOU_PBUF_RING_MMAP` is set. The head index is private; the guest owns the tail. A selected buffer that the body does not consume returns to its group, so a waiting request holds a buffer only after partial progress with `MSG_WAITALL`. The opcodes differ in two points, as in Linux.
@@ -544,6 +586,7 @@ The table orders the engine locks and the upstream locks that the engine takes w
 
 | Rank | Lock | Type | Protects |
 | ---: | :--- | :--- | :--- |
+| 0 | `Ring.registerMu` | `sync.RWMutex` | Serializes `REGISTER_ENABLE_RINGS` and `REGISTER_RESTRICTIONS` against other register operations while `IORING_SETUP_R_DISABLED` is active; bypassed once enabled. |
 | 1 | `Ring.submitMu` | `sync.Mutex` | `sqHead`, SQ consumption, issuer identity for `SINGLE_ISSUER`, enable state, restrictions, register operations. |
 | 2 | `Ring.tableMu` | `sync.RWMutex` | Fixed files, fixed buffers, buffer groups, personalities, eventfd registration. |
 | 3 | `Ring.mu` | `sync.Mutex` | In-flight list, link successors, drain queue, timeout lists, overflow list, `cqTail`, `sq_flags` writes. |
@@ -611,6 +654,7 @@ The lifecycle invariants below bound every wait that a guest task, callback, pol
 | LC-12 | Queued and running `laneDrop` jobs count against `MaxInflight`. A full count makes `tryReserveInflight` return `EBUSY` and parks SQPOLL pollers, and each finished job wakes parked pollers. | `TestLaneDropJobsCountAgainstMaxInflight`; review of `hasInflightRoomLocked` callers. |
 | LC-7 | Off-task drops send memory managers and descriptor tables to `lanePin` and other drops to `laneDrop`. A `laneCont` worker drops no guest file inline. A `lanePin` worker that runs `Ring.Release` inline queues SQPOLL creator references on `laneDrop`. | Review of `execcap.go` and `releaseSQPollResources`. |
 | LC-8 | Every engine goroutine starts through `goroutineTracker.spawn` or `spawnWorker`. Every foreign callback registers through a wrapper in `callbacks.go` or `wait.go`. | `checkquiesce` rejects other `go` statements, timer constructors, and direct registrations. |
+| P-1 | A multishot `POLL_ADD` with a nonzero `pollArgs.readyMask` is in `reqQueued` or on its way there, so its task work runs once without a further wake. `queueReadyPoll` is the only writer of a nonzero mask; `issuePollAddWake` and `noteBusyPollLocked` clear it (Section 3.2). | Audit of `readyMask` writes; `TestIOUringPollReadyMultishotRacesWake`, `TestPollNoteBusyRaceNeverLeavesStaleWokenOnArmedRequest`. |
 | T-1 | `releaseResources` runs once, after the last teardown reference drops (Section 3.8). | Audit of `teardownRefs` increments and `decTeardownRef` calls. |
 | M-7 | Creator pointers of an SQPOLL ring clear only when the poller is stopped and `pollerActive == 0`. Readers use an `sqIdentity` snapshot (Section 7). | `checklocks` on `sqPoll.mu`. |
 
@@ -1100,10 +1144,16 @@ The tables below record each item moved between "implement" and "refuse", and ea
 | Task-bound pollable I/O on thread exit | Task-bound pollable requests (`READ`, `RECV`, `WRITE`, `SEND` parked on pipes or sockets) cancel with `ECANCELED` immediately when the submitting thread exits. | Linux v6.12 leaves non-tracked pollable I/O armed across thread exit and completes it with `ECANCELED` on the next file wakeup (`PF_EXITING`). |
 | `ASYNC_CANCEL` and `REGISTER_SYNC_CANCEL` with `CANCEL_ALL` or `CANCEL_ANY` | Returns the exact count `N` of cancelled requests across poll, timeout, futex, waitid, and worker targets. | Linux v6.12 `__io_async_cancel` counts `io_try_cancel` calls rather than individual requests and returns `1` for `N` cancelled futex or waitid waiters. It also adds one for each other task whose io-wq worker runs a match. |
 | Cross-process fixed-buffer borrow across registering group exit | An active fixed-buffer request in a live thread group retains a transient `MemoryManager` reference (`bufMM`) on the exiting registering group until that request completes, preserving `CLONE_BUFFERS` semantics. | Pinned physical pages outlive the registering `mm_struct` without holding an `mm_users` reference. |
+| Registered ring lookup without a task ring table | `LookupRegisteredRing` (used by `IORING_ENTER_REGISTERED_RING`, `IORING_REGISTER_USE_REGISTERED_RING`, and `IORING_REGISTER_SRC_REGISTERED`) returns `EBADF` for in-range indices when the task has no registered ring table. | `io_uring_register_get_file` returns `EINVAL` when `!current->io_uring`. |
 | Multishot `POLL_ADD` on an `epoll` fd watching the ring's own `eventfd` | `vfs.EpollInstance` drops `eventUringWake`, so multishot re-fires until `cq_entries` fills and stops; the guest consumes only its own CPU. | Linux forwards `EPOLL_URING_WAKE` through `ep_poll_callback` and switches the poll to one-shot on the first self-wakeup. |
-| `POLL_ADD` event consumed before its task work runs | The task work reads the readiness of the file again. If another thread consumed the event first, the poll posts no CQE and stays armed. | `io_poll_check_events` posts the mask of the wakeup, and reads the state again only without one. |
+| `POLL_ADD` event consumed before its task work runs | After a wake, the task work reads the readiness of the file again. If another thread consumed the event first, the poll posts no CQE and stays armed. | `io_poll_check_events` posts the mask of the wakeup, and reads the state again only without one. |
+| Ready multishot `POLL_ADD` under `SQPOLL` | Direct poller submissions post the CQE while arming or updating, so a `POLL_REMOVE` later in the same batch succeeds. Off-poller linked, drained, or `IOSQE_ASYNC` update paths still queue task work on the owner task. | The thread runs task work after a batch, so the CQE of the poll follows the CQEs of its batch. A `POLL_REMOVE` in that batch fails with `EALREADY`. |
+| Idle armed `POLL_ADD` on `DEFER_TASKRUN` right after checkpoint or restore | `resumeRingNonTimers` queues every armed request for one readiness rescan, so `POLL_REMOVE` returns `EALREADY` until `GETEVENTS` drains that rescan. | CRIU does not checkpoint live rings natively. |
+| Ready multishot `POLL_ADD` on the ring's own registered `eventfd` | The queued task work does not signal the `eventfd`, because the signal would wake the same request again. The `eventfd` is signaled when the CQE is posted. | `io_req_local_work_add` signals the `eventfd` when it queues the work. |
 | Checkpoint with a blocked worker | Quiesce soft-interrupts a running worker only in the three cases of Section 9.2. These are an idempotent request, an `rpcfs` read or write, and an `O_CREAT` or `O_TRUNC` open that waits in a FIFO. For the FIFO open, `-EINTR` has the effects of a signal on the task path. The first two are requeued, or complete with their count before the save. The FIFO open completes with `-EINTR`, because a requeue would resolve its path again. Every other body runs on; if it still runs after the 5 s timeout, checkpoint fails with `ErrCheckpointIOUringBusy` and the guest resumes. A guest `fuse` daemon keeps this window open until it replies to a non-idempotent request or to the `FUSE_FLUSH` of a `CLOSE`. Otherwise only a stalled `rpcfs` peer or host call opens it (Section 9.2.5). An `OPENAT` without `O_CREAT`, `O_TRUNC`, and `O_TMPFILE` on `fuse` is requeued as in upstream, although its `FUSE_OPEN` can allocate a daemon handle (Invariant S-2). | CRIU freezes user threads and cannot checkpoint active `io_uring` instances natively. |
 | Interrupted blocking FIFO open (pre-existing upstream gVisor behavior) | `pipe.VFSPipe.Open` drops the new file description on interruption, so inotify reports `IN_CLOSE_WRITE` (`IN_CLOSE_NOWRITE` for a reader) without `IN_OPEN`. A guest `open(2)` and an `OPENAT` that quiesce completes with `-EINTR` report the same event. | `fifo_open` fails before `do_dentry_open` sets `FMODE_OPENED`, so `__fput` reports no close event. |
+| `OPENAT` of a terminal without `O_NOCTTY` | The open never sets the controlling terminal. The thread group can exit before the worker opens the file, and a dead session would then own the terminal. A guest can call `ioctl(TIOCSCTTY)` instead. | The `io-wq` worker is a thread of the submitting process. `tty_open_proc_set_tty` therefore sets the controlling terminal of a session leader without one. |
+| `OPENAT` of `/dev/tty` | The device looks up the controlling terminal of the calling task, so the open fails with `ENXIO`. A guest can open `/dev/pts/N` instead. | The worker belongs to the thread group of the submitter, so the open succeeds. |
 | Off-task write to `/proc/[pid]/comm` | `commData.Write` requires a calling task in the same thread group, so `WRITE`, `WRITEV`, `WRITE_FIXED`, and `WRITEV_FIXED` fail with `EINVAL` on SQPOLL and `IOSQE_ASYNC` paths. | `io-wq` and SQPOLL threads belong to the submitting process, so the write succeeds. |
 | `FMODE_NOWAIT` file set for `IOSQE_ASYNC` multishot | Sockets, `pipe2` pipes, `eventfd`, `timerfd`, `signalfd`, and `/dev/random` count as `FMODE_NOWAIT`. A `READ_MULTISHOT` on another pollable file without `O_NONBLOCK` attempts first. | Every other Linux file with `FMODE_NOWAIT` and a poll method also arms first. Arming first changes only the order of the first attempt and the arm. |
 | `CLOSE` that waits for a `fuse` flush | The worker holds a reference on the ring file until the flush returns (Invariant B-1b). If the guest closes the ring meanwhile, the cancellation of its other requests waits for the daemon. | An `io-wq` request pins the ring context, not the ring file. |
@@ -1130,7 +1180,7 @@ The tables below record each item moved between "implement" and "refuse", and ea
 
 ## 12. Test Strategy
 
-Tests obey the AGENTS.md rule "Real producers in tests". Cross-boundary data comes from a guest program or from liburing, never from fixtures built with the engine's own layout. This section lists the test layers and the guest probe. The liburing gate, the engine benchmarks, and the off-task matrix land with the opcode groups (Section 1.1).
+A guest program or liburing produces the data that crosses the syscall boundary. Building fixtures from the engine's own layout would let a matching mistake on both sides pass unnoticed.
 
 ### 12.1 Test Layers
 
@@ -1140,12 +1190,87 @@ Tests obey the AGENTS.md rule "Real producers in tests". Cross-boundary data com
 | Engine owner types | `pkg/sentry/iouring/*_test.go` | Real `pgalloc.MemoryFile` and pure functions | Index arithmetic, overflow order, cancel matching, link state, worker queueing (`testing/synctest`), limits per `Kernel`. |
 | Syscall table | `pkg/sentry/syscalls/linux/table_xplat_test.go` | Real `AMD64` and `ARM64` tables | Entries 425 to 427 bind the `gvx` functions. |
 | Guest probe | `internal/acceptprog/iouringprobe`, `e2e/iouring_*_e2e_test.go` | Static `GOOS=linux` Go program with its own uapi transcription | Every feature on every backend (`fixedAddressBackends`). |
+| Benchmarks | `pkg/sentry/syscalls/linux/iouring_bench_xplat_test.go`, `internal/acceptprog/microbench`, `e2e/microbench_e2e_test.go` | Real rings in a test kernel, and a static guest program | The cost of a request against the plain system call that does the same work. |
 
 The probe transcribes layouts independently from `pkg/abi/linux` on purpose. A shared definition would let producer and consumer agree on a wrong offset. The AGENTS.md rule "One contract per shared format" governs layouts shared between `gvx` packages; the probe is a guest producer, like liburing.
 
 ### 12.2 Guest Probe
 
 `iouringprobe` uses raw `syscall.Syscall6`, maps the three regions from the returned `io_uring_params`, and accesses ring words with `sync/atomic` on the mapped memory. Each area file registers named subtests from `init`. The program prints `PASS <name>`, `FAIL <name>: <detail>`, and a final `DONE`. Every wait in the probe carries a timeout, so a hang becomes a `FAIL` line. `acceptprog.BuildIOUringProbe(tb, goarch)` builds it, and a helper `runIOUringProbe` in `e2e/iouring_core_e2e_test.go` runs it with `Config.IOUring.Enabled` set.
+
+### 12.3 Performance Measurement
+
+Two harnesses compare `io_uring` with plain system calls. The engine benchmarks run inside one test process and count Sentry work only. The guest benchmarks run in a sandbox and also count guest traps.
+
+An `io_uring` request saves guest traps: one `io_uring_enter` call submits and reaps 32 SQEs, where `pread64` traps 32 times. It adds host work: request bookkeeping, a worker or SQPOLL goroutine, and Go heap allocations. Worker and SQPOLL goroutines run outside the `cpu.max` enforcement of guest tasks (Section 7).
+
+| Metric | Harness | Meaning |
+| :--- | :--- | :--- |
+| `ns/op` | Engine | Wall time of one SQE or one system call, without a guest trap. |
+| `B/op`, `allocs/op` | Engine | Go heap allocations for each op, from all goroutines. |
+| `ns_per_op` | Guest | Guest wall time of one op, traps included. In a batch case, one op is one SQE. |
+| `host_user_ms`, `host_sys_ms`, `cpu_pct` | Guest | Host CPU time of the whole test process, and its ratio to wall time. Worker and SQPOLL goroutines raise it. |
+| `host_new`, `host_run_exit`, `host_close` | Guest | Cold start of a guest that exits at once. |
+
+#### Engine Benchmarks
+
+`iouring_bench_xplat_test.go` boots a test kernel with a tmpfs root and one task. The task writes SQEs and reads CQEs through pinned host mappings of the ring pages, as a guest does with plain loads and stores. `TestIOUringBenchFixturesRelease` runs every kind of benchmark body and verifies that each one releases its descriptors and mappings.
+
+| Benchmark | Sub-benchmarks | Baseline |
+| :--- | :--- | :--- |
+| `BenchmarkIOUringNop` | `issue={inline,sqpoll}`, `batch={1,8,32}` | None: a direct call has no trap to save. |
+| `BenchmarkIOUringFile4K` | `op={read,write}`, `qd={1,32}`, `issue={inline,async,sqpoll}`, `res={fd,regfile,fixedbuf}`; SQPOLL for reads only | `BenchmarkSyscallFile4K` |
+| `BenchmarkIOUringRoundTrip` | `file={pipe,eventfd}`, `order={read_first,write_first}`; one op is one write and one read | `BenchmarkSyscallRoundTrip` |
+
+Op `i` of a file case uses block and buffer `i mod 32` at every queue depth, as the baseline does. With `order=read_first`, the READ arms a readiness wait, and task work completes it after the WRITE. With `order=write_first`, both complete inline.
+
+#### Guest Benchmarks
+
+`TestE2EMicroBench` runs `internal/acceptprog/microbench` on every backend. By default it runs with `io_uring` off and only with the cases that the benchmark history records. `GVX_E2E_BENCH_IOURING=on` or `both` adds the backends with `io_uring`, named `<backend>+uring`, and the cases below.
+
+With `both`, the two settings take turns. Each round runs every case once with each setting, and every second round swaps their order. One cold start of each setting runs first and does not count. The default setting runs all repetitions of one case before the next, as the history expects. `GVX_E2E_BENCH_ONLY` adds the baseline of each `io_uring` case that it names.
+
+| Case | Work of one op | Baseline |
+| :--- | :--- | :--- |
+| `uring_nop_b1`, `uring_nop_b32` | One NOP, submitted alone or in a batch of 32. | `getpid` |
+| `uring_pread4k_qd1`, `uring_pread4k_qd32` | One 4 KiB `READ` of a tmpfs file, alone or in a batch of 32. | `pread4k` |
+| `uring_pwrite4k_qd1` | One 4 KiB `WRITE` of a tmpfs file. | `pwrite4k` |
+| `uring_sqpoll_pread4k_qd32` | As `uring_pread4k_qd32`, on an SQPOLL ring. | `pread4k` |
+| `uring_fixed_pread4k_qd32` | As `uring_pread4k_qd32`, with a registered file and `READ_FIXED`. | `pread4k` |
+| `uring_pipe_echo` | One verified round trip of 64 bytes between two threads. Each thread links two SQEs in one `io_uring_enter` call. | `pipe_echo` |
+
+These cases and the baselines `pread4k`, `pwrite4k`, and `pipe_echo` create their fixtures first and calibrate the operation count. The guest then prints `MICROBENCH_WINDOW_START` and runs one measured pass, and the host CPU columns cover only that pass. For `getpid` and the other history cases except `shm_sparse_idle`, they start with the guest and include calibration. Do not compare the CPU columns of `getpid` with those of a `uring_nop` case.
+
+`pipe_echo` is not `pipe_pingpong`: the latter creates its pipes inside the measured time and does not verify the data.
+
+The `benchmark` workflow runs with `io_uring` off after a push and every week. A manual run can select another value with its `iouring` input. Such a run records `<backend>+uring` as separate backends in the history.
+
+#### Reading the Results
+
+The filesystem of the target file decides the issue site of a `READ` or `WRITE` without `IOSQE_ASYNC` (`classifyTarget` in `classify.go`). The benchmarks use tmpfs, which the engine serves inline. On `overlay`, `ext4lite`, and `hostfs`, each request goes to a worker goroutine, so a tmpfs result does not predict them.
+
+A batch that reaches an SQPOLL poller in its polling phase waits for the next 1 ms timer tick (Section 7). `uring_sqpoll_pread4k_qd32` includes that wait whenever the guest reaps more slowly than the active phase lasts. The SQPOLL engine benchmarks with one SQE in flight also react to the code layout of the test binary. Compare them only between binaries built from the same test files.
+
+#### Measurement Procedure
+
+> [!IMPORTANT]
+> Run measurements on an idle host. Other VMs, builds, and test runs share CPUs with the worker goroutines and can hide the effect.
+
+1. Run the engine benchmarks 10 times on each revision and save the output.
+2. Compare the two outputs with `benchstat`.
+3. Run the guest benchmarks with `scripts/bench/iouring-compare.sh`.
+4. Read Table 1 of its report for `io_uring` against plain system calls. Ignore a ratio with `~`: the ranges of both sides overlap.
+5. Read Table 2 for the cost that an unused engine adds to the other cases.
+
+```bash
+# 1-2. Engine benchmarks (no hypervisor)
+go test -count=10 -run '^$' -bench 'IOUring|Syscall' \
+  -exec "$PWD/scripts/codesign-exec.sh" ./pkg/sentry/syscalls/linux/ | tee new.txt
+benchstat old.txt new.txt
+
+# 3-5. Guest benchmarks on every backend, 5 runs of each case
+GVX_E2E_BENCH_REPEAT=5 scripts/bench/iouring-compare.sh -o iouring-bench.log
+```
 
 ---
 
@@ -1430,7 +1555,11 @@ M6 adds explicit polling and the two `epoll` opcodes.
 
 | Test | Proves |
 | :--- | :--- |
-| `TestE2EIOUringPoll` | Subtests `poll-oneshot`, `poll-multishot`, `poll-level`, `poll-update`, `poll-remove`, `poll-32bits`, `poll-ring-fd-close`, `epoll-ctl`, `epoll-wait` pass. |
+| `TestE2EIOUringPoll` | Subtests `poll-oneshot`, `poll-multishot`, `poll-ready-order`, `poll-ready-defer`, `poll-ready-sqpoll`, `poll-level`, `poll-update`, `poll-remove`, `poll-32bits`, `poll-ring-fd-close`, `epoll-ctl`, `epoll-wait` pass. |
+| `TestIOUringPollReadyMultishotFollowsSubmission`, `TestIOUringPollReadyMultishotDeferred`, `TestIOUringPollReadyMultishotCancel` | The first CQE of a multishot `POLL_ADD` on a ready file waits for task work (Section 3.2). It follows its submission, reports later events, and keeps an event that no wake follows. `POLL_REMOVE` fails with `EALREADY` until then. |
+| `TestIOUringPollRemoveQueuedRequest` | `POLL_REMOVE` of a request with queued task work fails with `EALREADY`, also after a real wake. The task work then reads the readiness again, and a later removal succeeds. |
+| `TestIOUringPollReadyMultishotRacesWake` | A wake that races the arming or the queueing of the request always reaches a CQE (Invariant P-1). |
+| `TestPollReadyMultishotReportsWakeDroppedByQuiesce` | Quiesce drops a wake while the task work waits. The CQE still reports the event. |
 | `TestIOUringEpollCtlFields`, `TestIOUringEpollWaitFields` | The epoll opcodes refuse a request at the same stage as Linux v6.18, so `io_uring_enter` returns the same submission count. |
 
 #### M7a: Fixed Files and Direct Descriptors
@@ -1458,8 +1587,15 @@ M7b adds registered buffers by memory manager and range (Section 5.2).
 
 | Test | Proves |
 | :--- | :--- |
-| `TestE2EIOUringBuffers` | Subtests `fixed-rw`, `fixed-rw-errors`, `readv-fixed`, `clone-buffers`, `fixed-after-munmap-efault`, `memlock-enomem`, `rsrc-tags-buffers`, `fixed-fork-sharer`, `fixed-sqpoll`, `fixed-exit-inflight` pass. |
+| `TestE2EIOUringBuffers` | Subtests `fixed-rw`, `fixed-rw-errors`, `readv-fixed`, `clone-buffers`, `clone-buffers-offsets`, `fixed-after-munmap-efault`, `memlock-enomem`, `rsrc-tags-buffers`, `fixed-fork-sharer`, `fixed-sqpoll`, `fixed-exit-inflight` pass. |
 | `TestE2EIOUringBufferBytesArePerSandbox` | A sandbox at its `MaxRegisteredBufferBytes` cap does not reduce the cap of a concurrent sandbox. |
+| `TestIOUringCloneBuffersSourceErrors`, `TestIOUringCloneBuffersRangeErrors` | A clone reports the errors of Section 5.2 in order. |
+| `TestIOUringCloneBuffersOffsets`, `TestIOUringCloneBuffersEmptySlots`, `TestIOUringCloneBuffersSelf` | A clone creates, grows, updates, and clears buffer slots at any offset, including self-clones. |
+| `TestIOUringCloneBuffersTags`, `TestIOUringCloneBuffersInflight` | Only replaced buffers post tag CQEs, in descending slot order, after in-flight requests complete. |
+| `TestIOUringCloneBuffersSlotLimit` | New slots count against the limit of one sandbox. A failed clone charges none, and a second sandbox keeps its own limit. |
+| `TestIOUringCloneBuffersOtherUser`, `TestIOUringCloneBuffersOtherProcess`, `TestIOUringCloneBuffersAcrossExecve` | Rings created by different users or in different address spaces cannot clone buffers from each other, while rings sharing an address space and user account can. |
+| `TestCloneOwnBuffersRacesUnregister` | A self-clone serializes with a concurrent `UNREGISTER_BUFFERS`, leaving no buffer table or leaked slot charges. |
+| `TestIOUringCheckpointRestoresClonedBuffers`, `TestIOUringCheckpointKeepsExitedRingCreator` | Cloned buffer tables and ring creator accounts survive checkpoint and restore, even after a creator exits. |
 
 #### M7c: Personalities, Restrictions, and Ring Descriptors
 
@@ -1515,7 +1651,8 @@ M10a adds path and xattr opcodes, all on workers, and advertises `LINKED_FILE`.
 
 | Test | Proves |
 | :--- | :--- |
-| `TestE2EIOUringPath` | Subtests `openat`, `openat2-resolve-beneath`, `openat-direct-linked-read`, `statx`, `renameat`, `unlinkat`, `mkdirat`, `symlinkat`, `linkat`, `xattr` pass on `tmpfs` and on a `hostfs` workspace. |
+| `TestE2EIOUringPath` | Subtests `openat`, `openat2-resolve-beneath`, `openat-direct-linked-read`, `statx`, `renameat`, `unlinkat`, `mkdirat`, `symlinkat`, `linkat`, `xattr` pass on `tmpfs` and on a `hostfs` workspace. `openat-pty` opens, writes, and reads a terminal. `pty-background-read` gets the same result from `READ` and `read(2)` in a background process group. Both succeed, because `devpts` does not refuse background reads. |
+| `TestIOUringOpenTerminal`, `TestIOUringOpenTerminalPersonality`, `TestIOUringOpenTerminalDevTTY` | `OPENAT` opens a `devpts` replica on a worker, with `IOSQE_ASYNC`, and with SQPOLL. The terminal serves `WRITE`, `READ`, and a hangup from each side, leaves the controlling terminal unset, honors registered personalities on mode-0600 replicas, and returns `ENXIO` for `/dev/tty`. |
 | `TestIOUringPathLinuxFidelity`, `TestIOUringLinkatEmptyPath` | Path opcodes refuse a request at the same stage as Linux v6.18, so `io_uring_enter` returns the same submission count. The umask, `RLIMIT_NOFILE`, and the `AT_EMPTY_PATH` credential check apply. |
 
 #### M10b: File Opcodes
@@ -1605,7 +1742,7 @@ func Shutdown(ctx context.Context, k *kernel.Kernel)
 
 #### M14: Conformance Gate and Documentation
 
-M14 adds the opt-in liburing conformance gate and makes the documentation edits of Section 14. The gate needs the opcode groups, so it lands with them (Section 1.1). This change already makes the `README.md`, `docs/compatibility.md`, and `docs/architecture.md` edits.
+M14 adds the opt-in liburing conformance gate and the benchmarks of Section 12.3, and makes the documentation edits of Section 14. The gate needs the opcode groups, so it lands with them (Section 1.1). This change already makes the `README.md`, `docs/compatibility.md`, and `docs/architecture.md` edits.
 
 ### 13.3 Acceptance Procedure
 
@@ -1648,7 +1785,7 @@ The remaining edits land with Wave 3 and release steps. `docs/cli.md` already do
 | `docs/architecture.md` | Done | Records `pkg/sentry/iouring` in Tier 1, per-`Kernel` `Registry`, list of task exit hooks, and checkpoint quiesce. |
 | `AGENTS.md` | Pending Wave 3 | Add `GVX_E2E_LIBURING`, `GVX_E2E_LIBURING_VERSION`, and `GVX_E2E_LIBURING_TESTS` when the liburing gate lands. |
 | `CHANGELOG.md` | Release-time | Add feature summary entry on release. |
-| `docs/components/io-uring.md` | Pending Wave 3 | Remove the milestone plan after all opcode groups land. |
+| `docs/components/io-uring.md` | Historical | The milestone plan records the original opcode groups and their test coverage. |
 
 ---
 

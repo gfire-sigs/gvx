@@ -2,7 +2,7 @@
 
 This reference lists the `GVX_*` environment variables that a user, an embedder, a test, or a build script can set. Each row names the files that read the variable. When a file reads a variable through a constant, the row also lists the file defining that constant.
 
-`go run ./tools/upstream -mode=doccheck` fails when any file in a `Source` cell omits that row's variable. It also fails when a listed variable's `Source` cell omits a repository Go or script reader. Finally, it fails when any non-test file reads an unlisted `GVX_*` variable.
+When adding a `GVX_*` variable, list every reader in the `Source` column. `go run ./tools/upstream -mode=doccheck` checks the table against the code in both directions, including stale file references.
 
 `doccheck` scans Go files and scripts ending in `.sh`, `.bash`, `.bats`, `.ps1`, `.py`, `.js`, `.mjs`, and `.ts`. It detects literal names, Go constants holding those names, and script lookups (`process.env`, `$`, `printenv`, `$env:`, `environ`, `getenv`). The scanner does not detect dynamic runtime variable names or `os.ExpandEnv` calls. It skips workflows, Makefiles, C sources, and scripts with other suffixes.
 
@@ -34,13 +34,11 @@ These variables configure or trace a running sandbox.
 | `GVX_SYSTRAP_STUBHOST` | The Windows `systrap` platform | Marks the re-executed process running the Windows `systrap` stub host loop. | `pkg/sentry/platform/systrap/stubhost_windows.go` |
 | `GVX_HVF_SIGNED` | The `hvf` platform | Marks the re-executed binary carrying the hypervisor entitlement to prevent re-signing. Setting any value before launch disables self-signing. | `pkg/sentry/platform/hvf/entitlement_darwin.go`, `pkg/sentry/platform/hvf/entitlement_darwin_test.go` |
 | `GVX_HVF_TEMP_DIR` | The `hvf` platform | Temporary directory holding the self-signed binary. | `pkg/sentry/platform/hvf/entitlement_darwin.go` |
-| `GVX_HELPER_HANDLES` | The Windows helper spawn of gvx | Lists the inherited handles of a helper process in decimal, separated by commas. The GPU renderer worker for Windows finds its pipes there. | `pkg/gvx/helperhandles/helperhandles.go`, `ext/workers/gpu-renderer-windows/main_windows.go`, `ext/workers/gpu-renderer-windows/program_windows_test.go`, `ext/workers/gpu-renderer-windows/compiler_windows_test.go`, `ext/extensions/gpu/client/client_windows_test.go`, `pkg/gvx/helper_proc_windows_test.go` |
+| `GVX_HELPER_HANDLES` | Windows helper launcher | Lists the inherited handles of a helper process in decimal, separated by commas. The GPU renderer worker for Windows finds its pipes there. | `pkg/gvx/helperhandles/helperhandles.go`, `ext/workers/gpu-renderer-windows/main_windows.go`, `ext/workers/gpu-renderer-windows/program_windows_test.go`, `ext/workers/gpu-renderer-windows/compiler_windows_test.go`, `ext/extensions/gpu/client/client_windows_test.go`, `pkg/gvx/helper_proc_windows_test.go` |
 
 ---
 
 ## 2. CLI and SDK Inputs
-
-These variables supply a value that a flag can override.
 
 | Variable | Effect | Default | Source |
 | :--- | :--- | :--- | :--- |
@@ -50,7 +48,7 @@ These variables supply a value that a flag can override.
 | `GVX_VOLUME_DIR` | Named-volume directory when `-volume-dir` and `-cache-dir` are omitted; also derives the ephemeral-volume root. | Host's user-data directory | `pkg/gvx/volume_dir.go`, `pkg/gvx/ephemeral_volume.go` |
 | `GVX_GPU_DRIVER_VERSION` | Supported nvproxy driver version to use when the host NVIDIA driver is unsupported; `--gpu-driver-version` overrides it. Needs `--gpus`. | Empty: the host driver must be supported | `ext/extensions/nvproxy/driver.go`, `ext/extensions/nvproxy/plugin.go` |
 | `GVX_GPU_ALLOW_LANDLOCK_V4` | `1` or `true` accepts `--gpus` under a host lockdown with Landlock ABI v4, which lacks `IOCTL_DEV`, and warns on each run that nvproxy's ioctls can also reach device nodes inside mounted host directories. Needs `--gpus`. | Empty: Landlock ABI v5 or later is required | `ext/extensions/nvproxy/driver.go`, `ext/extensions/nvproxy/plugin.go` |
-| `GVX_GPU_RENDERER` | Path to `gvx-gpu-renderer`; restricts lookup to this path when set. | `gvx-gpu-renderer/bin/gvx-gpu-renderer` beside `rungvx`, then `../libexec/gvx-gpu-renderer/bin/gvx-gpu-renderer` | `ext/extensions/gpu/client/options.go`, `ext/extensions/gpu/client/locate.go`, `ext/e2e/gate_gpu_test.go`, `ext/e2e/gate_gpu_webglcts_test.go`, `ext/extensions/gpu/client/gpurendertest/gpurendertest.go`, `ext/extensions/gpu/plugin_darwin_test.go` |
+| `GVX_GPU_RENDERER` | Path to `gvx-gpu-renderer`; restricts lookup to this path when set. | `gvx-gpu-renderer/bin/gvx-gpu-renderer` beside `rungvx`, then `../libexec/gvx-gpu-renderer/bin/gvx-gpu-renderer` | `ext/extensions/gpu/client/options.go`, `ext/extensions/gpu/client/locate.go`, `ext/e2e/gate_gpu_test.go`, `ext/e2e/gate_gpu_webglcts_test.go`, `ext/extensions/gpu/client/gpurendertest/gpurendertest.go`, `ext/extensions/gpu/plugin_darwin_test.go`, `cmd/gvx-viewer/gate/android.sh` |
 
 ---
 
@@ -74,7 +72,8 @@ CI sets some of these variables to select and shape test suites. The others are 
 | `GVX_E2E_BENCH` | `1` runs `TestE2EMicroBench`. | Skip | `e2e/microbench_e2e_test.go` |
 | `GVX_E2E_BENCH_REPEAT` | Repetitions of each micro-benchmark. A value below `1` fails the test. | `3` | `e2e/microbench_e2e_test.go` |
 | `GVX_E2E_BENCH_ONLY` | Comma-separated names of the micro-benchmarks to run. | All | `e2e/microbench_e2e_test.go` |
-| `GVX_E2E_THROUGHPUT_MIB` | Size of each transfer in MiB. A value runs `TestE2ENATThroughput`. | Skip | `e2e/nat_throughput_e2e_test.go` |
+| `GVX_E2E_BENCH_IOURING` | `on` or `both` runs the micro-benchmarks with `io_uring` and adds the cases that compare it with plain system calls. | `off` | `e2e/microbench_e2e_test.go` |
+| `GVX_E2E_THROUGHPUT_MIB` | Enables `TestE2ENATThroughput` and sets the transfer size in MiB. | Skip | `e2e/nat_throughput_e2e_test.go` |
 | `GVX_E2E_CONFORMANCE` | `1` runs the Sonobuoy conformance tests (15 minutes or longer). | Skip | `e2e/k3s_conformance_e2e_test.go` |
 | `GVX_E2E_CONFORMANCE_FOCUS` | Replaces the focus expression of the Services conformance test. The minimum passed count becomes `1`. | `\[sig-network\] Services.*\[Conformance\]`, at least 10 passed | `e2e/k3s_conformance_e2e_test.go` |
 | `GVX_E2E_CONFORMANCE_PROBE` | Any value starts a pod and node connectivity probe. | No probe | `e2e/k3s_conformance_e2e_test.go` |
@@ -115,14 +114,15 @@ These gates run in `ext/e2e/` and pull images of roughly 1 GB. Consult [`compone
 | `GVX_PROBE_BRINGUP` | Enables the stub bring-up measurement. The value is the number of requests. | Skip | `pkg/sentry/platform/systrap/probe_bringup_windows_test.go` |
 | `GVX_SLOT_STRESS_SECONDS` | Duration for the Windows `systrap` fast-path slot stress test. A positive value overrides the default. | `3` seconds | `pkg/sentry/platform/systrap/fastisland_reclaim_windows_test.go` |
 | `GVX_IOURING_PATH_ROOT` | Parent directory for the temporary directories of the `iouringprobe` path tests. | `os.TempDir()` | `internal/acceptprog/iouringprobe/path.go` |
+| `GVX_GATE_PORT` | Host port forwarded to the guest VNC server during viewer tests. | `5901` | `cmd/gvx-viewer/gate/run.sh`, `cmd/gvx-viewer/gate/android.sh` |
+| `GVX_CACHE_DIR` | Image cache passed to `rungvx -cache-dir` by the viewer tests. | Default `rungvx` cache | `cmd/gvx-viewer/gate/run.sh`, `cmd/gvx-viewer/gate/android.sh` |
+| `GVX_RUNGVX` | Path to the `rungvx` executable for `gvx-viewer` Android tests. | Required | `cmd/gvx-viewer/gate/android.sh` |
 
 [`systrap-windows.md`](systrap-windows.md#11-reproduction-procedures) shows the commands that use the two probes.
 
 ---
 
 ## 4. Build Script Knobs
-
-The build and demo scripts read these variables. Each has a default that keeps a build reproducible.
 
 | Variable | Effect | Default | Source |
 | :--- | :--- | :--- | :--- |

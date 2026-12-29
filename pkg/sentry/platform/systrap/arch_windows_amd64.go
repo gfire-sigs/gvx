@@ -133,7 +133,7 @@ type archThread struct {
 	guardScratchUsed bool
 }
 
-func configureArch() {}
+func configureArch() error { return xstateLayoutErr }
 
 func (th *thread) initArch() {}
 

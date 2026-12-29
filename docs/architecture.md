@@ -33,6 +33,7 @@ This document defines the supported targets, package import boundaries, cross-cu
   - [3.14 Android Host Runtime and Packaging](#314-android-host-runtime-and-packaging)
   - [3.15 Sandbox Lifecycle](#315-sandbox-lifecycle)
   - [3.16 Android Guest Devices: `binder`, `binderfs`, and `ashmem`](#316-android-guest-devices-binder-binderfs-and-ashmem)
+  - [3.17 Guest Screen Viewer (`cmd/gvx-viewer`)](#317-guest-screen-viewer-cmdgvx-viewer)
 - [4. Verification and Tooling](#4-verification-and-tooling)
   - [4.1 Test Architecture and Native-First Verification](#41-test-architecture-and-native-first-verification)
   - [4.2 Continuous Integration Matrix](#42-continuous-integration-matrix)
@@ -145,6 +146,7 @@ gvx/ (Tracks google/gvisor@go)
  ├── android/                               # Android AAR library (dev.gfire.gvx.Gvx) and sample service
  ├── cmd/
  │   ├── rungvx/                            # Pure-Go CLI entrypoint (imports only pkg/rungvx)
+ │   ├── gvx-viewer/                        # Isolated RFB viewer for guest screens (own go.mod)
  │   └── containerd-shim-gvx-v2/            # Optional containerd v3 control shim
  ├── ext/                                   # Nested Go submodule (z.gfire.dev/gvx/ext)
  │   ├── cmd/rungvx/                        # Extended CLI selected via -tags ext_gpu or ext_all
@@ -183,6 +185,7 @@ Strict top-down import directionality keeps host OS bindings out of the pure-Go 
 | Package | Single Responsibility | Permitted Internal Imports | Forbidden Imports |
 | :--- | :--- | :--- | :--- |
 | `cmd/containerd-shim-gvx-v2` | Entrypoint for the optional containerd shim. | `internal/gvxshim` | `pkg/*`, `runsc/*`, `shim/*` |
+| `cmd/gvx-viewer` | RFB viewer for guest screens in an isolated Go module. | None | Root runtime, `cmd/*`, `internal/*` |
 | `internal/gvxshim` | Shim bootstrap, ttRPC serving, leases, and teardown. | Containerd types, ttRPC, protobuf, OS APIs | `pkg/*`, `runsc/*`, `shim/*`, `cmd/*` |
 | `tools/shiminterop` | Isolated containerd `2.1.5` SDK interoperability tests. | None | Root runtime, `cmd/*`, `internal/*` |
 | `tools/gostateify` | Reflection-free `pkg/state` generator and drift checker. | `golang.org/x/tools/*` | Production `pkg/*`, `cmd/*`, `internal/*` |
@@ -195,7 +198,7 @@ Strict top-down import directionality keeps host OS bindings out of the pure-Go 
 | `pkg/gvx/shm` | Cross-OS imported shared-memory regions and byte quotas. | `pkg/context`, `pkg/errors/linuxerr`, `pkg/hostarch`, `pkg/safemem`, `pkg/sentry/memmap`, OS syscalls | `pkg/gvx`, `pkg/sentry/{kernel,vfs,platform}/*`, `cmd/*`, `ext/*` |
 | `pkg/gvx/exttest` | Narrow shared test helpers for `ext/e2e`. | `pkg/gvx`, `internal/{hvtest,systraptest,testimage}` | Production packages (`cmd/*`, `pkg/gvx`, `ext/*` production files) |
 | `pkg/gvx/control` | `gvx-ctrl/2` wire framing, auth, and capability policy. | `pkg/gvx/tuning`, `internal/xsys/unix`, `windows`, `zstd` | `pkg/gvx`, `pkg/sentry/*`, `cmd/*`, `pkg/hostlockdown` |
-| `pkg/oci` | Multi-arch OCI registry client, cache, and Tar-to-EROFS compiler. | `pkg/abi/linux`, `pkg/erofs`, `pkg/gvx/tuning` | `pkg/sentry/*`, `pkg/gvx/*`, `pkg/hostlockdown` |
+| `pkg/oci` | Multi-arch OCI registry client, cache, and Tar-to-EROFS compiler. | `pkg/abi/linux`, `pkg/erofs` | `pkg/sentry/*`, `pkg/gvx/*`, `pkg/hostlockdown` |
 | `pkg/netbackend` | Bridges Netstack to NAT forwarders or `wireguard-go`. | `pkg/state`, `pkg/tcpip/*`, `pkg/gvx/tuning` | `pkg/sentry/*`, `pkg/hostlockdown`, `WinHvPlatform.dll` |
 | `pkg/hostlockdown` | Host self-lockdown across Windows, macOS, Linux, and Android. | `golang.org/x/sys/windows`, `internal/xsys/unix` | `pkg/sentry/*`, `pkg/tcpip/*`, `pkg/gvx/*` |
 | `pkg/sentry/kernel` | OS-agnostic Linux tasks, signals, and syscalls (`amd64`, `arm64`). | `pkg/abi/linux`, `pkg/sentry/platform`, `pkg/sentry/vfs`, `pkg/sync`, `internal/weakmap` | `golang.org/x/sys/windows`, `pkg/hostlockdown` |
@@ -225,7 +228,7 @@ Repository files fall into three isolation tiers so upstream synchronization rem
 
 | Isolation Tier | File Paths | Upstream Overlap | Maintenance Rule |
 | :--- | :--- | ---: | :--- |
-| **Tier 1: Additive Packages** | `cmd/{rungvx,containerd-shim-gvx-v2}/`, `pkg/rungvx/`, `pkg/gvx/`, `pkg/oci/`, `pkg/netbackend/`, `pkg/ipset/`, `pkg/tcpip/link/{vxlan,wgtun}/`, `pkg/hostlockdown/`, `pkg/sentry/iouring/`, `pkg/sentry/devices/{binder,ashmem,dmaheap,input,loopdev}/`, `pkg/sentry/bpfmap/`, `pkg/sentry/fsimpl/binderfs/`, `pkg/sentry/socket/netlink/genetlink/`, `pkg/sentry/platform/{whpx,hvf,hvcommon}/`, `pkg/sentry/blockdev/`, `pkg/sentry/fsimpl/{chunkcache,ext4ro,fsutilx,hostfs,ext4lite,rpcfs}/`, `ext/`, `e2e/`, `internal/`, `scripts/`, `.github/`, `tools/`, `android/`, `docs/` | `0.0%` | Owned wholly by `gvx`; protected by `tools/upstream/file_mask.txt`. |
+| **Tier 1: Additive Packages** | `cmd/{rungvx,containerd-shim-gvx-v2,gvx-viewer}/`, `pkg/rungvx/`, `pkg/gvx/`, `pkg/oci/`, `pkg/netbackend/`, `pkg/ipset/`, `pkg/tcpip/link/{vxlan,wgtun}/`, `pkg/hostlockdown/`, `pkg/sentry/iouring/`, `pkg/sentry/devices/{binder,ashmem,dmaheap,input,loopdev}/`, `pkg/sentry/bpfmap/`, `pkg/sentry/fsimpl/binderfs/`, `pkg/sentry/socket/netlink/genetlink/`, `pkg/sentry/platform/{whpx,hvf,hvcommon}/`, `pkg/sentry/blockdev/`, `pkg/sentry/fsimpl/{chunkcache,ext4ro,fsutilx,hostfs,ext4lite,rpcfs}/`, `ext/`, `e2e/`, `internal/`, `scripts/`, `.github/`, `tools/`, `android/`, `docs/` | `0.0%` | Owned wholly by `gvx`; protected by `tools/upstream/file_mask.txt`. |
 | **Tier 2: Sibling Files** | `*_windows*`, `*_darwin*`, and `*_xplat*` files placed inside upstream packages | `0.0%` | Selected by Go build tags beside unmodified `*_linux.go` files; zero diff budget. |
 | **Tier 3: Build-Tag and Seam Patches** | Allowlisted pure-Go upstream files (`tools/upstream/buildtag_allowlist.txt`) | `< 5.0%` | Re-applied by `tools/upstream -mode=retag`; `runsc`/`shim`/`gofer` fences stay separate. |
 
@@ -250,7 +253,7 @@ flowchart LR
     merge["2. git merge --no-commit<br/>upstream/go + gostateify"]
     retag["3. tools/upstream -mode=retag<br/>Rewrite //go:build linux || windows || darwin"]
     audit["4. tools/upstream -mode=audit<br/>Verify modified upstream code &lt; 5.0%"]
-    verify["5. Update UPSTREAM_COMMIT<br/>Build & test all 5 OS/Arch targets"]
+    verify["5. Update UPSTREAM_COMMIT<br/>Build for five host targets and Android arm64"]
 
     upstream -->|"git fetch"| merge
     merge -->|"retag"| retag
@@ -260,31 +263,16 @@ flowchart LR
 
 ### 2.3 Upstream Diff and Synchronization Procedure
 
-Run `scripts/sync-upstream.sh` or the steps below to merge new commits from `google/gvisor`.
+Run `scripts/sync-upstream.sh` from a clean checkout to synchronize with `google/gvisor`.
 
 > [!WARNING]
 > Do not hand-edit `*_linux.go` or unrecorded Tier 3 files. Unregistered edits cause merge conflicts and fail the CI audit gate. Register every Tier 3 rule in `tools/upstream/buildtag_allowlist.txt`.
 
-1. Verify the `upstream` remote targets `https://github.com/google/gvisor.git` and fetch `upstream go`.
-2. Merge `upstream/go` with `--no-commit`, or run `go run ./tools/upstream -mode=sync`.
-3. Regenerate state files with `./scripts/gostateify.sh`.
-4. Re-apply Tier 3 tags with `go run ./tools/upstream -mode=retag`.
-5. Run `./scripts/gostateify.sh -check` and `go run ./tools/upstream -mode=audit` to verify compliance.
-6. Update `UPSTREAM_COMMIT` and `tools/upstream/sync_manifest.json`, then compile all targets.
-
 ```bash
-git remote add upstream https://github.com/google/gvisor.git 2>/dev/null || true
-git fetch upstream go
-git merge --no-commit upstream/go
-./scripts/gostateify.sh
-go run ./tools/upstream -mode=retag
-./scripts/gostateify.sh -check
-go run ./tools/upstream -mode=audit -max-ratio=0.05
-git rev-parse upstream/go > UPSTREAM_COMMIT
-for t in windows/amd64 windows/arm64 darwin/arm64 linux/amd64 linux/arm64; do
-  GOOS=${t%/*} GOARCH=${t#*/} go build ./...
-done
+./scripts/sync-upstream.sh -release=latest
 ```
+
+The script updates `UPSTREAM_COMMIT` and `tools/upstream/sync_manifest.json`, regenerates state files, notices and the Tier 2 index, then checks the audit budget and builds the five host targets and Android arm64. To pin a release, replace `latest` with its tag, for example `release-20261226.0`.
 
 `tools/upstream` provides these modes:
 
@@ -393,7 +381,7 @@ Sentry write notifications refresh composite copies selectively. Executable comp
 #### Linux Stub Wake-Up, Idle Pool, and `membarrier`
 
 - **Seccomp listener fallback**: Linux permits one `seccomp` user-notify listener per filter chain. On `EBUSY`, `systrap` logs one warning and switches new stubs to the futex wake loop.
-- **Process-wide idle stub pool (`globalPool`)**: Retains idle stubs up to compile-time caps (`2` on Android; `GOMAXPROCS` clamped to `4..32` elsewhere). Excess stubs kill, stop readers, `wait4`, close listeners, and release memory.
+- The process-wide `globalPool` keeps up to two idle stubs on Android. Elsewhere its limit is `GOMAXPROCS` clamped to 4 through 32. When the pool is full, the engine kills and reaps the extra stub, stops its readers, closes its listeners and frees its memory.
 - **Windows `systrap` `membarrier`**: `GlobalMemoryBarrier` suspends running stub threads under per-thread locks and calls `GetThreadContext`. After resuming them, it calls `FlushProcessWriteBuffers` for Sentry threads.
 
 ### 3.4 Register Preservation and Two-Tier Synchronization
@@ -526,7 +514,7 @@ Endpoint paths hash owner, normalized containerd address, namespace, ID, and bun
 
 ### 3.12 State Shared Across Sandboxes in One Process
 
-Because `pkg/gvx`, `e2e/`, and shims run multiple sandboxes inside one process, guest-visible limits and counters belong strictly to one sandbox. `internal/weakmap.Map` attaches per-sandbox state (`kernelExtState`, `stackExtState`) to upstream structs via a 16-shard `weak.Pointer` table evicted by `runtime.AddCleanup` and serialized via `saveExt`/`loadExt`.
+An embedder can run several sandboxes in one process, so each sandbox needs its own guest-visible limits and counters. `internal/weakmap.Map` attaches per-sandbox state (`kernelExtState`, `stackExtState`) to upstream structs via a 16-shard `weak.Pointer` table evicted by `runtime.AddCleanup` and serialized via `saveExt`/`loadExt`.
 
 | Intentional Process-Wide State | Owner | Justification |
 | :--- | :--- | :--- |
@@ -663,6 +651,51 @@ An Android sandbox (`Config.AndroidDevices`) refuses checkpoint and restore. The
 
 Linux does not copy the buffer map on `fork`. The Sentry copies the map. Only the first address space that maps the buffer keeps a user address for it. The other differences from Linux are listed in [`android-guest.md`](android-guest.md).
 
+### 3.17 Guest Screen Viewer (`cmd/gvx-viewer`)
+
+`gvx-viewer` connects to the guest's VNC server on a published port. RFB carries pixels, mouse events and keystrokes. Touch and Android controls use a separate Unix socket (`-control PATH`). The viewer is a standalone Go module. It doesn't import the Sentry or link the root control client.
+
+| Package | Responsibility |
+| --- | --- |
+| `cmd/gvx-viewer/rfb` | Decode RFB updates, bound rectangle sizes and send input. |
+| `cmd/gvx-viewer/screen` | Track damaged pixels and map between window and framebuffer coordinates. |
+| `cmd/gvx-viewer/ctrl` | Negotiate `gvx-ctrl/2` capabilities and enforce frame sizes and stream credit. |
+| `cmd/gvx-viewer/android` | Build guest commands and parse Android responses. |
+| `cmd/gvx-viewer/request` | Bound command output, deadlines and time without progress. |
+| `cmd/gvx-viewer/panel` | Serve the browser controls and run each action on its own connection. |
+| `cmd/gvx-viewer/drop` | Validate dropped files and transfer them one at a time. |
+| `cmd/gvx-viewer` | Draw the frame with `ggfx` in a `ggwd` window via `ggui/wdfx`. Handle input and save snapshots. |
+
+The viewer accepts loopback addresses unless the user sets `-allow-remote`. Clipboard sharing requires `-clipboard`. Guest text goes through a filter for control and formatting characters before it appears in a window title or the panel.
+
+#### Rotation and startup
+
+Android rotates the image inside a fixed-size framebuffer. `-android` applies the reverse rotation when drawing. Input uses the inverse of the transform from the last drawn frame, even if another rotation has arrived since then. Touches that begin in the black border don't reach the guest.
+
+The viewer waits up to 180 seconds for the screen server during boot. It polls `sys.boot_completed` once a second and holds back the first touch list until boot completes. Sending it earlier can change the order in which Android registers input devices. Once Android is ready, the viewer starts `logcat` before querying `dumpsys window displays` so it can't miss a rotation between the query and subscription. An event that arrives during the query takes precedence. Closing the command's standard input stops `logcat`; killing the shell alone would leave its child running.
+
+The window can report a size change and a state change separately. The viewer waits for 300 ms of quiet before swapping width and height, and defers the swap while the window is minimized, maximized or full screen. See [the viewer's platform limits](../cmd/gvx-viewer/doc.go) for states the window system doesn't report.
+
+A snapshot doesn't start `logcat`. The viewer queries the rotation after `-snapshot-after` and saves a complete framebuffer update in that orientation. It reads pixels from the session, not the GPU.
+
+#### Browser controls
+
+The viewer starts `gvx-viewer panel` once, after the window settles. It waits up to five seconds for an initial rotation if Android is ready. The browser may refuse to move the panel beside the viewer. The panel doesn't follow later window moves.
+
+The panel serves static files on `127.0.0.1` and checks the HTTP `Host`. The browser opens a private local file containing a one-use ticket, keeping the ticket out of the command line. The first view request exchanges it for a bearer key. The panel then removes the file. View updates stream as newline-delimited JSON. Button presses select predefined actions, never arbitrary shell commands. Programs running as the same user and browser extensions with page access are still inside this trust boundary.
+
+A page reload has three seconds to reconnect. Closing the viewer closes the panel's standard input. The panel runs in its own process so it can finish saving a recording and resume a sandbox it paused, even if the viewer exits first. If the panel itself crashes, use `rungvx unpause`. Failed recording transfers leave the guest copy available for another attempt. The panel cleans up recordings older than a day at startup.
+
+#### File drops
+
+The viewer accepts up to 100 files per drop and queues one additional drop. APKs stream to the package installer. Other files go through `fs.import` into `/data/local/tmp` before a guest command moves them into `/sdcard/Download`. The command receives the file name as an argument, not shell source. The final rename publishes a complete file without overwriting an existing download.
+
+Import can continue while the sandbox is paused, but installation and placement need a running guest. After five seconds without progress the viewer checks for a pause, then repeats the check every five seconds. The inactivity limit is five minutes. Placement gets another second per 4 MiB because its copy step reports no progress. A pause at the deadline restarts the timer.
+
+A failed file doesn't stop the rest of the drop unless the connection breaks. Closing the window cancels the transfer and allows up to 4.5 seconds for cleanup. Android can still complete an install if it already received the data. A later drop removes stale temporary files older than a day.
+
+The [viewer gates](../cmd/gvx-viewer/gate/README.md) cover the VNC display, control protocol, rotation, early startup, panel actions and file transfers.
+
 ---
 
 ## 4. Verification and Tooling
@@ -726,7 +759,7 @@ Integration evidence covers commit `f3b7ef4` (post-upstream `90a2f3f7`) across f
 
 ### 4.7 Third-Party License Collector (`tools/licenses`)
 
-`tools/licenses` walks the transitive Go module graph across shipped targets and generates `pkg/rungvx/licenses/THIRD_PARTY_LICENSES.txt`. Run `go run ./tools/licenses -check` to verify both that embedded file and the license table in `README.md`.
+`go run ./tools/licenses -check` verifies the separate notices and README tables for `rungvx` and `gvx-viewer`. The runtime inventory includes extension builds. The viewer inventory covers the five desktop targets and the B612 fonts embedded in the control panel. Use `-viewer` with `-o` or `-markdown` to regenerate just the viewer notice or table.
 
 ### 4.8 Reproducible Builds
 

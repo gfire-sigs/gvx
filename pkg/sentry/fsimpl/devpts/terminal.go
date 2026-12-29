@@ -19,6 +19,7 @@ import (
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
 
@@ -58,11 +59,11 @@ func (t *Terminal) IncRef() {}
 func (t *Terminal) DecRef(context.Context) {}
 
 // OpenTTY implements kernel.TTYOperations.OpenTTY.
+//
+// ctx may have no task, as in an io_uring worker. Only an open by a task can
+// set the controlling terminal. Without a task, the opening thread group can
+// already have exited, and a dead session must not acquire the terminal.
 func (t *Terminal) OpenTTY(ctx context.Context, mnt *vfs.Mount, vfsd *vfs.Dentry, opts vfs.OpenOptions) (*vfs.FileDescription, error) {
-	tsk := kernel.TaskFromContext(ctx)
-	if tsk == nil {
-		return nil, linuxerr.EIO
-	}
 	t.root.mu.Lock()
 	ri, ok := t.root.replicas[t.replicaKTTY.Index()]
 	t.root.mu.Unlock()
@@ -73,14 +74,14 @@ func (t *Terminal) OpenTTY(ctx context.Context, mnt *vfs.Mount, vfsd *vfs.Dentry
 		inode: ri,
 	}
 	fd.LockFD.Init(&ri.locks)
-	if err := fd.vfsfd.Init(fd, opts.Flags, tsk.Credentials(), mnt, vfsd, &vfs.FileDescriptionOptions{
+	if err := fd.vfsfd.Init(fd, opts.Flags, auth.CredentialsFromContext(ctx), mnt, vfsd, &vfs.FileDescriptionOptions{
 		DenyPRead:   true,
 		DenyPWrite:  true,
 		SpecialFile: true,
 	}); err != nil {
 		return nil, err
 	}
-	if opts.Flags&linux.O_NOCTTY == 0 {
+	if tsk := kernel.TaskFromContext(ctx); tsk != nil && opts.Flags&linux.O_NOCTTY == 0 {
 		// Opening a replica sets the process' controlling TTY when
 		// possible. An error indicates it cannot be set, and is
 		// ignored silently. See Linux tty_open().

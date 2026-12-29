@@ -3,7 +3,7 @@
 #
 # Runs tools/upstream -mode=sync (defaulting to -strategy=archive -timeout=10m),
 # regenerates packages listed in tools/gostateify/packages.txt, runs go mod tidy
-# when go.mod or go.sum changed, refreshes pkg/rungvx/licenses/THIRD_PARTY_LICENSES.txt
+# when go.mod or go.sum changed, refreshes runtime and viewer notices
 # and docs/tier2-index.md, and verifies stateify drift, licenses, doccheck, all
 # five host targets, android/arm64, and gVisor static analyzers.
 #
@@ -121,6 +121,7 @@ fi
 
 # Refresh derived license notices and Tier 2 index, then verify all static gates.
 go run "${go_privacy_flags[@]}" ./tools/licenses -o pkg/rungvx/licenses/THIRD_PARTY_LICENSES.txt
+go run "${go_privacy_flags[@]}" ./tools/licenses -viewer -o cmd/gvx-viewer/THIRD_PARTY_LICENSES.txt
 go run "${go_privacy_flags[@]}" ./tools/licenses -check
 
 "$script_dir/gostateify.sh" -check

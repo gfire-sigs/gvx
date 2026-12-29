@@ -26,7 +26,7 @@ func newHostContext() *hostContext {
 	return &hostContext{buf: raw[start : start+hostContextSize]}
 }
 
-func (c *hostContext) guestFlags() uint32   { return ctxFlagGuestAll }
-func (c *hostContext) fpFlags() uint32      { return ctxFlagFloat }
-func (c *hostContext) loadXState(_ []byte)  {}
-func (c *hostContext) storeXState(_ []byte) {}
+func (c *hostContext) guestFlags() uint32         { return ctxFlagGuestAll }
+func (c *hostContext) fpFlags() uint32            { return ctxFlagFloat }
+func (c *hostContext) loadXState(_ []byte) error  { return nil }
+func (c *hostContext) storeXState(_ []byte) error { return nil }

@@ -77,7 +77,10 @@ type archThread struct {
 	spare *hostContext
 }
 
-func configureArch() { arch.ConfigureAddressSpace(1 << 48) }
+func configureArch() error {
+	arch.ConfigureAddressSpace(1 << 48)
+	return nil
+}
 
 func (th *thread) initArch() { th.spare = newHostContext() }
 

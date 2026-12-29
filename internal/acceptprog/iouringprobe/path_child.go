@@ -303,7 +303,9 @@ func testPathCancelCloseSQPoll() error {
 		return err
 	}
 	return directOpenReadClose(sqp, filePath, want, func() error {
-		if _, errno := sqp.enter(0, 3, ioRingEnterSQWakeup|ioRingEnterGetEvents, nil, 0); errno != 0 {
+		// Wake once. directOpenReadClose already waits for all three CQEs
+		// with a deadline and handles signal interruptions without resubmitting.
+		if _, errno := sqp.enter(0, 0, ioRingEnterSQWakeup, nil, 0); errno != 0 {
 			return fmt.Errorf("SQPOLL enter: %w", errno)
 		}
 		return nil

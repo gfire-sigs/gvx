@@ -49,6 +49,11 @@ func TestBoundaryAllowListsFollowSpecTable(t *testing.T) {
 			bad:     []string{m + "internal/gvxshim", m + "pkg/gvx", m + "pkg/sentry/kernel", m + "runsc/boot", m + "cmd/containerd-shim-gvx-v2"},
 		},
 		{
+			name: "isolated viewer module imports graphics and own subpackages without root runtime", file: "cmd/gvx-viewer/app.go",
+			imports: []string{"github.com/ironpark/ggfx", "github.com/ironpark/ggui/wdfx", "github.com/ironpark/ggwd", "github.com/ironpark/ggwd/native", "github.com/ironpark/ggwd/renderer", "golang.org/x/sys/windows", "golang.org/x/sys/windows/registry", m + "cmd/gvx-viewer/ctrl", m + "cmd/gvx-viewer/rfb", m + "cmd/gvx-viewer/screen"},
+			bad:     []string{m + "pkg/gvx", m + "pkg/gvx/control", m + "pkg/sentry/kernel", m + "internal/gvxshim", m + "cmd/rungvx", m + "ext/extensions/gpu", m + "runsc/boot"},
+		},
+		{
 			name: "shim command only composes the adapter", file: "cmd/containerd-shim-gvx-v2/main.go",
 			imports: []string{m + "internal/gvxshim", "os"},
 			bad:     []string{m + "pkg/gvx", m + "pkg/sentry/kernel", m + "runsc/boot", m + "shim/v1/cli"},
@@ -512,12 +517,18 @@ func TestVerifyBoundariesLiveRepository(t *testing.T) {
 	if report.SubmoduleFiles["tools/shiminterop"] < 1 {
 		t.Errorf("verified %d tools/shiminterop Go files, want at least 1", report.SubmoduleFiles["tools/shiminterop"])
 	}
+	if report.SubmoduleFiles["cmd/gvx-viewer"] < 10 {
+		t.Errorf("verified %d cmd/gvx-viewer Go files, want at least 10", report.SubmoduleFiles["cmd/gvx-viewer"])
+	}
 	if slices.Contains(report.Tier1Packages, "tools/shiminterop") {
 		t.Errorf("isolated tools/shiminterop module appeared in root Tier 1 package list")
 	}
 	for _, pkg := range report.Tier1Packages {
 		if inTree(pkg, "ext") {
 			t.Errorf("isolated ext module package %q appeared in root Tier 1 package list", pkg)
+		}
+		if inTree(pkg, "cmd/gvx-viewer") {
+			t.Errorf("isolated cmd/gvx-viewer module package %q appeared in root Tier 1 package list", pkg)
 		}
 	}
 	for _, rule := range boundaryRules {
@@ -690,6 +701,16 @@ func TestVerifyBoundariesFailsClosedOnUncoveredPackages(t *testing.T) {
 		}
 		if report.SubmoduleFiles["ext"] != 1 || report.SubmoduleFiles["tools/shiminterop"] != 1 {
 			t.Fatalf("SubmoduleFiles = %v, want ext=1 and tools/shiminterop=1", report.SubmoduleFiles)
+		}
+	})
+
+	t.Run("isolated viewer submodule enforces no root imports", func(t *testing.T) {
+		t.Parallel()
+		root := t.TempDir()
+		writeTestFile(t, root, "cmd/gvx-viewer/go.mod", "module z.gfire.dev/gvx/cmd/gvx-viewer\n\ngo 1.27.5\n")
+		writeTestFile(t, root, "cmd/gvx-viewer/ctrl/client.go", importLines(modulePrefix+"pkg/gvx/control"))
+		if _, err := VerifyBoundaries(BoundaryConfig{RootDir: root, Upstream: upstream}); !errors.Is(err, errForbiddenImport) {
+			t.Fatalf("VerifyBoundaries(cmd/gvx-viewer importing pkg/gvx/control) err = %v, want %v", err, errForbiddenImport)
 		}
 	})
 }

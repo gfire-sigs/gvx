@@ -499,7 +499,9 @@ func (tc *taskCtx) enqueueWithWakeSource(req *Request, fromSelf bool, fromRingEv
 		return
 	}
 	if notifyCoop {
-		r.scheduleTaskWorkNotify()
+		// Suppress a recursive eventfd signal when this wake came from this
+		// ring's own registered eventfd (Linux eventfd_signal_allowed).
+		r.scheduleTaskWorkNotifyMode(!fromRingEventFD)
 	}
 }
 
@@ -711,13 +713,14 @@ func runQueuedTaskWork(t *kernel.Task, req *Request) {
 	// Clear req.woken before Issue while req.waitEntry stays registered on
 	// req.file so any NotifyEvent arriving during Issue or before rearmPoll
 	// publishes reqArmed is observed (lost-wake-free retry invariant N1).
-	req.woken.Store(0)
+	woken := req.woken.Swap(0) != 0
 
 	ic := &IssueContext{
 		Ctx:       contextWithCreds(t, req.id.creds),
 		Task:      t,
 		Ring:      r,
 		IsRegular: req.isRegular,
+		Woken:     woken,
 	}
 	res := req.desc.Issue(ic, req)
 	if res.Parked {

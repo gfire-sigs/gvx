@@ -712,3 +712,68 @@ func TestFastPathLeavesGuestFaultsAsSegv(t *testing.T) {
 		t.Errorf("fault = code %d addr %#x access %v, want code %d addr %#x access %v", si.Code, si.Addr(), at, segvMapErr, uint64(bad), hostarch.Read)
 	}
 }
+
+// TestInFastCodeCoversEnginePagesAndIslands verifies that forceStop never sets
+// the single-step flag while a thread executes internal engine pages (such as
+// FS-base trampolines, guarded scratch slots, TLS stubs, or the spill routine),
+// ntdll event stubs, or trampoline island slots.
+func TestInFastCodeCoversEnginePagesAndIslands(t *testing.T) {
+	t.Run("fast_path_enabled", func(t *testing.T) {
+		r := newRig(t, newFastPlatform(t))
+		r.program(gSyscall(1), gSyscall(2))
+		si, _, err := r.run()
+		mustSyscall(t, si, err, 1, r.ac)
+		th := r.ctx.th.Load()
+		f := fastStats(t, r)
+		slotVA := f.slot.sm.tail().Load() - winSlotTailOffset
+
+		for name, pc := range map[string]uint64{
+			"internal_base":       internalBase,
+			"guard_code_region":   internalBase + winGuardCodeOffset,
+			"spill_entry":         r.p.spillVA(),
+			"ntdll_set_event":     r.p.ntSetEvent,
+			"ntdll_wait_object":   r.p.ntWait,
+			"trampoline_slot":     slotVA,
+			"trampoline_slot_mid": slotVA + winSlotTailOffset/2,
+		} {
+			if !th.inFastCode(pc) {
+				t.Errorf("inFastCode(%s=%#x) = false, want true", name, pc)
+			}
+		}
+		if th.inFastCode(codeVA) {
+			t.Errorf("inFastCode(guest=%#x) = true, want false", uint64(codeVA))
+		}
+		if !th.inTrapFlow(r.p.spillVA()) {
+			t.Errorf("inTrapFlow(spillVA=%#x) = false, want true", r.p.spillVA())
+		}
+		if !th.inTrapFlow(r.p.ntSetEvent) {
+			t.Errorf("inTrapFlow(ntSetEvent=%#x) = false, want true", r.p.ntSetEvent)
+		}
+		if th.inTrapFlow(slotVA) {
+			t.Errorf("inTrapFlow(slotStart=%#x) = true, want false", slotVA)
+		}
+		if !th.inTrapFlow(slotVA + 1) {
+			t.Errorf("inTrapFlow(slotEntryBody=%#x) = false, want true", slotVA+1)
+		}
+		if th.inTrapFlow(slotVA + winSlotTailOffset) {
+			t.Errorf("inTrapFlow(slotTail=%#x) = true, want false", slotVA+winSlotTailOffset)
+		}
+	})
+
+	t.Run("fast_path_disabled", func(t *testing.T) {
+		prev := fastPathMode
+		fastPathMode = fastPathOff
+		t.Cleanup(func() { fastPathMode = prev })
+		r := newRig(t, newPlatform(t))
+		r.program(gSyscall(1))
+		si, _, err := r.run()
+		mustSyscall(t, si, err, 1, r.ac)
+		th := r.ctx.th.Load()
+		if !th.inFastCode(internalBase) {
+			t.Errorf("inFastCode(internalBase=%#x) = false with fast path disabled, want true", uint64(internalBase))
+		}
+		if th.inFastCode(codeVA) {
+			t.Errorf("inFastCode(guest=%#x) = true with fast path disabled, want false", uint64(codeVA))
+		}
+	})
+}

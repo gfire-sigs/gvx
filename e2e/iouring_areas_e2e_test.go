@@ -54,7 +54,7 @@ func TestE2EIOUringFile(t *testing.T) {
 
 func TestE2EIOUringBuffers(t *testing.T) {
 	checkIOUringArea(t, "buffers",
-		"fixed-rw", "fixed-rw-errors", "readv-fixed", "clone-buffers",
+		"fixed-rw", "fixed-rw-errors", "readv-fixed", "clone-buffers", "clone-buffers-offsets",
 		"fixed-after-munmap-efault", "memlock-enomem", "rsrc-tags-buffers",
 		"fixed-fork-sharer", "fixed-sqpoll", "fixed-exit-inflight")
 }
@@ -67,7 +67,8 @@ func TestE2EIOUringProvidedBuffers(t *testing.T) {
 
 func TestE2EIOUringPoll(t *testing.T) {
 	checkIOUringArea(t, "poll",
-		"poll-oneshot", "poll-multishot", "poll-level", "poll-update", "poll-remove",
+		"poll-oneshot", "poll-multishot", "poll-ready-order", "poll-ready-defer", "poll-ready-sqpoll",
+		"poll-level", "poll-update", "poll-remove",
 		"poll-32bits", "poll-ring-fd-close", "epoll-ctl", "epoll-wait")
 }
 

@@ -95,6 +95,9 @@ type IssueContext struct {
 	FromSQPoll  bool
 	WroteToCQ   bool
 	FutexResume bool
+	// Woken reports that the waiter of an armed request fired after the last
+	// readiness test of the request. Only task work sets it.
+	Woken bool
 }
 
 // Result reports the outcome of one opcode Issue call.

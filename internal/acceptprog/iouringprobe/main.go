@@ -93,6 +93,8 @@ var probeModes = map[string]probeMode{
 	"buffers-memlock-child":          {run: plainMode(runBuffersMemlockChild), quiet: true},
 	"identity-personality-child":     {run: plainMode(runIdentityPersonalityChild), quiet: true},
 	"path-personality-child":         {run: runPathPersonalityChild, quiet: true},
+	"path-pty-background":            {argUsage: "<index>", run: argMode(runPathPTYBackground), quiet: true},
+	"path-pty-leader":                {argUsage: "<index>", run: argMode(runPathPTYLeader), quiet: true},
 	"path-sharer-child":              {run: runPathSharerChild, quiet: true},
 	"sqpoll-exec-stage1":             {run: plainMode(runSQPollExecStage1), quiet: true},
 	"sqpoll-exec-stage2":             {argUsage: "<fd>", run: argMode(runSQPollExecStage2), quiet: true},

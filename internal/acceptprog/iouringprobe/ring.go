@@ -187,14 +187,19 @@ func (r *probeRing) readCQE(seq uint32) ioUringCQE {
 	return *src
 }
 
-func (r *probeRing) pushSQE(sqe ioUringSQE) {
-	tail := r.sqTail()
-	slot := tail & r.sqMask()
-	r.writeSQE(slot, sqe)
-	if r.params.Flags&ioRingSetupNoSQArray == 0 {
-		r.setSQArray(slot, slot)
+// pushSQE publishes a batch with one tail store. An active SQPOLL thread can
+// consume a partial link chain immediately, before the caller enters the ring.
+func (r *probeRing) pushSQE(sqes ...ioUringSQE) {
+	tail, mask := r.sqTail(), r.sqMask()
+	for _, sqe := range sqes {
+		slot := tail & mask
+		r.writeSQE(slot, sqe)
+		if r.params.Flags&ioRingSetupNoSQArray == 0 {
+			r.setSQArray(slot, slot)
+		}
+		tail++
 	}
-	r.setSQTail(tail + 1)
+	r.setSQTail(tail)
 }
 
 func (r *probeRing) enter(toSubmit, minComplete, flags uint32, arg unsafe.Pointer, argsz uintptr) (int, syscall.Errno) {

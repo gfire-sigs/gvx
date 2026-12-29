@@ -29,10 +29,12 @@ import (
 	"time"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/atomicbitops"
 	gvisorctx "z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
+	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/futex"
 	"z.gfire.dev/gvx/pkg/sentry/mm"
 	"z.gfire.dev/gvx/pkg/state"
@@ -1004,7 +1006,14 @@ func TestStateSaveRoundTripCoreTypes(t *testing.T) {
 		t.Fatalf("loaded timeoutRemoveArgs = %+v, want %+v", loadedTRA, *origTRA)
 	}
 
-	origPA := &pollArgs{pollMask: waiter.ReadableEvents, multishot: true}
+	origPA := &pollArgs{
+		rawEvents:     linux.POLLIN | linux.POLLOUT,
+		pollMask:      waiter.ReadableEvents | waiter.WritableEvents,
+		multishot:     true,
+		edgeTriggered: true,
+		armed:         true,
+		readyMask:     atomicbitops.FromUint64(uint64(waiter.EventIn | waiter.EventOut)),
+	}
 	buf.Reset()
 	if _, err := state.Save(context.Background(), &buf, origPA); err != nil {
 		t.Fatalf("state.Save(pollArgs): %v", err)
@@ -1013,8 +1022,30 @@ func TestStateSaveRoundTripCoreTypes(t *testing.T) {
 	if _, err := state.Load(context.Background(), &buf, &loadedPA); err != nil {
 		t.Fatalf("state.Load(pollArgs): %v", err)
 	}
-	if loadedPA != *origPA {
-		t.Fatalf("loaded pollArgs = %+v, want %+v", loadedPA, *origPA)
+	if loadedPA.rawEvents != origPA.rawEvents ||
+		loadedPA.pollMask != origPA.pollMask ||
+		loadedPA.multishot != origPA.multishot ||
+		loadedPA.edgeTriggered != origPA.edgeTriggered ||
+		loadedPA.exclusive != origPA.exclusive ||
+		loadedPA.armed != origPA.armed ||
+		loadedPA.readyMask.Load() != origPA.readyMask.Load() ||
+		loadedPA.targetRing != origPA.targetRing {
+		t.Fatalf("loaded pollArgs mismatch: got rawEvents=%#x pollMask=%#x multishot=%v edge=%v excl=%v armed=%v readyMask=%#x targetRing=%p, want rawEvents=%#x pollMask=%#x multishot=%v edge=%v excl=%v armed=%v readyMask=%#x targetRing=%p",
+			loadedPA.rawEvents, loadedPA.pollMask, loadedPA.multishot, loadedPA.edgeTriggered, loadedPA.exclusive, loadedPA.armed, loadedPA.readyMask.Load(), loadedPA.targetRing,
+			origPA.rawEvents, origPA.pollMask, origPA.multishot, origPA.edgeTriggered, origPA.exclusive, origPA.armed, origPA.readyMask.Load(), origPA.targetRing)
+	}
+
+	origAcct := &ringAccount{limited: true, uid: auth.KUID(1000)}
+	buf.Reset()
+	if _, err := state.Save(context.Background(), &buf, origAcct); err != nil {
+		t.Fatalf("state.Save(ringAccount): %v", err)
+	}
+	var loadedAcct ringAccount
+	if _, err := state.Load(context.Background(), &buf, &loadedAcct); err != nil {
+		t.Fatalf("state.Load(ringAccount): %v", err)
+	}
+	if loadedAcct != *origAcct {
+		t.Fatalf("loaded ringAccount = %+v, want %+v", loadedAcct, *origAcct)
 	}
 }
 

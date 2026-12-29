@@ -158,6 +158,23 @@ var boundaryRules = []importRule{
 		forbidden: []string{"pkg/*", "internal/*", "cmd/*", "e2e/*", "tools/upstream/*", "runsc/*", "shim/*"},
 	},
 
+	// Isolated RFB guest screen viewer module.
+	{
+		pkg:     "cmd/gvx-viewer",
+		tier:    Tier1Additive,
+		subtree: true,
+		allowed: []string{
+			"github.com/ironpark/ggfx",
+			"github.com/ironpark/ggui/wdfx",
+			"github.com/ironpark/ggwd",
+			"github.com/ironpark/ggwd/native",
+			"github.com/ironpark/ggwd/renderer",
+			xSysWindows,
+		},
+		forbidden:       []string{"pkg/*", "internal/*", "cmd/*", "ext/*", "e2e/*", "tools/*", "scripts/*", "runsc/*", "shim/*"},
+		forbiddenExcept: []string{"cmd/gvx-viewer/*"},
+	},
+
 	// G3 boundary for containerd shim (AGENTS.md Section 2 and SPEC 2.1).
 	{
 		pkg:       "cmd/containerd-shim-gvx-v2",
@@ -1245,7 +1262,7 @@ var boundaryExceptions = []importException{
 	{[]string{"pkg/sentry/fsimpl/ext4lite"}, "pkg/sentry/arch", "vfs.FileDescriptionImpl.Ioctl accepts arch.SyscallArguments"},
 	{platformBackends, "pkg/sentry/platform/interrupt", "platform.Context.Switch callers wake a running vCPU via interrupt.Forwarder"},
 	{[]string{"pkg/sentry/platform/whpx", "pkg/sentry/platform/hvf", "pkg/sentry/platform/hvcommon"}, "pkg/ring0/pagetables", "hardware backends build guest stage-1 and stage-2 page tables with pagetables"},
-	{[]string{"pkg/sentry/platform/whpx"}, "pkg/cpuid", "amd64 whpx sizes the guest XSAVE layout from CPUID leaf 0xD"},
+	{[]string{"pkg/sentry/platform/whpx", "pkg/sentry/platform/systrap"}, "pkg/cpuid", "amd64 backends read the guest XSAVE layout from CPUID leaf 0xD"},
 	{[]string{"pkg/sentry/platform/hvf"}, "pkg/cpuid", "arm64 hvf limits the guest cpuid.FeatureSet to the features of its vCPU ID registers"},
 	{[]string{"pkg/sentry/fsimpl/hostfs", "pkg/sentry/fsimpl/ext4lite", "pkg/sentry/fsimpl/rpcfs", "pkg/sentry/fsimpl/chunkcache", "pkg/sentry/fsimpl/fsutilx"}, "pkg/sentry/kernel/auth", "vfs.FilesystemImpl methods accept auth.Credentials"},
 	{[]string{"pkg/sentry/fsimpl/hostfs", "pkg/sentry/fsimpl/ext4lite", "pkg/sentry/fsimpl/fsutilx"}, "pkg/sentry/limits", "VFS write paths read limits.FileSize"},
@@ -1319,6 +1336,10 @@ var boundaryExceptions = []importException{
 
 // boundaryTestExceptions apply to _test.go files only.
 var boundaryTestExceptions = []importException{
+	{[]string{"pkg/sentry/platform/kvm"}, "pkg/abi/linux", "arm64 trap tests check SIGILL metadata"},
+	{[]string{"pkg/sentry/platform/kvm"}, "pkg/context", "arm64 trap tests supply the task CPU profile"},
+	{[]string{"pkg/sentry/platform/kvm"}, "pkg/sentry/arch", "arm64 trap tests check guest register updates"},
+	{[]string{"pkg/sentry/platform/kvm"}, "pkg/sentry/platform", "arm64 trap tests distinguish resume and signal exits from syscalls"},
 	{[]string{"pkg/sentry/kernel"}, "pkg/bpf", "seccomp order tests build a syscall filter"},
 	{[]string{"pkg/sentry/kernel"}, "pkg/cpuid", "seccomp order tests initialize the CPU features of the arch context"},
 	{[]string{"pkg/sentry/kernel"}, "pkg/sentry/arch", "seccomp order tests build the registers of a task"},
@@ -1362,6 +1383,7 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/vfs"}, "pkg/abi/linux", "VFS propagation unmount tests pass Linux mount propagation flags"},
 	{[]string{"pkg/sentry/vfs"}, "pkg/context", "VFS unit tests build Sentry contexts for MountAt and UmountAt"},
 	{[]string{"pkg/sentry/vfs", "pkg/sentry/fsimpl/overlay"}, "pkg/errors/linuxerr", "VFS unit tests assert linuxerr errno values"},
+	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/log", "benchmarks silence the Sentry log, which splits their result lines"},
 	{[]string{"pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/syscalls/linux"}, "pkg/sentry/loader", "VFS unit tests prepare VDSO for Kernel.CreateProcess"},
 	{[]string{"pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/kernel", "pkg/sentry/syscalls/linux"}, "pkg/sentry/time", "unit tests initialize kernel Timekeeper clocks"},
 	{[]string{"pkg/sentry/fsimpl/hostfs"}, "pkg/errors", "unit tests compare errors.Error values returned by VFS"},
@@ -1392,6 +1414,8 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/fsimpl/devpts", "pkg/sentry/syscalls/linux"}, "pkg/sentry/fsimpl/cgroup2fs", "VFS and syscall unit tests pass cgroup2fs.NewFilesystem to Kernel.Init"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/fsimpl/eventfd", "io_uring syscall tests register eventfd files for completion notification"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/fsimpl/proc", "io_uring syscall tests write namespace sysctls through procfs"},
+	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/fsimpl/devpts", "io_uring syscall tests open, read, and write a terminal"},
+	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/devices/ttydev", "io_uring syscall tests register /dev/tty to verify ENXIO on worker OPENAT"},
 	{[]string{"pkg/sentry/loader"}, "pkg/sentry/vfs", "loader tests map synthetic ELF segments from an anonymous VFS file"},
 	{[]string{"pkg/sentry/socket/netfilter", "pkg/sentry/socket/netstack", "pkg/sentry/socket/netstack/packetmmap", "pkg/tcpip/network/arp", "pkg/tcpip/network/ipv4", "pkg/tcpip/network/ipv6", "pkg/tcpip/stack"}, "pkg/buffer", "packet unit tests construct payloads with pkg/buffer"},
 	{[]string{"pkg/sentry/socket/netstack", "pkg/tcpip/network/ipv4", "pkg/tcpip/network/ipv6", "pkg/tcpip/stack"}, "pkg/waiter", "socket and stack tests register readiness waiters"},
@@ -1542,7 +1566,7 @@ func normalizeImportRaw(impPath string) string {
 }
 
 func isIsolatedSubmoduleDir(pkgDir string) bool {
-	return inTree(pkgDir, "ext") || inTree(pkgDir, "tools/shiminterop")
+	return inTree(pkgDir, "ext") || inTree(pkgDir, "tools/shiminterop") || inTree(pkgDir, "cmd/gvx-viewer")
 }
 
 func isStdlibImport(impPath string) bool {
@@ -1927,7 +1951,7 @@ func VerifyBoundaries(cfg BoundaryConfig) (BoundaryReport, error) {
 			}
 			if relSlash != "." {
 				if _, statErr := os.Stat(filepath.Join(abs, "go.mod")); statErr == nil {
-					if relSlash == "tools/shiminterop" || relSlash == "ext" {
+					if relSlash == "tools/shiminterop" || relSlash == "ext" || relSlash == "cmd/gvx-viewer" {
 						return collectSubmoduleJobs(abs, relSlash, &jobs)
 					}
 					return filepath.SkipDir

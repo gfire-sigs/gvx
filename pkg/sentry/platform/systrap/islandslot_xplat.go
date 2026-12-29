@@ -66,3 +66,39 @@ func (s islandSlot) guestPC(slotVA, pc uint64) (uint64, bool) {
 	}
 	return 0, false
 }
+
+// rewindPC reports whether pc lies at a clean instruction boundary in the slot
+// at slotVA before the slot modifies any engine scratch state, and returns the
+// matching guest address.
+func (s islandSlot) rewindPC(slotVA, pc uint64) (uint64, bool) {
+	if !s.contains(slotVA, pc) {
+		return 0, false
+	}
+	if pc == slotVA {
+		return s.jmpVA, true
+	}
+	if len(s.insn) == 0 {
+		return 0, false
+	}
+	if gpc, ok := s.guestPC(slotVA, pc); ok {
+		return gpc, true
+	}
+	if s.site > s.jmpVA && pc == slotVA+(s.site-s.jmpVA) {
+		return s.site, true
+	}
+	return 0, false
+}
+
+// inTrapEntry reports whether pc lies inside the spill-entry code of a syscall
+// slot past its rewindable entry boundary and before its resume tail.
+func (s islandSlot) inTrapEntry(slotVA, pc uint64) bool {
+	if s.size != winSlotSize || !s.contains(slotVA, pc) {
+		return false
+	}
+	entryOff := uint64(0)
+	if len(s.insn) > 0 && s.site > s.jmpVA {
+		entryOff = s.site - s.jmpVA
+	}
+	rel := pc - slotVA
+	return rel > entryOff && rel < winSlotTailOffset
+}

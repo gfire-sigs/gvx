@@ -18,8 +18,10 @@ package systrap
 
 import (
 	"encoding/binary"
+	"fmt"
 	"unsafe"
 
+	"z.gfire.dev/gvx/pkg/cpuid"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
 	"z.gfire.dev/gvx/pkg/sentry/platform/hvcommon"
 )
@@ -70,8 +72,11 @@ const (
 	ctxFlagInteger  = ctxAMD64 | 0x2
 	ctxFlagFloat    = ctxAMD64 | 0x8
 	ctxFlagGuestAll = ctxFlagControl | ctxFlagInteger | ctxFlagFloat
+	// ctxBitXState is the feature bit inside ContextFlags for extended state.
+	// Clearing it leaves ctxAMD64 and the other flag bits intact.
+	ctxBitXState = 0x40
 	// ctxFlagXState adds the extended state (AVX and wider vector registers).
-	ctxFlagXState = ctxAMD64 | 0x40
+	ctxFlagXState = ctxAMD64 | ctxBitXState
 
 	eflagsTrap = 1 << 8
 )
@@ -85,11 +90,31 @@ type xstateComponent struct {
 	size   int
 }
 
-var xstateComponents = []xstateComponent{
-	{2, 576, 256},   // AVX: YMM_Hi128
-	{5, 1088, 64},   // AVX-512: opmask registers
-	{6, 1152, 512},  // AVX-512: ZMM_Hi256
-	{7, 1664, 1024}, // AVX-512: Hi16_ZMM
+var xstateComponents, xstateLayoutErr = xstateLayout((&cpuid.Native{}).Query)
+
+// Standard XSAVE offsets come from CPUID, not the component IDs. In
+// particular, processors without MPX can place the opmask right after YMM.
+// The synthetic layout for absent components is used only by the emulator.
+func xstateLayout(query func(cpuid.In) cpuid.Out) ([4]xstateComponent, error) {
+	components := [4]xstateComponent{{2, 576, 256}, {5, 1088, 64}, {6, 1152, 512}, {7, 1664, 1024}}
+	if query(cpuid.In{}).Eax < 0xd {
+		return components, nil
+	}
+	end := xsaveHeaderOffset + 64
+	for i := range components {
+		c := &components[i]
+		leaf := query(cpuid.In{Eax: 0xd, Ecx: c.id})
+		if leaf.Eax == 0 {
+			continue
+		}
+		off := int(leaf.Ebx)
+		if int(leaf.Eax) != c.size || off < end || off > winXsaveSize-c.size {
+			return components, fmt.Errorf("unsupported XSAVE component %d: offset %d, size %d", c.id, off, leaf.Eax)
+		}
+		c.offset = off
+		end = off + c.size
+	}
+	return components, nil
 }
 
 // xsaveHeaderOffset is the offset of the XSAVE header. The first word of the
@@ -125,11 +150,15 @@ func loadXStateComponents(fp []byte, mask uint64, locate func(comp xstateCompone
 }
 
 // storeXStateComponents copies the extended components from locate into the
-// Linux XSAVE image fp and updates the XSTATE_BV header word.
-func storeXStateComponents(fp []byte, mask, have uint64, locate func(comp xstateComponent) []byte) {
+// Linux XSAVE image fp and updates the XSTATE_BV header word. It returns the
+// bitmask of components enabled by mask and reported active in have that
+// locate failed to return; those components are cleared in fp and in XSTATE_BV
+// so stale bytes from an earlier save cannot survive.
+func storeXStateComponents(fp []byte, mask, have uint64, locate func(comp xstateComponent) []byte) uint64 {
 	if len(fp) < xsaveHeaderOffset+8 {
-		return
+		return 0
 	}
+	var missing uint64
 	bv := binary.LittleEndian.Uint64(fp[xsaveHeaderOffset:])
 	for _, comp := range xstateComponents {
 		bit := uint64(1) << comp.id
@@ -142,12 +171,18 @@ func storeXStateComponents(fp []byte, mask, have uint64, locate func(comp xstate
 			bv &^= bit
 			continue
 		}
-		if src := locate(comp); src != nil {
-			copy(dst, src)
-			bv |= bit
+		src := locate(comp)
+		if src == nil {
+			clear(dst)
+			bv &^= bit
+			missing |= bit
+			continue
 		}
+		copy(dst, src)
+		bv |= bit
 	}
 	binary.LittleEndian.PutUint64(fp[xsaveHeaderOffset:], bv)
+	return missing
 }
 
 // markLegacyState sets the XSTATE_BV bits of x87 and SSE in the Linux XSAVE
@@ -200,7 +235,7 @@ func (c *hostContext) setSingleStep(on bool) {
 // loadFrom copies the guest registers of ac into the record. It sets the
 // context flags to gprFlags, or to guestFlags when fp is true and the record
 // also carries the vector state. The FS base is not part of CONTEXT.
-func (c *hostContext) loadFrom(ac *arch.Context64, fp bool) {
+func (c *hostContext) loadFrom(ac *arch.Context64, fp bool) error {
 	r := &ac.StateData().Regs
 	if fp {
 		c.setFlags(c.guestFlags())
@@ -228,7 +263,7 @@ func (c *hostContext) loadFrom(ac *arch.Context64, fp bool) {
 	c.put64(ctxOffR8+7*8, r.R15)
 	c.put64(ctxOffRip, r.Rip)
 	if !fp {
-		return
+		return nil
 	}
 	// The first 512 bytes of the Linux xsave image are an FXSAVE image, the
 	// same layout as XSAVE_FORMAT in CONTEXT.
@@ -237,7 +272,7 @@ func (c *hostContext) loadFrom(ac *arch.Context64, fp bool) {
 		copy(c.buf[ctxOffFlt:ctxOffFlt+512], state[:512])
 		c.put32(ctxOffMxCsr, binary.LittleEndian.Uint32(state[24:]))
 	}
-	c.loadXState(state)
+	return c.loadXState(state)
 }
 
 // storeTo copies the general-purpose state of the record into ac. The record
@@ -266,13 +301,16 @@ func (c *hostContext) storeTo(ac *arch.Context64) {
 
 // storeFP copies the vector state of the record into ac. The record must hold
 // fpFlags.
-func (c *hostContext) storeFP(ac *arch.Context64) {
+func (c *hostContext) storeFP(ac *arch.Context64) error {
 	state := *ac.FloatingPointData()
+	if err := c.storeXState(state); err != nil {
+		return err
+	}
 	if len(state) >= 512 {
 		copy(state[:512], c.buf[ctxOffFlt:ctxOffFlt+512])
 	}
 	markLegacyState(state)
-	c.storeXState(state)
+	return nil
 }
 
 // gprFlags returns the CONTEXT flags of the integer registers, the stack

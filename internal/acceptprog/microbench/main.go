@@ -21,6 +21,10 @@
 // each benchmark. The e2e test TestE2EMicroBench runs it on every backend and
 // prints the results, so the backends can be compared with one program.
 //
+// The cases of window.go measure io_uring and the plain system calls that do the
+// same work. Their names start with uring_, or they are the baseline of such a
+// case. The uring_ cases need a sandbox with io_uring.
+//
 // The program uses raw system calls and locked threads, so each number counts
 // the backend and not the Go scheduler.
 package main
@@ -345,5 +349,13 @@ func main() {
 	}
 	if run("shm_sparse_idle") {
 		shmSparseIdle()
+	}
+	for _, c := range windowCases {
+		if !run(c.name) {
+			continue
+		}
+		if err := measureWindow(c); err != nil {
+			fmt.Printf("MICROBENCH_ERR %s: %v\n", c.name, err)
+		}
 	}
 }

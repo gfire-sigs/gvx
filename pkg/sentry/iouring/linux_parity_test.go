@@ -555,7 +555,7 @@ func TestLinuxParityPollMultishotAndUpdate(t *testing.T) {
 	if !req.tryEnterIssuingFromQueued() && !req.tryClaimArmedForUpdate() {
 		t.Fatalf("failed to claim multishot poll for wake (state=%d)", req.state.Load())
 	}
-	ic := &IssueContext{Ctx: ctx, Ring: r}
+	ic := &IssueContext{Ctx: ctx, Ring: r, Woken: req.woken.Swap(0) != 0}
 	if res := issuePollAdd(ic, req); !res.Parked {
 		t.Fatalf("multishot wake did not re-park: %+v", res)
 	}

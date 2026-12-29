@@ -1,6 +1,6 @@
 # gvx
 
-Run unmodified Linux containers and ELF64 binaries inside one unprivileged process on macOS, Windows, Linux, and Android.
+Run unmodified Linux containers and ELF64 binaries without administrator privileges on macOS, Windows, Linux and Android.
 
 [![CI](https://github.com/gfire-sigs/gvx/actions/workflows/ci.yml/badge.svg)](https://github.com/gfire-sigs/gvx/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/gfire-sigs/gvx?style=flat)](https://github.com/gfire-sigs/gvx/releases)
@@ -11,18 +11,18 @@ Run unmodified Linux containers and ELF64 binaries inside one unprivileged proce
 `gvx` executes guest code directly on the host CPU while a memory-safe Go kernel derived from [gVisor](https://github.com/google/gvisor) serves Linux system calls. Unlike Docker Desktop, Lima, or WSL2, it boots no persistent Linux virtual machine, installs no kernel driver, and runs no background daemon.
 
 - **Standalone CLI (`rungvx`)**: Run OCI containers, unmodified `docker:dind`, and local `k3s` clusters on Apple Silicon macOS, Windows, Linux, and Android.
-- **Embeddable Go SDK (`pkg/gvx`)**: Execute untrusted Linux code in process with pure Go (`CGO_ENABLED=0`) and zero C dependencies in the root module.
+- **Embeddable Go SDK (`pkg/gvx`)**: Run a sandbox from Go with `CGO_ENABLED=0`. For untrusted workloads on Windows, use `whpx` rather than `systrap`.
 - **Pre-execution host lockdown**: Confines each sandbox process before guest entry via macOS Seatbelt, Windows Restricted Tokens and Job Objects, or Linux Landlock and `seccomp`.
 - **Continuous upstream tracking**: Syncs with weekly gVisor releases (`< 5.0%` audited diff) so Linux compatibility and security fixes arrive without a hard fork.
 
 ```sh
-# macOS (no Docker Desktop, no VM)
+# macOS
 $ uname
 Darwin
 $ rungvx run alpine:3.20 uname -a
 Linux gvx 4.19.0-gvisor #1 SMP Sun Jan 10 15:06:54 PST 2016 aarch64 Linux
 
-# Windows (no WSL2, no VM)
+# Windows
 PS C:\> .\rungvx.exe run alpine:3.20 uname -a
 Linux gvx 4.19.0-gvisor #1 SMP Sun Jan 10 15:06:54 PST 2016 x86_64 Linux
 ```
@@ -157,7 +157,7 @@ flowchart TD
     caller["Caller (rungvx CLI or pkg/gvx Go SDK)"]
     subgraph sandbox["Unprivileged Host Process (Restricted Token + Job Object / Seatbelt / Landlock + seccomp)"]
         guest["Linux ELF64 Workload (Docker / k3s / App)"]
-        engine["Execution Engine (WHPX / HVF / systrap)"]
+        engine["Execution Engine (WHPX / HVF / KVM / systrap)"]
         sentry["gVisor Sentry Kernel (Pure Go)"]
         subgraph vfs["VFS2 Filesystem Layer"]
             erofs["OCI Rootfs<br/>(Cached .erofs + tmpfs Overlay)"]
@@ -199,7 +199,8 @@ flowchart TD
 - **Omitted kernel interfaces**: Loadable kernel modules (`insmod`), eBPF, and `nftables` are unsupported (use `IPTABLES_MODE=legacy`).
 - **Opt-in `io_uring`**: Enable `io_uring` with `-io-uring` or `gvx.Config.IOUring` (default returns `ENOSYS`). Opcodes 0 through 62 are registered except `URING_CMD` and `RECV_ZC`. Open rings, armed requests, timers, futex waits, and `SQPOLL` rings save and restore across checkpoints. `IOPOLL`, `SQE128`, `CQE32`, `NO_MMAP`, `URING_CMD`, and `RECV_ZC` return `EINVAL`.
 - **Windows `systrap` scope**: `--backend=systrap` serves trusted workloads only; AddressSanitizer and 64-bit Wine require `whpx`.
-- **Databases and default GPU scope**: Relational databases (PostgreSQL, SQLite) lack CI coverage; default pure-Go builds omit host GPU acceleration (macOS `-gpu=venus`/`-gpu=virgl` requires `-tags ext_gpu` and `gvx-gpu-renderer`).
+- CI doesn't cover PostgreSQL or SQLite.
+- Default builds omit GPU acceleration. On macOS, `-gpu=venus` and `-gpu=virgl` require `-tags ext_gpu` and `gvx-gpu-renderer`.
 
 Consult [`docs/compatibility.md`](docs/compatibility.md) for the complete workload matrix and [`bench-results`](https://github.com/gfire-sigs/gvx/tree/bench-results) for continuously measured micro-benchmarks across all CI targets.
 
@@ -231,6 +232,10 @@ import (
 )
 
 func main() {
+	os.Exit(run())
+}
+
+func run() int {
 	ctx := context.Background()
 	sb, err := gvx.New(ctx, gvx.Config{
 		Platform:      gvx.PlatformAuto,
@@ -243,16 +248,16 @@ func main() {
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "init sandbox: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
 	defer sb.Close()
 
 	exitCode, err := sb.Run(ctx)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "run sandbox: %v\n", err)
-		os.Exit(1)
+		return 1
 	}
-	os.Exit(exitCode)
+	return exitCode
 }
 ```
 
@@ -300,7 +305,7 @@ See [`CONTRIBUTING.md`](CONTRIBUTING.md) for deliverables, cross-compilation, st
 `gvx` is licensed under the Apache License, Version 2.0 ([`LICENSE`](LICENSE)) and tracks the `go` branch of [google/gvisor](https://github.com/google/gvisor) pinned in [`UPSTREAM_COMMIT`](UPSTREAM_COMMIT). Run `rungvx license` or inspect [`pkg/rungvx/licenses/THIRD_PARTY_LICENSES.txt`](pkg/rungvx/licenses/THIRD_PARTY_LICENSES.txt) for complete third-party notices.
 
 <details>
-<summary>Third-party licenses</summary>
+<summary>Third-party licenses for rungvx</summary>
 
 | SPDX identifier | Third-party modules |
 | :--- | :--- |
@@ -309,5 +314,20 @@ See [`CONTRIBUTING.md`](CONTRIBUTING.md) for deliverables, cross-compilation, st
 | `BSD-3-Clause` | `golang.org/x/arch` v0.32.0, `golang.org/x/crypto` v0.59.0, `golang.org/x/exp` v0.0.0-20250711185948-6ae5c78190dc, `golang.org/x/mod` v0.43.0, `golang.org/x/net` v0.63.0, `golang.org/x/sync` v0.25.0, `golang.org/x/sys` v0.51.0, `golang.org/x/text` v0.44.0, `golang.org/x/time` v0.15.0, `google.golang.org/protobuf` v1.36.11 |
 | `MIT` | `golang.zx2c4.com/wintun` v0.0.0-20230126152724-0fa3db229ce2, `golang.zx2c4.com/wireguard` v0.0.0-20261006164505-2631ce99a06f, `gopkg.in/yaml.v3` v3.0.1 |
 | `NOASSERTION` | `github.com/opencontainers/go-digest` v1.0.0 |
+
+</details>
+
+The standalone viewer has [separate notices](cmd/gvx-viewer/THIRD_PARTY_LICENSES.txt). Its Android control panel embeds B612 and B612 Mono under the SIL Open Font License 1.1. Include the viewer notices when distributing the viewer.
+
+<details>
+<summary>Third-party licenses for gvx-viewer</summary>
+
+| SPDX identifier | Viewer dependencies |
+| :--- | :--- |
+| `Apache-2.0` | `github.com/ebitengine/hideconsole` v1.0.0, `github.com/ebitengine/purego` v0.11.3, `github.com/ironpark/ggui` v0.35.3 |
+| `Apache-2.0 AND BSD-3-Clause AND MIT AND Zlib` | `github.com/ironpark/ggfx` v0.15.1, `github.com/ironpark/ggwd` v0.11.1 |
+| `BSD-3-Clause` | `golang.org/x/sync` v0.25.0, `golang.org/x/sys` v0.51.0 |
+| `MIT` | `github.com/gogpu/naga` v0.22.8 |
+| `OFL-1.1` | `B612` bundled |
 
 </details>

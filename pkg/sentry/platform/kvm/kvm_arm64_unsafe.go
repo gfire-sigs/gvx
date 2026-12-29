@@ -77,7 +77,7 @@ func vvarMemslotUnusable(kvmFd int) bool {
 		return false
 	}
 
-	vmFd, errno := hostsyscall.RawSyscall(unix.SYS_IOCTL, uintptr(kvmFd), KVM_CREATE_VM, 0)
+	vmFd, errno := createProbeVM(uintptr(kvmFd), hostsyscall.RawSyscall)
 	if errno != 0 {
 		// We will re-fail on the actual VM creation.
 		return false
@@ -93,4 +93,15 @@ func vvarMemslotUnusable(kvmFd int) bool {
 	}
 	_, errno = hostsyscall.RawSyscall(unix.SYS_IOCTL, vmFd, KVM_SET_USER_MEMORY_REGION, uintptr(unsafe.Pointer(&userRegion)))
 	return errno != 0
+}
+
+// The real VM creation retries EINTR. A signal must not make the probe
+// report a usable vvar mapping that the real VM will reject.
+func createProbeVM(fd uintptr, call func(uintptr, uintptr, uintptr, uintptr) (uintptr, unix.Errno)) (uintptr, unix.Errno) {
+	for {
+		vm, errno := call(unix.SYS_IOCTL, fd, KVM_CREATE_VM, 0)
+		if errno != unix.EINTR {
+			return vm, errno
+		}
+	}
 }

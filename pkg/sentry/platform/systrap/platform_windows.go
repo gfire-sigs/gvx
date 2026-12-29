@@ -128,7 +128,7 @@ func (p *Platform) SetThreadInit(fn func() error) {
 }
 
 var (
-	configureOnce      sync.Once
+	configureOnce      = sync.OnceValue(configureArch)
 	fastSelfTestPassed atomic.Bool
 )
 
@@ -169,7 +169,9 @@ func New() (*Platform, error) {
 // It releases everything that it started when it fails.
 func open(fast bool) (*Platform, error) {
 	t0 := time.Now()
-	configureOnce.Do(configureArch)
+	if err := configureOnce(); err != nil {
+		return nil, &ErrUnavailable{Host: "windows/" + runtime.GOARCH, Reason: err.Error()}
+	}
 	if fast {
 		// The calibration of the spin windows takes a few milliseconds. It runs
 		// while the stub host starts.
