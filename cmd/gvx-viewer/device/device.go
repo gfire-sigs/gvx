@@ -90,6 +90,13 @@ func (d Device) Validate() error {
 		return fmt.Errorf("the name %q is not the name of a device", d.Bluetooth)
 	case d.CPUs < 0:
 		return fmt.Errorf("the number of processors is %d", d.CPUs)
+	}
+	return d.validateScreen()
+}
+
+// validateScreen returns an error when the size of the screen is incomplete or outside the limits.
+func (d Device) validateScreen() error {
+	switch {
 	case (d.Width == 0) != (d.Height == 0) || (d.Width == 0) != (d.Density == 0):
 		return errors.New("the screen needs a width, a height, and a density")
 	case min(d.Width, d.Height, d.Density) < 0 || max(d.Width, d.Height) > maxSide || d.Density > maxDensity:
