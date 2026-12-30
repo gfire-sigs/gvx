@@ -8,6 +8,18 @@ This file records the observable changes of each `gvx` release. The release work
 - `rungvx update` changes the link on a running sandbox with `--eth0-tx-bps`, `--eth0-rx-bps`, and `--eth0-delay`. The control protocol has the new feature `eth0_link` with the fields `eth0_tx_bps`, `eth0_rx_bps`, and `eth0_delay_usec`.
 - `-net=nat,capture=FILE` (and `Config.Eth0Capture`) records the packets of guest `eth0` in the `pcap` format, up to `1 GiB`. The record has no packets of published ports, and `rungvx` prints a warning when it ends early.
 
+## [v0.45.10032026122900] - 2026-12-30
+
+- Programs such as `cat` can inspect redirected standard output on macOS without getting “Remote address changed”. Nonblocking reads on an empty pipe now report that the operation would block.
+- Starting containers or running commands in them no longer exhausts the session keyring quota when old keyrings have no users. Keyrings still in use count toward the configured limit.
+- Guests with many network interfaces can read complete link, address and route listings. This fixes `net.Interfaces()` failures that stopped Tailscale from starting.
+- `ipset` listings now return addresses that Istio can read when removing a pod. Netfilter clients receive each batch acknowledgement in its own datagram.
+- A synchronous fault such as a seccomp `SIGSYS` reaches its handler before an unrelated pending `SIGCHLD`.
+- Programs can read and update extended attributes through an open cgroup v2 directory, just as they can by path.
+- `SO_ORIGINAL_DST` finds the original destination of IPv4 connections accepted on a dual-stack TCP socket.
+
+You can restore checkpoints from `v0.45.10022026122900`.
+
 ## [v0.45.10022026122900] - 2026-12-29
 
 - On arm64, KVM no longer repeats a system call when a guest reads a CPU ID register or executes a trapped `WFI` or `WFE`. Unsupported system register accesses raise `SIGILL` at the faulting instruction.

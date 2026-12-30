@@ -131,7 +131,7 @@ func putRouteAttrs(m *nlmsg.Message, rt inet.Route, prefSrc []byte) {
 	}
 }
 
-// processXplatMessage dispatches neighbor and FIB rule messages.
+// processXplatMessage dispatches additional route handlers.
 func (p *Protocol) processXplatMessage(ctx context.Context, s *netlink.Socket, msg *nlmsg.Message, ms *nlmsg.MessageSet, typ uint16) (bool, *syserr.Error) {
 	if isNeighMessage(typ) {
 		return true, p.processNeigh(ctx, s, msg, ms)
@@ -139,7 +139,7 @@ func (p *Protocol) processXplatMessage(ctx context.Context, s *netlink.Socket, m
 	if isRuleMessage(typ) {
 		return true, p.processRule(ctx, s, msg, ms)
 	}
-	return false, nil
+	return p.processRouteDump(ctx, s, msg, ms)
 }
 
 // fibRuleHdr is struct fib_rule_hdr.
