@@ -67,6 +67,9 @@ func (r *Runner) Microphone() {
 		r.mu.Lock()
 		r.voice = speaking{}
 		r.report("Microphone", "", err)
+		if err != nil {
+			r.lookNow() // a reason of the program is only a line, also when the sandbox is paused or ended
+		}
 		r.mu.Unlock()
 		r.changed()
 	})

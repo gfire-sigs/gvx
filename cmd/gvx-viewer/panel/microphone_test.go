@@ -26,6 +26,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"z.gfire.dev/gvx/cmd/gvx-viewer/android"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/helper"
 )
 
@@ -177,6 +178,55 @@ func TestMicrophoneEnds(t *testing.T) {
 			t.Errorf("the panel gives the error %v", err)
 		}
 	})
+}
+
+// The user can end the microphone also while the panel gets no new connection.
+func TestMicrophoneWithoutConnection(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := start(t, newServer())
+		app := records(b.s)
+		b.Microphone()
+		b.wait(0)
+		b.s.mu.Lock()
+		b.s.drops = 1 << 20
+		b.s.mu.Unlock()
+		b.Key(android.Keys[0])
+		b.wait(0)
+		if v := b.View(); v.Mode != "lost" || !v.Microphone || !b.Voice([]byte("ab")) {
+			t.Fatalf("the view is %+v, want no connection and a microphone that is on", v)
+		}
+		b.wait(0)
+		if got := app.take(t); string(got) != "ab" {
+			t.Fatalf("Android gets the voice %q, want ab", got)
+		}
+		b.only(false, b.View().State, ControlMicrophone)
+		b.Microphone()
+		b.wait(0)
+		if v := b.View(); v.Microphone || b.Voice([]byte("cd")) {
+			t.Error("the microphone is on after the press")
+		}
+		b.only(false, b.View().State)
+	})
+}
+
+// After an error of the microphone, the panel shows the state that the sandbox has now.
+func TestMicrophoneReadsState(t *testing.T) {
+	for mode, change := range map[string]func(*fakeServer){
+		"paused": func(s *fakeServer) { s.setPaused(true) },
+		"lost":   func(s *fakeServer) { s.stop() },
+	} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := start(t, newServer())
+				change(b.s)
+				b.Microphone()
+				b.wait(time.Second)
+				if v := b.View(); v.Mode != mode || v.Microphone {
+					t.Errorf("the panel shows the mode %q, and the microphone is on: %v; want %q and false", v.Mode, v.Microphone, mode)
+				}
+			})
+		})
+	}
 }
 
 // The page gives the voice of the microphone of the user until a press on the button. Without a

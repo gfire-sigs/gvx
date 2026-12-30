@@ -72,6 +72,9 @@ var (
 	errStarts = errors.New("still starts")
 )
 
+// errLocked is the error of a definition whose lock another program has.
+var errLocked = errors.New("another program has the lock")
+
 // Host starts and stops the sandboxes of the devices with the program rungvx.
 type Host struct {
 	Store
@@ -117,13 +120,13 @@ func (s Store) Socket(name string) string { return s.file(name, ".sock") }
 // Log returns the path of the log of a device.
 func (s Store) Log(name string) string { return s.file(name, ".log") }
 
-// volume returns the name of the volume with the data of a device.
-func volume(name string) string { return "android-" + name }
+// volume returns the name of the volume with the data of the device d. The sandbox has the same name.
+func (d Device) volume(name string) string { return "android-" + name + "-" + d.ID }
 
 // arguments returns the arguments of rungvx that start the device.
 func (s Store) arguments(name string, d Device) []string {
-	args := append([]string{"run", "--name", "android-" + name, "-S", s.Socket(name)}, d.cache()...)
-	args = append(args, "-android-devices", "-v", volume(name)+":/data")
+	args := append([]string{"run", "--name", d.volume(name), "-S", s.Socket(name)}, d.cache()...)
+	args = append(args, "-android-devices", "-v", d.volume(name)+":/data")
 	if d.Fold {
 		args = append(args, "-v", s.file(name, foldSuffix)+":"+guestStates+":ro")
 	}
@@ -199,6 +202,15 @@ func (s Store) Find(name string, d Device) (Address, error) {
 	return at, nil
 }
 
+// runs reports whether the run of the device with the address at goes on. Each run has another port.
+func (s Store) runs(name string, at Address) bool {
+	now, err := s.Find(name, Device{})
+	if err != nil {
+		return !errors.Is(err, errOff) && !errors.Is(err, errStarts)
+	}
+	return now.Screen == at.Screen
+}
+
 // idle returns an error when the device runs or starts.
 func (s Store) idle(name string) error {
 	_, err := s.Find(name, Device{})
@@ -209,6 +221,22 @@ func (s Store) idle(name string) error {
 		return err
 	}
 	return fmt.Errorf("the device %s runs already; the command device stop ends it", name)
+}
+
+// lock keeps other programs from a start and a removal of the device until unlock. A device that starts has no
+// control socket at first. The end of this program also ends the lock.
+func (s Store) lock(name string) (unlock func(), err error) {
+	if err := checkName(name); err != nil {
+		return nil, err
+	}
+	f, err := openLocked(s.file(name, definition))
+	if errors.Is(err, errLocked) {
+		return nil, fmt.Errorf("the device %s %w, or another program removes it", name, errStarts)
+	}
+	if err != nil {
+		return nil, noDevice(name, err)
+	}
+	return func() { _ = f.Close() }, nil
 }
 
 // ports reads the published ports from the log. The guest can also write to the log, but only after
@@ -240,6 +268,11 @@ func (s Store) ports(name string) (map[int]string, error) {
 // copies the text of rungvx to out in this time, because the first start downloads the image. The
 // sandbox stays after the end of this program. The end of ctx before the return ends the sandbox.
 func (h Host) Start(ctx context.Context, name string, out io.Writer) (Address, error) {
+	unlock, err := h.lock(name)
+	if err != nil {
+		return Address{}, err
+	}
+	defer unlock()
 	d, err := h.Load(name)
 	if err != nil {
 		return Address{}, err
@@ -357,13 +390,20 @@ func (h Host) Stop(ctx context.Context, name string) error {
 		return err
 	}
 	d, wrong := h.Load(name)
-	switch _, err := h.Find(name, d); {
+	at, err := h.Find(name, d)
+	switch {
 	case errors.Is(err, errOff) && wrong != nil:
 		return wrong
 	case errors.Is(err, errOff), errors.Is(err, errStarts):
 		return err
 	}
-	ended := func() bool { return !h.Running(name) }
+	return h.end(ctx, name, d, at)
+}
+
+// end ends the run of the device d with the address at and waits until its data is free. It has no effect on a
+// later run.
+func (h Host) end(ctx context.Context, name string, d Device, at Address) error {
+	ended := func() bool { return !h.runs(name, at) }
 	soft, cancel := context.WithTimeout(ctx, cmp.Or(h.Grace, grace))
 	defer cancel()
 	if _, err := h.command(soft, "exec", "-S", h.Socket(name), "setprop", "sys.powerctl", "shutdown"); err == nil {
@@ -376,7 +416,7 @@ func (h Host) Stop(ctx context.Context, name string) error {
 	}
 	last, cancel := context.WithTimeoutCause(ctx, endLimit, fmt.Errorf("the device %s still runs after %v", name, endLimit))
 	defer cancel()
-	return until(last, func() bool { return ended() && (wrong != nil || !h.holds(last, name, d)) })
+	return until(last, func() bool { return ended() && (h.Running(name) || !h.holds(last, name, d)) })
 }
 
 // until waits until done is true. It returns the reason when ctx ends before.
@@ -397,12 +437,17 @@ func until(ctx context.Context, done func() bool) error {
 // it completes the data. A volume that gives an error does not exist. After the end of ctx, the answer is not
 // known, and holds then returns true.
 func (h Host) holds(ctx context.Context, name string, d Device) bool {
-	out, err := h.command(ctx, append(append([]string{"volume", "inspect", "-f", "{{.InUse}}"}, d.cache()...), volume(name))...)
+	out, err := h.command(ctx, append(append([]string{"volume", "inspect", "-f", "{{.InUse}}"}, d.cache()...), d.volume(name))...)
 	return err == nil && out == "true" || ctx.Err() != nil
 }
 
 // Delete removes a device that does not run, with its data.
 func (h Host) Delete(ctx context.Context, name string) error {
+	unlock, err := h.lock(name)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	d, err := h.Load(name)
 	if err != nil {
 		return err
@@ -415,10 +460,10 @@ func (h Host) Delete(ctx context.Context, name string) error {
 			return err
 		}
 	}
-	if _, err := h.command(ctx, append(append([]string{"volume", "rm", "-f"}, d.cache()...), volume(name))...); err != nil {
+	if _, err := h.command(ctx, append(append([]string{"volume", "rm", "-f"}, d.cache()...), d.volume(name))...); err != nil {
 		return err
 	}
-	return os.Remove(h.file(name, definition)) // the last file, so a failure before it keeps the device
+	return remove(ctx, h.file(name, definition)) // the last file, so a failure before it keeps the device
 }
 
 // remove removes a file, if it exists. On Windows, this is possible only after each program has closed it.

@@ -192,19 +192,38 @@ func TestSlowReport(t *testing.T) {
 	})
 }
 
-// A close of the panel ends a bug report at once, also during the copy.
+// A close of the panel ends a bug report at once, also during the copy. After the start of the copy, the file
+// goes from the guest, and an error of this removal is an error of the panel.
 func TestCloseDuringReport(t *testing.T) {
-	for name, wait := range map[string]time.Duration{"in the guest": time.Second, "copy": time.Minute} {
-		t.Run(name, func(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		wait     time.Duration
+		remove   fakeCommand
+		requests []string
+		error    string
+	}{
+		{"in the guest", time.Second, nil, []string{reportCall}, ""},
+		{"copy", time.Minute, nil, []string{reportCall, readCall, deleteCall}, ""},
+		{"slow removal", time.Minute, func(p *process) (int, string) { p.sleep(20 * time.Second); return 0, "" }, []string{reportCall, readCall, deleteCall}, ""},
+		{"removal", time.Minute, fails("rm: denied\n"), []string{reportCall, readCall, deleteCall}, "Bug report: the panel closed: the file in the guest stays: rm: denied"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				s := newServer()
 				s.commands["bugreportz"] = writesReport("OK:"+guestReport+"\n", 30*time.Second)
 				s.commands["cat"] = func(p *process) (int, string) { p.write(zip); return endless(p) }
+				if tt.remove != nil {
+					s.commands["sh"] = tt.remove
+				}
 				b := start(t, s)
 				b.Report()
-				b.wait(wait)
+				b.wait(tt.wait)
 				b.Close()
 				b.wait(0)
+				b.requests(tt.requests...)
+				if err := b.Finish(); err == nil != (tt.error == "") || err != nil && !strings.Contains(err.Error(), tt.error) {
+					t.Errorf("the panel gives the error %v, want %q", err, tt.error)
+				}
 				if !b.ended() || s.open != 0 || s.kills != 1 {
 					t.Errorf("the panel ended: %v, %d connections are open, and %d commands got SIGKILL; want true, 0, and 1", b.ended(), s.open, s.kills)
 				}
@@ -212,4 +231,20 @@ func TestCloseDuringReport(t *testing.T) {
 			})
 		})
 	}
+
+	// Each command of a guest that hangs ends some time after its SIGKILL. The user still learns that the file stays.
+	hangs := func(p *process) (int, string) { <-p.killed; time.Sleep(2 * time.Second); return 1, "" }
+	synctest.Test(t, func(t *testing.T) {
+		s := newServer()
+		s.commands["bugreportz"] = writesReport("OK:"+guestReport+"\n", 30*time.Second)
+		s.commands["cat"] = func(p *process) (int, string) { p.write(zip); return hangs(p) }
+		s.commands["sh"] = hangs
+		b := start(t, s)
+		b.Report()
+		b.wait(time.Minute)
+		if err := b.Finish(); err == nil || !strings.Contains(err.Error(), "the file in the guest stays: no answer in 30 s") {
+			t.Errorf("the panel gives the error %v when the removal has no answer", err)
+		}
+		b.wait(time.Minute)
+	})
 }

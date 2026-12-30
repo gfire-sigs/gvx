@@ -17,6 +17,7 @@ package panel
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -78,10 +79,15 @@ func (r *Runner) saveReport(c Conn) (string, error) {
 	if err != nil {
 		return out.finish(err)
 	}
+	r.mu.Lock()
+	r.leaves = true
+	r.mu.Unlock()
 	path, err := out.finish(r.copyReport(c, file, out))
 	if stays := r.removeReport(file); stays != nil {
 		text := path
-		if err != nil {
+		if errors.Is(err, context.Canceled) {
+			text = "the panel closed"
+		} else if err != nil {
 			text = err.Error()
 		}
 		return "", fmt.Errorf("%s: the file in the guest stays: %w", text, stays)
@@ -113,11 +119,11 @@ func (r *Runner) copyReport(c Conn, file string, out *output) error {
 	return request.Exit(nil, res)
 }
 
-// removeReport removes the bug report file of the guest. A copy that fails also ends its connection, so the
-// removal has its own.
+// removeReport removes the bug report file of the guest, also after the close of the panel. A copy that fails
+// also ends its connection, so the removal has its own.
 func (r *Runner) removeReport(file string) error {
 	_, err := r.connect(ctrl.CapExec, func(c Conn) (string, error) {
-		return r.command(c, android.RemoveReportCommand(file))
+		return request.Command(context.Background(), c, android.RemoveReportCommand(file), commandLimit, commandBytes)
 	})
 	return err
 }

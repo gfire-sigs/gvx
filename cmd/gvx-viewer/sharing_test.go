@@ -132,6 +132,8 @@ func TestSharing(t *testing.T) {
 				focus(d, "one")
 				focus(d, "two")
 				focus(d, "two")
+				focus(d, "three\r\nfour\rfive\n") // Android ends a line with LF
+				focus(d, "three\r\nfour\rfive\n")
 				s.cfg.Text("한글")
 				synctest.Wait()
 				if want := []string{"한글"}; !slices.Equal(d.host.writes, want) {
@@ -147,7 +149,7 @@ func TestSharing(t *testing.T) {
 					t.Error("the screen server also got the text")
 				}
 			},
-			calls: []string{"helper clipboard", "set one", "set two", "stop", "stop", "close helper"},
+			calls: []string{"helper clipboard", "set one", "set two", "set three\nfour\rfive\n", "stop", "stop", "close helper"},
 		},
 		{
 			name: "both", args: "-android -clipboard",

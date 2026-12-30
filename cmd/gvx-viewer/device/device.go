@@ -19,6 +19,7 @@ package device
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,6 +37,7 @@ const DefaultImage = "redroid/redroid:16.0.0_64only-latest"
 
 // Device is the definition of a device. The name of its file is the name of the device.
 type Device struct {
+	ID        string `json:"id"` // a part of the name of the volume, because another folder can have a device with the same name
 	Image     string `json:"image"`
 	Memory    string `json:"memory,omitempty"` // the limit of the memory, such as 4g, or empty for no limit
 	CPUs      int    `json:"cpus,omitempty"`   // the number of processors, or 0 for all
@@ -56,6 +58,7 @@ var (
 	names = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$`)
 	// sizes has the limits of the memory that rungvx accepts.
 	sizes = regexp.MustCompile(`^[1-9][0-9]{0,18}[bkmgt]?$`)
+	ids   = regexp.MustCompile(`^[a-z2-7]{8}$`)
 )
 
 // The largest values of a screen.
@@ -75,6 +78,8 @@ func checkName(name string) error {
 // Validate returns an error when a value of d is wrong. Each value becomes an argument of rungvx.
 func (d Device) Validate() error {
 	switch {
+	case !ids.MatchString(d.ID):
+		return fmt.Errorf("the id %q is not 8 characters from a to z and 2 to 7", d.ID)
 	case d.Image == "" || strings.HasPrefix(d.Image, "-") || strings.ContainsFunc(d.Image, unicode.IsControl):
 		return fmt.Errorf("the image %q is not the name of an image", d.Image)
 	case d.CacheDir != "" && !filepath.IsAbs(d.CacheDir):
@@ -126,11 +131,13 @@ const definition = ".json"
 // file returns the path of a file of the device name.
 func (s Store) file(name, suffix string) string { return filepath.Join(s.Dir, name+suffix) }
 
-// Create saves the definition of a new device.
+// Create saves the definition of a new device. The device gets a new ID, so it never has the data of
+// another one.
 func (s Store) Create(name string, d Device) error {
 	if err := checkName(name); err != nil {
 		return err
 	}
+	d.ID = strings.ToLower(rand.Text()[:8])
 	if err := d.Validate(); err != nil {
 		return err
 	}
@@ -180,11 +187,8 @@ func (s Store) Load(name string) (Device, error) {
 		return Device{}, err
 	}
 	text, err := os.ReadFile(s.file(name, definition))
-	if errors.Is(err, fs.ErrNotExist) {
-		return Device{}, fmt.Errorf("no device has the name %s", name)
-	}
 	if err != nil {
-		return Device{}, err
+		return Device{}, noDevice(name, err)
 	}
 	var d Device
 	in := json.NewDecoder(bytes.NewReader(text))
@@ -196,9 +200,17 @@ func (s Store) Load(name string) (Device, error) {
 		err = errors.New("a device cannot use its own radio as the one of another device")
 	}
 	if err != nil {
-		return Device{}, fmt.Errorf("correct or remove the file %s: %w", s.file(name, definition), err)
+		return Device{}, fmt.Errorf("correct the file %s: %w; after a removal of this file, the data stays in the volume android-%s-ID", s.file(name, definition), err, name)
 	}
 	return d, nil
+}
+
+// noDevice returns the error for a definition that gives err.
+func noDevice(name string, err error) error {
+	if errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("no device has the name %s", name)
+	}
+	return err
 }
 
 // Names returns the names of all devices in their order.

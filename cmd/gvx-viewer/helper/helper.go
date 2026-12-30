@@ -40,8 +40,8 @@ const (
 	// shellUser is the user and the group shell of Android.
 	shellUser = "2000:2000"
 	// launch runs the program from $1, which has it in base64. The other arguments are the
-	// functions of the program. It removes the file before the program starts, so no file stays.
-	launch = `f=/data/local/tmp/gvx-viewer-$$.dex; echo "$1" | base64 -d >"$f"; shift; { rm "$f"; CLASSPATH=/proc/self/fd/3 exec app_process / dev.gfire.gvx.viewer.Helper "$@"; } 3<"$f"`
+	// functions of the program. It opens and removes the file before it writes to it, so no file stays.
+	launch = `f=/data/local/tmp/gvx-viewer-$$.dex; { rm "$f"; echo "$1" | base64 -d >&4; shift; CLASSPATH=/proc/self/fd/3 exec app_process / dev.gfire.gvx.viewer.Helper "$@" 4>&-; } 4>"$f" 3<"$f"`
 
 	// maxText is the size of the largest text that the clipboard shares. Android takes twice
 	// as much, but such a text fills the messages of its system server. Other programs then

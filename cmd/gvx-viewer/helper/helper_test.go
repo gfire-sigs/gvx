@@ -25,7 +25,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -249,8 +251,13 @@ func TestPlay(t *testing.T) {
 		})
 		cfg := l.config(g, false, false)
 		cfg.Microphone = true
+		cfg.Dial = func(ctx context.Context) (Conn, error) {
+			time.Sleep(time.Second)
+			return g.dial(ctx)
+		}
 		h := Start(cfg)
 		h.Play(voice('0', 2)) // the program does not run yet
+		time.Sleep(2 * time.Second)
 		synctest.Wait()
 		for i := range 4 {
 			h.Play(voice('1'+byte(i), MaxVoice/2)) // two parts and their heads are above the limit
@@ -427,6 +434,45 @@ func TestWrongMessages(t *testing.T) {
 	h := &Helper{cfg: (&log{}).config(nil, false, true)}
 	if err := h.receive(appendMessage(nil, typeSound, []byte("abcd"))); !errors.Is(err, errMessage) {
 		t.Errorf("sound without a request gives %v, want an error", err)
+	}
+}
+
+// The shell removes the file of the program before it writes the program, so the file does not stay when the
+// viewer ends the shell.
+func TestLaunch(t *testing.T) {
+	name := "bash"
+	if runtime.GOOS == "windows" {
+		name = "sh" // the bash of Windows itself starts Linux
+	}
+	sh, err := exec.LookPath(name)
+	if err != nil {
+		t.Skipf("the test needs a shell: %v", err)
+	}
+	dir := t.TempDir()
+	for name, text := range map[string]string{
+		"base64":      "#!/bin/sh\nls | grep dex >during; cat\n",
+		"app_process": "#!/bin/sh\necho \"$CLASSPATH $*\" >arguments; cat <&3 >program\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c := exec.Command(sh, "-c", strings.ReplaceAll(launch, "/data/local/tmp/", "./"), "sh", "the program", "sound", "clipboard")
+	c.Dir = dir
+	c.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if out, err := c.CombinedOutput(); err != nil {
+		t.Fatalf("the shell ends with %v: %s", err, out)
+	}
+	for name, want := range map[string]string{
+		"during": "", "program": "the program\n",
+		"arguments": "/proc/self/fd/3 / dev.gfire.gvx.viewer.Helper sound clipboard\n",
+	} {
+		if text, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(text) != want {
+			t.Errorf("the file %s has %q, %v; want %q", name, text, err, want)
+		}
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, "*.dex")); len(left) != 0 {
+		t.Errorf("the files %q stay", left)
 	}
 }
 
