@@ -437,6 +437,45 @@ func TestGate(t *testing.T) {
 	})
 }
 
+// owners is a gate that keeps the owners of the packets for the guest.
+type owners struct {
+	stack.LinkEndpoint
+	got []tcpip.PacketOwner
+}
+
+func (o *owners) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
+	for _, pkt := range pkts.AsSlice() {
+		o.got = append(o.got, pkt.Owner)
+	}
+	return pkts.Len(), nil
+}
+
+// The gate gets the owner of a packet that waited. The NAT uses it to admit its replies one time.
+func TestOwner(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, err := New(Link{Delay: time.Millisecond}, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, h := pipe.New("", "", 1500)
+		var g owners
+		e := c.Connect(h, func(link stack.LinkEndpoint) stack.LinkEndpoint { g.LinkEndpoint = link; return &g })
+		relay, pkt := new(stack.NATRelayOwner), packet(100)
+		pkt.Owner = relay
+		var list stack.PacketBufferList
+		list.PushBack(pkt)
+		defer list.DecRef()
+		if _, err := e.WritePackets(list); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(2 * time.Millisecond)
+		synctest.Wait()
+		if len(g.got) != 1 || g.got[0] != relay {
+			t.Errorf("the gate gets the owners %v, want %p", g.got, relay)
+		}
+	})
+}
+
 // slowGate needs 100 ms for each packet to the guest.
 type slowGate struct{ stack.LinkEndpoint }
 

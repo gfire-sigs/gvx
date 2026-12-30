@@ -199,7 +199,7 @@ Strict top-down import directionality keeps host OS bindings out of the pure-Go 
 | `pkg/gvx/exttest` | Narrow shared test helpers for `ext/e2e`. | `pkg/gvx`, `internal/{hvtest,systraptest,testimage}` | Production packages (`cmd/*`, `pkg/gvx`, `ext/*` production files) |
 | `pkg/gvx/control` | `gvx-ctrl/2` wire framing, auth, and capability policy. | `pkg/gvx/tuning`, `internal/xsys/unix`, `windows`, `zstd` | `pkg/gvx`, `pkg/sentry/*`, `cmd/*`, `pkg/hostlockdown` |
 | `pkg/oci` | Multi-arch OCI registry client, cache, and Tar-to-EROFS compiler. | `pkg/abi/linux`, `pkg/erofs` | `pkg/sentry/*`, `pkg/gvx/*`, `pkg/hostlockdown` |
-| `pkg/netbackend` | Bridges Netstack to NAT forwarders or `wireguard-go`. | `pkg/state`, `pkg/tcpip/*`, `pkg/gvx/tuning` | `pkg/sentry/*`, `pkg/hostlockdown`, `WinHvPlatform.dll` |
+| `pkg/netbackend` | Bridges Netstack to NAT forwarders or `wireguard-go`. | `pkg/netbackend/cable`, `pkg/state`, `pkg/tcpip/*`, `pkg/gvx/tuning` | `pkg/sentry/*`, `pkg/hostlockdown`, `WinHvPlatform.dll` |
 | `pkg/netbackend/cable` | Simulates a slow link at `eth0` and records its packets. | `pkg/tcpip/*` | `pkg/sentry/*`, `pkg/hostlockdown`, `WinHvPlatform.dll` |
 | `pkg/hostlockdown` | Host self-lockdown across Windows, macOS, Linux, and Android. | `golang.org/x/sys/windows`, `internal/xsys/unix` | `pkg/sentry/*`, `pkg/tcpip/*`, `pkg/gvx/*` |
 | `pkg/sentry/kernel` | OS-agnostic Linux tasks, signals, and syscalls (`amd64`, `arm64`). | `pkg/abi/linux`, `pkg/sentry/platform`, `pkg/sentry/vfs`, `pkg/sync`, `internal/weakmap` | `golang.org/x/sys/windows`, `pkg/hostlockdown` |

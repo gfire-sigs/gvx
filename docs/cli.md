@@ -401,7 +401,7 @@ The next options simulate a slow link at `eth0`, such as a mobile network. They 
 
 A packet waits until the packets before it left. The link drops a new packet when 8 or more packets wait and the queue is longer than `500 ms`. It also drops a packet when `16 MiB` of packets wait in one direction. After a change to a lower speed, it drops the last packets of a queue that is too long now.
 
-`-net=nat,capture=FILE` records the packets of both directions in the `pcap` format. `rungvx` replaces an existing file at the start of the sandbox. Each packet has the time at which the guest sends or receives it. The record ends at `1 GiB` or at a write error. Then `rungvx` prints a warning, and the network continues.
+`-net=nat,capture=FILE` records the packets of both directions in the `pcap` format. `rungvx` replaces the contents of an existing file at the start of the sandbox, and the file keeps its permissions. Each packet has the time at which the guest sends or receives it. The record ends at `1 GiB` or at a write error. Then `rungvx` prints a warning, and the network continues. After a write error, the last packet of the file can be incomplete.
 
 A capture has no packets of the connections that do not use `eth0`. It shows some transport checksums as wrong, because the two network stacks do not compute them. Turn off the checksum validation of the capture viewer.
 

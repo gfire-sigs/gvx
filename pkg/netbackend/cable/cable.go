@@ -291,12 +291,14 @@ type waiting struct {
 
 // onWay returns a packet with a copy of the bytes of pkt. So a packet on the way
 // does not use the send buffer of its socket, and a fragment does not keep the
-// memory of its datagram. The in-memory link needs no other value of pkt.
+// memory of its datagram. Besides the bytes, the gate of the NAT and the in-memory
+// link read only the protocol and the owner. The owner marks a packet that the gate
+// already admitted, so the gate must not count it again or deny it as new traffic.
 func onWay(pkt *stack.PacketBuffer) *stack.PacketBuffer {
 	b := pkt.ToBuffer()
 	defer b.Release()
 	c := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: b.DeepClone()})
-	c.NetworkProtocolNumber = pkt.NetworkProtocolNumber
+	c.NetworkProtocolNumber, c.Owner = pkt.NetworkProtocolNumber, pkt.Owner
 	return c
 }
 
