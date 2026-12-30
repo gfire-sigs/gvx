@@ -15,6 +15,8 @@
 package stack
 
 import (
+	"math/rand"
+	"net/netip"
 	"sync"
 	"testing"
 
@@ -128,6 +130,36 @@ func ctRun(t *testing.T, ct *ConnTrack, segments []ctSegment) *conn {
 		cn = ctSend(t, ct, s)
 	}
 	return cn
+}
+
+func TestOriginalDstWithoutDestinationNAT(t *testing.T) {
+	it := DefaultTables(faketime.NewManualClock(), rand.New(rand.NewSource(1)))
+	it.ForceReplaceTable(NATID, it.GetTable(NATID, false), false)
+	defer it.reaper.Stop()
+
+	// The reply tuple is looked up from the server socket's point of view.
+	id := TransportEndpointID{
+		Local:  netip.AddrPortFrom(netip.AddrFrom16(ctServerAddr.As16()), ctServerPort),
+		Remote: netip.AddrPortFrom(netip.AddrFrom16(ctClientAddr.As16()), ctClientPort),
+	}
+	if _, _, err := it.OriginalDst(id, header.IPv6ProtocolNumber, header.TCPProtocolNumber); err != nil {
+		if _, ok := err.(*tcpip.ErrNoSuchFile); !ok {
+			t.Errorf("OriginalDst before tracking = %T, want ErrNoSuchFile", err)
+		}
+	} else {
+		t.Error("OriginalDst succeeded before tracking")
+	}
+
+	// Track the SYN without applying the NAT hooks, which would otherwise
+	// install a no-op destination NAT binding.
+	ctSend(t, &it.connections, ctHandshake[0])
+	if _, _, err := it.OriginalDst(id, header.IPv6ProtocolNumber, header.TCPProtocolNumber); err != nil {
+		if _, ok := err.(*tcpip.ErrInvalidOptionValue); !ok {
+			t.Errorf("OriginalDst after tracking without NAT = %T, want ErrInvalidOptionValue", err)
+		}
+	} else {
+		t.Error("OriginalDst succeeded after tracking without NAT")
+	}
 }
 
 // TestConnTrackSYNReopensClosedTCP checks that a SYN on the tuple of a closed
