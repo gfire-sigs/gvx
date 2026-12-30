@@ -21,6 +21,7 @@ import (
 	"image/color"
 	"math"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -753,7 +754,7 @@ func (a *app) sendClipboard() {
 	}
 	a.clip = text
 	if a.cfg.android {
-		a.sharing.helper.SetText(text)
+		a.sharing.helper.SetText(strings.ReplaceAll(text, "\r\n", "\n")) // the end of a line in Android
 		return
 	}
 	a.s.send([]message{{kind: msgText, text: text}})

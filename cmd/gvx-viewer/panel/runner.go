@@ -196,12 +196,14 @@ func (r *Runner) View() View {
 // on reports whether the user can use the control c. The caller holds mu.
 func (r *Runner) on(c Control) bool {
 	switch {
-	case r.closed || r.busy[c] || r.lost != "":
+	case r.closed || r.busy[c]:
+		return false
+	case c == ControlMicrophone && r.voice.stop != nil:
+		return true // also during a pause, and without a new connection
+	case r.lost != "":
 		return false
 	case c == ControlSandbox:
 		return r.pauses && (r.state == android.Paused || r.rec.phase == recordIdle && r.route.stop == nil)
-	case c == ControlMicrophone && r.voice.stop != nil:
-		return true // also during a pause
 	case c == ControlRecord && (r.rec.phase == recordSaves || r.busy[ControlSandbox]):
 		return false
 	case c == ControlLocation && r.route.stop != nil, c == ControlRoute && (r.busy[ControlLocation] || r.busy[ControlSandbox]):
