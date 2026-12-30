@@ -59,6 +59,14 @@ func (ft FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.VirtualF
 	}
 	defer i.DecRef(ctx)
 
+	// Mounting mqueue requires CAP_SYS_ADMIN in the user namespace that owns
+	// the mounting task's IPC namespace. Sentry-internal mounts are exempt.
+	if !opts.InternalMount {
+		if err := vfs.CheckMountCapability(ctx, creds, i.UserNamespace()); err != nil {
+			return nil, nil, err
+		}
+	}
+
 	registry := i.PosixQueues()
 	if registry == nil {
 		return nil, nil, fmt.Errorf("mqfs.FilesystemType.GetFilesystem: ipc namespace doesn't have a POSIX registry")
@@ -94,6 +102,9 @@ func (fs *filesystem) MountOptions() string {
 type ipcNamespace interface {
 	// PosixQueues returns a POSIX message queue registry.
 	PosixQueues() *mq.Registry
+
+	// UserNamespace returns the user namespace associated with the namespace.
+	UserNamespace() *auth.UserNamespace
 
 	// DecRef decrements ipcNamespace's number of references.
 	DecRef(ctx context.Context)
