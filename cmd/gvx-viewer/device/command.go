@@ -255,6 +255,10 @@ func (c *command) start(ctx context.Context, fs *flag.FlagSet, args []string) (i
 	if err != nil {
 		return 0, err
 	}
+	d, err := c.host.Load(name)
+	if err != nil {
+		return 0, err
+	}
 	at, err := c.host.Start(ctx, name, c.stderr)
 	if err != nil {
 		return 0, err
@@ -267,14 +271,11 @@ func (c *command) start(ctx context.Context, fs *flag.FlagSet, args []string) (i
 		return 0, nil
 	}
 	code := c.view(ctx, name, at)
-	if *keep {
+	if *keep || !c.host.runs(name, at) { // another terminal can stop it
 		return code, nil
 	}
 	fmt.Fprintf(c.stdout, "The device %s stops.\n", name)
-	if err = c.host.Stop(context.WithoutCancel(ctx), name); errors.Is(err, errOff) {
-		err = nil // another terminal stopped it
-	}
-	return code, err
+	return code, c.host.end(context.WithoutCancel(ctx), name, d, at)
 }
 
 func (c *command) show(ctx context.Context, fs *flag.FlagSet, args []string) (int, error) {
