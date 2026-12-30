@@ -86,7 +86,7 @@ func TestSynchronousSignalDelivery(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			task := &Task{taskNode: taskNode{tg: &ThreadGroup{signalHandlers: &SignalHandlers{}}}}
+			task := &Task{tg: &ThreadGroup{signalHandlers: &SignalHandlers{}}}
 			task.tg.signalHandlers.mu.Lock()
 			defer task.tg.signalHandlers.mu.Unlock()
 			task.freezeOrdered = tc.frozen
@@ -117,7 +117,7 @@ func TestSynchronousSignalDelivery(t *testing.T) {
 }
 
 func TestSigtimedwaitKeepsOrdinarySignalOrder(t *testing.T) {
-	task := &Task{taskNode: taskNode{tg: &ThreadGroup{signalHandlers: &SignalHandlers{}}}}
+	task := &Task{tg: &ThreadGroup{signalHandlers: &SignalHandlers{}}}
 	task.tg.signalHandlers.mu.Lock()
 	task.pendingSignals.enqueue(&linux.SignalInfo{Signo: int32(linux.SIGSYS), Code: linux.SYS_SECCOMP}, nil)
 	task.pendingSignals.enqueue(&linux.SignalInfo{Signo: int32(linux.SIGCHLD), Code: linux.CLD_EXITED}, nil)
@@ -145,7 +145,7 @@ func TestSynchronousSignalDeliveryAfterRestore(t *testing.T) {
 		t.Fatalf("state.Save: %v", err)
 	}
 
-	task := &Task{taskNode: taskNode{tg: &ThreadGroup{signalHandlers: &SignalHandlers{}}}}
+	task := &Task{tg: &ThreadGroup{signalHandlers: &SignalHandlers{}}}
 	if _, err := state.Load(ctx, &buf, &task.pendingSignals); err != nil {
 		t.Fatalf("state.Load: %v", err)
 	}

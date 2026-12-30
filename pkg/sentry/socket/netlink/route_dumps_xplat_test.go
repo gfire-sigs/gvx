@@ -117,30 +117,10 @@ func TestRouteSocketReplies(t *testing.T) {
 				if done {
 					t.Fatal("received another datagram after NLMSG_DONE")
 				}
-				for rest := datagram; len(rest) > 0; {
-					msg, next, ok := nlmsg.ParseMessage(rest)
-					if !ok {
-						t.Fatal("malformed netlink datagram")
-					}
-					hdr := msg.Header()
-					if hdr.Seq != seq || hdr.PortID != portID || (hdr.Flags&linux.NLM_F_MULTI != 0) != tc.wantMultipart {
-						t.Fatalf("reply header = %+v, want seq %d, port %d, multipart %t", hdr, seq, portID, tc.wantMultipart)
-					}
-					if hdr.Type == linux.NLMSG_DONE {
-						var status primitive.Int32
-						if _, ok := msg.GetData(&status); !ok || status != 0 || len(rest) != len(datagram) || len(next) != 0 {
-							t.Fatalf("expected a standalone NLMSG_DONE with success status, got %x", datagram)
-						}
-						done = true
-						break
-					}
-					if hdr.Type != tc.reply || items >= tc.wantCount {
-						t.Fatalf("unexpected reply type %d at item %d", hdr.Type, items)
-					}
-					checkRouteReply(t, msg, items+1, count-items, tc.wantMultipart)
-					items++
-					rest = next
-				}
+				items, done = checkRouteDatagram(t, datagram, items, routeExpectation{
+					seq: seq, port: portID, reply: tc.reply, multipart: tc.wantMultipart,
+					total: tc.wantCount, firstRoute: count,
+				})
 				if !done {
 					dataDatagrams++
 				}
@@ -153,6 +133,41 @@ func TestRouteSocketReplies(t *testing.T) {
 			}
 		})
 	}
+}
+
+type routeExpectation struct {
+	seq, port         uint32
+	reply             uint16
+	multipart         bool
+	total, firstRoute int
+}
+
+func checkRouteDatagram(t *testing.T, datagram []byte, items int, want routeExpectation) (int, bool) {
+	t.Helper()
+	for rest := datagram; len(rest) > 0; {
+		msg, next, ok := nlmsg.ParseMessage(rest)
+		if !ok {
+			t.Fatal("malformed netlink datagram")
+		}
+		hdr := msg.Header()
+		if hdr.Seq != want.seq || hdr.PortID != want.port || (hdr.Flags&linux.NLM_F_MULTI != 0) != want.multipart {
+			t.Fatalf("reply header = %+v, want seq %d, port %d, multipart %t", hdr, want.seq, want.port, want.multipart)
+		}
+		if hdr.Type == linux.NLMSG_DONE {
+			var status primitive.Int32
+			if _, ok := msg.GetData(&status); !ok || status != 0 || len(rest) != len(datagram) || len(next) != 0 {
+				t.Fatalf("expected a standalone NLMSG_DONE with success status, got %x", datagram)
+			}
+			return items, true
+		}
+		if hdr.Type != want.reply || items >= want.total {
+			t.Fatalf("unexpected reply type %d at item %d", hdr.Type, items)
+		}
+		checkRouteReply(t, msg, items+1, want.firstRoute-items, want.multipart)
+		items++
+		rest = next
+	}
+	return items, false
 }
 
 func recvRouteDatagram(t *testing.T, s *netlink.Socket, run func(func(*kernel.Task))) []byte {
@@ -187,26 +202,31 @@ func checkRouteReply(t *testing.T, msg *nlmsg.Message, linkIndex, routeIndex int
 			t.Fatalf("address reply = %+v, want IPv4 and index %d", ifa, linkIndex)
 		}
 	case linux.RTM_NEWROUTE:
-		var rt linux.RouteMessage
-		attrs, ok := msg.GetData(&rt)
-		if !ok || rt.Family != linux.AF_INET {
-			t.Fatalf("route reply = %+v, want IPv4", rt)
-		}
-		wantDst := []byte{10, 99, byte(routeIndex), 0}
-		if !multipart {
-			wantDst[3] = 42
-			if rt.DstLen != 32 || rt.Flags&linux.RTM_F_CLONED == 0 {
-				t.Fatalf("single route reply = %+v, want a cloned /32", rt)
-			}
-		}
-		kv, ok := attrs.Parse()
-		if !ok || !bytes.Equal(kv[linux.RTA_DST], wantDst) {
-			t.Fatalf("route destination = %v, want %v", []byte(kv[linux.RTA_DST]), wantDst)
-		}
+		checkRouteDestination(t, msg, routeIndex, multipart)
 	case linux.NLMSG_ERROR:
 		var nlErr linux.NetlinkErrorMessage
 		if _, ok := msg.GetData(&nlErr); !ok || nlErr.Error != -int32(errno.EINVAL) {
 			t.Fatalf("error reply = %+v, want -EINVAL", nlErr)
 		}
+	}
+}
+
+func checkRouteDestination(t *testing.T, msg *nlmsg.Message, routeIndex int, multipart bool) {
+	t.Helper()
+	var rt linux.RouteMessage
+	attrs, ok := msg.GetData(&rt)
+	if !ok || rt.Family != linux.AF_INET {
+		t.Fatalf("route reply = %+v, want IPv4", rt)
+	}
+	wantDst := []byte{10, 99, byte(routeIndex), 0}
+	if !multipart {
+		wantDst[3] = 42
+		if rt.DstLen != 32 || rt.Flags&linux.RTM_F_CLONED == 0 {
+			t.Fatalf("single route reply = %+v, want a cloned /32", rt)
+		}
+	}
+	kv, ok := attrs.Parse()
+	if !ok || !bytes.Equal(kv[linux.RTA_DST], wantDst) {
+		t.Fatalf("route destination = %v, want %v", []byte(kv[linux.RTA_DST]), wantDst)
 	}
 }

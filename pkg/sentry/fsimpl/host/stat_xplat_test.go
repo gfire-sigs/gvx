@@ -39,7 +39,7 @@ func TestImportedFDStat(t *testing.T) {
 	i := inode{hostFD: int(f.Fd()), ino: 42, devMinor: 17}
 	i.virtualOwner.enabled = true
 	i.virtualOwner.mu.Lock()
-	i.virtualOwner.mode.Store(linux.S_IFREG | 0640)
+	i.virtualOwner.mode.Store(linux.S_IFREG | 0o640)
 	i.virtualOwner.setIDsLocked(linux.STATX_UID|linux.STATX_GID, 1234, 4567)
 	i.virtualOwner.mu.Unlock()
 	ctx := context.Background()
@@ -48,7 +48,7 @@ func TestImportedFDStat(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.Size != 123 || st.Ino != 42 || st.DevMinor != 17 || st.DevMajor != linux.UNNAMED_MAJOR || st.UID != 1234 || st.GID != 4567 || st.Mode != linux.S_IFREG|0640 {
+	if st.Size != 123 || st.Ino != 42 || st.DevMinor != 17 || st.DevMajor != linux.UNNAMED_MAJOR || st.UID != 1234 || st.GID != 4567 || st.Mode != linux.S_IFREG|0o640 {
 		t.Errorf("imported file metadata = %+v", st)
 	}
 	i.hostFD = -1

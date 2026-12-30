@@ -376,7 +376,7 @@ func (p *pausedDumpProtocol) ProcessMessage(ctx context.Context, s *Socket, msg 
 func TestConcurrentDumpRegistration(t *testing.T) {
 	d := &testDumper{items: 100}
 	s, ctx := newDumpSocket(t, d)
-	p := &pausedDumpProtocol{dumpProtocol: dumpProtocol{dumper: d}, registered: make(chan struct{}), resume: make(chan struct{})}
+	p := &pausedDumpProtocol{dumper: d, registered: make(chan struct{}), resume: make(chan struct{})}
 	s.protocol = p
 	const flags = linux.NLM_F_REQUEST | linux.NLM_F_DUMP
 	results := make(chan *syserr.Error, 2)

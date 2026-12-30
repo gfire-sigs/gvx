@@ -17,6 +17,7 @@ package kernel
 import (
 	"bytes"
 	stdcontext "context"
+	"slices"
 	"testing"
 
 	"z.gfire.dev/gvx/pkg/abi"
@@ -48,10 +49,10 @@ func addKeyringTestTask(k *Kernel, creds *auth.Credentials, inherited *auth.Key)
 	defer ts.mu.Unlock()
 	pidns := ts.Root
 	tid := ThreadID(len(pidns.tasks) + 1)
-	tg := &ThreadGroup{threadGroupNode: threadGroupNode{pidns: pidns}, signalHandlers: &SignalHandlers{}}
+	tg := &ThreadGroup{pidns: pidns, signalHandlers: &SignalHandlers{}}
 	task := &Task{
 		k:              k,
-		taskNode:       taskNode{tg: tg},
+		tg:             tg,
 		sessionKeyring: inherited,
 	}
 	task.creds.Store(creds)
@@ -286,7 +287,7 @@ func TestSessionKeyringReclaimsAfterCheckpoint(t *testing.T) {
 		// installed until both task images have been restored.
 		st = &SyscallTable{OS: abi.Linux, Arch: arch.Host}
 		tables := allSyscallTables
-		allSyscallTables = append(tables[:len(tables):len(tables)], st)
+		allSyscallTables = append(slices.Clip(allSyscallTables), st)
 		t.Cleanup(func() { allSyscallTables = tables })
 	}
 	holder.image.st, peer.image.st = st, st

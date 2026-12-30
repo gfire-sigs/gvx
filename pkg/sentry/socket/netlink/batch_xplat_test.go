@@ -85,6 +85,32 @@ func TestNetfilterBatchAckDatagrams(t *testing.T) {
 		request []byte
 		errno   errno.Errno
 	}
+	checkReply := func(t *testing.T, w reply) {
+		t.Helper()
+		req, _ := nlmsg.PeekHeader(w.request)
+		b, err := recv(t)
+		if err != nil {
+			t.Fatalf("RecvMsg for sequence %d: %v", req.Seq, err)
+		}
+		msg, rest, ok := nlmsg.ParseMessage(b)
+		if !ok || len(rest) != 0 {
+			t.Fatalf("sequence %d: want exactly one reply in datagram, got %x", req.Seq, b)
+		}
+		echo := w.request
+		var flags uint16
+		if w.errno == 0 {
+			flags = linux.NLM_F_CAPPED
+			echo = echo[:linux.NetlinkMessageHeaderSize]
+		}
+		hdr := msg.Header()
+		if hdr.Type != linux.NLMSG_ERROR || hdr.Seq != req.Seq || hdr.PortID != portID || hdr.Flags != flags {
+			t.Fatalf("reply header = %+v, want NLMSG_ERROR, seq %d, port %d, flags %#x", hdr, req.Seq, portID, flags)
+		}
+		data := msg.Buffer()[linux.NetlinkMessageHeaderSize:]
+		if len(data) < 4 || int32(binary.NativeEndian.Uint32(data[:4])) != -int32(w.errno) || !bytes.Equal(data[4:], echo) {
+			t.Fatalf("sequence %d: reply payload = %x, want errno %d and echo %x", req.Seq, data, -int32(w.errno), echo)
+		}
+	}
 	exchange := func(t *testing.T, batch []byte, want ...reply) {
 		t.Helper()
 		var n int
@@ -95,29 +121,7 @@ func TestNetfilterBatchAckDatagrams(t *testing.T) {
 			t.Fatalf("SendMsg = (%d, %v), want (%d, nil)", n, sockErr, len(batch))
 		}
 		for _, w := range want {
-			req, _ := nlmsg.PeekHeader(w.request)
-			b, err := recv(t)
-			if err != nil {
-				t.Fatalf("RecvMsg for sequence %d: %v", req.Seq, err)
-			}
-			msg, rest, ok := nlmsg.ParseMessage(b)
-			if !ok || len(rest) != 0 {
-				t.Fatalf("sequence %d: want exactly one reply in datagram, got %x", req.Seq, b)
-			}
-			echo := w.request
-			var flags uint16
-			if w.errno == 0 {
-				flags = linux.NLM_F_CAPPED
-				echo = echo[:linux.NetlinkMessageHeaderSize]
-			}
-			hdr := msg.Header()
-			if hdr.Type != linux.NLMSG_ERROR || hdr.Seq != req.Seq || hdr.PortID != portID || hdr.Flags != flags {
-				t.Fatalf("reply header = %+v, want NLMSG_ERROR, seq %d, port %d, flags %#x", hdr, req.Seq, portID, flags)
-			}
-			data := msg.Buffer()[linux.NetlinkMessageHeaderSize:]
-			if len(data) < 4 || int32(binary.NativeEndian.Uint32(data[:4])) != -int32(w.errno) || !bytes.Equal(data[4:], echo) {
-				t.Fatalf("sequence %d: reply payload = %x, want errno %d and echo %x", req.Seq, data, -int32(w.errno), echo)
-			}
+			checkReply(t, w)
 		}
 		if b, err := recv(t); err == nil || err.ToLinux() != errno.EAGAIN {
 			t.Fatalf("RecvMsg after final reply = (%x, %v), want EAGAIN", b, err)
