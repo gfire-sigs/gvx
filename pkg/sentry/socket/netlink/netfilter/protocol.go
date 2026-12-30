@@ -77,7 +77,6 @@ func (p *Protocol) Receive(ctx context.Context, s *netlink.Socket, buf []byte) *
 		return err
 	}
 
-	// TODO: b/434785410 - Support batch messages.
 	if hdr.Type == linux.NFNL_MSG_BATCH_BEGIN {
 		ms := nlmsg.NewMessageSet(s.GetPortID(), hdr.Seq)
 		if err := p.receiveBatchMessage(ctx, s, ms, buf); err != nil {
@@ -85,9 +84,7 @@ func (p *Protocol) Receive(ctx context.Context, s *netlink.Socket, buf []byte) *
 			s.DumpErrorRaw(buf[:hdr.Length], ms, int32(err.GetError().ToLinux()))
 		}
 
-		// At this point, the message set contains all the errors and acks that
-		// occurred during batch message processing.
-		return s.SendResponse(ctx, ms)
+		return s.SendBatchAcks(ctx, ms)
 	}
 
 	return s.ProcessMessages(ctx, buf)
