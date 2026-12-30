@@ -2,7 +2,7 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
-## [Unreleased]
+## [v0.45.10032026122900] - 2026-12-30
 
 - Programs such as `cat` can inspect redirected standard output on macOS without getting “Remote address changed”. Nonblocking reads on an empty pipe now report that the operation would block.
 - Starting containers or running commands in them no longer exhausts the session keyring quota when old keyrings have no users. Keyrings still in use count toward the configured limit.
