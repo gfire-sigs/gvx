@@ -43,6 +43,8 @@ const (
 	// closeWait is the longest time that Finish waits for the last requests. After the end
 	// of its context, a request ends within 2.1 seconds.
 	closeWait = 3 * time.Second
+	// removeWait is the longer time after a bug report. The copy ends first, and then the removal has its own limit.
+	removeWait = 2*closeWait + commandLimit
 )
 
 // errNoRotation tells that the answer of the guest has no rotation.
@@ -153,6 +155,7 @@ type Runner struct {
 	route   playing
 	voice   speaking
 	reports time.Time // the start of the bug report that runs, or zero
+	leaves  bool      // a bug report was in the guest, and its removal can run
 	posture string    // the name of the posture, or empty for a guest that does not fold
 	fold    android.Fold
 	// cleaned tells that the removal of the old recordings started, and asked that readFold started.
@@ -392,11 +395,17 @@ func (r *Runner) Close() {
 func (r *Runner) Done() <-chan struct{} { return r.done }
 
 // Finish calls Close and waits for Done. Then it waits until each request ended and its
-// incomplete file is gone, but at most closeWait. It returns the failures of the work after
-// the close.
+// incomplete file is gone, but at most closeWait or removeWait. It returns the failures of the
+// work after the close.
 func (r *Runner) Finish() error {
 	r.Close()
 	<-r.done
+	limit := closeWait
+	r.mu.Lock()
+	if r.leaves {
+		limit = removeWait
+	}
+	r.mu.Unlock()
 	ended := make(chan struct{})
 	go func() {
 		r.jobs.Wait()
@@ -404,7 +413,7 @@ func (r *Runner) Finish() error {
 	}()
 	select {
 	case <-ended:
-	case <-time.After(closeWait):
+	case <-time.After(limit):
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()

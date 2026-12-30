@@ -36,6 +36,9 @@ const panelLimit = 2 * time.Minute
 // runDevice runs a command for the saved devices. Ctrl+C closes the window of a device, so the device
 // then ends as after a close by the user.
 func runDevice(args []string, stdout, stderr io.Writer) int {
+	// The reader of the output can end first, for example with the terminal. A line of text must not end the
+	// program before it stops the device.
+	signal.Ignore(syscall.SIGPIPE)
 	ctx, cancel := untilInterrupt()
 	defer cancel()
 	return device.Main(ctx, args, stdout, stderr, func(ctx context.Context, name string, d device.Device, at device.Address) int {
@@ -44,9 +47,21 @@ func runDevice(args []string, stdout, stderr io.Writer) int {
 }
 
 // untilInterrupt returns a context that ends with the first Ctrl+C. The second one ends the program at once.
+// The context also ends when the terminal closes.
 func untilInterrupt() (context.Context, context.CancelFunc) {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	context.AfterFunc(ctx, cancel) // this ends the capture of the signals
+	context.AfterFunc(ctx, cancel)       // this ends the capture of the signals
+	if !signal.Ignored(syscall.SIGHUP) { // the command nohup ignores it
+		closed := make(chan os.Signal, 1)
+		signal.Notify(closed, syscall.SIGHUP) // it stays, because the shell and the system can each send the signal
+		go func() {
+			select {
+			case <-closed:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+	}
 	return ctx, cancel
 }
 

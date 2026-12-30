@@ -27,6 +27,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -46,7 +47,8 @@ func TestMain(m *testing.M) {
 // fakeRungvx notes its arguments in the file calls. As run, it writes the file text to its standard error,
 // listens on the socket, and stays until stop or exec connects and writes a byte. It counts its connections in the
 // file dials. With the file linger, it holds the volume for that time after its socket closed. With the file
-// late, it holds its log for that time after the volume is free. The file NAME.fails gives the failure of the
+// late, it holds its log for that time after the volume is free. With the file early, it waits for that time
+// before it listens. The file removes has the time of the command volume rm. The file NAME.fails gives the failure of the
 // command NAME, and with the file NAME.idle the command does nothing. With the file volume.slow, the command
 // volume inspect makes the file asked and needs 2 seconds.
 func fakeRungvx(dir string, args []string) int {
@@ -64,6 +66,7 @@ func fakeRungvx(dir string, args []string) int {
 	at := slices.Index(args, "-S")
 	switch args[0] {
 	case "run":
+		pause(dir, "early")
 		os.Remove(args[at+1])
 		l, err := net.Listen("unix", args[at+1])
 		if err != nil {
@@ -89,9 +92,10 @@ func fakeRungvx(dir string, args []string) int {
 				}()
 			}
 		}()
-		note(dir, "held")
+		held := "held." + strconv.Itoa(os.Getpid())
+		note(dir, held)
 		defer pause(dir, "late")
-		defer os.Remove(filepath.Join(dir, "held"))
+		defer os.Remove(filepath.Join(dir, held))
 		code := <-stop
 		l.Close()
 		pause(dir, "linger")
@@ -102,8 +106,10 @@ func fakeRungvx(dir string, args []string) int {
 				note(dir, "asked")
 				time.Sleep(2 * time.Second)
 			}
-			_, err := os.Stat(filepath.Join(dir, "held"))
-			fmt.Println(err == nil)
+			held, _ := filepath.Glob(filepath.Join(dir, "held.*"))
+			fmt.Println(len(held) != 0)
+		} else {
+			pause(dir, "removes")
 		}
 	case "stop", "exec":
 		if _, err := os.Stat(filepath.Join(dir, args[0]+".idle")); err == nil {
@@ -218,6 +224,28 @@ func (b *bench) main(code int, shown View, args ...string) (stdout, stderr strin
 	return out.String(), errs.String()
 }
 
+// volume returns the name of the volume of a device.
+func (b *bench) volume(name string) string {
+	b.t.Helper()
+	d, err := b.h.Load(name)
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	return d.volume(name)
+}
+
+// until waits until done is true.
+func (b *bench) until(done func() bool) {
+	b.t.Helper()
+	for range 1000 {
+		if done() {
+			return
+		}
+		time.Sleep(poll / 10)
+	}
+	b.t.Fatal("the device did not come to the state that the test needs")
+}
+
 // has verifies that text has part.
 func (b *bench) has(text, part string) {
 	b.t.Helper()
@@ -233,7 +261,10 @@ func TestLife(t *testing.T) {
 	out, _ := b.main(0, nil, "list")
 	b.has(out, "no device")
 	b.main(0, nil, "create", "Phone", "-adb", "-memory", "4g", "-cpus=3", "-gpu=true", "-mute", "-clipboard")
-	sock := b.h.Socket("Phone")
+	sock, data := b.h.Socket("Phone"), b.volume("Phone")
+	if !strings.HasPrefix(data, "android-Phone-") {
+		t.Errorf("the name of the volume is %s, so a user cannot see its device", data)
+	}
 
 	shown := 0
 	window := func(_ context.Context, name string, d Device, at Address) int {
@@ -259,12 +290,12 @@ func TestLife(t *testing.T) {
 	b.has(out, "adb connect 127.0.0.1:41001")
 	b.has(errs, "pulling the image")
 	want := []string{
-		"run --name android-Phone -S " + sock + " -android-devices -v android-Phone:/data -p 127.0.0.1::5900 -p 127.0.0.1::5555 -m 4g --cpus 3 -gpu virgl " +
+		"run --name " + data + " -S " + sock + " -android-devices -v " + data + ":/data -p 127.0.0.1::5900 -p 127.0.0.1::5555 -m 4g --cpus 3 -gpu virgl " +
 			DefaultImage + " androidboot.use_memfd=true androidboot.use_redroid_stream=1 androidboot.use_redroid_vnc=1" +
 			" androidboot.redroid_gpu_mode=host androidboot.redroid_gpu_node=/dev/dri/renderD128" +
 			" androidboot.redroid_width=1080 androidboot.redroid_height=2400 androidboot.redroid_dpi=420",
 		"exec -S " + sock + " setprop sys.powerctl shutdown",
-		"volume inspect -f {{.InUse}} android-Phone",
+		"volume inspect -f {{.InUse}} " + data,
 	}
 	if got := b.calls(); shown != 1 || !slices.Equal(got, want) {
 		t.Errorf("after %d windows, the calls are %q, want %q", shown, got, want)
@@ -291,7 +322,7 @@ func TestLife(t *testing.T) {
 		t.Fatal(err)
 	}
 	b.main(0, nil, "delete", "Phone")
-	if got := b.calls(); !slices.Equal(got, []string{"volume rm -f android-Phone"}) {
+	if got := b.calls(); !slices.Equal(got, []string{"volume rm -f " + data}) {
 		t.Errorf("the calls of delete are %q", got)
 	}
 	if files, err := os.ReadDir(b.h.Dir); err != nil || len(files) != 0 {
@@ -310,7 +341,7 @@ func TestFoldable(t *testing.T) {
 			t.Fatal(err)
 		}
 		b.main(0, nil, "start", "-window=false", "Fold")
-		args := " -v android-Fold:/data -v " + path + ":/data/system/devicestate/device_state_configuration.xml:ro -p "
+		args := " -v " + b.volume("Fold") + ":/data -v " + path + ":/data/system/devicestate/device_state_configuration.xml:ro -p "
 		if got := b.calls(); len(got) != 1 || !strings.Contains(got[0], args) ||
 			!strings.HasSuffix(got[0], " androidboot.redroid_width=2208 androidboot.redroid_height=1840 androidboot.redroid_dpi=420") {
 			t.Errorf("the calls of the start are %q, want one with %q and the open screen", got, args)
@@ -385,7 +416,8 @@ func TestKeep(t *testing.T) {
 	folder := filepath.Join(b.dir, "some folder")
 	b.main(0, nil, "create", "T", "-screen", "800x600@160", "-gpu=false", "-image", "a/b:c", "-cache-dir", "some folder")
 	b.main(0, func(context.Context, string, Device, Address) int { return 0 }, "start", "T", "-keep")
-	want := []string{"run --name android-T -S " + b.h.Socket("T") + " -cache-dir " + folder + " -android-devices -v android-T:/data -p 127.0.0.1::5900" +
+	data := b.volume("T")
+	want := []string{"run --name " + data + " -S " + b.h.Socket("T") + " -cache-dir " + folder + " -android-devices -v " + data + ":/data -p 127.0.0.1::5900" +
 		" a/b:c androidboot.use_memfd=true androidboot.use_redroid_stream=1 androidboot.use_redroid_vnc=1" +
 		" androidboot.redroid_width=800 androidboot.redroid_height=600 androidboot.redroid_dpi=160"}
 	if got := b.calls(); !slices.Equal(got, want) || !b.h.Running("T") {
@@ -396,7 +428,7 @@ func TestKeep(t *testing.T) {
 	b.write("volume.fails", "the volume is in use\n")
 	_, errs := b.main(1, nil, "delete", "T")
 	b.has(errs, "the volume is in use")
-	if got := b.calls(); !slices.Equal(got, []string{"volume rm -f -cache-dir " + folder + " android-T"}) {
+	if got := b.calls(); !slices.Equal(got, []string{"volume rm -f -cache-dir " + folder + " " + data}) {
 		t.Errorf("the calls of delete are %q", got)
 	}
 	if _, err := b.h.Load("T"); err != nil {
@@ -482,7 +514,7 @@ func TestControlCharacters(t *testing.T) {
 	b.main(0, nil, "create", "A")
 	_, errs := b.main(0, func(context.Context, string, Device, Address) int { return 0 }, "start", "A")
 	b.has(errs, "tcp\n]52;c;eA==2Jend\n")
-	b.write("d/B.json", `{"image":"x\u001b]52;c;eA==\u0007\nZ   runs"}`)
+	b.write("d/B.json", `{"id":"aaaaaaaa","image":"x\u001b]52;c;eA==\u0007\nZ   runs"}`)
 	out, _ := b.main(0, nil, "list")
 	if b.has(out, "damaged: "); strings.ContainsAny(out, "\x1b\x07") {
 		t.Errorf("the list has a control character: %q", out)
@@ -573,8 +605,8 @@ func TestStopWaitsForData(t *testing.T) {
 	b.main(0, nil, "create", "A")
 	b.main(0, nil, "start", "A", "-window=false")
 	b.main(0, nil, "stop", "A")
-	if _, err := os.Stat(filepath.Join(b.dir, "held")); !errors.Is(err, os.ErrNotExist) {
-		t.Errorf("the stop returns while rungvx has the volume: %v", err)
+	if held, _ := filepath.Glob(filepath.Join(b.dir, "held.*")); len(held) != 0 {
+		t.Errorf("the stop returns while rungvx has the volume: %q", held)
 	}
 }
 
@@ -649,6 +681,140 @@ func TestStopDuringWindow(t *testing.T) {
 	b.main(4, func(context.Context, string, Device, Address) int { b.main(0, nil, "stop", "B"); return 4 }, "start", "B")
 }
 
+// The close of a window stops only the run that opened it. Another terminal can start the device again, and
+// this run can also have no ports yet.
+func TestCloseAfterSecondStart(t *testing.T) {
+	for name, text := range map[string]string{"runs": strings.Replace(both, "41000", "42000", 1), "starts": "rungvx: pulling the image\n"} {
+		t.Run(name, func(t *testing.T) {
+			b := newBench(t, both)
+			b.main(0, nil, "create", "A")
+			ctx, cancel := context.WithCancel(t.Context())
+			second := make(chan error, 1)
+			out, _ := b.main(3, func(context.Context, string, Device, Address) int {
+				b.main(0, nil, "stop", "A")
+				b.write("text", text)
+				go func() {
+					_, err := b.h.Start(ctx, "A", io.Discard)
+					second <- err
+				}()
+				b.until(func() bool {
+					log, _ := os.ReadFile(b.h.Log("A"))
+					return string(log) == text && b.h.Running("A")
+				})
+				return 3
+			}, "start", "A")
+			if !b.h.Running("A") || strings.Contains(out, "stops") {
+				t.Errorf("the second run is there: %v, and the output is %q", b.h.Running("A"), out)
+			}
+			cancel()
+			<-second
+		})
+	}
+}
+
+// A stop ends with its run. When another terminal starts the device before the data is free, the stop does not
+// wait for the end of the new run, and it does not end this run.
+func TestStopMeetsStart(t *testing.T) {
+	b := newBench(t, both)
+	b.write("linger", "1s")
+	b.main(0, nil, "create", "A")
+	b.main(0, nil, "start", "A", "-window=false")
+	first := make(chan error, 1)
+	go func() {
+		ctx, cancel := context.WithTimeoutCause(t.Context(), 6*time.Second, errors.New("the stop waits for the new run"))
+		defer cancel()
+		first <- b.h.Stop(ctx, "A")
+	}()
+	b.until(func() bool { return !b.h.Running("A") })
+	b.write("text", strings.Replace(both, "41000", "42000", 1))
+	b.main(0, nil, "start", "A", "-window=false")
+	if err := <-first; err != nil || !b.h.Running("A") {
+		t.Errorf("the stop gives %v, and the second run is there: %v", err, b.h.Running("A"))
+	}
+}
+
+// Devices with the same name in two folders have different data. A device that is new has no old data.
+func TestSameName(t *testing.T) {
+	b := newBench(t, both)
+	b.main(0, nil, "create", "A")
+	one := b.volume("A")
+	b.h.Dir = filepath.Join(b.dir, "e")
+	t.Setenv("GVX_DEVICE_DIR", b.h.Dir)
+	b.main(0, nil, "create", "A")
+	two := b.volume("A")
+	b.main(0, nil, "delete", "A")
+	if got := b.calls(); one == two || !slices.Equal(got, []string{"volume rm -f " + two}) {
+		t.Errorf("the volumes are %s and %s, and the calls of the second delete are %q", one, two, got)
+	}
+	b.main(0, nil, "create", "A")
+	if three := b.volume("A"); three == two {
+		t.Errorf("a new device has the volume %s of a removed one", three)
+	}
+}
+
+// While a device starts, a second start and a removal have no effect, also before its control socket is there. During
+// a removal, a start has no effect.
+func TestTwoStarts(t *testing.T) {
+	b := newBench(t, both)
+	b.write("early", "1500ms")
+	b.main(0, nil, "create", "A")
+	first := make(chan error, 1)
+	go func() {
+		_, err := b.h.Start(t.Context(), "A", io.Discard)
+		first <- err
+	}()
+	b.until(func() bool { _, err := os.Stat(b.h.Log("A")); return err == nil })
+	for _, command := range []string{"start", "delete"} {
+		_, errs := b.main(1, nil, command, "A")
+		b.has(errs, "the device A still starts")
+	}
+	out, _ := b.main(0, nil, "list")
+	b.has(out, "A      stopped")
+	if err := <-first; err != nil {
+		t.Error(err)
+	}
+	if got := b.calls(); len(got) != 1 {
+		t.Errorf("the calls are %q, want one start", got)
+	}
+	b.main(0, nil, "stop", "A")
+
+	b.write("removes", "1s")
+	go func() { first <- b.h.Delete(t.Context(), "A") }()
+	b.until(func() bool { _, err := os.Stat(b.h.Log("A")); return err != nil })
+	_, errs := b.main(1, nil, "start", "A")
+	b.has(errs, "or another program removes it")
+	if err := <-first; err != nil {
+		t.Error(err)
+	}
+}
+
+// A start that comes at any time of a removal has no effect. While Windows removes the definition, the reason can
+// be that the access is denied.
+func TestDeleteMeetsStart(t *testing.T) {
+	b := newBench(t, both)
+	b.write("removes", "50ms")
+	for range 5 {
+		b.main(0, nil, "create", "A")
+		b.calls()
+		started := make(chan error, 1)
+		go func() {
+			b.until(func() bool { return len(b.calls()) == 1 })
+			for {
+				if _, err := b.h.Start(t.Context(), "A", io.Discard); !errors.Is(err, errStarts) {
+					started <- err
+					return
+				}
+			}
+		}()
+		if err := b.h.Delete(t.Context(), "A"); err != nil {
+			t.Errorf("the removal gives %v", err)
+		}
+		if err := <-started; err == nil || b.h.Running("A") {
+			t.Fatalf("the start gives %v, and the device runs: %v", err, b.h.Running("A"))
+		}
+	}
+}
+
 func TestWrongCommands(t *testing.T) {
 	b := newBench(t, both)
 	b.main(0, nil, "create", "A")
@@ -698,11 +864,15 @@ func TestWrongCommands(t *testing.T) {
 func TestDamagedDefinition(t *testing.T) {
 	b := newBench(t, both)
 	b.main(0, nil, "create", "A")
-	for name, text := range map[string]string{"B": `{"image":"x","ram":"4g"}`, "C": `{"image":"-v"}`, "D": "", "E": `{"image":"x","cacheDir":"cache"}`} {
+	for name, text := range map[string]string{
+		"B": `{"id":"aaaaaaaa","image":"x","ram":"4g"}`, "C": `{"id":"aaaaaaaa","image":"-v"}`, "D": "", "E": `{"id":"aaaaaaaa","image":"x","cacheDir":"cache"}`,
+		"F": `{"image":"x"}`, "G": `{"id":"aaaaaaa:","image":"x"}`,
+	} {
 		if err := os.WriteFile(b.h.file(name, definition), []byte(text), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := b.h.Load(name); err == nil || !strings.HasPrefix(err.Error(), "correct or remove the file "+b.h.file(name, definition)+": ") {
+		if _, err := b.h.Load(name); err == nil || !strings.HasPrefix(err.Error(), "correct the file "+b.h.file(name, definition)+": ") ||
+			!strings.Contains(err.Error(), "the data stays in the volume android-"+name+"-ID") {
 			t.Errorf("the definition %q gives the error %v", text, err)
 		}
 	}
@@ -711,7 +881,7 @@ func TestDamagedDefinition(t *testing.T) {
 	}
 	out, _ := b.main(0, nil, "list")
 	b.has(out, "A      stopped")
-	if n := strings.Count(out, "damaged: "); n != 4 {
+	if n := strings.Count(out, "damaged: "); n != 6 {
 		t.Errorf("the list has %d damaged devices: %s", n, out)
 	}
 }

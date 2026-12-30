@@ -16,10 +16,31 @@
 
 package device
 
-import "syscall"
+import (
+	"errors"
+	"os"
+	"syscall"
+)
 
 // OwnSession gives a program its own session, which has no terminal. So Ctrl+C in the terminal of this
 // program does not reach it.
 func OwnSession() *syscall.SysProcAttr {
 	return &syscall.SysProcAttr{Setsid: true}
+}
+
+// openLocked opens a file and locks it until its close, or it returns errLocked. NFS locks only a file that is
+// open for writes.
+func openLocked(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close() // nothing was written
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			err = errLocked
+		}
+		return nil, err
+	}
+	return f, nil
 }
