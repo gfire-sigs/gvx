@@ -113,6 +113,11 @@ type TCPEgressFilter func(dst netip.AddrPort) bool
 // configured DNSStubAddrs bypass it.
 type UDPEgressFilter func(dst netip.AddrPort) bool
 
+// UDPEgressFlowFilter is a UDPEgressFilter that also learns src, the address
+// that the flow has when it leaves the guest. Behind a source NAT of the guest,
+// such as that of its containers, src is the translated address.
+type UDPEgressFlowFilter func(src, dst netip.AddrPort) bool
+
 // NATConfig configures the Track A L4 NAT forwarder.
 type NATConfig struct {
 	// IsolateLAN blocks outbound connections to RFC1918 private networks,
@@ -185,6 +190,10 @@ type NATConfig struct {
 	// UDPEgressFilter optionally admits or drops each outbound UDP flow. A nil
 	// filter admits every flow.
 	UDPEgressFilter UDPEgressFilter
+
+	// UDPEgressFlowFilter does the same with the source of the flow. If both are
+	// set, a flow needs the consent of both.
+	UDPEgressFlowFilter UDPEgressFlowFilter
 
 	// ControlTCPAddr blocks outbound TCP dials to the management listener
 	// independently of Policy. An invalid address adds no restriction.
@@ -1380,6 +1389,9 @@ func (nf *NATForwarder) handleUDP(r *udp.ForwarderRequest) bool {
 		return false
 	}
 	if nf.cfg.UDPEgressFilter != nil && !nf.cfg.UDPEgressFilter(target) {
+		return true
+	}
+	if nf.cfg.UDPEgressFlowFilter != nil && !nf.cfg.UDPEgressFlowFilter(id.Remote, target) {
 		return true
 	}
 	if target.Addr() != dstIP {

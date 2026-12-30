@@ -51,6 +51,61 @@ func TestNATUDPEgressFilterDropsDeniedFlowBeforeHostDial(t *testing.T) {
 	}
 }
 
+// UDPEgressFlowFilter gets the port that the guest sends from, and what it
+// denies is not dialed.
+func TestNATUDPEgressFlowFilterSeesSource(t *testing.T) {
+	allowedHost, deniedHost := newUDPEndpoint(t), newUDPEndpoint(t)
+	deniedPort := uint16(deniedHost.addr().Port)
+	var mu sync.Mutex
+	sources := map[uint16]netip.AddrPort{}
+	var dialed []string
+	s, nf, err := NewNATStack(NATConfig{
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			mu.Lock()
+			dialed = append(dialed, address)
+			mu.Unlock()
+			return (&net.Dialer{}).DialContext(ctx, network, address)
+		},
+		UDPEgressFlowFilter: func(src, dst netip.AddrPort) bool {
+			mu.Lock()
+			sources[dst.Port()] = src
+			mu.Unlock()
+			return dst.Port() != deniedPort
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewNATStack: %v", err)
+	}
+	defer s.Close()
+	defer nf.Close()
+
+	want := map[uint16]uint16{}
+	for _, host := range []uint16{deniedPort, uint16(allowedHost.addr().Port)} {
+		conn, err := gonet.DialUDP(s, nil, &tcpip.FullAddress{NIC: Eth0NICID, Addr: hostGatewayAddr, Port: host}, ipv4.ProtocolNumber)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		want[host] = uint16(conn.LocalAddr().(*net.UDPAddr).Port)
+		if _, err := conn.Write([]byte("hello")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, _ := allowedHost.recv(); got != "hello" {
+		t.Fatalf("allowed host received %q", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for host, port := range want {
+		if got := sources[host]; got.Port() != port || got.Addr() != netip.MustParseAddr("10.0.2.15") {
+			t.Errorf("filter saw %v as the source of the flow to port %d, want 10.0.2.15:%d", got, host, port)
+		}
+	}
+	if len(dialed) != 1 {
+		t.Errorf("forwarder dialed %v, want only the allowed host", dialed)
+	}
+}
+
 func testNATUDPEgressFilter(t *testing.T, cfg NATConfig) {
 	dns := startFakeDNSServer(t, answerWith("192.0.2.9"))
 	allowedHost, deniedHost := newUDPEndpoint(t), newUDPEndpoint(t)

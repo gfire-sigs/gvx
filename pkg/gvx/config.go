@@ -471,6 +471,13 @@ type Config struct {
 	// the Config passed to Restore.
 	UDPEgressFilter netbackend.UDPEgressFilter
 
+	// UDPEgressFlowFilter is a UDPEgressFilter that also learns the source
+	// address of the flow, by which an embedder can find the sending program. If
+	// both are set, a flow needs the consent of both. It requires NetModeNAT. A
+	// checkpoint does not record it, so set it again in the Config passed to
+	// Restore.
+	UDPEgressFlowFilter netbackend.UDPEgressFlowFilter
+
 	// LookupHost optionally resolves or filters hostnames for the virtual NAT
 	// DNS relay at 10.0.2.3:53. Returning netbackend.ErrDNSRefused answers
 	// REFUSED (including for non-A/AAAA queries) without forwarding upstream;
@@ -1060,6 +1067,9 @@ func (c *Config) normalizeWithMode(hasManifestLayers bool) error {
 	}
 	if c.UDPEgressFilter != nil && c.NetworkMode != NetModeNAT {
 		return fmt.Errorf("%w: UDPEgressFilter requires network mode %q", ErrInvalidConfig, NetModeNAT)
+	}
+	if c.UDPEgressFlowFilter != nil && c.NetworkMode != NetModeNAT {
+		return fmt.Errorf("%w: UDPEgressFlowFilter requires network mode %q", ErrInvalidConfig, NetModeNAT)
 	}
 	if c.LookupHost != nil && c.NetworkMode != NetModeNAT {
 		return fmt.Errorf("%w: LookupHost requires network mode %q", ErrInvalidConfig, NetModeNAT)
