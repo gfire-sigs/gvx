@@ -60,6 +60,9 @@ seam pkg/sentry/fsimpl/overlay/overlay.go
 # to an underlying layer mount.
 # RmdirAt and UnlinkAt check MayExec before lookup and MayWrite after lookup.
 seam pkg/sentry/fsimpl/overlay/filesystem.go
+# Imported descriptors return native errno values from statx and nonblocking I/O.
+seam pkg/sentry/fsimpl/host/host.go
+seam pkg/sentry/fsimpl/host/util.go
 # Only kernfs rmdir accepts a missing mount namespace. Reject it before
 # deleting an entry in callers that require a namespace reference.
 seam pkg/sentry/fsimpl/gofer/filesystem.go
@@ -181,6 +184,8 @@ seam pkg/sentry/kernel/task.go
 # to its caller.
 seam pkg/sentry/kernel/task_run.go
 seam pkg/sentry/kernel/task_sched.go
+# Retry session keyring creation after reclaiming unreferenced rings at quota.
+seam pkg/sentry/kernel/task_key.go
 # Reject multiple initial nodes in one hierarchy. A child commits its PID
 # reservation only if it joined the charged v1 cgroup.
 seam pkg/sentry/kernel/task_start.go
@@ -547,7 +552,8 @@ seam pkg/sentry/platform/platform.go
 seam pkg/sentry/platform/systrap/usertrap/usertrap_amd64.go
 # Content seam: uc_stack.ss_flags of a signal frame has SS_ONSTACK only when the interrupted code
 # ran on the alternate stack, as __save_altstack in Linux sets it. The seam is in
-# deliverSignalToHandler.
+# deliverSignalToHandler. The delivery path also selects synchronous task
+# signals before unrelated pending signals, without changing sigtimedwait.
 seam pkg/sentry/kernel/task_signals.go
 # Content seam: a zombie thread group leader acknowledges ignored parent notices on detach
 # and wakes its tracer and parent when the last sibling is reaped
