@@ -232,6 +232,18 @@ func (w *nlWorker) run(fn func(*kernel.Task)) {
 // true, the kernel runs an Android guest. The test cleanup stops the kernel.
 func newNlFixture(t *testing.T, androidGuest bool) *nlFixture {
 	t.Helper()
+	return newNlFixtureWithStack(t, androidGuest, &nlEventStack{TestStack: inet.NewTestStack()})
+}
+
+// NewNetfilterSocketTestFixture runs the real netfilter protocol on a task
+// with the supplied stack. It is exposed to external tests to avoid an import cycle.
+func NewNetfilterSocketTestFixture(t *testing.T, st inet.Stack) func(func(*kernel.Task)) {
+	t.Helper()
+	return newNlFixtureWithStack(t, false, st).a.run
+}
+
+func newNlFixtureWithStack(t *testing.T, androidGuest bool, st inet.Stack) *nlFixture {
+	t.Helper()
 	nlEnsureEnv()
 
 	fd, err := memutil.CreateMemFD("nl-test", 0)
@@ -269,7 +281,7 @@ func newNlFixture(t *testing.T, androidGuest bool) *nlFixture {
 
 	userNS := auth.NewRootUserNamespace()
 	creds := auth.NewRootCredentials(userNS)
-	rootNetns := inet.NewRootNamespace(&nlEventStack{TestStack: inet.NewTestStack()}, nil, userNS)
+	rootNetns := inet.NewRootNamespace(st, nil, userNS)
 	if err := k.Init(kernel.InitKernelArgs{
 		FeatureSet:           cpuid.HostFeatureSet(),
 		Timekeeper:           tk,

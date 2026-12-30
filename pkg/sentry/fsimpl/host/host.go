@@ -517,10 +517,8 @@ func (i *inode) Stat(ctx context.Context, vfsfs *vfs.Filesystem, opts vfs.StatOp
 	mask := opts.Mask & linux.STATX_ALL
 	var s unix.Statx_t
 	err := unix.Statx(fd, "", int(unix.AT_EMPTY_PATH|opts.Sync), int(mask), &s)
-	if linuxerr.Equals(linuxerr.ENOSYS, err) {
-		// Fallback to fstat(2), if statx(2) is not supported on the host.
-		//
-		// TODO(b/151263641): Remove fallback.
+	// Statx returns the host errno, which need not have Linux's number.
+	if err == unix.ENOSYS {
 		return i.statxFromStat(i.devMinor)
 	}
 	if err != nil {
