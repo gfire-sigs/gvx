@@ -98,6 +98,29 @@
 // and without -clipboard, it doesn't start. The microphone has its own copy while
 // it is on.
 //
+// # Bluetooth
+//
+// The image has no Bluetooth radio, only a simulated one with no other device near
+// it. -bluetooth PATH joins the Bluetooth of the guest with the one of a second
+// Android. The two can then find each other, pair and exchange data. The Bluetooth
+// of the computer isn't used.
+//
+// PATH is the control socket of the second sandbox. It must allow exec and
+// net.dial. Give the flag to only one of the two viewers.
+//
+// The Bluetooth of the guest turns off and on when the join starts and when it
+// ends. The Bluetooth of the second Android must be on, and the viewer waits for
+// it. After it was off, the viewer turns it off and on one more time, because the
+// simulated radio needs a new start.
+//
+// A pairing stays valid for later joins. A new guest gets the address of an earlier
+// one. So after the data of a guest is gone, forget it in the Bluetooth settings of
+// the second Android before you pair again.
+//
+// During the join, a small program takes the place of the Bluetooth service of the
+// image. It runs as root and adds about 40 MB of guest memory. The service starts
+// again when the viewer ends.
+//
 // # Saved devices
 //
 // The device command keeps Android devices for later starts:
@@ -108,9 +131,11 @@
 //	gvx-viewer device delete Phone
 //
 // A device has a name, an image, a screen size, and limits for memory and
-// processors. Its data stays in its own volume. device start runs the sandbox
-// with rungvx and opens the viewer and its panel. The first start downloads the
-// image. The screen and adb use free loopback ports.
+// processors. Its data stays in its own volume. With -bluetooth NAME, its Bluetooth
+// joins the one of an earlier device while its window is open.
+//
+// device start runs the sandbox with rungvx and opens the viewer and its panel. The
+// first start downloads the image. The screen and adb use free loopback ports.
 //
 // Closing the window waits for the panel and stops the device. Ctrl+C in the
 // terminal does the same. With -keep the device keeps running, and device show
@@ -167,6 +192,11 @@
 //   - The thermal state changes what apps read. It doesn't slow the guest down.
 //   - The voice can have a gap of 0.2 seconds when an app starts to record, or when
 //     the sound of a viewer starts or ends.
+//   - With -bluetooth, the address of the guest depends on the number of guests that
+//     joined the second Android before it. With three or more Androids, another order
+//     of the starts needs a new pairing.
+//   - While the second Android of -bluetooth is paused, its radio doesn't answer.
+//     Then Android can restart the Bluetooth of the guest until Continue.
 //   - The sound needs an output device on the computer when it starts. After about
 //     10 seconds without any device, it ends until the next start of the viewer.
 package main

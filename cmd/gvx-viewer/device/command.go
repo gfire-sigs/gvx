@@ -138,6 +138,7 @@ func (c *command) create(_ context.Context, fs *flag.FlagSet, args []string) (in
 	fs.BoolVar(&d.ADB, "adb", false, "let adb of this computer connect")
 	fs.BoolVar(&d.Clipboard, "clipboard", false, "share the clipboard text of this computer with the device")
 	fs.BoolVar(&d.Mute, "mute", false, "do not play the sound of the device")
+	fs.StringVar(&d.Bluetooth, "bluetooth", "", "the name of another device; the two devices find each other with their simulated Bluetooth while the window of this one is open")
 	fs.StringVar(&d.CacheDir, "cache-dir", "", "the folder for the image and the data; the default is the folder of rungvx")
 	name, err := c.parse(fs, args)
 	if err != nil {

@@ -67,6 +67,7 @@ type fakeGuest struct {
 	logs   int // the starts of logcat
 	eofs   int // the runs of logcat whose input ended
 	dialed []string
+	path   string // of the last connection
 }
 
 // call is one command and the time of its start.
@@ -89,6 +90,7 @@ func (g *fakeGuest) dial(_ context.Context, path string, capabilities ...string)
 		g.start = time.Now()
 	}
 	g.dialed = append(g.dialed, strings.Join(capabilities, " "))
+	g.path = path
 	if g.dialErr != nil {
 		if err := g.dialErr(); err != nil {
 			return nil, err
@@ -107,6 +109,8 @@ func (g *fakeGuest) dial(_ context.Context, path string, capabilities ...string)
 func (g *fakeGuest) guest() guest {
 	return guest{dial: func(ctx context.Context) (control, error) { return g.dial(ctx, "", ctrl.CapExec) }}
 }
+
+func (c *fakeConn) Connect(context.Context, ctrl.Tunnel) error { return errNotFound }
 
 // Close closes the connection.
 func (c *fakeConn) Close() error {

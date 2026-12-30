@@ -17,8 +17,9 @@
 # Linux guest and runs execprobe against it. The other stages start Android. The stage
 # panel runs each action of the control panel without a window. The stage drop sends files as
 # a drop on the window of the viewer, also without a window. The stage helper tests the
-# sound, the clipboard, and the microphone, also without a window. The stages rotation and
-# early open viewer windows. They need Windows, because they close a window as the user
+# sound, the clipboard, and the microphone, also without a window. The stage bluetooth
+# starts two Androids and joins their Bluetooth, also without a window. The stages rotation
+# and early open viewer windows. They need Windows, because they close a window as the user
 # does.
 #
 # Run it from the root of the repository: bash cmd/gvx-viewer/gate/android.sh STAGE
@@ -43,7 +44,11 @@ MINGW* | MSYS* | CYGWIN*) exe=".exe" ;;
 esac
 
 TMP=""
+sock=""
 sandbox_pid=""
+# The stage bluetooth has another sandbox, see swap_sandbox.
+other_sock=""
+other_pid=""
 viewer_pid=""
 panel_pid=""
 
@@ -122,17 +127,33 @@ stop_sandbox() {
 	sandbox_pid=""
 }
 
-# finish runs on every exit. It stops the viewer, its control panel, and the sandbox. After a success it
-# removes the work directory. After a failure it prints the end of the sandbox log
+# swap_sandbox makes the functions use the other sandbox.
+swap_sandbox() {
+	local path=$sock pid=$sandbox_pid
+	sock=$other_sock
+	sandbox_pid=$other_pid
+	other_sock=$path
+	other_pid=$pid
+}
+
+# stop_sandboxes stops both sandboxes.
+stop_sandboxes() {
+	stop_sandbox
+	swap_sandbox
+	stop_sandbox
+}
+
+# finish runs on every exit. It stops the viewer, its control panel, and the sandboxes. After a success it
+# removes the work directory. After a failure it prints the end of each sandbox log
 # and the path of the work directory. A second INT or TERM does not stop it.
 finish() {
-	local rc=$? pid
+	local rc=$? pid log
 	trap - EXIT
 	trap '' INT TERM
 	set +e
 	kill_viewer
 	kill_panel
-	stop_sandbox
+	stop_sandboxes
 	# After a signal, a command of limited can still run.
 	for pid in $(jobs -p); do
 		kill -9 "$pid" 2>/dev/null
@@ -142,11 +163,13 @@ finish() {
 			rm -rf "$TMP" 2>/dev/null
 		fi
 	else
-		if [ -n "$TMP" ] && [ -f "$TMP/rungvx.log" ]; then
-			echo "last 30 lines of the sandbox log:"
-			tail -n 30 "$TMP/rungvx.log"
-		fi
 		if [ -n "$TMP" ]; then
+			for log in "$TMP"/*.sock.log; do
+				if [ -f "$log" ]; then
+					echo "last 30 lines of the sandbox log $log:"
+					tail -n 30 "$log"
+				fi
+			done
 			echo "work directory: $TMP"
 		fi
 	fi
@@ -157,13 +180,13 @@ trap 'exit 130' INT TERM
 
 stage=${1:-}
 case "$stage" in
-client | panel | drop | helper) ;;
+client | panel | drop | helper | bluetooth) ;;
 rotation | early)
 	if [ -z "$exe" ]; then
 		fail "the stage $stage needs Windows"
 	fi
 	;;
-*) fail "the stage is '$stage', want client, rotation, early, panel, drop, or helper" ;;
+*) fail "the stage is '$stage', want client, rotation, early, panel, drop, helper, or bluetooth" ;;
 esac
 if [ -z "${GVX_RUNGVX:-}" ]; then
 	fail "GVX_RUNGVX is empty, and it must name the program rungvx"
@@ -178,11 +201,12 @@ TMP=$(native "$work")
 printf '%s\n' "$TMP"
 # A Unix socket has a path limit of about 100 bytes.
 sock=$TMP/c.sock
+other_sock=$TMP/o.sock
 if [ "$(printf '%s' "$sock" | wc -c)" -gt 100 ]; then
 	fail "the path $sock has more than 100 bytes, so set TMPDIR to a shorter folder"
 fi
 
-args=(run --name android-gate -S "$sock")
+args=(run --name android-gate)
 if [ -n "${GVX_CACHE_DIR:-}" ]; then
 	args+=(-cache-dir "$GVX_CACHE_DIR")
 fi
@@ -190,7 +214,7 @@ fi
 # start_linux starts the small Linux guest.
 start_linux() {
 	guest="the Linux guest"
-	"$GVX_RUNGVX" "${args[@]}" "$linux_image" sleep 3600 >"$TMP/rungvx.log" 2>&1 </dev/null &
+	"$GVX_RUNGVX" "${args[@]}" -S "$sock" "$linux_image" sleep 3600 >"$sock.log" 2>&1 </dev/null &
 	sandbox_pid=$!
 }
 
@@ -201,11 +225,11 @@ start_android() {
 	if [ "$stage" = panel ]; then
 		args+=(-v "$(native "$mod")/device/foldable.xml:/data/system/devicestate/device_state_configuration.xml:ro")
 	fi
-	"$GVX_RUNGVX" "${args[@]}" -android-devices -gpu virgl \
+	"$GVX_RUNGVX" "${args[@]}" -S "$sock" -android-devices -gpu virgl \
 		-p "127.0.0.1:$port:5900" "$android_image" androidboot.use_memfd=true \
 		androidboot.redroid_gpu_mode=host androidboot.redroid_gpu_node=/dev/dri/renderD128 \
 		androidboot.use_redroid_stream=1 androidboot.use_redroid_vnc=1 \
-		>"$TMP/rungvx.log" 2>&1 </dev/null &
+		>"$sock.log" 2>&1 </dev/null &
 	sandbox_pid=$!
 }
 
@@ -1098,6 +1122,17 @@ helper)
 	wait_started
 	"$TMP/helper$exe" -control "$sock" || fail "helper failed"
 	;;
+bluetooth)
+	(cd "$mod" && go build -o "$TMP/bluetooth$exe" ./gate/bluetooth)
+	port="" # a free port for each Android, because no viewer connects
+	start_android
+	swap_sandbox
+	start_android
+	wait_started
+	swap_sandbox
+	wait_started
+	"$TMP/bluetooth$exe" -control "$sock" -other "$other_sock" || fail "bluetooth failed"
+	;;
 *)
 	need_no_panel
 	(cd "$mod" && go build -o "$TMP/gvx-viewer$exe" . && go build -o "$TMP/pointer$exe" ./gate/pointer &&
@@ -1112,5 +1147,5 @@ helper)
 	;;
 esac
 
-stop_sandbox
+stop_sandboxes
 echo "ANDROID-GATE-OK $stage"

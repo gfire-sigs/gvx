@@ -84,6 +84,8 @@ type Address struct {
 	Control string // the path of the control socket
 	Screen  string // the address of the screen server
 	ADB     string // the address for adb, or empty
+
+	Bluetooth string // the path of the control socket of the device with the radio, or empty
 }
 
 // FindRungvx returns the path of rungvx: the environment variable GVX_RUNGVX, the folder of this
@@ -190,6 +192,9 @@ func (s Store) Find(name string, d Device) (Address, error) {
 	at := Address{Control: s.Socket(name), Screen: ports[screenPort]}
 	if d.ADB { // else the line comes from the guest
 		at.ADB = ports[adbPort]
+	}
+	if d.Bluetooth != "" {
+		at.Bluetooth = s.Socket(d.Bluetooth)
 	}
 	return at, nil
 }

@@ -16,7 +16,7 @@ package helper
 
 import "encoding/binary"
 
-// The types of the messages, see Helper.java. A message has its type in one byte, the
+// The types of the messages of the program Helper, see Helper.java. A message has its type in one byte, the
 // size of its data in four bytes, and the data.
 const (
 	typeText    = 'T' // the text of the clipboard in UTF-8, in both directions
@@ -38,33 +38,48 @@ func appendMessage(b []byte, kind byte, data []byte) []byte {
 	return append(b, data...)
 }
 
-// reader divides the output of the program into its messages. receive must not keep data.
-type reader struct {
-	receive func(kind byte, data []byte) error
-	left    []byte // the start of a message
+// messageSize returns the size of the first message in b, for a splitter.
+func messageSize(b []byte) (int, error) {
+	if len(b) < headSize {
+		return headSize, nil
+	}
+	size := binary.BigEndian.Uint32(b[1:])
+	if size > maxData {
+		return 0, errMessage
+	}
+	return headSize + int(size), nil
 }
 
-// Write takes a part of the output.
-func (r *reader) Write(p []byte) (int, error) {
+// splitter divides a stream into its parts.
+type splitter struct {
+	// size returns the size of the first part of b, which is not empty. It returns a size above
+	// len(b) when b does not have the complete part.
+	size func(b []byte) (int, error)
+	// receive gets each part. It must not keep it.
+	receive func(part []byte) error
+	left    []byte // the start of a part
+}
+
+// Write takes the next bytes of the stream.
+func (s *splitter) Write(p []byte) (int, error) {
 	b := p
-	if len(r.left) > 0 {
-		r.left = append(r.left, p...)
-		b = r.left
+	if len(s.left) > 0 {
+		s.left = append(s.left, p...)
+		b = s.left
 	}
-	for len(b) >= headSize {
-		size := binary.BigEndian.Uint32(b[1:])
-		if size > maxData {
-			return 0, errMessage
-		}
-		end := headSize + int(size)
-		if len(b) < end {
-			break
-		}
-		if err := r.receive(b[0], b[headSize:end]); err != nil {
+	for len(b) > 0 {
+		size, err := s.size(b)
+		if err != nil {
 			return 0, err
 		}
-		b = b[end:]
+		if size > len(b) {
+			break
+		}
+		if err := s.receive(b[:size]); err != nil {
+			return 0, err
+		}
+		b = b[size:]
 	}
-	r.left = append(r.left[:0], b...)
+	s.left = append(s.left[:0], b...)
 	return len(p), nil
 }

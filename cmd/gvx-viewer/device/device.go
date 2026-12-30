@@ -47,6 +47,7 @@ type Device struct {
 	Fold      bool   `json:"fold,omitempty"`      // the device folds, and the screen is the one of the open device
 	Clipboard bool   `json:"clipboard,omitempty"` // the window shares the clipboard text of this computer
 	Mute      bool   `json:"mute,omitempty"`      // the window plays no sound
+	Bluetooth string `json:"bluetooth,omitempty"` // the device whose simulated radio this one uses, or empty for its own radio
 	CacheDir  string `json:"cacheDir,omitempty"`  // the folder for the image and the data, or empty for the folder of rungvx
 }
 
@@ -80,6 +81,8 @@ func (d Device) Validate() error {
 		return fmt.Errorf("the path %q of the cache is not complete", d.CacheDir)
 	case d.Memory != "" && !sizes.MatchString(d.Memory):
 		return fmt.Errorf("the memory %q is not a size such as 4g", d.Memory)
+	case d.Bluetooth != "" && !names.MatchString(d.Bluetooth):
+		return fmt.Errorf("the name %q is not the name of a device", d.Bluetooth)
 	case d.CPUs < 0:
 		return fmt.Errorf("the number of processors is %d", d.CPUs)
 	case (d.Width == 0) != (d.Height == 0) || (d.Width == 0) != (d.Density == 0):
@@ -131,6 +134,25 @@ func (s Store) Create(name string, d Device) error {
 	if err := d.Validate(); err != nil {
 		return err
 	}
+	if d.Bluetooth != "" {
+		other, err := s.Load(d.Bluetooth)
+		if err != nil {
+			return err
+		}
+		if other.Bluetooth != "" {
+			return fmt.Errorf("the device %s uses the radio of %s itself", d.Bluetooth, other.Bluetooth)
+		}
+		// A device can stay after the other one is deleted. A name can load a device with other letter case.
+		all, err := s.Names()
+		if err != nil {
+			return err
+		}
+		for _, user := range all {
+			if u, err := s.Load(user); err == nil && strings.EqualFold(u.Bluetooth, name) {
+				return fmt.Errorf("the device %s uses the radio of %s", user, u.Bluetooth)
+			}
+		}
+	}
 	text, err := json.MarshalIndent(d, "", "  ")
 	if err != nil {
 		return err
@@ -169,6 +191,9 @@ func (s Store) Load(name string) (Device, error) {
 	in.DisallowUnknownFields() // a user can edit the file
 	if err = in.Decode(&d); err == nil {
 		err = d.Validate()
+	}
+	if err == nil && d.Bluetooth == name {
+		err = errors.New("a device cannot use its own radio as the one of another device")
 	}
 	if err != nil {
 		return Device{}, fmt.Errorf("correct or remove the file %s: %w", s.file(name, definition), err)

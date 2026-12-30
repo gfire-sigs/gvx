@@ -662,7 +662,7 @@ Linux does not copy the buffer map on `fork`. The Sentry copies the map. Only th
 | `cmd/gvx-viewer/android` | Build guest commands and parse Android responses. |
 | `cmd/gvx-viewer/request` | Bound command output, deadlines and time without progress. |
 | `cmd/gvx-viewer/panel` | Serve the browser controls and run each action on its own connection. |
-| `cmd/gvx-viewer/helper` | Run a small program in Android for sound, clipboard text and the microphone, and exchange messages with it. |
+| `cmd/gvx-viewer/helper` | Run small programs in Android for sound, clipboard text, the microphone and Bluetooth, and exchange messages with them. |
 | `cmd/gvx-viewer/sound` | Play the sound of Android with `oto`, and keep a short reserve for late parts. |
 | `cmd/gvx-viewer/device` | Keep device definitions and start and stop their sandboxes with `rungvx`. |
 | `cmd/gvx-viewer/route` | Read the places and times of a GPX or KML file, up to 32 MB and 200,000 places. |
@@ -695,13 +695,23 @@ A page reload has three seconds to reconnect. Closing the viewer closes the pane
 
 #### Sound, clipboard and microphone
 
-Android has no commands for these functions, so the viewer embeds `helper.dex`, a small program built from [`Helper.java`](../cmd/gvx-viewer/helper/src/dev/gfire/gvx/viewer/Helper.java). It passes the program in the arguments of `exec.start`, and `app_process` runs it as the user `shell`. That user's package already holds the permissions for the output, the microphone and the clipboard. The shell removes the program's file before the program runs, and the program ends with its input, so nothing stays in the guest. It also ends with the system server of Android, because its listeners don't survive a restart. The viewer then starts it again. The wait before a start doubles from 2 seconds up to a minute, until a program works for a minute. A program with the microphone doesn't start again.
+Android has no commands for these functions, so the viewer embeds a small program, [`Helper.java`](../cmd/gvx-viewer/helper/src/dev/gfire/gvx/viewer/Helper.java). The file `helper.dex` holds it together with the program for Bluetooth. The viewer passes the program in the arguments of `exec.start`, and `app_process` runs it as the user `shell`. That user's package already holds the permissions for the output, the microphone and the clipboard. The shell removes the program's file before the program runs, and the program ends with its input, so nothing stays in the guest. It also ends with the system server of Android, because its listeners don't survive a restart. The viewer then starts it again. The wait before a start doubles from 2 seconds up to a minute, until a program works for a minute. A program with the microphone doesn't start again.
 
 The program records the remote submix, which is Android's own device for its output. While it records, Android plays no sound itself. It sends nothing during silence. For the microphone, it registers an audio policy that connects each recorder with a track of the program. A change of the audio devices breaks such a policy, so the program registers a new one after each gap in the voice.
 
 The browser captures the microphone and sends parts of at most 200 ms to the panel with the bearer key. The panel turns the microphone off when no part arrives for 2 seconds, and the page closes the user's microphone when the audio stops for the same time. The clipboard shares texts of up to 500 KB. Android itself takes about 1 MB, but such a text fills the message buffer of its system server, and other programs of Android then fail.
 
 The viewer treats messages from the guest as untrusted: it limits their size and the number of its errors in the terminal, and a wrong message ends the program.
+
+#### Bluetooth
+
+The Bluetooth service of the image simulates a radio. It also has a TCP port in the guest, where each connection gets a further radio near the first one. `-bluetooth` uses that port to join two sandboxes. In one Android, the program [`Bluetooth.java`](../cmd/gvx-viewer/helper/src/dev/gfire/gvx/viewer/Bluetooth.java) takes the place of the service and gives the packets of Android to the viewer. The viewer carries them to the port of the other Android through `net.dial`. No port is published on the host, and the two sandboxes have no network between them.
+
+The program runs as root, because only root can stop the service of the image and register another one. A shell script starts it and restores the service at each end, also after a kill of the viewer. Android reports a crash when its radio disappears during use, so the script turns Bluetooth off before each change. It cannot do this when the program itself fails.
+
+The sandbox can end at each time, for example with the window of a saved device. So the script stores the Bluetooth setting of the user again directly after it turned Bluetooth off. The script holds a lock on `/data/local` until the service runs again, because the next viewer can come earlier. Only root can open this folder, so the program file is also there. The shell removes the file before the program starts.
+
+The service opens its port only at its own start. After Android turned its Bluetooth off and on, the port is closed. The viewer then turns Bluetooth off, restarts the service, and turns Bluetooth on again. It does this at most once a minute without a success. A port that accepts a connection can still have no radio behind it. So the viewer first sends a reset command and waits 2 seconds for the answer.
 
 #### File drops
 
@@ -711,7 +721,7 @@ Import can continue while the sandbox is paused, but installation and placement 
 
 A failed file doesn't stop the rest of the drop unless the connection breaks. Closing the window cancels the transfer and allows up to 4.5 seconds for cleanup. Android can still complete an install if it already received the data. A later drop removes stale temporary files older than a day.
 
-The [viewer gates](../cmd/gvx-viewer/gate/README.md) cover the VNC display, control protocol, rotation, early startup, panel actions, sound, clipboard text and file transfers.
+The [viewer gates](../cmd/gvx-viewer/gate/README.md) cover the VNC display, control protocol, rotation, early startup, panel actions, sound, clipboard text, Bluetooth and file transfers.
 
 ---
 

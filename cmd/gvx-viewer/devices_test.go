@@ -44,7 +44,7 @@ func TestShowDevice(t *testing.T) {
 		closes   int
 		waits    bool // the terminal tells about the wait for the panel
 		took     time.Duration
-		mute     bool // the device plays no sound and shares the clipboard text
+		mute     bool // the device plays no sound, shares the clipboard text, and has the radio of another one
 	}{
 		{name: "a window", interval: 5 * time.Second, panel: 30 * time.Second, closes: 1, waits: true, took: 30 * time.Second},
 		{name: "a panel that does not end", mute: true, interval: 5 * time.Second, panel: time.Hour, closes: 1, waits: true, took: 7*time.Second + panelLimit},
@@ -72,6 +72,12 @@ func TestShowDevice(t *testing.T) {
 					}
 					return d.loop(h, o)
 				}
+				at := at
+				want := []string{"helper sound"}
+				if tt.mute {
+					at.Bluetooth = "other.sock"
+					want = []string{"helper clipboard", "bluetooth"}
+				}
 				var stderr bytes.Buffer
 				start := time.Now()
 				code := v.showDevice(ctx, "Phone", device.Device{Mute: tt.mute, Clipboard: tt.mute}, at, &stderr)
@@ -90,12 +96,13 @@ func TestShowDevice(t *testing.T) {
 				if w := d.host.win; w.closes != tt.closes {
 					t.Errorf("the viewer closed the window %d times, want %d", w.closes, tt.closes)
 				}
-				want := "helper sound"
-				if tt.mute {
-					want = "helper clipboard"
+				for _, want := range want {
+					if calls := d.sharing.calls; !tt.early && !slices.Contains(calls, want) {
+						t.Errorf("the calls of the programs in Android are %q, want %q in them", calls, want)
+					}
 				}
-				if calls := d.sharing.calls; !tt.early && !slices.Contains(calls, want) {
-					t.Errorf("the calls for the sound and the clipboard are %q, want %q in them", calls, want)
+				if slices.Contains(d.sharing.calls, "bluetooth") != tt.mute {
+					t.Errorf("the calls of the programs in Android are %q, but the device has the radio %q", d.sharing.calls, at.Bluetooth)
 				}
 				synctest.Wait()
 				d.g.wantClosed(t)

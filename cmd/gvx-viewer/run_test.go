@@ -131,7 +131,7 @@ func (d *fakeDesktop) viewer(t *testing.T) viewer {
 	}
 	return viewer{
 		connect: d.connect, control: d.g.dial, loop: d.loop, host: &d.host, panel: d.panel,
-		helper: d.sharing.helper, player: d.sharing.player,
+		helper: d.sharing.helper, player: d.sharing.player, bluetooth: d.sharing.bluetooth,
 	}
 }
 

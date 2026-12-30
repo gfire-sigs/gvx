@@ -168,7 +168,7 @@ func (x *execution) started(ctx context.Context, r *request, reply []byte) error
 		return err
 	}
 	if x.stdin != nil {
-		go r.sendStdin(ctx, x.stdin)
+		go r.sendInput(ctx, channelStdin, x.stdin)
 		x.stdin = nil
 	}
 	return nil
@@ -176,23 +176,23 @@ func (x *execution) started(ctx context.Context, r *request, reply []byte) error
 
 // output stores one part of the output and gives its credit back.
 func (x *execution) output(r *request, f frame) error {
-	if len(f.payload) == 0 {
-		return nil // the end of an output
-	}
-	if len(f.payload) > r.window {
-		return fmt.Errorf("ctrl: the server sent %d bytes, above its credit of %d bytes", len(f.payload), r.window)
-	}
+	w := io.Discard
 	switch f.channel {
 	case channelStdout:
-		if _, err := x.stdout.Write(f.payload); err != nil {
-			r.fail(fmt.Errorf("write standard output: %w", err))
-			x.stdout = io.Discard
-		}
+		return r.receive(f, &x.stdout)
 	case channelStderr:
-		n := min(len(f.payload), stderrLimit-len(x.res.Stderr))
-		x.res.Stderr = append(x.res.Stderr, f.payload[:n]...)
+		w = (*stderr)(&x.res)
 	}
-	return r.consume(len(f.payload))
+	return r.receive(f, &w)
+}
+
+// stderr keeps the start of the standard error in an ExecResult.
+type stderr ExecResult
+
+func (e *stderr) Write(p []byte) (int, error) {
+	n := min(len(p), stderrLimit-len(e.Stderr))
+	e.Stderr = append(e.Stderr, p[:n]...)
+	return len(p), nil
 }
 
 // event reports whether the event is the end of the process, and it stores the
@@ -273,6 +273,55 @@ func (c *Client) SetNetwork(ctx context.Context, up, down uint64, delay time.Dur
 // unary sends a request with params, or nil for none, and waits for its RESPONSE.
 func (c *Client) unary(ctx context.Context, method string, params any) error {
 	return c.do(ctx, method, params, func(_ context.Context, r *request) error { return r.reply() })
+}
+
+// Tunnel is a TCP connection to a port of the guest.
+type Tunnel struct {
+	Port uint16
+	// Opened runs when the guest accepted the connection, before the first Read and Write.
+	Opened func()
+	// In is the data for the guest. After its end, the guest can still send. One Read can still
+	// run after Connect returned.
+	In io.Reader
+	// Out gets the data of the guest. A Write that blocks also blocks the guest and the return
+	// of Connect.
+	Out io.Writer
+}
+
+// dialParams is the params object of net.dial.
+type dialParams struct {
+	Port uint16 `json:"guest_port"`
+}
+
+// Connect connects to a port of the guest and returns nil when the guest ends the connection. A
+// refusal of the server or of the guest gives an *Error.
+//
+// When ctx ends first, Connect ends the connection and returns the cause of the end of ctx. An
+// error of In or Out has the same effect.
+func (c *Client) Connect(ctx context.Context, t Tunnel) error {
+	return c.do(ctx, methodDial, dialParams{t.Port}, func(ctx context.Context, r *request) error {
+		if err := r.reply(); err != nil {
+			return err
+		}
+		t.Opened()
+		go r.sendInput(ctx, channelGeneric, t.In)
+		out := t.Out
+		for {
+			f, err := r.next()
+			if err != nil {
+				return err
+			}
+			if f.typ != frameData {
+				continue
+			}
+			if err := r.receive(f, &out); err != nil {
+				return err
+			}
+			if f.flags&flagEndStream != 0 {
+				return nil
+			}
+		}
+	})
 }
 
 // request is one active request.
@@ -453,6 +502,22 @@ func (r *request) reply() error {
 	}
 }
 
+// receive writes the data of f to w and gives its credit back. An error of w ends the request. The
+// frames until the end still come, and they go nowhere.
+func (r *request) receive(f frame, w *io.Writer) error {
+	if len(f.payload) == 0 {
+		return nil // the end of the channel
+	}
+	if len(f.payload) > r.window {
+		return fmt.Errorf("ctrl: the server sent %d bytes, above its credit of %d bytes", len(f.payload), r.window)
+	}
+	if _, err := (*w).Write(f.payload); err != nil {
+		r.fail(fmt.Errorf("write the output: %w", err))
+		*w = io.Discard
+	}
+	return r.consume(len(f.payload))
+}
+
 // consume takes n bytes from the credit of the server. When creditStep bytes are
 // used, it gives the full credit back with a WINDOW_UPDATE.
 func (r *request) consume(n int) error {
@@ -469,11 +534,11 @@ func (r *request) consume(n int) error {
 	return nil
 }
 
-// sendStdin sends src to the standard input of the process, and then its end.
-func (r *request) sendStdin(ctx context.Context, src io.Reader) {
-	w := &dataWriter{ctx: ctx, r: r, channel: channelStdin}
+// sendInput sends src on a channel, and then the end of the channel.
+func (r *request) sendInput(ctx context.Context, channel uint16, src io.Reader) {
+	w := &dataWriter{ctx: ctx, r: r, channel: channel}
 	if _, err := io.Copy(w, inputReader{ctx, src}); err != nil {
-		r.fail(fmt.Errorf("send standard input: %w", err))
+		r.fail(fmt.Errorf("send the input: %w", err))
 		return
 	}
 	w.end()

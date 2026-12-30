@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -48,10 +49,11 @@ type guest struct {
 }
 
 func newGuest(t *testing.T, run func(start int, req ctrl.ExecRequest) (ctrl.ExecResult, error)) *guest {
-	return &guest{t: t, begin: time.Now(), run: run, paths: "export BOOTCLASSPATH /a.jar:/b.jar\nexport BAD\n\nexport DEX2OATBOOTCLASSPATH /a.jar\n"}
+	return &guest{t: t, begin: time.Now(), run: run, paths: "export BOOTCLASSPATH /a.jar:/b.jar\nexport BAD\nother A B\n\nexport DEX2OATBOOTCLASSPATH /a.jar\n"}
 }
 
 func (g *guest) dial(context.Context) (Conn, error) {
+	order.Add(1)
 	g.starts = append(g.starts, time.Since(g.begin))
 	if g.refuse != nil {
 		return nil, g.refuse
@@ -87,8 +89,10 @@ func (c *conn) Exec(ctx context.Context, req ctrl.ExecRequest) (ctrl.ExecResult,
 	}()
 	select {
 	case r := <-done:
+		order.Add(1)
 		return r.res, r.err
 	case <-ctx.Done():
+		order.Add(1)
 		return ctrl.ExecResult{}, fmt.Errorf("ctrl: exec.start: %w", ctx.Err())
 	}
 }
@@ -169,7 +173,7 @@ func TestStart(t *testing.T) {
 				var l log
 				g := newGuest(t, nil)
 				g.run = func(start int, req ctrl.ExecRequest) (ctrl.ExecResult, error) {
-					if want := append([]string{"/system/bin/sh", "-c", launch, "sh", base64.StdEncoding.EncodeToString(program)}, tt.functions...); !slices.Equal(req.Argv, want) {
+					if want := append([]string{"/system/bin/sh", "-c", launch, "sh", base64.StdEncoding.EncodeToString(programs)}, tt.functions...); !slices.Equal(req.Argv, want) {
 						t.Errorf("the command is %q, want %q", req.Argv, want)
 					}
 					if req.User != "2000:2000" {
@@ -295,8 +299,9 @@ func TestMicrophoneEnd(t *testing.T) {
 func TestProblems(t *testing.T) {
 	var l log
 	h := &Helper{cfg: l.config(nil, true, false)}
+	h.report = h.cfg.Problem
 	for i := range 3 * maxProblems {
-		if err := h.receive(typeProblem, []byte(fmt.Sprint("reason ", i/3))); err != nil {
+		if err := h.receive(appendMessage(nil, typeProblem, []byte(fmt.Sprint("reason ", i/3)))); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -306,7 +311,7 @@ func TestProblems(t *testing.T) {
 	}
 	l.want(t, want...)
 	for i := range 3 * maxProblems {
-		h.receive(typeProblem, []byte(fmt.Sprint("more ", i)))
+		h.receive(appendMessage(nil, typeProblem, []byte(fmt.Sprint("more ", i))))
 	}
 	l.want(t, want...)
 }
@@ -407,7 +412,7 @@ func TestWrongMessages(t *testing.T) {
 	} {
 		var l log
 		h := &Helper{cfg: l.config(nil, true, false)}
-		r := &reader{receive: h.receive}
+		r := &splitter{size: messageSize, receive: h.receive}
 		var err error
 		for i := range len(out) {
 			if _, err = r.Write([]byte(out[i : i+1])); err != nil {
@@ -420,7 +425,7 @@ func TestWrongMessages(t *testing.T) {
 		l.want(t)
 	}
 	h := &Helper{cfg: (&log{}).config(nil, false, true)}
-	if err := h.receive(typeSound, []byte("abcd")); !errors.Is(err, errMessage) {
+	if err := h.receive(appendMessage(nil, typeSound, []byte("abcd"))); !errors.Is(err, errMessage) {
 		t.Errorf("sound without a request gives %v, want an error", err)
 	}
 }
@@ -430,19 +435,24 @@ var programSum string
 
 // helper.dex must come from the present source.
 func TestProgram(t *testing.T) {
-	source, err := os.ReadFile("src/dev/gfire/gvx/viewer/Helper.java")
-	if err != nil {
-		t.Fatal(err)
+	var source []byte
+	files, _ := filepath.Glob("src/dev/gfire/gvx/viewer/*.java") // in their order
+	for _, name := range files {
+		text, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		source = append(source, text...)
 	}
 	sum := sha256.Sum256(bytes.ReplaceAll(source, []byte("\r\n"), []byte("\n")))
 	if got := hex.EncodeToString(sum[:]); got != strings.TrimSpace(programSum) {
 		t.Errorf("the source has the SHA-256 value %s, and helper.sum has %s; run scripts/android/build-viewer-helper.sh", got, programSum)
 	}
-	if !bytes.HasPrefix(program, []byte("dex\n")) {
+	if !bytes.HasPrefix(programs, []byte("dex\n")) {
 		t.Error("helper.dex is not a DEX file")
 	}
 	// The command must stay in one frame of the control connection.
-	if n := base64.StdEncoding.EncodedLen(len(program)); n > 60<<10 {
+	if n := base64.StdEncoding.EncodedLen(len(programs)); n > 60<<10 {
 		t.Errorf("the program has %d bytes in base64, want at most 60 KiB", n)
 	}
 }

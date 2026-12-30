@@ -29,9 +29,10 @@ import (
 	"z.gfire.dev/gvx/cmd/gvx-viewer/helper"
 )
 
-// fakeSharing is the program in Android and the player. It notes their calls.
+// fakeSharing is the programs in Android and the player. It notes their calls.
 type fakeSharing struct {
-	cfg helper.Config
+	cfg   helper.Config
+	radio helper.BluetoothConfig
 
 	mu    sync.Mutex
 	calls []string
@@ -60,6 +61,17 @@ func (s *fakeSharing) player(problem func(string)) player {
 	s.note("player")
 	return &fakePlayer{s, problem}
 }
+
+func (s *fakeSharing) bluetooth(cfg helper.BluetoothConfig) program {
+	s.radio = cfg
+	s.note("bluetooth")
+	return fakeBluetooth{s}
+}
+
+type fakeBluetooth struct{ s *fakeSharing }
+
+func (b fakeBluetooth) Stop()  { b.s.note("stop bluetooth") }
+func (b fakeBluetooth) Close() { b.s.note("close bluetooth") }
 
 type fakeHelper struct{ s *fakeSharing }
 
@@ -155,9 +167,25 @@ func TestSharing(t *testing.T) {
 			},
 			calls: []string{"helper clipboard", "stop", "stop", "close helper"},
 		},
+		{
+			name: "Bluetooth", args: "-android -mute -bluetooth other.sock",
+			run: func(d *fakeDesktop, s *fakeSharing) {
+				focus(d, "secret")
+				s.radio.Problem("no radio")
+			},
+			calls:  []string{"bluetooth", "stop bluetooth", "stop bluetooth", "close bluetooth"},
+			stderr: "gvx-viewer: the Bluetooth of Android: no radio\n",
+		},
+		{
+			name: "everything", args: "-android -clipboard -bluetooth other.sock",
+			calls: []string{
+				"bluetooth", "player", "helper sound clipboard", "stop bluetooth", "stop", "stop bluetooth", "stop",
+				"close bluetooth", "close helper", "close player",
+			},
+		},
 		{name: "nothing", args: "-android -mute"},
 		{name: "without -android", args: "-clipboard"},
-		{name: "a snapshot", args: "-android -clipboard -snapshot out.png"},
+		{name: "a snapshot", args: "-android -clipboard -bluetooth other.sock -snapshot out.png"},
 		{name: "not Android", args: "-android -clipboard", getprop: func() (string, error) { return "", errNotFound }},
 		{
 			name: "Android starts", args: "-android -clipboard", getprop: func() (string, error) { return "\n", nil },
@@ -202,15 +230,25 @@ func TestSharing(t *testing.T) {
 				if stderr = strings.TrimPrefix(stderr, "gvx-viewer: the connection ended"); tt.stderr != "" && stderr != tt.stderr {
 					t.Errorf("stderr is %q, want %q", stderr, tt.stderr)
 				}
-				if tt.calls != nil {
-					c, err := s.cfg.Dial(t.Context())
+				dialed := func(c interface{ Close() error }, err error, want ...string) {
+					t.Helper()
 					if err != nil {
 						t.Fatal(err)
 					}
 					c.Close()
-					if all := d.g.connections(); all[len(all)-1] != ctrl.CapExec {
-						t.Errorf("the program in Android gets a connection for %q, want %q", all[len(all)-1], ctrl.CapExec)
+					if got := []string{d.g.path, d.g.connections()[len(d.g.dialed)-1]}; !slices.Equal(got, want) {
+						t.Errorf("the connection is %q, want %q", got, want)
 					}
+				}
+				if s.cfg.Dial != nil {
+					c, err := s.cfg.Dial(t.Context())
+					dialed(c, err, "c.sock", ctrl.CapExec)
+				}
+				if s.radio.Dial != nil {
+					c, err := s.radio.Dial(t.Context())
+					dialed(c, err, "c.sock", ctrl.CapExec)
+					other, err := s.radio.Other(t.Context())
+					dialed(other, err, "other.sock", ctrl.CapDial+" "+ctrl.CapExec)
 				}
 			})
 		})

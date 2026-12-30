@@ -25,6 +25,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"time"
+
+	"z.gfire.dev/gvx/cmd/gvx-viewer/ctrl"
 )
 
 // defaultSnapshotAfter is the delay of the snapshot after the start of the session.
@@ -41,6 +43,7 @@ type config struct {
 	snapshotAfter time.Duration // delay of the snapshot after the start of the session
 	control       string        // control socket of the sandbox; empty turns the touch input off
 	android       bool          // the guest is Android: follow its rotation; needs control
+	bluetooth     string        // control socket of another Android whose radio this one uses; empty for its own radio
 }
 
 // parseFlags parses the command line arguments args and returns the settings. The
@@ -59,6 +62,7 @@ func parseFlags(args []string, stderr io.Writer) (config, error) {
 	fs.DurationVar(&c.snapshotAfter, "snapshot-after", defaultSnapshotAfter, "delay of the snapshot after the start")
 	fs.StringVar(&c.control, "control", "", "send the touches to the control socket PATH of the sandbox; the token is in PATH.token")
 	fs.BoolVar(&c.android, "android", false, "the guest is Android: turn the picture with the screen of the guest, open the control panel, and send dropped files to the guest; needs -control")
+	fs.StringVar(&c.bluetooth, "bluetooth", "", "join the simulated Bluetooth of Android with the one of the Android whose sandbox has the control socket PATH; needs -android")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Fprintln(stderr, "usage: gvx-viewer -connect HOST:PORT [flags]")
@@ -99,6 +103,16 @@ func (c *config) validate(set map[string]bool) error {
 	if c.android && c.control == "" {
 		return errors.New("the flag -android needs -control")
 	}
+	if set["bluetooth"] {
+		switch {
+		case c.bluetooth == "":
+			return errors.New("the flag -bluetooth needs the path of a socket")
+		case !c.android:
+			return errors.New("the flag -bluetooth needs -android")
+		case sameSocket(c.bluetooth, c.control):
+			return errors.New("the flag -bluetooth needs the socket of another sandbox")
+		}
+	}
 	if c.addr == "" {
 		return errors.New("the flag -connect is required")
 	}
@@ -111,6 +125,26 @@ func (c *config) validate(set map[string]bool) error {
 		}
 	}
 	return nil
+}
+
+// sameSocket reports whether a and b name one control socket. The other sandbox can start later than the viewer, so
+// b can name no file yet.
+func sameSocket(a, b string) bool {
+	a, b = ctrl.SocketPath(a), ctrl.SocketPath(b)
+	if fa, err := os.Stat(a); err == nil {
+		if fb, err := os.Stat(b); err == nil {
+			return os.SameFile(fa, fb)
+		}
+	}
+	return whole(a) == whole(b)
+}
+
+// whole returns the whole path of a file.
+func whole(path string) string {
+	if abs, err := filepath.Abs(path); err == nil {
+		return abs
+	}
+	return filepath.Clean(path)
 }
 
 // checkAddress returns an error when hostport is not a valid address of the

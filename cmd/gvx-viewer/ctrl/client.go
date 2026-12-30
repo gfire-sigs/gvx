@@ -144,7 +144,7 @@ func dialWith(ctx context.Context, path string, connect func(string) (net.Conn, 
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("ctrl: connect: %w", err)
 	}
-	path = socketPath(path)
+	path = SocketPath(path)
 	if path == "" {
 		return nil, errors.New("ctrl: the socket path is empty")
 	}
@@ -172,9 +172,9 @@ func dialWith(ctx context.Context, path string, connect func(string) (net.Conn, 
 	return c, nil
 }
 
-// socketPath returns path without the prefix unix:// or unix:. The control
+// SocketPath returns path without the prefix unix:// or unix:. The control
 // endpoint of gvx accepts both prefixes for a Unix socket.
-func socketPath(path string) string {
+func SocketPath(path string) string {
 	if p, ok := strings.CutPrefix(path, "unix://"); ok {
 		return p
 	}

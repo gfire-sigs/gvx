@@ -12,33 +12,29 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package helper runs a small program of gvx-viewer in an Android guest. The program
-// gives the sound of Android, exchanges the text of the clipboard, and gives a voice to
-// the microphone of Android, because Android has no command for them.
+// Package helper runs small programs of gvx-viewer in an Android guest, because Android has no
+// command for their functions. The program Helper gives the sound of Android, exchanges the text
+// of the clipboard, and gives a voice to the microphone of Android. The program Bluetooth joins
+// the Bluetooth of the guest to the one of another Android.
 //
-// The program is in src, and scripts/android/build-viewer-helper.sh builds helper.dex
-// from it. It runs as the user shell of Android and has no port and no installed app.
-// The viewer writes it to the guest for each start, and the program removes its file.
+// The programs are in src, and scripts/android/build-viewer-helper.sh builds helper.dex from
+// them. They have no port and no installed app. Helper runs as the user shell of Android. The
+// viewer writes the file to the guest for each start, and the shell removes it.
 package helper
 
 import (
 	"context"
 	_ "embed"
-	"encoding/base64"
 	"errors"
-	"fmt"
-	"io"
 	"strings"
 	"sync"
-	"time"
 
 	"z.gfire.dev/gvx/cmd/gvx-viewer/android"
-	"z.gfire.dev/gvx/cmd/gvx-viewer/ctrl"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/request"
 )
 
 //go:embed helper.dex
-var program []byte
+var programs []byte
 
 const (
 	// shellUser is the user and the group shell of Android.
@@ -47,33 +43,15 @@ const (
 	// functions of the program. It removes the file before the program starts, so no file stays.
 	launch = `f=/data/local/tmp/gvx-viewer-$$.dex; echo "$1" | base64 -d >"$f"; shift; { rm "$f"; CLASSPATH=/proc/self/fd/3 exec app_process / dev.gfire.gvx.viewer.Helper "$@"; } 3<"$f"`
 
-	// firstRetry is the wait before the second start of the program. Each start that
-	// fails doubles the wait, up to lastRetry.
-	firstRetry = 2 * time.Second
-	lastRetry  = time.Minute
-	// goodRun is the time of a run that works. It is long, because a start on a slow
-	// computer can fail late.
-	goodRun = time.Minute
-
 	// maxText is the size of the largest text that the clipboard shares. Android takes twice
 	// as much, but such a text fills the messages of its system server. Other programs then
 	// fail, and after some failures the status bar and the home screen stay away.
 	maxText = 500_000
-
-	// maxProblems is the largest number of calls of Problem. The guest decides the text of
-	// some of them.
-	maxProblems = 100
 )
 
 // MaxVoice is the size of the largest part of a voice, and the size of the voice that can wait:
 // 200 ms.
 const MaxVoice = 48000 * 2 / 5
-
-// Conn is a connection that allows commands. *ctrl.Client satisfies it.
-type Conn interface {
-	request.Execer
-	Close() error
-}
 
 // Config tells what a Helper does. Its functions run on the goroutines of the Helper, and
 // a function that blocks also blocks the program. SetText can also call Problem.
@@ -97,32 +75,19 @@ type Config struct {
 // Helper runs the program until Close. After an end of the program, for example with a
 // restart of Android, it starts the program again, except with a microphone.
 type Helper struct {
-	cfg    Config
-	cancel context.CancelFunc
-	done   chan struct{}
+	runner
+	cfg Config
 
-	mu       sync.Mutex
-	in       *input // the input of the program while it runs, or nil
-	text     string // the last text of the clipboard of either side
-	last     string // the last problem
-	problems int    // the number of the calls of Problem
+	mu   sync.Mutex
+	in   *input // the input of the program while it runs, or nil
+	text string // the last text of the clipboard of either side
 }
 
 // Start starts the program for the functions of cfg.
 func Start(cfg Config) *Helper {
-	ctx, cancel := context.WithCancel(context.Background())
-	h := &Helper{cfg: cfg, cancel: cancel, done: make(chan struct{})}
-	go h.run(ctx)
+	h := &Helper{cfg: cfg}
+	h.start(cfg.Problem, !cfg.Microphone, h.runOnce)
 	return h
-}
-
-// Stop ends the program without a wait.
-func (h *Helper) Stop() { h.cancel() }
-
-// Close ends the program and waits for its end.
-func (h *Helper) Close() {
-	h.cancel()
-	<-h.done
 }
 
 // SetText gives the clipboard of Android a new text. It does not wait. A text above
@@ -146,7 +111,7 @@ func (h *Helper) Play(pcm []byte) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.in != nil && len(pcm) <= MaxVoice {
-		h.in.addVoice(appendMessage(nil, typeVoice, pcm))
+		h.in.addWithin(MaxVoice, appendMessage(nil, typeVoice, pcm))
 	}
 }
 
@@ -159,47 +124,6 @@ func (h *Helper) fits(text string) bool {
 	return true
 }
 
-// problem gives a reason to the Config.
-func (h *Helper) problem(line string) {
-	h.mu.Lock()
-	skip := line == h.last || h.problems == maxProblems
-	if !skip {
-		h.last = line
-		h.problems++
-	}
-	h.mu.Unlock()
-	if !skip {
-		h.cfg.Problem(line)
-	}
-}
-
-func (h *Helper) run(ctx context.Context) {
-	defer close(h.done)
-	next := time.NewTimer(0)
-	defer next.Stop()
-	for wait := firstRetry; ; {
-		began := time.Now()
-		err := h.runOnce(ctx)
-		if ctx.Err() != nil {
-			return
-		}
-		h.problem(err.Error())
-		if h.cfg.Microphone {
-			return
-		}
-		if time.Since(began) >= goodRun {
-			wait = firstRetry
-		}
-		next.Reset(wait)
-		select {
-		case <-ctx.Done():
-			return
-		case <-next.C:
-		}
-		wait = min(2*wait, lastRetry)
-	}
-}
-
 // runOnce runs the program one time. It always returns an error.
 func (h *Helper) runOnce(ctx context.Context) error {
 	c, err := h.cfg.Dial(ctx)
@@ -207,33 +131,26 @@ func (h *Helper) runOnce(ctx context.Context) error {
 		return request.NoConnection(err)
 	}
 	defer c.Close()
-	// Only root can read the class path of Android.
-	paths, err := request.Command(ctx, c, []string{"/system/bin/cat", "/data/system/environ/classpath"}, request.AnswerLimit, request.AnswerBytes)
-	if err != nil {
-		return fmt.Errorf("the class path of Android: %w", err)
-	}
-	argv := []string{"/system/bin/sh", "-c", launch, "sh", base64.StdEncoding.EncodeToString(program)}
+	var functions []string
 	if h.cfg.Sound != nil {
-		argv = append(argv, "sound")
+		functions = append(functions, "sound")
 	}
 	if h.cfg.Text != nil {
-		argv = append(argv, "clipboard")
+		functions = append(functions, "clipboard")
 	}
 	if h.cfg.Microphone {
-		argv = append(argv, "microphone")
+		functions = append(functions, "microphone")
 	}
 	in := newInput()
 	h.use(in)
 	defer h.use(nil)
 	defer in.close()
-	res, err := c.Exec(ctx, ctrl.ExecRequest{
-		Argv: argv, Env: environment(paths), User: shellUser, Stdin: in, Stdout: &reader{receive: h.receive},
-	})
-	if err := request.Result(ctx, err); err != nil {
+	req, err := newProgram(ctx, c, launch, functions...)
+	if err != nil {
 		return err
 	}
-	line, _, _ := strings.Cut(strings.TrimSpace(string(res.Stderr)), "\n")
-	return fmt.Errorf("the program in Android ended with the exit code %d: %s", res.ExitCode, android.CleanText(line))
+	req.User, req.Stdin, req.Stdout = shellUser, in, &splitter{size: messageSize, receive: h.receive}
+	return runProgram(ctx, c, req)
 }
 
 // use stores the input of the program. A new program gets the last text.
@@ -246,25 +163,11 @@ func (h *Helper) use(in *input) {
 	}
 }
 
-// environment returns the variables that app_process needs. paths has lines of the form
-// "export NAME VALUE".
-func environment(paths string) []string {
-	env := []string{
-		"ANDROID_DATA=/data", "ANDROID_ROOT=/system", "ANDROID_ART_ROOT=/apex/com.android.art",
-		"ANDROID_I18N_ROOT=/apex/com.android.i18n", "ANDROID_TZDATA_ROOT=/apex/com.android.tzdata",
-	}
-	for line := range strings.Lines(paths) {
-		if f := strings.Fields(line); len(f) == 3 && f[0] == "export" {
-			env = append(env, f[1]+"="+f[2])
-		}
-	}
-	return env
-}
-
 var errMessage = errors.New("the program in Android sent a wrong message")
 
 // receive takes one message of the program. Android is not trusted.
-func (h *Helper) receive(kind byte, data []byte) error {
+func (h *Helper) receive(message []byte) error {
+	kind, data := message[0], message[headSize:]
 	switch {
 	case kind == typeSound && h.cfg.Sound != nil && len(data)%4 == 0:
 		h.cfg.Sound(data)
@@ -283,56 +186,4 @@ func (h *Helper) receive(kind byte, data []byte) error {
 		return errMessage
 	}
 	return nil
-}
-
-// input is the standard input of the program. A Read waits for data.
-type input struct {
-	mu     sync.Mutex
-	more   sync.Cond
-	data   []byte
-	closed bool
-}
-
-func newInput() *input {
-	in := new(input)
-	in.more.L = &in.mu
-	return in
-}
-
-func (in *input) add(data []byte) {
-	in.mu.Lock()
-	defer in.mu.Unlock()
-	in.data = append(in.data, data...)
-	in.more.Signal()
-}
-
-// addVoice adds a message, or nothing when more than MaxVoice bytes wait.
-func (in *input) addVoice(data []byte) {
-	in.mu.Lock()
-	waits := len(in.data)
-	in.mu.Unlock()
-	if waits <= MaxVoice {
-		in.add(data)
-	}
-}
-
-func (in *input) close() {
-	in.mu.Lock()
-	defer in.mu.Unlock()
-	in.closed = true
-	in.more.Signal()
-}
-
-func (in *input) Read(p []byte) (int, error) {
-	in.mu.Lock()
-	defer in.mu.Unlock()
-	for len(in.data) == 0 && !in.closed {
-		in.more.Wait()
-	}
-	if in.closed {
-		return 0, io.EOF
-	}
-	n := copy(p, in.data)
-	in.data = in.data[n:]
-	return n, nil
 }

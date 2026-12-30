@@ -63,6 +63,8 @@ type viewer struct {
 	panels  *panels   // the control panels that run
 	helper  func(helper.Config) exchange
 	player  func(problem func(line string)) player
+
+	bluetooth func(helper.BluetoothConfig) program
 }
 
 // newViewer returns the viewer of the program.
@@ -83,6 +85,8 @@ func newViewer() viewer {
 		panels: started,
 		helper: startHelper,
 		player: newPlayer,
+
+		bluetooth: startBluetooth,
 	}
 }
 
@@ -91,6 +95,7 @@ type control interface {
 	toucher
 	Exec(ctx context.Context, req ctrl.ExecRequest) (ctrl.ExecResult, error)
 	Import(ctx context.Context, dir, name string, size int64, src io.Reader) error
+	Connect(ctx context.Context, t ctrl.Tunnel) error
 }
 
 // run is the function run with the calls of v.

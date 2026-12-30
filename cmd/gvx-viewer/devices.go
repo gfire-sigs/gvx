@@ -53,10 +53,14 @@ func untilInterrupt() (context.Context, context.CancelFunc) {
 // showDevice shows the window of a device until it closes or ctx ends. It returns after the control
 // panel ended.
 func (v viewer) showDevice(ctx context.Context, name string, d device.Device, at device.Address, stderr io.Writer) int {
-	code := v.runUntil(ctx, []string{
+	args := []string{
 		"-connect", at.Screen, "-control", at.Control, "-android", "-title", name,
 		fmt.Sprintf("-mute=%t", d.Mute), fmt.Sprintf("-clipboard=%t", d.Clipboard),
-	}, stderr)
+	}
+	if at.Bluetooth != "" {
+		args = append(args, "-bluetooth", at.Bluetooth)
+	}
+	code := v.runUntil(ctx, args, stderr)
 	if !v.panels.waitFor(time.Second) {
 		fmt.Fprintf(stderr, "gvx-viewer: the device waits at most %v for the control panel to save its files\n", panelLimit)
 		v.panels.waitFor(panelLimit)

@@ -19,16 +19,22 @@ import (
 	"fmt"
 	"io"
 
+	"z.gfire.dev/gvx/cmd/gvx-viewer/ctrl"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/helper"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/sound"
 )
 
+// program is a program in Android. Stop ends it without a wait.
+type program interface {
+	Stop()
+	Close()
+}
+
 // exchange is the program in Android that gives the sound and the clipboard text.
 // *helper.Helper satisfies it.
 type exchange interface {
+	program
 	SetText(text string)
-	Stop()
-	Close()
 }
 
 // player plays the sound of Android. *sound.Player satisfies it.
@@ -41,25 +47,42 @@ type player interface {
 func startHelper(cfg helper.Config) exchange { return helper.Start(cfg) }
 func newPlayer(problem func(string)) player  { return sound.New(problem) }
 
-// sharing is the sound and the clipboard text of an Android guest. The zero value is a
-// viewer without them.
+func startBluetooth(cfg helper.BluetoothConfig) program { return helper.StartBluetooth(cfg) }
+
+// sharing is the sound, the clipboard text, and the Bluetooth of an Android guest. The zero
+// value is a viewer without them.
 type sharing struct {
-	start  func() // nil after the first call
-	helper exchange
-	player player
+	start     func() // nil after the first call
+	helper    exchange
+	player    player
+	bluetooth program
 }
 
 // newSharing returns the sharing that applyGuest starts when Android is ready.
 func (v viewer) newSharing(a *app, stderr io.Writer) sharing {
-	if a.cfg.mute && !a.cfg.clipboard {
+	exchanges := !a.cfg.mute || a.cfg.clipboard
+	if !exchanges && a.cfg.bluetooth == "" {
 		return sharing{}
 	}
+	dial := func(ctx context.Context) (control, error) { return v.dialExec(ctx, a.cfg.control) }
 	report := func(part string) func(string) {
 		return func(reason string) { fmt.Fprintf(stderr, "gvx-viewer: %s: %s\n", part, reason) }
 	}
 	return sharing{start: func() {
+		if a.cfg.bluetooth != "" {
+			a.sharing.bluetooth = v.bluetooth(helper.BluetoothConfig{
+				Dial: func(ctx context.Context) (helper.Conn, error) { return dial(ctx) },
+				Other: func(ctx context.Context) (helper.Peer, error) {
+					return v.control(ctx, a.cfg.bluetooth, ctrl.CapDial, ctrl.CapExec)
+				},
+				Problem: report("the Bluetooth of Android"),
+			})
+		}
+		if !exchanges {
+			return
+		}
 		cfg := helper.Config{
-			Dial:    func(ctx context.Context) (helper.Conn, error) { return v.dialExec(ctx, a.cfg.control) },
+			Dial:    func(ctx context.Context) (helper.Conn, error) { return dial(ctx) },
 			Problem: report("the sound or the clipboard of Android"),
 		}
 		if !a.cfg.mute {
@@ -76,7 +99,7 @@ func (v viewer) newSharing(a *app, stderr io.Writer) sharing {
 	}}
 }
 
-// startSharing starts the program in Android, one time.
+// startSharing starts the programs in Android, one time.
 func (a *app) startSharing() {
 	if start := a.sharing.start; start != nil {
 		a.sharing.start = nil
@@ -84,17 +107,23 @@ func (a *app) startSharing() {
 	}
 }
 
-// stop ends the program in Android without a wait. The program does not start after it.
+// stop ends the programs in Android without a wait. They do not start after it.
 func (s *sharing) stop() {
 	s.start = nil
+	if s.bluetooth != nil {
+		s.bluetooth.Stop()
+	}
 	if s.helper != nil {
 		s.helper.Stop()
 	}
 }
 
-// close waits for the end of the program in Android. Then it stops the sound.
+// close waits for the end of the programs in Android. Then it stops the sound.
 func (s *sharing) close() {
 	s.stop()
+	if s.bluetooth != nil {
+		s.bluetooth.Close()
+	}
 	if s.helper != nil {
 		s.helper.Close()
 	}

@@ -1778,6 +1778,7 @@ Files embedded in gvx-viewer
 ============================
 
 z.gfire.dev/gvx/cmd/gvx-viewer/device foldable.xml: gvx-viewer
+z.gfire.dev/gvx/cmd/gvx-viewer/helper bluetooth.sh: gvx-viewer
 z.gfire.dev/gvx/cmd/gvx-viewer/helper helper.dex: gvx-viewer
 z.gfire.dev/gvx/cmd/gvx-viewer/panel page/B612-Bold.woff2: B612
 z.gfire.dev/gvx/cmd/gvx-viewer/panel page/B612-Regular.woff2: B612

@@ -226,6 +226,48 @@ func (b *bench) has(text, part string) {
 	}
 }
 
+// A device can use the simulated radio of another device, which has a radio of its own.
+func TestDeviceBluetooth(t *testing.T) {
+	b := newBench(t, both)
+	b.main(0, nil, "create", "Watch")
+	b.main(0, nil, "create", "Phone", "-bluetooth", "Watch")
+	b.main(0, nil, "create", "Tablet", "-bluetooth", "Watch")
+	for _, tt := range [][3]string{
+		{"Alone", "Alone", "no device has the name Alone"},
+		{"New", "../Watch", "the name \"../Watch\" is not"},
+		{"New", "Nothing", "no device has the name Nothing"},
+		{"New", "Phone", "the device Phone uses the radio of Watch itself"},
+	} {
+		_, errs := b.main(1, nil, "create", tt[0], "-bluetooth", tt[1])
+		b.has(errs, tt[2])
+	}
+	b.main(0, nil, "create", "Other")
+	b.main(0, nil, "delete", "Watch")
+	_, errs := b.main(1, nil, "create", "Watch", "-bluetooth", "Other")
+	b.has(errs, "the device Phone uses the radio of Watch")
+	_, errs = b.main(1, nil, "create", "watch", "-bluetooth", "Other")
+	b.has(errs, "the device Phone uses the radio of Watch")
+	b.main(0, nil, "create", "Watch")
+	for name, want := range map[string]string{"Watch": "", "Phone": b.h.Socket("Watch")} {
+		window := func(_ context.Context, _ string, _ Device, at Address) int {
+			if at.Bluetooth != want {
+				t.Errorf("the device %s uses the radio at %q, want %q", name, at.Bluetooth, want)
+			}
+			return 0
+		}
+		b.main(0, window, "start", name)
+	}
+	for name, other := range map[string]string{"Watch": "Watch", "Phone": "../Watch"} {
+		text := `{"image": "a", "bluetooth": "` + other + `"}`
+		if err := os.WriteFile(b.h.file(name, definition), []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if d, err := b.h.Load(name); err == nil {
+			t.Errorf("the file %s of %s gives %+v, want an error", text, name, d)
+		}
+	}
+}
+
 // A device lives from its creation to its removal: a start with its window, the stop after the window
 // closed, and a second start without a window.
 func TestLife(t *testing.T) {

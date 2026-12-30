@@ -10,7 +10,7 @@ If port 5901 is busy, set `GVX_GATE_PORT` to another free host port. `GVX_CACHE_
 
 ## Android guest gate
 
-Run `bash cmd/gvx-viewer/gate/android.sh STAGE` from the repository root. Each invocation starts one sandbox and stops it on exit. Set `GVX_RUNGVX` to the `rungvx` executable. Start with `client` if you've changed the control protocol: it uses an Alpine guest and doesn't need a GPU worker or a desktop.
+Run `bash cmd/gvx-viewer/gate/android.sh STAGE` from the repository root. Each invocation starts one sandbox, or two for `bluetooth`, and stops them on exit. Set `GVX_RUNGVX` to the `rungvx` executable. Start with `client` if you've changed the control protocol: it uses an Alpine guest and doesn't need a GPU worker or a desktop.
 
 | Stage | Run after changing | What to check |
 | --- | --- | --- |
@@ -19,6 +19,7 @@ Run `bash cmd/gvx-viewer/gate/android.sh STAGE` from the repository root. Each i
 | `early` | Boot handling | Android claims `/dev/input/event0` before the viewer registers its touch screen on `/dev/input/event1`. The panel opens without taking focus. |
 | `panel` | Panel actions | `actions` sends commands without a browser. Independent guest queries check keys, rotation, display profiles, fold postures, location, routes, battery, thermal state, networks, screenshots, recordings, a bug report and pause behavior. The bug report takes about four minutes. |
 | `helper` | `helper` or its Android program | The command `helper` hears a click of Android, finds the microphone, and sends Korean text through the clipboard in both directions. It then kills Android's system server and sends text again, and it looks for leftover processes and files. It opens no window and plays no sound. |
+| `bluetooth` | `helper`, its program `Bluetooth` or `ctrl` | The command `bluetooth` joins the Bluetooth of two Androids, and each finds the other. It then turns the Bluetooth of the second one off and on, and it replaces the viewer in the middle of the join. At the end, the service of the image runs again, no process or file is left, and Android counted no crash. This is also so after an end during the start. The stage opens no window and needs about 4 GB of memory. |
 | `drop` | File transfer | `send` checks APK installation, name collisions, shell characters, transfer timestamps, disconnects, a full disk, paused imports and stale file cleanup. |
 
 The Android stages require `rungvx` with `-android-devices` and a matching GPU worker in `GVX_GPU_RENDERER`. `panel` also needs a `rungvx` with the control feature `eth0_link`. The first run downloads the guest image. `GVX_CACHE_DIR` selects the image cache. `GVX_GATE_PORT` defaults to 5901 and forwards to port 5900 in Android.
@@ -29,7 +30,7 @@ The rotation gate turns off Android animations. If the screen changes during a c
 
 For a single operation, `actions -control SOCKET -out FOLDER key Home` presses Home and prints the panel status. `send -control SOCKET note.txt app.apk` prints transfer progress and exits successfully only if both files arrived. Add `-break` to exercise a lost connection.
 
-Android has no command that records, so `helper` doesn't listen to the microphone. After a change of the class `Microphone`, use an app that records.
+Android has no command that records, so `helper` doesn't listen to the microphone. After a change of the class `Microphone`, use an app that records. It has no command that pairs either. After a change of the packets in `bluetooth`, open two viewers, one of them with `-bluetooth`, and pair the two in the settings of Android.
 
 Look for `ANDROID-GATE-OK STAGE` on the last line. On failure, inspect the sandbox log before removing the work directory. If the socket path exceeds 100 bytes, point `TMPDIR` at a shorter directory. The script allows about 300 seconds for guest startup and 30 seconds for shutdown before killing the process.
 

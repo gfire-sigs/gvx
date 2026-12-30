@@ -31,14 +31,6 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.Process;
-import java.io.DataInputStream;
-import java.io.EOFException;
-import java.io.FileDescriptor;
-import java.io.FileOutputStream;
-import java.io.IOException;
-import java.io.OutputStream;
-import java.lang.reflect.InvocationTargetException;
-import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 
 /**
@@ -46,9 +38,7 @@ import java.nio.charset.StandardCharsets;
  * exchanges the text of the clipboard, and gives a voice to the apps that record the microphone.
  *
  * <p>The arguments name the functions: {@code sound}, {@code clipboard}, and {@code microphone}. The
- * user is {@code shell}, whose package has the permissions for them. The program ends at the end of
- * its input. Each message has one byte for its type, four bytes for the size of its data, and the
- * data.
+ * user is {@code shell}, whose package has the permissions for them.
  */
 public final class Helper {
     /** The type of a message with the text of the clipboard in UTF-8, in both directions. */
@@ -60,15 +50,13 @@ public final class Helper {
     /** The type of a message that tells why a function does not work. */
     private static final int PROBLEM = 'P';
 
-    /** The size of the largest data of a message. */
-    private static final int LIMIT = 1 << 20;
+    private static final int LIMIT = Messages.LIMIT;
     private static final int RATE = 48000;
     /** The bytes of 20 ms of sound. */
     private static final int BLOCK = RATE / 50 * 4;
     /** The number of silent blocks before the sound pauses. */
     private static final int QUIET = 25;
 
-    private static final OutputStream out = new FileOutputStream(FileDescriptor.out);
     /** A service of Android. Without a reference to it, its end is not reported. */
     private static IBinder service;
 
@@ -81,7 +69,7 @@ public final class Helper {
         try {
             start(args);
         } catch (Exception e) {
-            fail("the start", e);
+            Messages.fail("the start", e);
         }
         Looper.loop();
     }
@@ -92,7 +80,7 @@ public final class Helper {
         service = (IBinder) Class.forName("android.os.ServiceManager")
                 .getMethod("getServiceOrThrow", String.class)
                 .invoke(null, Context.CLIPBOARD_SERVICE);
-        service.linkToDeath(() -> fail("the services of Android", new DeadObjectException()), 0);
+        service.linkToDeath(() -> Messages.fail("the services of Android", new DeadObjectException()), 0);
         Class<?> activityThread = Class.forName("android.app.ActivityThread");
         Object thread = activityThread.getMethod("systemMain").invoke(null);
         Context context = new Shell((Context) activityThread.getMethod("getSystemContext").invoke(thread));
@@ -115,7 +103,16 @@ public final class Helper {
         }
         Clipboard text = clipboard;
         Microphone voice = microphone;
-        new Thread(() -> read(text, voice), "input").start();
+        new Thread(() -> {
+            Messages.read((type, data) -> {
+                if (type == TEXT && text != null) {
+                    text.set(new String(data, StandardCharsets.UTF_8));
+                } else if (type == VOICE && voice != null) {
+                    voice.play(data);
+                }
+            });
+            System.exit(0);
+        }, "input").start();
     }
 
     /** A function that runs on its own thread. */
@@ -133,55 +130,8 @@ public final class Helper {
         }, name).start();
     }
 
-    /** Ends the program. Its error output gives the reason to the viewer. */
-    private static void fail(String name, Exception e) {
-        System.err.println(name + ": " + reason(e));
-        System.exit(1);
-    }
-
     private static void report(String name, Exception e) {
-        send(PROBLEM, (name + ": " + reason(e)).getBytes(StandardCharsets.UTF_8));
-    }
-
-    private static Throwable reason(Exception e) {
-        return e instanceof InvocationTargetException ? e.getCause() : e;
-    }
-
-    /** Applies each message of the input. The program ends with the input. */
-    private static void read(Clipboard clipboard, Microphone microphone) {
-        try (DataInputStream in = new DataInputStream(System.in)) {
-            for (;;) {
-                int type = in.readUnsignedByte();
-                int size = in.readInt();
-                if (size < 0 || size > LIMIT) {
-                    throw new IOException("a message of " + size + " bytes");
-                }
-                byte[] data = new byte[size];
-                in.readFully(data);
-                if (type == TEXT && clipboard != null) {
-                    clipboard.set(new String(data, StandardCharsets.UTF_8));
-                } else if (type == VOICE && microphone != null) {
-                    microphone.play(data);
-                }
-            }
-        } catch (EOFException e) {
-            System.exit(0);
-        } catch (Exception e) {
-            fail("the input", e);
-        }
-    }
-
-    private static void send(int type, byte[] data) {
-        send(type, data, data.length);
-    }
-
-    /** Writes one message. After an error nobody reads the output, so the program ends. */
-    private static synchronized void send(int type, byte[] data, int size) {
-        try {
-            out.write(ByteBuffer.allocate(5 + size).put((byte) type).putInt(size).put(data, 0, size).array());
-        } catch (IOException e) {
-            System.exit(1);
-        }
+        Messages.send(PROBLEM, (name + ": " + Messages.reason(e)).getBytes(StandardCharsets.UTF_8));
     }
 
     /**
@@ -203,7 +153,7 @@ public final class Helper {
                 for (int quiet = QUIET; (size = record.read(block, 0, BLOCK)) >= 0;) {
                     quiet = isSilent(block, size) ? quiet + 1 : 0;
                     if (quiet < QUIET) {
-                        send(SOUND, block, size);
+                        Messages.send(SOUND, block, size);
                     }
                 }
             } finally {
@@ -267,7 +217,7 @@ public final class Helper {
             last = value.toString();
             byte[] data = last.getBytes(StandardCharsets.UTF_8);
             if (data.length <= LIMIT) { // the limit of Android is lower
-                send(TEXT, data);
+                Messages.send(TEXT, data);
             }
         }
     }
