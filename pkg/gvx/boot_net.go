@@ -105,20 +105,21 @@ func (s *Sandbox) initNATStack(forRestore bool) error {
 		controlAddr = netip.AddrPort{}
 	}
 	natCfg := netbackend.NATConfig{
-		IsolateLAN:        s.cfg.IsolateLAN,
-		IsolateLANAllow:   s.cfg.IsolateLANAllow,
-		DNSServers:        s.cfg.HostDNSServers,
-		DNSStubAddrs:      s.cfg.DNSStubAddrs,
-		LookupHost:        s.cfg.LookupHost,
-		StreamInterceptor: s.cfg.StreamInterceptor,
-		TCPEgressFilter:   s.cfg.TCPEgressFilter,
-		TCPEgressReset:    s.cfg.TCPEgressReset,
-		UDPEgressFilter:   s.cfg.UDPEgressFilter,
-		Stack:             s.stackOptions(),
-		Tuning:            s.cfg.Tuning,
-		Bandwidth:         s.bandwidth,
-		Policy:            s.natPolicy,
-		ControlTCPAddr:    controlAddr,
+		IsolateLAN:          s.cfg.IsolateLAN,
+		IsolateLANAllow:     s.cfg.IsolateLANAllow,
+		DNSServers:          s.cfg.HostDNSServers,
+		DNSStubAddrs:        s.cfg.DNSStubAddrs,
+		LookupHost:          s.cfg.LookupHost,
+		StreamInterceptor:   s.cfg.StreamInterceptor,
+		TCPEgressFilter:     s.cfg.TCPEgressFilter,
+		TCPEgressReset:      s.cfg.TCPEgressReset,
+		UDPEgressFilter:     s.cfg.UDPEgressFilter,
+		UDPEgressFlowFilter: s.cfg.UDPEgressFlowFilter,
+		Stack:               s.stackOptions(),
+		Tuning:              s.cfg.Tuning,
+		Bandwidth:           s.bandwidth,
+		Policy:              s.natPolicy,
+		ControlTCPAddr:      controlAddr,
 	}
 	if !s.cfg.DisableHostLockdown {
 		natCfg.DialContext = hostlockdown.DialContext
