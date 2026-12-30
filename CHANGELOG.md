@@ -2,6 +2,18 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [Unreleased]
+
+- Programs such as `cat` can inspect redirected standard output on macOS without getting “Remote address changed”. Nonblocking reads on an empty pipe now report that the operation would block.
+- Starting containers or running commands in them no longer exhausts the session keyring quota when old keyrings have no users. Keyrings still in use count toward the configured limit.
+- Guests with many network interfaces can read complete link, address and route listings. This fixes `net.Interfaces()` failures that stopped Tailscale from starting.
+- `ipset` listings now return addresses that Istio can read when removing a pod. Netfilter clients receive each batch acknowledgement in its own datagram.
+- A synchronous fault such as a seccomp `SIGSYS` reaches its handler before an unrelated pending `SIGCHLD`.
+- Programs can read and update extended attributes through an open cgroup v2 directory, just as they can by path.
+- `SO_ORIGINAL_DST` finds the original destination of IPv4 connections accepted on a dual-stack TCP socket.
+
+You can restore checkpoints from `v0.45.10022026122900`.
+
 ## [v0.45.10022026122900] - 2026-12-29
 
 - On arm64, KVM no longer repeats a system call when a guest reads a CPU ID register or executes a trapped `WFI` or `WFE`. Unsupported system register accesses raise `SIGILL` at the faulting instruction.
