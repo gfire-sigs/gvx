@@ -1327,41 +1327,30 @@ func (*runInterrupt) execute(t *Task) taskRunState {
 		return (*runInterrupt)(nil)
 	}
 
-	// A frozen task may only dequeue a fatal signal; others wait for thaw
-	// (matches Linux). anyFatalPending scans every pending signal, not
-	// just the lowest, so a non-fatal one can't hide a fatal one.
 	mask := linux.SignalSet(t.signalMask.RacyLoad())
-	canDeliver := true
-	if t.freezeOrdered {
-		actions := t.tg.signalHandlers.actions
-		canDeliver = anyFatalPending(t.pendingSignals.pendingSet.RacyLoad(), mask, actions) ||
-			anyFatalPending(t.tg.pendingSignals.pendingSet.RacyLoad(), mask, actions)
-	}
-	if canDeliver {
-		if info := t.dequeueSignalLocked(mask); info != nil {
-			if err := t.p.PullFullState(t.MemoryManager().AddressSpace(), t.Arch()); err != nil {
-				t.prepareGroupExitLocked(linux.WaitStatusTerminationSignal(linux.SIGILL))
-				t.tg.signalHandlers.mu.Unlock()
-				return (*runExit)(nil)
-			}
-
-			if linux.SignalSetOf(linux.Signal(info.Signo))&StopSignals != 0 {
-				// Indicate that we've dequeued a stop signal before unlocking the
-				// signal mutex; initiateGroupStop will check for races with
-				// endGroupStopLocked after relocking it.
-				t.tg.groupStopDequeued = true
-			}
-			if t.ptraceSignalLocked(info) {
-				// Dequeueing the signal action must wait until after the
-				// signal-delivery-stop ends since the tracer can change or
-				// suppress the signal.
-				t.tg.signalHandlers.mu.Unlock()
-				return (*runInterruptAfterSignalDeliveryStop)(nil)
-			}
-			act := t.tg.signalHandlers.dequeueAction(linux.Signal(info.Signo))
+	if info := t.dequeueSignalForDeliveryLocked(mask); info != nil {
+		if err := t.p.PullFullState(t.MemoryManager().AddressSpace(), t.Arch()); err != nil {
+			t.prepareGroupExitLocked(linux.WaitStatusTerminationSignal(linux.SIGILL))
 			t.tg.signalHandlers.mu.Unlock()
-			return t.deliverSignal(info, act)
+			return (*runExit)(nil)
 		}
+
+		if linux.SignalSetOf(linux.Signal(info.Signo))&StopSignals != 0 {
+			// Indicate that we've dequeued a stop signal before unlocking the
+			// signal mutex; initiateGroupStop will check for races with
+			// endGroupStopLocked after relocking it.
+			t.tg.groupStopDequeued = true
+		}
+		if t.ptraceSignalLocked(info) {
+			// Dequeueing the signal action must wait until after the
+			// signal-delivery-stop ends since the tracer can change or
+			// suppress the signal.
+			t.tg.signalHandlers.mu.Unlock()
+			return (*runInterruptAfterSignalDeliveryStop)(nil)
+		}
+		act := t.tg.signalHandlers.dequeueAction(linux.Signal(info.Signo))
+		t.tg.signalHandlers.mu.Unlock()
+		return t.deliverSignal(info, act)
 	}
 
 	// Reconcile freeze state: enter is self-service, thaw ends it
