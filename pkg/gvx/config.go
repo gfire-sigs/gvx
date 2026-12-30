@@ -375,7 +375,7 @@ type Config struct {
 	// Sandbox.Close. Write must not block, because the network waits for it. A
 	// failure of Write ends the record with a line in Warnings, and the network
 	// goes on.
-	// The lockdown denies new host files, so open a file before Run.
+	// The lockdown denies new host files, so open a file before New or Restore.
 	Eth0Capture io.Writer
 
 	// NetworkPolicy supplies the initial host policy for NAT. A nil policy

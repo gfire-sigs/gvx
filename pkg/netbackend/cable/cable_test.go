@@ -291,6 +291,37 @@ func TestSlowDown(t *testing.T) {
 	})
 }
 
+// The last packet that a line accepts can make its queue longer than the limit. An update that does not lower the
+// speed keeps this packet.
+func TestUpdateKeepsPackets(t *testing.T) {
+	for name, link := range map[string]Link{
+		"same":   {TXBPS: 8000},
+		"delay":  {TXBPS: 8000, Delay: time.Millisecond},
+		"rx":     {TXBPS: 8000, RXBPS: 1_000_000},
+		"faster": {TXBPS: 9000},
+		"free":   {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, err := New(Link{TXBPS: 8000}, nil, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				guest, nat := connect(t, c)
+				for range minQueue {
+					guest.send(natAddr, string(make([]byte, 72))) // 100 bytes with the headers need 100 ms
+				}
+				c.SetLink(link)
+				time.Sleep(time.Second)
+				synctest.Wait()
+				if n := len(nat.got()); n != minQueue {
+					t.Errorf("%d packets arrive, want %d", n, minQueue)
+				}
+			})
+		})
+	}
+}
+
 // A packet on the way does not use the send buffer of its socket, as on a real cable. So a delay alone does not
 // limit the speed.
 func TestDelayNeedsNoSendBuffer(t *testing.T) {
@@ -796,6 +827,7 @@ func TestNoCable(t *testing.T) {
 	nat.send(guestAddr, "a")
 	guest.send(natAddr, "b")
 	want(t, "without a cable", append(guest.got(), nat.got()...), "a", "b")
+	c.SetLink(Link{Delay: time.Second})
 	if c.Link() != (Link{}) {
 		t.Errorf("no cable has the link %+v", c.Link())
 	}

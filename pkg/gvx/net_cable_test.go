@@ -21,6 +21,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -131,12 +132,14 @@ func (d *fullDisk) Write(b []byte) (int, error) {
 func TestControlEth0Link(t *testing.T) {
 	cacheDir, regURL, imgRef := buildControlTestImage(t)
 	var warnings syncBuffer
+	cfg := Config{
+		OCIImage: imgRef, OCICacheDir: cacheDir, RegistryBaseURL: regURL,
+		NetworkMode: NetModeNAT, DynamicPorts: true, CheckpointDir: t.TempDir(), Warnings: &warnings,
+	}
 	start := func(name string, disable ...string) *runningControlSandbox {
-		rs := startControlTestSandbox(t, Config{
-			Name: name, OCIImage: imgRef, OCICacheDir: cacheDir, RegistryBaseURL: regURL,
-			NetworkMode: NetModeNAT, DynamicPorts: true, ControlDisable: disable, CheckpointDir: t.TempDir(),
-			Eth0Capture: &fullDisk{}, Warnings: &warnings,
-		})
+		cfg := cfg
+		cfg.Name, cfg.ControlDisable, cfg.Eth0Capture = name, disable, &fullDisk{}
+		rs := startControlTestSandbox(t, cfg)
 		rs.stdout.waitForSubstring(t, "ready-marker\n", 15*time.Second)
 		return rs
 	}
@@ -185,6 +188,43 @@ func TestControlEth0Link(t *testing.T) {
 		t.Errorf("without a limit, a round trip takes %v", got)
 	}
 	wantCaptureWarnings(t, warnings.String(), "slow", "other")
+	// The whpx backend cannot restore while another sandbox of the process runs.
+	for _, rs := range []*runningControlSandbox{slow, other} {
+		_ = rs.client.Close()
+		_ = rs.sb.Close()
+		<-rs.runDone
+	}
+	restoreEth0Link(ctx, t, cfg, server)
+}
+
+// restoreEth0Link restores the checkpoint of cfg with a link and a capture of its own.
+func restoreEth0Link(ctx context.Context, t *testing.T, cfg Config, server tcpip.FullAddress) {
+	t.Helper()
+	const delay = 200 * time.Millisecond
+	var capture syncBuffer
+	cfg.Name, cfg.Eth0Link, cfg.Eth0Capture = "restored", Eth0Link{Delay: delay}, &capture
+	cfg.Platform, cfg.AllowUnconfinedSystrap, cfg.DisableHostLockdown = PlatformAuto, runtime.GOOS == "windows", true
+	sb, err := Restore(ctx, cfg, RestoreOptions{Dir: cfg.CheckpointDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	ended := make(chan struct{})
+	go func() {
+		defer close(ended)
+		_, _ = sb.Run(ctx)
+	}()
+	defer func() {
+		cancel()
+		_ = sb.Close()
+		<-ended
+	}()
+	if got := eth0Echo(ctx, t, sb, server); got < delay || got >= 2*delay {
+		t.Errorf("after the restore, a round trip takes %v, want %v and not two times this", got, delay)
+	}
+	if n := len(capture.String()); n < 200 { // the header has 24 bytes, and each packet has 40 or more
+		t.Errorf("after the restore, the capture has only %d bytes", n)
+	}
 }
 
 // refuseEth0Updates sends updates with bad values on client, and a good one on forbidden, the client of a

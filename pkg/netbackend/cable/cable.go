@@ -122,6 +122,9 @@ func New(link Link, w io.Writer, ended func(error)) (*Cable, error) {
 // SetLink changes the properties of the cable. They also apply to the packets
 // that wait now. The caller validates link.
 func (c *Cable) SetLink(link Link) {
+	if c == nil {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.link = link
@@ -303,8 +306,8 @@ func onWay(pkt *stack.PacketBuffer) *stack.PacketBuffer {
 }
 
 // set changes the speed and the delay. The new speed applies to all bits that
-// the line did not send yet. When they need too much time now, set drops the last
-// packets, so that a new packet has room.
+// the line did not send yet. When they need too much time at a lower speed, set drops
+// the last packets, so that a new packet has room.
 func (l *line) set(bps uint64, delay time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -314,8 +317,9 @@ func (l *line) set(bps uint64, delay time.Duration) {
 		w := &l.waiting[i]
 		w.sent = l.change(w.sent, now, bps)
 	}
+	slower := bps < l.bps // without a limit, no queue is too long
 	l.bps, l.delay = bps, delay
-	for l.full(now) {
+	for slower && l.full(now) {
 		last := len(l.waiting) - 1
 		w := l.waiting[last]
 		l.waiting[last] = waiting{}
