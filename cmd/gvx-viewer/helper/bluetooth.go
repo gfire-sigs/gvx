@@ -137,8 +137,8 @@ func (b *Bluetooth) runOnce(ctx context.Context) error {
 	defer context.AfterFunc(ctx, s.finish)()
 	req.Stdin, req.Stdout = s.in, &splitter{size: messageSize, receive: s.receive}
 	err = runProgram(run, c, req)
+	s.closeRadio() // before cancel, because the end of a radio in use is also a reason
 	cancel()
-	s.closeRadio()
 	s.in.close()
 	s.radios.Wait()
 	if s.err != nil {

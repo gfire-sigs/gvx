@@ -284,9 +284,12 @@ func TestDeviceBluetooth(t *testing.T) {
 			return 0
 		}
 		b.main(0, window, "start", name)
+		if b.h.Running(name) {
+			t.Errorf("the device %s runs after its window closed", name)
+		}
 	}
 	for name, other := range map[string]string{"Watch": "Watch", "Phone": "../Watch"} {
-		text := `{"image": "a", "bluetooth": "` + other + `"}`
+		text := `{"id": "aaaaaaaa", "image": "a", "bluetooth": "` + other + `"}`
 		if err := os.WriteFile(b.h.file(name, definition), []byte(text), 0o600); err != nil {
 			t.Fatal(err)
 		}
