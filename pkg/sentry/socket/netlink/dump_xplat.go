@@ -75,7 +75,10 @@ func MessageSize(m *nlmsg.Message) int {
 
 // dumpState is the dump of a socket. The zero value has no dump.
 type dumpState struct {
-	mu sync.Mutex
+	// requestMu keeps registration and activation in the same request.
+	// A handler can take mu through StartDump, so these must be distinct.
+	requestMu sync.Mutex
+	mu        sync.Mutex
 
 	// starting is the Dumper that the protocol registered while it handled
 	// the current request. startDump takes it.

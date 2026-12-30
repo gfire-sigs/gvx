@@ -358,6 +358,66 @@ func TestDumpStopsWhenTheSocketCloses(t *testing.T) {
 	}
 }
 
+type pausedDumpProtocol struct {
+	dumpProtocol
+	registered chan struct{}
+	resume     chan struct{}
+}
+
+func (p *pausedDumpProtocol) ProcessMessage(ctx context.Context, s *Socket, msg *nlmsg.Message, ms *nlmsg.MessageSet) *syserr.Error {
+	err := p.dumpProtocol.ProcessMessage(ctx, s, msg, ms)
+	if msg.Header().Seq == testSeq {
+		close(p.registered)
+		<-p.resume
+	}
+	return err
+}
+
+func TestConcurrentDumpRegistration(t *testing.T) {
+	d := &testDumper{items: 100}
+	s, ctx := newDumpSocket(t, d)
+	p := &pausedDumpProtocol{dumpProtocol: dumpProtocol{dumper: d}, registered: make(chan struct{}), resume: make(chan struct{})}
+	s.protocol = p
+	const flags = linux.NLM_F_REQUEST | linux.NLM_F_DUMP
+	results := make(chan *syserr.Error, 2)
+	go func() { results <- s.ProcessMessages(ctx, dumpRequest(flags)) }()
+	<-p.registered
+	// The first handler has registered its dump but hasn't returned to
+	// ProcessMessages. Race a second request against activation of the first.
+	go func() {
+		req := nlmsg.NewMessage(linux.NetlinkMessageHeader{Type: testItemType, Flags: flags, Seq: testSeq + 1})
+		close(p.resume)
+		results <- s.ProcessMessages(ctx, req.Finalize())
+	}()
+	for range 2 {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	var items, done, busy int
+	for _, m := range recvAll(t, ctx, s) {
+		h := m.Header()
+		switch {
+		case h.Seq == testSeq && h.Type == testItemType:
+			items++
+		case h.Seq == testSeq && h.Type == linux.NLMSG_DONE:
+			done++
+		case h.Seq == testSeq+1 && h.Type == linux.NLMSG_ERROR:
+			var reply linux.NetlinkErrorMessage
+			reply.UnmarshalUnsafe(m.Buffer()[linux.NetlinkMessageHeaderSize:])
+			if reply.Error != -int32(errno.EBUSY) {
+				t.Fatalf("second request: got %d, want EBUSY", reply.Error)
+			}
+			busy++
+		default:
+			t.Fatalf("unexpected response: %+v", h)
+		}
+	}
+	if items != d.items || done != 1 || busy != 1 || d.done != 1 {
+		t.Fatalf("items=%d done=%d busy=%d releases=%d", items, done, busy, d.done)
+	}
+}
+
 func TestDumpRejectsASecondDumpWhileOneRuns(t *testing.T) {
 	d := &testDumper{items: 300}
 	s, ctx := newDumpSocket(t, d)
