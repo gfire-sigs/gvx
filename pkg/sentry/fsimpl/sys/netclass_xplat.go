@@ -29,7 +29,6 @@ import (
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/kernfs"
 	"z.gfire.dev/gvx/pkg/sentry/inet"
-	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/socket/netstack"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
@@ -63,27 +62,11 @@ func (fs *filesystem) newNetClassDir(ctx context.Context, creds *auth.Credential
 	return d
 }
 
-// readerNetNamespace returns the network namespace of the reader.
-func readerNetNamespace(ctx context.Context) *inet.Namespace {
-	if t := kernel.TaskFromContext(ctx); t != nil {
-		return t.NetworkNamespace()
-	}
-	if k := kernel.KernelFromContext(ctx); k != nil {
-		return k.RootNetworkNamespace()
-	}
-	return nil
-}
-
 // readerLinks returns the links of the network namespace of the reader by
-// index. A namespace without a stack has no links.
+// index. A reader without a namespace, or a namespace without a stack, has no
+// links.
 func readerLinks(ctx context.Context) (inet.Stack, map[int32]inet.Interface) {
-	var st inet.Stack
-	if ns := readerNetNamespace(ctx); ns != nil {
-		st = ns.Stack()
-	}
-	if st == nil {
-		st = inet.StackFromContext(ctx)
-	}
+	st := inet.StackFromContext(ctx)
 	if st == nil {
 		return nil, nil
 	}

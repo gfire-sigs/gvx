@@ -181,8 +181,14 @@ func (t *Task) CanTraceAndGetMM(target *Task, attach bool) (*mm.MemoryManager, e
 	}
 	if !t.canTraceWithMM(target, attach, targetMM, targetUserDumpable) {
 		// canTraceWithMM holds no locks on return, so dropping what may be
-		// the last reference to the MemoryManager is safe here.
-		targetMM.DecUsers(t)
+		// the last reference to the MemoryManager is safe here. Use the
+		// supervisor context because callers such as AIO procfs reads may
+		// run off t's task goroutine or after t exits.
+		dropCtx := context.Context(t.AsyncContext())
+		if t.k != nil {
+			dropCtx = t.k.SupervisorContext()
+		}
+		targetMM.DecUsers(dropCtx)
 		return nil, linuxerr.EACCES
 	}
 	return targetMM, nil
@@ -593,14 +599,18 @@ func (t *Task) landlockMayTrace(target *Task) bool {
 	return auth.LandlockCanPtrace(t.Credentials().LandlockDomain, target.Credentials().LandlockDomain)
 }
 
-// CheckLandlockTaskAccess returns EACCES if the Landlock domain of ctx's task
-// does not allow it to access target in the ptrace sense, and nil otherwise.
-// Access within the task's thread group, and access with no calling task, are
-// always allowed. procfs checks it for entries that it does not otherwise
-// guard with the ptrace access check, such as /proc/[pid]/ns/*.
+// CheckLandlockTaskAccess returns EACCES if the Landlock domain in the
+// credentials of ctx does not allow it to access target in the ptrace sense,
+// and nil otherwise. Access within the thread group of the caller is always
+// allowed. The credentials of the supervisor context have no domain. procfs
+// checks it for entries that it does not otherwise guard with the ptrace
+// access check, such as /proc/[pid]/ns/*.
 func CheckLandlockTaskAccess(ctx context.Context, target *Task) error {
-	t := TaskFromContext(ctx)
-	if t == nil || t.tg == target.tg || t.landlockMayTrace(target) {
+	if CallerThreadGroup(ctx) == target.tg {
+		return nil
+	}
+	domain := auth.CredentialsFromContext(ctx).LandlockDomain
+	if auth.LandlockCanPtrace(domain, target.Credentials().LandlockDomain) {
 		return nil
 	}
 	return linuxerr.EACCES

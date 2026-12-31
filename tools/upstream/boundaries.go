@@ -1267,6 +1267,7 @@ var boundaryExceptions = []importException{
 	{[]string{"pkg/sentry/kernel"}, "pkg/errors/linuxerr", "kmsg_xplat.go returns EINVAL for /dev/kmsg writes above 1024 bytes"},
 	{[]string{"pkg/sentry/kernel"}, "pkg/waiter", "kmsg_xplat.go wakes /dev/kmsg and syslog readers via waiter.Queue"},
 	{[]string{"pkg/sentry/kernel"}, "pkg/metric", "seccomp_vsyscall_xplat.go counts each vsyscall in the weirdness metric"},
+	{[]string{"pkg/sentry/kernel"}, "pkg/sentry/inet", "aio_xplat.go pins the task network namespace across asynchronous I/O"},
 	{[]string{"pkg/cpuid"}, "pkg/log", "arm64 feature discovery logs unrecognized CPU register fields"},
 	{[]string{"pkg/cpuid"}, "pkg/sentry/platform/hvcommon", "windows arm64 reads guest MIDR_EL1 and ID register definitions from hvcommon"},
 
@@ -1491,6 +1492,10 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/socket/unix", "the AF_UNIX peer credential test registers the AF_UNIX socket providers"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/inet", "io_uring socket tests boot a kernel with a root network namespace"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/socket/netstack", "io_uring socket tests open TCP sockets on a loopback netstack"},
+	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/fsimpl/sys", "io_uring identity tests open links of /sys/class/net"},
+	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/fsimpl/cgroupfs", "io_uring identity tests write the membership files of cgroup v1"},
+	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/tcpip/link/loopback", "io_uring identity tests add a named link to a netstack"},
+	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/tcpip/stack", "io_uring identity tests add a named link to a netstack"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/fsimpl/sockfs", "io_uring send tests wrap a mock socket in a sockfs dentry"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/socket/netlink", "io_uring release tests register AF_NETLINK sockets"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/socket/netlink/route", "io_uring release tests open NETLINK_ROUTE sockets"},

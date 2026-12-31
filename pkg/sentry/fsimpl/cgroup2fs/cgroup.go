@@ -1073,7 +1073,8 @@ func (c *cgroup) checkNSDelegateWrite(ctx context.Context, fd *vfs.FileDescripti
 	}
 	ifd, ok := fd.Impl().(*interfaceFD)
 	if !ok || ifd.ns == nil {
-		return nil
+		// An opener without a namespace can be behind the boundary.
+		return linuxerr.EPERM
 	}
 	ns := ifd.ns
 	if k := kernel.KernelFromContext(ctx); k == nil || ns == k.RootCgroupNamespace() {
@@ -1152,16 +1153,7 @@ func (c *cgroup) attachProcess(ctx context.Context, creds *auth.Credentials, nsR
 		return linuxerr.EBUSY
 	}
 
-	t := kernel.TaskFromContext(ctx)
-	if t == nil {
-		return nil
-	}
-	var targetTask *kernel.Task
-	if pid != 0 {
-		targetTask = t.PIDNamespace().TaskWithID(pid)
-	} else {
-		targetTask = t
-	}
+	targetTask := migrationTarget(ctx, pid)
 	if targetTask == nil {
 		return linuxerr.ESRCH
 	}
@@ -1304,9 +1296,8 @@ func (c *cgroup) kill(ctx context.Context) error {
 		return true
 	})
 
-	writer := kernel.TaskFromContext(ctx)
 	for _, t := range toKill {
-		t.SendSignalFrom(writer, kernel.SignalInfoPriv(linux.SIGKILL))
+		t.SendSignalFromCaller(ctx, kernel.SignalInfoPriv(linux.SIGKILL))
 	}
 	return nil
 }
