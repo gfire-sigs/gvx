@@ -178,7 +178,7 @@ type switchReq struct {
 	info *linux.SignalInfo
 	at   hostarch.AccessType
 	err  error
-	ran  int64 // Time in ns that the host ran the vCPU for this request.
+	busy int64 // Time in ns of the worker for this request, less its waits.
 
 	done   atomic.Uint32
 	parked atomic.Uint32
@@ -235,6 +235,9 @@ type vcpuWorker struct {
 	// thread is the Mach port of the worker thread, or 0 if the host cannot
 	// report its CPU time. It is set before the worker reports ready.
 	thread uint32
+	// waited is the wait inside hv_vcpu_run for the current request in
+	// nanoseconds. Only the worker thread uses it.
+	waited int64
 
 	// Request hand-off.
 	req    atomic.Pointer[switchReq]
@@ -558,9 +561,10 @@ func (w *vcpuWorker) run(ready chan<- error, wg *sync.WaitGroup, record func(err
 		if r == nil {
 			break
 		}
-		before := vcpuExecTime(w.id)
+		start := monotonic()
+		w.waited = 0
 		r.info, r.at, r.err = w.runSwitch(r)
-		r.ran = vcpuExecTime(w.id) - before
+		r.busy = monotonic() - start - w.waited
 		r.finish()
 	}
 	w.exited.Store(true)
@@ -1076,11 +1080,7 @@ func (v *vmState) switchContext(ctx context.Context, mm platform.MemoryManager, 
 
 	c.hw.worker.Store(nil)
 	v.pool.release(w, ptID)
-	if w.thread != 0 {
-		c.hw.wait.end(monotonic(), r.ran)
-	} else {
-		c.hw.wait.end(0, 0) // Unknown: report no wait.
-	}
+	c.hw.wait.end(monotonic(), r.busy)
 
 	info, at, err := r.info, r.at, r.err
 	r.ctx, r.mm, r.c, r.as, r.ac, r.info, r.err = nil, nil, nil, nil, nil, nil, nil

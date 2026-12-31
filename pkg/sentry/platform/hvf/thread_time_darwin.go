@@ -95,7 +95,7 @@ func currentThreadPort() uint32 {
 // threadCPUTime returns the CPU time of a thread of this process in nanoseconds.
 func threadCPUTime(port uint32) (int64, bool) {
 	s := loadThreadSymbols()
-	if s == nil {
+	if s == nil || port == 0 {
 		return 0, false
 	}
 	var info threadTimes
@@ -108,16 +108,31 @@ func threadCPUTime(port uint32) (int64, bool) {
 		(int64(info.userUsec)+int64(info.systemUsec))*int64(time.Microsecond), true
 }
 
-// vcpuExecTime returns the time in which the host ran a vCPU, in nanoseconds.
-// Only the thread that created the vCPU may call it.
-func vcpuExecTime(id uint64) int64 {
+// vcpuExecTime returns the time in which the host ran a vCPU, in nanoseconds,
+// or false if the host does not tell. Only the thread that created the vCPU may
+// call it.
+func vcpuExecTime(id uint64) (int64, bool) {
 	s := loadThreadSymbols()
 	if s == nil {
-		return 0
+		return 0, false
 	}
 	var ticks uint64
-	darwinRawSyscall6(s.vcpuGetExecTime, uintptr(id), uintptr(unsafe.Pointer(&ticks)), 0, 0, 0, 0)
-	return int64(ticks * uint64(s.numer) / uint64(s.denom))
+	r1, _, _ := darwinRawSyscall6(s.vcpuGetExecTime, uintptr(id), uintptr(unsafe.Pointer(&ticks)), 0, 0, 0, 0)
+	return int64(ticks * uint64(s.numer) / uint64(s.denom)), uint32(r1) == hvSuccess
+}
+
+// runMeasured runs the vCPU until the next exit, and adds to w.waited the time
+// in which the host did not run it. Work of the thread between two runs is not
+// part of that time. A run that the host cannot measure has no wait.
+func (w *vcpuWorker) runMeasured() error {
+	ran0, ok0 := vcpuExecTime(w.id)
+	start := monotonic()
+	err := hvVCPURun(w.id)
+	wall := monotonic() - start
+	if ran1, ok1 := vcpuExecTime(w.id); ok0 && ok1 {
+		w.waited += countedWait(wall, ran1-ran0)
+	}
+	return err
 }
 
 // monotonic returns the time of the Go runtime clock in nanoseconds. It stops
@@ -128,10 +143,10 @@ var monotonicBase = time.Now()
 
 // HostWait implements platform.HostWaiter.HostWait.
 func (c *Context) HostWait() time.Duration {
-	return time.Duration(c.hw.wait.total(monotonic(), func() uint32 {
+	return time.Duration(c.hw.wait.total(monotonic(), func() (uint32, bool) {
 		if w := c.hw.worker.Load(); w != nil {
-			return w.thread
+			return w.thread, true
 		}
-		return 0
+		return 0, false
 	}, threadCPUTime))
 }

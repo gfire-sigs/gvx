@@ -305,7 +305,7 @@ func (w *vcpuWorker) runLoop(c *Context, pt *stage1Tables, ac *arch.Context64) (
 			// blocking on TTBR0 tlbGen.
 			w.inGuest.Swap(true)
 		}
-		runErr := hvVCPURun(w.id)
+		runErr := w.runMeasured()
 		w.exits.Add(1)
 		w.inGuest.Store(false)
 		if runErr != nil {

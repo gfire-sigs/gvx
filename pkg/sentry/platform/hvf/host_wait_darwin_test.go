@@ -50,11 +50,7 @@ func TestFormalHostWaitIsExactAfterASwitch(t *testing.T) {
 						if look&(1<<i) == 0 {
 							continue
 						}
-						thread := uint32(0)
-						if i >= free {
-							thread = 7
-						}
-						got := h.total(now, func() uint32 { return thread }, func(uint32) (int64, bool) { return cpu, true })
+						got := h.total(now, func() (uint32, bool) { return 7, i >= free }, func(uint32) (int64, bool) { return cpu, true })
 						if got < 0 || got > waited {
 							t.Fatalf("steps %d ran %b free %d look %b: saw a wait of %d after step %d, want at most %d", steps, ran, free, look, got, i, waited)
 						}
@@ -81,14 +77,41 @@ func TestHostWaitKeepsTheHandOffOnTheBill(t *testing.T) {
 func TestHostWaitDropsAThreadThatServesAnotherContext(t *testing.T) {
 	var h hostWait
 	h.begin(0)
-	h.total(0, func() uint32 { return 7 }, func(uint32) (int64, bool) { return 0, true })
+	h.total(0, func() (uint32, bool) { return 7, true }, func(uint32) (int64, bool) { return 0, true })
 	// The Switch ends while the reader asks for the CPU time.
-	got := h.total(int64(time.Second), func() uint32 { return 7 }, func(uint32) (int64, bool) {
+	got := h.total(int64(time.Second), func() (uint32, bool) { return 7, true }, func(uint32) (int64, bool) {
 		h.end(int64(time.Second), int64(time.Second))
 		return 0, true
 	})
 	if got != 0 {
 		t.Errorf("wait %d ns, but the guest ran all the time", got)
+	}
+}
+
+// A worker whose CPU time the host does not report must not look like a wait.
+func TestHostWaitCountsAnUnknownThreadAsWork(t *testing.T) {
+	var h hostWait
+	h.begin(0)
+	for now := range int64(5) {
+		got := h.total(now*int64(time.Second), func() (uint32, bool) { return 0, true }, func(uint32) (int64, bool) { return 0, false })
+		if got != 0 {
+			t.Fatalf("wait %d ns after %d s without a reading", got, now)
+		}
+	}
+	if _, ok := threadCPUTime(0); ok {
+		t.Error("port 0 has a CPU time")
+	}
+}
+
+// The worker works 5 ms for the guest between two runs. That is no wait.
+func TestHostWaitBillsTheWorkBetweenRuns(t *testing.T) {
+	const ms = int64(time.Millisecond)
+	var h hostWait
+	h.begin(0)
+	waited := countedWait(10*ms, 4*ms) + countedWait(10*ms, 10*ms)
+	h.end(25*ms, 25*ms-waited)
+	if got := h.total(0, nil, nil); got != 6*ms {
+		t.Errorf("wait %v, want 6ms", time.Duration(got))
 	}
 }
 

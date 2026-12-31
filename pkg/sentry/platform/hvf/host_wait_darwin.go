@@ -54,12 +54,20 @@ func (h *hostWait) begin(now int64) {
 	h.seq.Add(1)
 }
 
-// end closes the Switch that began last, in which the guest ran for ran ns.
-func (h *hostWait) end(now, ran int64) {
+// end closes the Switch that began last. The argument busy is the time that the
+// vCPU thread spent on it, less the waits inside hv_vcpu_run. The rest is the
+// wait for a vCPU and for the two hand-offs.
+func (h *hostWait) end(now, busy int64) {
 	h.seq.Add(1)
-	if wait := now - h.start - ran; wait >= int64(minHostWait) {
-		h.done.Add(wait)
+	h.done.Add(countedWait(now-h.start, busy))
+}
+
+// countedWait returns the wait in a wall time of which busy ns were work.
+func countedWait(wall, busy int64) int64 {
+	if wait := wall - busy; wait >= int64(minHostWait) {
+		return wait
 	}
+	return 0
 }
 
 // total returns the wait of all finished Switches, and an estimate for an active
@@ -67,18 +75,18 @@ func (h *hostWait) end(now, ran int64) {
 // of the vCPU thread. The time before the first call in a Switch, and the call
 // in which the thread changes, count as work: end corrects them.
 //
-// The argument thread returns the thread of the active Switch, or 0 while the
-// Switch waits for a vCPU. The argument threadCPU returns the CPU time of a
-// thread, or false if the host does not tell.
-func (h *hostWait) total(now int64, thread func() uint32, threadCPU func(uint32) (int64, bool)) int64 {
+// The argument thread returns the thread of the active Switch, or false while
+// the Switch waits for a vCPU. The argument threadCPU returns the CPU time of a
+// thread, or false if the host does not tell. That time then counts as work.
+func (h *hostWait) total(now int64, thread func() (uint32, bool), threadCPU func(uint32) (int64, bool)) int64 {
 	seq := h.seq.Load()
 	done := h.done.Load()
 	if seq&1 == 0 {
 		return done
 	}
-	th := thread()
+	th, found := thread()
 	cpu, ok := int64(0), true
-	if th != 0 {
+	if found {
 		cpu, ok = threadCPU(th)
 	}
 	if h.seq.Load() != seq {
