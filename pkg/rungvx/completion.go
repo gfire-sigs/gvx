@@ -64,7 +64,7 @@ _rungvx_completions() {
     prev="${COMP_WORDS[COMP_CWORD-1]}"
 
     local top_cmds="run exec pause unpause cp export update port port-forward pf unix-forward uf net-policy mount status sandbox stats top kill stop dmesg events ping debug pull push images rmi inspect tag save load login logout image volume system info tune checkpoint snapshot restore resume version license completion help"
-    local image_cmds="ls list pull push rm remove rmi inspect tag save load prune"
+    local image_cmds="ls list pull push rm remove rmi inspect tag append save load prune"
     local volume_cmds="create ls list inspect compact rm remove prune"
     local system_cmds="info df prune"
     local port_cmds="ls list add rm remove"
@@ -266,7 +266,7 @@ _rungv() {
         'completion:Print shell completion scripts'
         'help:Print command usage'
     )
-    image_cmds=(ls list pull push rm remove rmi inspect tag save load prune)
+    image_cmds=(ls list pull push rm remove rmi inspect tag append save load prune)
     volume_cmds=(create ls list inspect compact rm remove prune)
     system_cmds=(info df prune)
     port_cmds=(ls list add rm remove)
@@ -474,7 +474,7 @@ complete -c rungvx -n "not __fish_seen_subcommand_from $__rungvx_top_cmds" -a ve
 complete -c rungvx -n "not __fish_seen_subcommand_from $__rungvx_top_cmds" -a license -d "Print license notices"
 complete -c rungvx -n "not __fish_seen_subcommand_from $__rungvx_top_cmds" -a completion -d "Generate shell completion script"
 
-complete -c rungvx -n "__fish_seen_subcommand_from image; and not __fish_seen_subcommand_from ls list pull push rm remove rmi inspect tag save load prune" -a "ls pull push rm inspect tag save load prune"
+complete -c rungvx -n "__fish_seen_subcommand_from image; and not __fish_seen_subcommand_from ls list pull push rm remove rmi inspect tag append save load prune" -a "ls pull push rm inspect tag append save load prune"
 complete -c rungvx -n "__fish_seen_subcommand_from volume; and not __fish_seen_subcommand_from create ls list inspect compact rm remove prune" -a "create ls inspect compact rm prune"
 complete -c rungvx -n "__fish_seen_subcommand_from system; and not __fish_seen_subcommand_from info df prune" -a "info df prune"
 complete -c rungvx -n "__fish_seen_subcommand_from port; and not __fish_seen_subcommand_from ls list add rm remove" -a "ls add rm"
@@ -523,7 +523,7 @@ Register-ArgumentCompleter -Native -CommandName rungvx -ScriptBlock {
         return
     }
     $candidates = switch ($sub) {
-        'image'      { @('ls','list','pull','push','rm','remove','rmi','inspect','tag','save','load','prune') }
+        'image'      { @('ls','list','pull','push','rm','remove','rmi','inspect','tag','append','save','load','prune') }
         'volume'     { @('create','ls','list','inspect','compact','rm','remove','prune') }
         'system'     { @('info','df','prune') }
         'port'       { @('ls','list','add','rm','remove') }

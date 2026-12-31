@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path"
 	"runtime"
@@ -57,6 +58,25 @@ type rpcMountEntry struct {
 	stream             *control.Stream
 	cancel             context.CancelFunc
 	client             rpcfs.Client
+}
+
+// checkRPCFSReconnectForSave rejects a save before tentative mount metadata
+// can reach either the kernel state or the checkpoint manifest.
+func (s *Sandbox) checkRPCFSReconnectForSave() error {
+	s.rpcMountsMu.Lock()
+	defer s.rpcMountsMu.Unlock()
+	for target, entry := range s.rpcMounts {
+		client, ok := entry.client.(*streamRPCFSClient)
+		if !ok || client.ready == nil {
+			continue
+		}
+		select {
+		case <-client.ready:
+		default:
+			return fmt.Errorf("gvx: rpcfs reconnect at %q is pending: %w", target, linuxerr.EBUSY)
+		}
+	}
+	return nil
 }
 
 func (s *Sandbox) rpcSaveQuiescers() []*rpcfs.Handle {
@@ -819,9 +839,11 @@ func (s *Sandbox) applyMountRemove(target string, detach bool) error {
 }
 
 type streamRPCFSClient struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	stream *control.Stream
+	ctx       context.Context
+	cancel    context.CancelFunc
+	stream    *control.Stream
+	rootAttrs *rpcfs.RootAttributes
+	ready     <-chan struct{} // nil unless reconnect awaits its mount response
 
 	nextID        atomic.Uint64
 	mu            sync.Mutex
@@ -840,6 +862,10 @@ func newStreamRPCFSClient(parent context.Context, stream *control.Stream) *strea
 	}
 	go c.recvLoop()
 	return c
+}
+
+func (c *streamRPCFSClient) InitialRootAttrs() *rpcfs.RootAttributes {
+	return c.rootAttrs
 }
 
 func (c *streamRPCFSClient) MaxChunkBytes() int64 {
@@ -963,6 +989,25 @@ func errnoToLinuxErr(errno int) error {
 }
 
 func (c *streamRPCFSClient) roundTrip(ctx context.Context, req control.RPCFSRequest) (control.RPCFSResponse, error) {
+	if c.ready != nil {
+		select {
+		case <-c.ready:
+		default:
+			// Until the peer receives the mount response, the guest must not
+			// wait indefinitely on the tentative connection.
+			timer := time.NewTimer(time.Second)
+			defer timer.Stop()
+			select {
+			case <-c.ready:
+			case <-c.ctx.Done():
+				return control.RPCFSResponse{}, linuxerr.EIO
+			case <-ctx.Done():
+				return control.RPCFSResponse{}, linuxerr.EINTR
+			case <-timer.C:
+				return control.RPCFSResponse{}, linuxerr.EIO
+			}
+		}
+	}
 	id := c.nextID.Add(1)
 	req.ID = id
 	ch := make(chan control.RPCFSResponse, 1)
@@ -1150,6 +1195,7 @@ type rpcMountRestoreState struct {
 	label          string
 	readOnly       bool
 	clientReadOnly bool
+	finishClient   func(commit bool)
 }
 
 func (s *Sandbox) detachUnmountTarget(sctx gvcontext.Context, k *kernel.Kernel, target string) {
@@ -1234,7 +1280,6 @@ func (s *Sandbox) rollbackMountServe(
 	k *kernel.Kernel,
 	target string,
 	entry *rpcMountEntry,
-	reconnected bool,
 	prev rpcMountRestoreState,
 ) {
 	s.opMu.RLock()
@@ -1244,21 +1289,21 @@ func (s *Sandbox) rollbackMountServe(
 	if entry.checkpointClosing.Load() {
 		return
 	}
-	if reconnected {
+	if prev.finishClient != nil {
 		s.rpcMountsMu.Lock()
-		if s.rpcMounts[target] == entry {
-			entry.detached = true
-			entry.label = prev.label
-			entry.readOnly = prev.readOnly
-			entry.clientReadOnly = prev.clientReadOnly
-			entry.stream = nil
-			entry.cancel = nil
-			entry.client = nil
+		if s.rpcMounts[target] != entry {
+			s.rpcMountsMu.Unlock()
+			return
 		}
+		entry.detached = true
+		entry.label = prev.label
+		entry.readOnly = prev.readOnly
+		entry.clientReadOnly = prev.clientReadOnly
+		entry.stream = nil
+		entry.cancel = nil
+		entry.client = nil
 		s.rpcMountsMu.Unlock()
-		if entry.handle != nil {
-			entry.handle.DetachClient()
-		}
+		prev.finishClient(false)
 		return
 	}
 	s.mu.Lock()
@@ -1285,13 +1330,13 @@ func (s *Sandbox) rollbackMountServe(
 }
 
 type mountServeSetup struct {
-	k           *kernel.Kernel
-	sctx        gvcontext.Context
-	doneCh      <-chan struct{}
-	rpcClient   *streamRPCFSClient
-	entry       *rpcMountEntry
-	reconnected bool
-	prev        rpcMountRestoreState
+	k              *kernel.Kernel
+	sctx           gvcontext.Context
+	doneCh         <-chan struct{}
+	rpcClient      *streamRPCFSClient
+	entry          *rpcMountEntry
+	reconnectReady chan struct{}
+	prev           rpcMountRestoreState
 }
 
 func (s *Sandbox) prepareMountServe(
@@ -1327,6 +1372,7 @@ func (s *Sandbox) prepareMountServe(
 	s.rpcMountsMu.Unlock()
 
 	rpcClient := newStreamRPCFSClient(serveCtx, stream)
+	rpcClient.rootAttrs = (*rpcfs.RootAttributes)(req.RootAttrs)
 	ok := false
 	defer func() {
 		if !ok {
@@ -1349,19 +1395,24 @@ func (s *Sandbox) prepareMountServe(
 		if !req.ReadOnly && existing.backingReadOnly {
 			return mountServeSetup{}, control.NewErrorf(control.CodeLockdownDenied, "restored rpcfs mount %q is read-only and cannot be served read-write", target)
 		}
-		if err := existing.handle.AttachClient(rpcClient, req.ReadOnly, req.Label); err != nil {
+		// Block RPCs from the new peer until we know the attachment will stick.
+		setup.reconnectReady = make(chan struct{})
+		rpcClient.ready = setup.reconnectReady
+		finishClient, err := existing.handle.AttachClientPending(rpcClient, req.ReadOnly, req.Label)
+		if err != nil {
 			return mountServeSetup{}, control.NewErrorf(control.CodeInternal, "reattach rpcfs at %q: %v", target, err)
 		}
 		s.rpcMountsMu.Lock()
 		if s.rpcMounts[target] != existing || !existing.detached || existing.checkpointClosing.Load() {
 			s.rpcMountsMu.Unlock()
-			existing.handle.DetachClient()
+			finishClient(false)
 			return mountServeSetup{}, control.NewError(control.CodeSandboxExiting, "sandbox is shutting down")
 		}
 		setup.prev = rpcMountRestoreState{
 			label:          existing.label,
 			readOnly:       existing.readOnly,
 			clientReadOnly: existing.clientReadOnly,
+			finishClient:   finishClient,
 		}
 		existing.detached = false
 		existing.clientReadOnly = req.ReadOnly
@@ -1376,7 +1427,6 @@ func (s *Sandbox) prepareMountServe(
 		existing.checkpointDetached.Store(false)
 		s.rpcMountsMu.Unlock()
 		setup.entry = existing
-		setup.reconnected = true
 		ok = true
 		return setup, nil
 	}
@@ -1399,6 +1449,15 @@ func (s *Sandbox) handleMountServe(ctx context.Context, stream *control.Stream, 
 	if err := validateGuestPath(target); err != nil {
 		return control.NewError(control.CodeInvalidArgument, err.Error())
 	}
+	if attrs := req.RootAttrs; attrs != nil {
+		fileType := control.LinuxSIFDIR
+		if req.SingleFile {
+			fileType = control.LinuxSIFREG
+		}
+		if attrs.Mode&^0o7777 != fileType || attrs.UID == ^uint32(0) || attrs.GID == ^uint32(0) {
+			return control.NewError(control.CodeInvalidArgument, "invalid rpcfs root attributes")
+		}
+	}
 
 	if _, _, err := s.activeKernelChecked(ctx); err != nil {
 		return err
@@ -1417,7 +1476,7 @@ func (s *Sandbox) handleMountServe(ctx context.Context, stream *control.Stream, 
 	// Send the response outside mountOpMu and opMu so a slow client never
 	// stalls concurrent checkpoint or lifecycle operations.
 	if err := stream.SendResponse(control.MountServeResponse{Target: target}); err != nil {
-		s.rollbackMountServe(sctx, k, target, entry, setup.reconnected, setup.prev)
+		s.rollbackMountServe(sctx, k, target, entry, setup.prev)
 		return err
 	}
 
@@ -1429,6 +1488,10 @@ func (s *Sandbox) handleMountServe(ctx context.Context, stream *control.Stream, 
 	detachedForCkpt := entry.checkpointDetached.Load()
 	if stillRegistered && !closing {
 		entry.stream = stream
+		if setup.reconnectReady != nil {
+			close(setup.reconnectReady)
+			setup.prev.finishClient(true)
+		}
 	}
 	s.rpcMountsMu.Unlock()
 	if closing || !stillRegistered {

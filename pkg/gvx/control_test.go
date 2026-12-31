@@ -2107,6 +2107,34 @@ func TestControlInotifyConstantsMatchLinuxABI(t *testing.T) {
 	}
 }
 
+func TestMountServeRejectsInvalidRootAttributes(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		singleFile bool
+		attrs      control.RPCFSRootAttrs
+	}{
+		{name: "file for directory", attrs: control.RPCFSRootAttrs{Mode: control.LinuxSIFREG | 0o644}},
+		{name: "directory for file", singleFile: true, attrs: control.RPCFSRootAttrs{Mode: control.LinuxSIFDIR | 0o755}},
+		{name: "invalid mode", attrs: control.RPCFSRootAttrs{Mode: 1<<31 | control.LinuxSIFDIR}},
+		{name: "invalid uid", attrs: control.RPCFSRootAttrs{Mode: control.LinuxSIFDIR, UID: ^uint32(0)}},
+		{name: "invalid gid", attrs: control.RPCFSRootAttrs{Mode: control.LinuxSIFDIR, GID: ^uint32(0)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(control.MountServeRequest{
+				Target:     "/mnt/test",
+				SingleFile: tc.singleFile,
+				RootAttrs:  &tc.attrs,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := (&Sandbox{}).handleMountServe(context.Background(), nil, raw); !control.IsCode(err, control.CodeInvalidArgument) {
+				t.Fatalf("mount.serve with invalid root attributes = %v, want INVALID_ARGUMENT", err)
+			}
+		})
+	}
+}
+
 func TestStreamRPCFSClientReaddirPaginationAndNotifyRelay(t *testing.T) {
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {

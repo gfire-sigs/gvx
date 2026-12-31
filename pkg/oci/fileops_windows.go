@@ -28,6 +28,8 @@ import (
 
 const shareAll = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
 
+func openLayerArchive(path string) (*os.File, error) { return os.Open(path) }
+
 // openShared opens path for reading and allows others to delete or replace the
 // file while it stays open.
 func openShared(path string) (*os.File, error) {
