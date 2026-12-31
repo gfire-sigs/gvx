@@ -101,7 +101,7 @@ The tests print `1/3 confine-linux-seccomp OK`, `2/3 egl-gbm-linux OK`, and `3/3
 
 ```bash
 # 5. Wire an ext_gpu rungvx to the locally built worker.
-rungvx run --backend=kvm -gpu=virgl -gpu-renderer="$PWD/build/linux/gvx-gpu-renderer" IMAGE [COMMAND...]
+rungvx run -gpu=virgl -gpu-renderer="$PWD/build/linux/gvx-gpu-renderer" IMAGE [COMMAND...]
 ```
 
-On Linux only `-gpu=virgl` runs, on `kvm` with usable `/dev/kvm` and guest Mesa (`libgl1-mesa-dri`, `libegl-mesa0`). Pass `--backend=kvm` explicitly; `auto` resolves to `systrap` and is rejected for GPU. `-gpu-renderer` or `GVX_GPU_RENDERER` locates the worker, and only the worker opens the host render node. See [`docs/cli.md`](../../../docs/cli.md#415-gpu-extension--tags-ext_gpu) Section 4.15 for limits and search paths.
+On Linux only `-gpu=virgl` runs, on `kvm` or `systrap`, and needs guest Mesa (`libgl1-mesa-dri`, `libegl-mesa0`). `auto` resolves to `systrap`, which needs 4 KiB host pages with sub-block mode off. On a 4 KiB host with usable `/dev/kvm`, pass `--backend=kvm` explicitly. `-gpu-renderer` or `GVX_GPU_RENDERER` locates the worker, and only the worker opens the host render node. See [`docs/cli.md`](../../../docs/cli.md#415-gpu-extension--tags-ext_gpu) Section 4.15 for limits and search paths.

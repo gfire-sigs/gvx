@@ -2,6 +2,10 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [Unreleased]
+
+- On Linux amd64 and arm64, `-gpu=virgl` now also runs on `systrap` alongside `kvm`; `auto` resolves to `systrap`. VirGL refuses to start on 16 KiB host pages or when sub-block mode is forced with `GVX_SYSTRAP_SUBBLOCKS=1`. Extension authors should update to SPI version 4, which adds `PreLockdownEnv.HostBlockSize`. See [GPU extension options](docs/cli.md#415-gpu-extension--tags-ext_gpu).
+
 ## [v0.46.10042026123100] - 2027-01-02
 
 **Resume saved containers and back up important volumes before upgrading.** Older full checkpoints won't load, even without `io_uring`. The named-volume format is unchanged.
