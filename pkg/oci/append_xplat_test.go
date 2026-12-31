@@ -42,6 +42,9 @@ func TestAppendLayerRejectsFIFO(t *testing.T) {
 		t.Fatal(err)
 	}
 	target := mustReference(t, "mine:fifo")
+	const timeout = 3 * time.Second
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	for _, tc := range []struct {
 		name string
 		run  func() error
@@ -67,6 +70,7 @@ func TestAppendLayerRejectsFIFO(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			timer.Reset(timeout)
 			done := make(chan error, 1)
 			go func() { done <- tc.run() }()
 			select {
@@ -74,7 +78,7 @@ func TestAppendLayerRejectsFIFO(t *testing.T) {
 				if err == nil || !strings.Contains(err.Error(), "must be a regular file or a directory") {
 					t.Errorf("append with FIFO = %v, want source type error", err)
 				}
-			case <-time.After(3 * time.Second):
+			case <-timer.C:
 				// Release a reader blocked in open so a failure does not leak it.
 				if fd, err := unix.Open(fifo, unix.O_WRONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0); err == nil {
 					_ = unix.Close(fd)
