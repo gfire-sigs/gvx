@@ -471,7 +471,7 @@ func mountServeSubcommand(ctx context.Context, args []string, streams cliIO) int
 	registerAlias([]string{"ro", "readonly"}, func(n string) {
 		fs.BoolVar(&readOnly, n, false, "Serve the host path read-only")
 	})
-	untilEOF := fs.Bool("until-eof", false, "End the mount when the standard input ends, so it also ends with the program that started rungvx")
+	exitOnStdinClose := fs.Bool("exit-on-stdin-close", false, "Stop serving the mount when standard input closes")
 	var owner rpcfsOwner
 	fs.Func("uid", "Guest user `ID` that owns all entries (default 0)", parseUint32(&owner.uid, 10, maxGuestID))
 	fs.Func("gid", "Guest group `ID` of all entries (default 0)", parseUint32(&owner.gid, 10, maxGuestID))
@@ -506,7 +506,7 @@ func mountServeSubcommand(ctx context.Context, args []string, streams cliIO) int
 	}
 	defer root.Close()
 
-	if *untilEOF {
+	if *exitOnStdinClose {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithCancel(ctx)
 		defer cancel()

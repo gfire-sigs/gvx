@@ -378,7 +378,7 @@ Control commands accept `-S`/`--control-socket SPEC` (`GVX_CONTROL_SOCKET`), `-n
 | `net-policy` | `rungvx net-policy get` and `rungvx net-policy replace --file FILE`. |
 | `port` / `port-forward` | `rungvx port <ls\|add\|rm>` (needs `--dynamic-ports` or `--auto-publish`) and `rungvx port-forward` (`pf`, tunnels over `net.dial`). |
 | `unix-forward` | `rungvx unix-forward [--replace] GUEST_PATH=HOST_SOCKET[,uid=N,gid=N,mode=0600]` (`uf`). |
-| `mount` | `rungvx mount <ls\|add\|remount\|rm\|serve>`. `mount serve HOST:GUEST` serves a pinned path via `rpcfs` with `inotify`. Its flags `-uid N`, `-gid N`, and `-umask OCTAL` set the owner and the permission bits that the guest sees. They change no host file, but a `chmod` in the guest does. With `-until-eof`, the mount ends with the standard input. Give `HOST` and `GUEST` as two arguments when a path has a colon. |
+| `mount` | `rungvx mount <ls\|add\|remount\|rm\|serve>`. `mount serve HOST:GUEST` serves a pinned path via `rpcfs` with `inotify`. Its flags `-uid N`, `-gid N`, and `-umask OCTAL` set the owner and the permission bits that the guest sees. They change no host file, but a `chmod` in the guest does. With `--exit-on-stdin-close`, the server stops serving this mount when standard input closes. Give `HOST` and `GUEST` as two arguments when a path has a colon. |
 | `status`, `stats`, `top`, `dmesg`, `events`, `kill`, `stop`, `ping`, `debug` | Inspect state, stream counters or logs, send signals, stop PID 1, or set verbosity. |
 
 ### 4.13 NAT Bandwidth Limits

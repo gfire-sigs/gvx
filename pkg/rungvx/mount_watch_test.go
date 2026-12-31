@@ -785,7 +785,7 @@ func TestMountServeEndToEndSendfileReaddirInotifyAndSingleFile(t *testing.T) {
 	t.Cleanup(func() { eofEnd.Close() })
 	eofOut := newSyncNotifyBuffer()
 	go func() {
-		code := executeCLI(context.Background(), []string{"mount", "serve", "-until-eof", "-S", sockPath, ownDir + ":/mnt/eof"}, eofIn, eofOut, eofOut)
+		code := executeCLI(context.Background(), []string{"mount", "serve", "--exit-on-stdin-close", "-S", sockPath, ownDir + ":/mnt/eof"}, eofIn, eofOut, eofOut)
 		fmt.Fprintln(eofOut, "end with code", code)
 	}()
 	eofOut.waitForSubstring(t, "Serving ", 10*time.Second)
