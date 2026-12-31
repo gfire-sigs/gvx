@@ -314,6 +314,9 @@ func MethodAllowed(method string, caps []string) bool {
 // FeatureNetQoS advertises support for NAT bandwidth fields in resource updates.
 const FeatureNetQoS = "net_qos"
 
+// FeatureRPCFSRootAttrs advertises support for mount.serve root attributes.
+const FeatureRPCFSRootAttrs = "rpcfs_root_attrs"
+
 // HelloRequest is sent by the client as the first v2 frame on StreamID 0.
 type HelloRequest struct {
 	Version  int      `json:"version"`
@@ -661,10 +664,18 @@ type MountRemoveRequest struct {
 
 // MountServeRequest attaches a client-served proxy filesystem at Target.
 type MountServeRequest struct {
-	Target     string `json:"target"`
-	ReadOnly   bool   `json:"read_only,omitempty"`
-	Label      string `json:"label,omitempty"`
-	SingleFile bool   `json:"single_file,omitempty"`
+	Target     string          `json:"target"`
+	ReadOnly   bool            `json:"read_only,omitempty"`
+	Label      string          `json:"label,omitempty"`
+	SingleFile bool            `json:"single_file,omitempty"`
+	RootAttrs  *RPCFSRootAttrs `json:"root_attrs,omitempty"`
+}
+
+// RPCFSRootAttrs describes the projected Linux mode and ownership of a mount root.
+type RPCFSRootAttrs struct {
+	Mode uint32 `json:"mode"`
+	UID  uint32 `json:"uid"`
+	GID  uint32 `json:"gid"`
 }
 
 // MountServeResponse confirms attachment of the proxy mount.

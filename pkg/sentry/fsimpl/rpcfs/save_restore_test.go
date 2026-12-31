@@ -37,9 +37,14 @@ import (
 
 type watchTestClient struct {
 	*localRootClient
-	wmu     sync.Mutex
-	watched map[string]int
-	handler func(NotifyEvent)
+	rootAttrs *RootAttributes
+	wmu       sync.Mutex
+	watched   map[string]int
+	handler   func(NotifyEvent)
+}
+
+func (c *watchTestClient) InitialRootAttrs() *RootAttributes {
+	return c.rootAttrs
 }
 
 func newWatchTestClient(root *os.Root) *watchTestClient {
@@ -248,11 +253,23 @@ func TestRPCFSSaveRestoreDetachedReconnectAndWatches(t *testing.T) {
 		t.Fatal(err)
 	}
 	cli2 := newWatchTestClient(root2)
+	cli2.rootAttrs = &RootAttributes{Mode: linux.S_IFDIR | 0o770, UID: 1000, GID: 1023}
 	if err := restoredHandle.AttachClient(cli2, false, dir); err != nil {
 		t.Fatalf("AttachClient: %v", err)
 	}
 	if restoredHandle.Detached() {
 		t.Fatal("handle still reports Detached after AttachClient")
+	}
+
+	// Create directly in the reattached root without refreshing it via Stat.
+	groupCreds := auth.NewUserCredentials(2000, 1023, nil, nil, creds.UserNamespace)
+	if err := restored.vfsObj.MkdirAt(restoreCtx, groupCreds, &vfs.PathOperation{
+		Root: restored.rootVD, Start: restored.rootVD, Path: fspath.Parse("/group-dir"),
+	}, &vfs.MkdirOptions{Mode: 0o700}); err != nil {
+		t.Fatalf("MkdirAt as reattached group: %v", err)
+	}
+	if fi, err := os.Stat(filepath.Join(dir, "group-dir")); err != nil || !fi.IsDir() {
+		t.Fatalf("host group-dir = (%v, %v), want a directory", fi, err)
 	}
 
 	tail := make([]byte, 10)

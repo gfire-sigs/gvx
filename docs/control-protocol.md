@@ -126,6 +126,8 @@ Each `REQUEST` payload is a JSON object `{"method": "...", "params": {...}}`; ea
 
 In `HELLO`, the `net_qos` feature advertises support for optional unsigned integer fields `net_tx_bps` and `net_rx_bps` on `resource.update` (requiring `resource.network`; omitted fields remain unchanged, `0` removes the limit, and both apply atomically).
 
+When `HELLO` advertises `rpcfs_root_attrs`, a `mount.serve` request can include `root_attrs` on both attach and reconnect. The object contains `uid`, `gid` and `mode`. The mode includes the Linux file type, which must match `single_file`. The server uses these attributes for the first permission check on the mount root. Older clients can omit the object. `rungvx mount serve` refuses nondefault ownership or an explicit `-umask` if the server lacks this feature.
+
 An `rpcfs.req` `create` request carries only the Linux `O_EXCL` (`0o200`) and `O_TRUNC` (`0o1000`) bits in `flags`. The sandbox always sends `O_EXCL` for `create` and retries lookup on `EEXIST` when the guest open omits `O_EXCL`. Racing host or guest creations therefore undergo symlink and guest VFS permission checks and stay compatible with older `rungvx mount serve` peers. When a wire `create` request omits `O_EXCL`, `rungvx mount serve` rejects symlinks and non-regular files before opening or truncating an existing regular file.
 
 The params of `input.touch` hold `contacts`, the full list of fingers in the new frame. Each finger has `id`, `x`, and `y`. The value `id` is an unsigned 32-bit integer that names one finger across frames. A frame that has the `id` of a finger on the screen moves that finger. A finger whose `id` is missing from the frame lifts. A new `id` puts a new finger down.

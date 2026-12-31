@@ -21,6 +21,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -414,6 +415,180 @@ func (h *testOversizedHandler) HandleLegacyCheckpoint(context.Context, control.L
 	return nil
 }
 
+type mountServeStartupResult struct {
+	code   int
+	stderr string
+}
+
+func startMountServeHandshake(t *testing.T, hostPath string, flags ...string) (net.Conn, *io.PipeWriter, <-chan mountServeStartupResult) {
+	t.Helper()
+	ln, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	deadline := time.Now().Add(5 * time.Second)
+	if err := ln.SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	stdin, input := io.Pipe()
+	done := make(chan mountServeStartupResult, 1)
+	exited := make(chan struct{})
+	t.Cleanup(func() {
+		cancel()
+		_ = input.Close()
+		_ = stdin.Close()
+		select {
+		case <-exited:
+		case <-time.After(3 * time.Second):
+			t.Error("mount serve did not exit during cleanup")
+		}
+	})
+	args := []string{"mount", "serve", "--exit-on-stdin-close", "-timeout", "30s", "-S", "tcp://" + ln.Addr().String(), "--token", "tok"}
+	args = append(args, flags...)
+	args = append(args, hostPath, "/mnt/test")
+	go func() {
+		defer close(exited)
+		var stderr bytes.Buffer
+		code := executeCLI(ctx, args, stdin, io.Discard, &stderr)
+		done <- mountServeStartupResult{code, stderr.String()}
+	}()
+
+	peer, err := ln.AcceptTCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = peer.Close() })
+	if err := peer.SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	preface := make([]byte, len(control.Preface))
+	if _, err := io.ReadFull(peer, preface); err != nil || string(preface) != control.Preface {
+		t.Fatalf("read control preface = (%q, %v)", preface, err)
+	}
+	if frame, err := control.ReadFrame(peer, control.HandshakeMaxFrameBytes); err != nil || frame.Type != control.FrameHello {
+		t.Fatalf("read HELLO = (%+v, %v)", frame, err)
+	}
+	return peer, input, done
+}
+
+func sendMountServeHello(t *testing.T, peer net.Conn, hello control.HelloResponse) {
+	t.Helper()
+	hello.Version = control.ProtocolVersion
+	payload, err := json.Marshal(hello)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := control.WriteFrame(peer, control.Frame{Type: control.FrameHello, Payload: payload}, control.HandshakeMaxFrameBytes); err != nil {
+		t.Fatalf("write HELLO response: %v", err)
+	}
+}
+
+func readMountServeRequest(t *testing.T, peer net.Conn) control.MountServeRequest {
+	t.Helper()
+	frame, err := control.ReadFrame(peer, control.DefaultMaxFrameBytes)
+	if err != nil || frame.Type != control.FrameRequest {
+		t.Fatalf("read mount request = (%+v, %v)", frame, err)
+	}
+	var envelope control.RequestEnvelope
+	if err := json.Unmarshal(frame.Payload, &envelope); err != nil || envelope.Method != control.MethodMountServe {
+		t.Fatalf("decode mount request = (%+v, %v)", envelope, err)
+	}
+	var req control.MountServeRequest
+	if err := json.Unmarshal(envelope.Params, &req); err != nil {
+		t.Fatal(err)
+	}
+	return req
+}
+
+func expectMountServeExit(t *testing.T, done <-chan mountServeStartupResult, code int, stderr string) {
+	t.Helper()
+	select {
+	case result := <-done:
+		if result.code != code || !strings.Contains(result.stderr, stderr) || (stderr == "" && result.stderr != "") {
+			t.Fatalf("mount serve = (%d, %q), want (%d, %q)", result.code, result.stderr, code, stderr)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("mount serve did not exit")
+	}
+}
+
+func TestMountServeStdinEndsDuringStartup(t *testing.T) {
+	t.Run("stalled HELLO", func(t *testing.T) {
+		_, input, done := startMountServeHandshake(t, t.TempDir())
+		_ = input.Close()
+		expectMountServeExit(t, done, 0, "")
+	})
+	t.Run("stdin read error", func(t *testing.T) {
+		_, input, done := startMountServeHandshake(t, t.TempDir())
+		_ = input.CloseWithError(errors.New("input failed"))
+		expectMountServeExit(t, done, 1, "read stdin: input failed")
+	})
+	t.Run("authentication failure", func(t *testing.T) {
+		peer, _, done := startMountServeHandshake(t, t.TempDir())
+		sendMountServeHello(t, peer, control.HelloResponse{
+			Error: control.NewError(control.CodeUnauthorized, "bad token"),
+		})
+		expectMountServeExit(t, done, 126, "bad token")
+	})
+}
+
+func TestMountServeRootAttributesNegotiation(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "file")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name        string
+		hostPath    string
+		flags       []string
+		legacy      bool
+		unsupported bool
+		readOnly    bool
+		wantAttrs   *control.RPCFSRootAttrs
+	}{
+		{name: "default directory", hostPath: dir, wantAttrs: &control.RPCFSRootAttrs{Mode: osModeToLinuxMode(info.Mode())}},
+		{name: "group access", hostPath: dir, flags: []string{"-uid", "1000", "-gid", "1023", "-umask", "007"}, wantAttrs: &control.RPCFSRootAttrs{Mode: control.LinuxSIFDIR | 0o770, UID: 1000, GID: 1023}},
+		{name: "read-only file with zero permissions", hostPath: file, flags: []string{"--ro", "-umask", "777"}, readOnly: true, wantAttrs: &control.RPCFSRootAttrs{Mode: control.LinuxSIFREG}},
+		{name: "legacy default", hostPath: dir, legacy: true},
+		{name: "legacy rejects custom projection", hostPath: dir, flags: []string{"-umask", "007"}, legacy: true, unsupported: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			peer, input, done := startMountServeHandshake(t, tc.hostPath, tc.flags...)
+			hello := control.HelloResponse{OK: true}
+			if !tc.legacy {
+				hello.Features = []string{control.FeatureRPCFSRootAttrs}
+			}
+			sendMountServeHello(t, peer, hello)
+			if tc.unsupported {
+				expectMountServeExit(t, done, 1, "control server does not support mount root")
+				return
+			}
+			req := readMountServeRequest(t, peer)
+			if req.Target != "/mnt/test" || req.ReadOnly != tc.readOnly || req.SingleFile != (tc.hostPath == file) {
+				t.Fatalf("unexpected mount request: %+v", req)
+			}
+			if tc.wantAttrs == nil {
+				if req.RootAttrs != nil {
+					t.Fatalf("legacy root attributes = %+v, want none", req.RootAttrs)
+				}
+			} else if req.RootAttrs == nil || *req.RootAttrs != *tc.wantAttrs {
+				t.Fatalf("projected root attributes = %+v, want %+v", req.RootAttrs, tc.wantAttrs)
+			}
+			// The peer has received the mount request but has not acknowledged it.
+			_ = input.Close()
+			expectMountServeExit(t, done, 0, "")
+		})
+	}
+}
+
 const rpcfsProbeGuestSource = `package main
 
 import (
@@ -749,7 +924,7 @@ func TestMountServeEndToEndSendfileReaddirInotifyAndSingleFile(t *testing.T) {
 		}
 	}
 
-	// 5. A guest user that is not root writes to a directory that the flags give to its group.
+	// 5. The projected group can create directly under the mount root before any Stat.
 	ownDir := t.TempDir()
 	if err := os.Mkdir(filepath.Join(ownDir, "sub"), 0o700); err != nil {
 		t.Fatal(err)
@@ -770,6 +945,18 @@ func TestMountServeEndToEndSendfileReaddirInotifyAndSingleFile(t *testing.T) {
 	ownOut.waitForSubstring(t, "Serving ", 10*time.Second)
 	var probeOut, probeErr bytes.Buffer
 	code := executeCLI(context.Background(), []string{
+		"exec", "-S", sockPath, "-u", "2000:1023", "-e", "GODEBUG=asyncpreemptoff=1", "--",
+		"/bin/probe", "create", "/mnt/own/root.txt", "/mnt/own",
+	}, nil, &probeOut, &probeErr)
+	if want := "1000:1023 100770\n1000:1023 40770\n"; code != 0 || probeOut.String() != want {
+		t.Fatalf("create directly in mount root = (%d, %q, %q), want %q", code, probeOut.String(), probeErr.String(), want)
+	}
+	if data, err := os.ReadFile(filepath.Join(ownDir, "root.txt")); err != nil || string(data) != "from-guest\n" {
+		t.Fatalf("host root file = (%q, %v), want the text of the guest", data, err)
+	}
+	probeOut.Reset()
+	probeErr.Reset()
+	code = executeCLI(context.Background(), []string{
 		"exec", "-S", sockPath, "-u", "2000:1023", "-e", "GODEBUG=asyncpreemptoff=1", "--",
 		"/bin/probe", "create", "/mnt/own/sub/new.txt", "/mnt/own/sub", "/mnt/own",
 	}, nil, &probeOut, &probeErr)

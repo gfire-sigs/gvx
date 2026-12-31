@@ -819,9 +819,10 @@ func (s *Sandbox) applyMountRemove(target string, detach bool) error {
 }
 
 type streamRPCFSClient struct {
-	ctx    context.Context
-	cancel context.CancelFunc
-	stream *control.Stream
+	ctx       context.Context
+	cancel    context.CancelFunc
+	stream    *control.Stream
+	rootAttrs *rpcfs.RootAttributes
 
 	nextID        atomic.Uint64
 	mu            sync.Mutex
@@ -840,6 +841,10 @@ func newStreamRPCFSClient(parent context.Context, stream *control.Stream) *strea
 	}
 	go c.recvLoop()
 	return c
+}
+
+func (c *streamRPCFSClient) InitialRootAttrs() *rpcfs.RootAttributes {
+	return c.rootAttrs
 }
 
 func (c *streamRPCFSClient) MaxChunkBytes() int64 {
@@ -1327,6 +1332,7 @@ func (s *Sandbox) prepareMountServe(
 	s.rpcMountsMu.Unlock()
 
 	rpcClient := newStreamRPCFSClient(serveCtx, stream)
+	rpcClient.rootAttrs = (*rpcfs.RootAttributes)(req.RootAttrs)
 	ok := false
 	defer func() {
 		if !ok {
@@ -1398,6 +1404,15 @@ func (s *Sandbox) handleMountServe(ctx context.Context, stream *control.Stream, 
 	target := strings.TrimSpace(req.Target)
 	if err := validateGuestPath(target); err != nil {
 		return control.NewError(control.CodeInvalidArgument, err.Error())
+	}
+	if attrs := req.RootAttrs; attrs != nil {
+		fileType := control.LinuxSIFDIR
+		if req.SingleFile {
+			fileType = control.LinuxSIFREG
+		}
+		if attrs.Mode&^0o7777 != fileType || attrs.UID == ^uint32(0) || attrs.GID == ^uint32(0) {
+			return control.NewError(control.CodeInvalidArgument, "invalid rpcfs root attributes")
+		}
 	}
 
 	if _, _, err := s.activeKernelChecked(ctx); err != nil {

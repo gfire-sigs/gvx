@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"io"
+	"net"
 	"os"
 	"path"
 	"path/filepath"
@@ -462,6 +463,11 @@ func sendRPCFSResponse(ctx context.Context, stream *control.Stream, resp control
 	return err
 }
 
+var (
+	errRPCFSStdinClosed = errors.New("mount serve stdin closed")
+	errRPCFSStdinRead   = errors.New("read stdin")
+)
+
 func mountServeSubcommand(ctx context.Context, args []string, streams cliIO) int {
 	const cmdName = "mount serve"
 	stdout, stderr := streams.stdout, streams.stderr
@@ -507,35 +513,90 @@ func mountServeSubcommand(ctx context.Context, args []string, streams cliIO) int
 	defer root.Close()
 
 	if *exitOnStdinClose {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithCancel(ctx)
-		defer cancel()
-		go func() {
-			io.Copy(io.Discard, streams.stdin)
-			cancel()
-		}()
+		var cancel context.CancelCauseFunc
+		ctx, cancel = context.WithCancelCause(ctx)
+		defer cancel(nil)
+		if streams.stdin == nil {
+			cancel(errRPCFSStdinClosed)
+		} else {
+			go func() {
+				var b [4096]byte
+				for ctx.Err() == nil {
+					_, err := streams.stdin.Read(b[:])
+					switch {
+					case err == nil:
+						continue
+					case errors.Is(err, io.EOF), errors.Is(err, os.ErrClosed), errors.Is(err, io.ErrClosedPipe):
+						cancel(errRPCFSStdinClosed)
+					default:
+						cancel(fmt.Errorf("%w: %w", errRPCFSStdinRead, err))
+					}
+					return
+				}
+			}()
+		}
+	}
+	exit := func(err error) int {
+		if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, control.ErrConnClosed) || errors.Is(err, net.ErrClosed) {
+			cause := context.Cause(ctx)
+			if cause == errRPCFSStdinClosed {
+				return 0
+			}
+			if errors.Is(cause, errRPCFSStdinRead) {
+				err = cause
+			}
+		}
+		if err != nil {
+			return controlFail(stderr, cmdName, err)
+		}
+		return 0
 	}
 
 	client, err := target.dial(ctx, "")
 	if err != nil {
-		return controlFail(stderr, cmdName, err)
+		return exit(err)
 	}
 	defer client.Close()
+	// This command owns the connection. Closing it interrupts blocked writes.
+	stopClientClose := context.AfterFunc(ctx, func() { _ = client.Close() })
+	defer stopClientClose()
 
-	stream, err := client.OpenStream(ctx, control.MethodMountServe, control.MountServeRequest{
+	cfg := rpcfsServeConfig{
+		root:       root,
+		singleFile: singleFile,
+		leafName:   leafName,
+		readOnly:   readOnly,
+		owner:      owner,
+	}
+	req := control.MountServeRequest{
 		Target:     guestTarget,
 		ReadOnly:   readOnly,
 		Label:      absHost,
 		SingleFile: singleFile,
-	})
-	if err != nil {
-		return controlFail(stderr, cmdName, err)
 	}
-	defer stream.Close()
+	if client.HasFeature(control.FeatureRPCFSRootAttrs) {
+		e, err := cfg.stat(".")
+		if err != nil {
+			return exit(fmt.Errorf("stat host mount root: %w", err))
+		}
+		req.RootAttrs = &control.RPCFSRootAttrs{Mode: e.Mode, UID: e.UID, GID: e.GID}
+	} else if owner.uid != 0 || owner.gid != 0 || owner.umask != nil {
+		return exit(control.NewError(control.CodeUnsupported, "control server does not support mount root ownership and permissions"))
+	}
+	if err := ctx.Err(); err != nil {
+		return exit(err)
+	}
+	stream, err := client.OpenStream(ctx, control.MethodMountServe, req)
+	if err != nil {
+		return exit(err)
+	}
 
 	var resp control.MountServeResponse
 	if err := stream.WaitResponse(ctx, &resp); err != nil {
-		return controlFail(stderr, cmdName, err)
+		return exit(err)
+	}
+	if err := ctx.Err(); err != nil {
+		return exit(err)
 	}
 	mode := "rw"
 	if readOnly {
@@ -549,28 +610,17 @@ func mountServeSubcommand(ctx context.Context, args []string, streams cliIO) int
 	}
 	overhead := min(4096, maxFrameBytes/4)
 	// Bound raw read payload so base64 + JSON envelope stays below max_frame_bytes.
-	maxReadBytes := int64(max(512, ((maxFrameBytes-overhead)*3)/4))
-	maxEventBytes := max(512, maxFrameBytes-overhead)
+	cfg.maxReadBytes = int64(max(512, ((maxFrameBytes-overhead)*3)/4))
+	cfg.maxEventBytes = max(512, maxFrameBytes-overhead)
 
 	serveCtx, serveCancel := context.WithCancel(ctx)
 	defer serveCancel()
 
-	watcher := newRPCFSHostWatcher(root, singleFile, leafName, defaultRPCFSWatchInterval, defaultRPCFSMaxWatches, func(ev control.RPCFSNotifyEvent) {
+	cfg.watcher = newRPCFSHostWatcher(root, singleFile, leafName, defaultRPCFSWatchInterval, defaultRPCFSMaxWatches, func(ev control.RPCFSNotifyEvent) {
 		_ = stream.SendEvent(serveCtx, "rpcfs.notify", ev)
 	})
-	defer watcher.Close()
-
-	cfg := rpcfsServeConfig{
-		root:          root,
-		singleFile:    singleFile,
-		leafName:      leafName,
-		readOnly:      readOnly,
-		maxReadBytes:  maxReadBytes,
-		maxEventBytes: maxEventBytes,
-		watcher:       watcher,
-		owner:         owner,
-		written:       newWrittenFiles(),
-	}
+	defer cfg.watcher.Close()
+	cfg.written = newWrittenFiles()
 
 	workerLimit := min(max(runtime.GOMAXPROCS(0), 4), 16)
 	sem := make(chan struct{}, workerLimit)
@@ -629,19 +679,16 @@ func mountServeSubcommand(ctx context.Context, args []string, streams cliIO) int
 		}(req)
 	}
 	serveCancel()
+	_ = client.Close()
 	wg.Wait()
-	watcher.Close()
 
 	sendErrMu.Lock()
 	sErr := sendErr
 	sendErrMu.Unlock()
 	if sErr != nil {
-		return controlFail(stderr, cmdName, sErr)
+		return exit(sErr)
 	}
-	if recvErr != nil {
-		return controlFail(stderr, cmdName, recvErr)
-	}
-	return 0
+	return exit(recvErr)
 }
 
 func cleanRPCFSRelPath(raw string) (string, bool) {
@@ -881,6 +928,23 @@ func (cfg rpcfsServeConfig) entry(rel, name string, fi os.FileInfo, root *os.Roo
 	return e
 }
 
+func (cfg rpcfsServeConfig) stat(rel string) (control.RPCFSEntry, error) {
+	hostRel := rel
+	if cfg.singleFile {
+		hostRel = cfg.leafName
+	}
+	fi, err := cfg.root.Lstat(hostRel)
+	if err != nil {
+		return control.RPCFSEntry{}, err
+	}
+	if cfg.singleFile {
+		e := cfg.entry(hostRel, "", fi, nil)
+		e.Ino = 1
+		return e, nil
+	}
+	return cfg.entry(rel, path.Base(rel), fi, cfg.root), nil
+}
+
 // maxGuestID is the largest user or group ID. Linux uses the next number for "no change".
 const maxGuestID = 1<<32 - 2
 
@@ -974,22 +1038,10 @@ func serveRPCFSRequestWithConfig(cfg rpcfsServeConfig, req control.RPCFSRequest)
 
 	switch req.Op {
 	case "stat":
-		fi, err := root.Lstat(hostRel)
+		entry, err := cfg.stat(rel)
 		if err != nil {
 			resp.Errno = control.HostErrorToLinuxErrno(err)
 			return resp
-		}
-		name := path.Base(rel)
-		statRoot := root
-		if cfg.singleFile {
-			name = ""
-			statRoot = nil
-		}
-		entry := cfg.entry(hostRel, name, fi, statRoot)
-		if cfg.singleFile {
-			entry.Ino = 1
-		} else {
-			entry.Ino = stablePathIno(rel)
 		}
 		resp.Entry = &entry
 		return resp

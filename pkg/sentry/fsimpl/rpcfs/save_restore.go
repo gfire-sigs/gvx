@@ -324,7 +324,11 @@ func (fs *filesystem) attachClientLocked(client Client, readOnly bool, label str
 		watchDone = make(chan struct{})
 	}
 
+	attrs := initialRootAttrs(client)
 	fs.clientMu.Lock()
+	if attrs != nil {
+		fs.root.setPermissions(attrs.Mode, attrs.UID, attrs.GID)
+	}
 	fs.client = client
 	fs.watcher = wc
 	fs.clientReadOnly = readOnly
