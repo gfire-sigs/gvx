@@ -158,6 +158,8 @@ func TestAppendLayerKeepsTheConfigOfTheBase(t *testing.T) {
 	changeConfig(t, img0, func(cfg map[string]any) {
 		cfg["os.version"], cfg["other"] = "1", map[string]any{"a": "b"}
 		cfg["config"].(map[string]any)["Healthcheck"] = map[string]any{"Test": []string{"CMD", "true"}}
+		cfg["rootfs"].(map[string]any)["extension"] = "keep"
+		cfg["history"] = json.RawMessage(`[{"created_by":"ENV A=1","empty_layer":true},{"created_by":"COPY base /base","empty_layer":false,"extension":{"owner":"root"}}]`)
 	})
 	reg, cache := newFakeRegistry(t), newCache(t)
 	pullTagged(t, reg, cache, img0, "v1")
@@ -178,8 +180,13 @@ func TestAppendLayerKeepsTheConfigOfTheBase(t *testing.T) {
 			t.Errorf("%s = %s, want %s", key, a, b)
 		}
 	}
-	if history, _ := json.Marshal(after["history"]); string(history) != `[{"created_by":"rungvx image append"}]` {
-		t.Errorf("history = %s", history)
+	if got := after["rootfs"].(map[string]any)["extension"]; got != "keep" {
+		t.Errorf("rootfs extension = %v, want keep", got)
+	}
+	history, _ := json.Marshal(after["history"])
+	wantHistory := `[{"created_by":"ENV A=1","empty_layer":true},{"created_by":"COPY base /base","empty_layer":false,"extension":{"owner":"root"}},{"created_by":"rungvx image append"}]`
+	if string(history) != wantHistory {
+		t.Errorf("history = %s, want %s", history, wantHistory)
 	}
 	if again, err := cache.AppendLayer(base, layer, mustReference(t, "mine:again")); err != nil || again.ID != img.ID || again.Digest != img.Digest {
 		t.Errorf("a second call gives (%+v, %v), want the ID %s", again, err, img.ID)
@@ -205,7 +212,7 @@ func TestAppendLayerTwiceThenSave(t *testing.T) {
 	reg := newFakeRegistry(t)
 	cache = newCache(t)
 	cache.SetKeepBlobs(true)
-	pullTagged(t, reg, cache, newTestImage(t, storeArch, "A=1", layerOf(t, "base", "old")), "v1")
+	pullTagged(t, reg, cache, newTestImage(t, storeArch, "A=1", layerOf(t, "base", "old"), layerOf(t, "upper", "old")), "v1")
 	base = listImages(t, cache)[0]
 	reg.srv.Close()
 	for _, name := range []string{"one", "two"} {
@@ -224,8 +231,16 @@ func TestAppendLayerTwiceThenSave(t *testing.T) {
 	if err != nil || len(loaded) != 1 || loaded[0].ID != base.ID {
 		t.Fatalf("load gives %+v and %v, want the image %s", loaded, err, base.ID)
 	}
-	if got := find(t, other, base.ID); len(got.LayerDigests) != 3 {
-		t.Errorf("the loaded image has %d layers, want 3", len(got.LayerDigests))
+	got := find(t, other, base.ID)
+	if len(got.LayerDigests) != 4 {
+		t.Errorf("the loaded image has %d layers, want 4", len(got.LayerDigests))
+	}
+	var cfg map[string]json.RawMessage
+	if err := json.Unmarshal(got.record.Config, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if raw, ok := cfg["history"]; ok {
+		t.Errorf("the loaded image has history %s, want no history field", raw)
 	}
 }
 
@@ -343,6 +358,77 @@ func TestAppendToConfigRefusesNull(t *testing.T) {
 	}
 }
 
+func TestAppendToConfigHistory(t *testing.T) {
+	oldID, newID := digest.FromString("old"), digest.FromString("new")
+	for _, tc := range []struct {
+		name    string
+		history string
+		want    string
+	}{
+		{"absent", "", ""},
+		{"empty list", `[]`, ""},
+		{"null", `null`, ""},
+		{"not a list", `{}`, "read history"},
+		{"non-object entry", `[false]`, "must be an object"},
+		{"null entry", `[null]`, "must be an object"},
+		{"non-boolean empty layer", `[{"empty_layer":"true"}]`, "non-boolean empty_layer"},
+		{"null empty layer", `[{"empty_layer":null}]`, "non-boolean empty_layer"},
+		{"too few", `[{"empty_layer":true}]`, "0 history entries with layers for 1 layers"},
+		{"too many", `[{},{}]`, "2 history entries with layers for 1 layers"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := `{"rootfs":{"type":"layers","diff_ids":["` + oldID.String() + `"]}`
+			if tc.history != "" {
+				raw += `,"history":` + tc.history
+			}
+			out, err := appendToConfig([]byte(raw+"}"), 1, newID)
+			if tc.want != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("appendToConfig = (%s, %v), want error containing %q", out, err, tc.want)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var cfg struct {
+				History json.RawMessage `json:"history"`
+				RootFS  ocispec.RootFS  `json:"rootfs"`
+			}
+			if err := json.Unmarshal(out, &cfg); err != nil {
+				t.Fatal(err)
+			}
+			if string(cfg.History) != tc.history {
+				t.Errorf("history = %s, want %s", cfg.History, tc.history)
+			}
+			if want := []digest.Digest{oldID, newID}; !slices.Equal(cfg.RootFS.DiffIDs, want) {
+				t.Errorf("diff IDs = %v, want %v", cfg.RootFS.DiffIDs, want)
+			}
+		})
+	}
+}
+
+func TestAppendLayerRejectsInconsistentHistory(t *testing.T) {
+	img := newTestImage(t, storeArch, "A=1", layerOf(t, "base", "old"))
+	changeConfig(t, img, func(cfg map[string]any) {
+		cfg["history"] = json.RawMessage(`[{},{}]`)
+	})
+	reg, cache := newFakeRegistry(t), newCache(t)
+	pullTagged(t, reg, cache, img, "v1")
+	base := listImages(t, cache)[0]
+	target := mustReference(t, reg.ref("v1"))
+	added := layerOf(t, "added", "new")
+	if _, err := cache.AppendLayer(base, writeLayer(t, added), target); err == nil || !strings.Contains(err.Error(), "2 history entries with layers for 1 layers") {
+		t.Fatalf("AppendLayer = %v, want history count error", err)
+	}
+	if images := listImages(t, cache); len(images) != 1 || images[0].ID != base.ID || !slices.Equal(images[0].RepoTags(), base.RepoTags()) {
+		t.Errorf("the failed append changed the base tag: %+v", images)
+	}
+	if _, ok := cache.HasLayer(digest.FromBytes(added).Encoded()); ok {
+		t.Error("the failed append installed the layer")
+	}
+}
+
 // The content can change between the two reads. Then no layer goes into the cache.
 func TestAddLayerRefusesAnotherContent(t *testing.T) {
 	cache := newCache(t)
@@ -385,7 +471,7 @@ func TestFolderSourceClose(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(folder, "large"), make([]byte, 1<<20), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	src, err := openLayerSource(folder, nil)
+	src, err := newCache(t).openLayerSource(folder, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -432,6 +518,98 @@ func TestAppendLayerOfAFolder(t *testing.T) {
 	if n := tree["/system/app/a.apk"]; n != nil && string(n.content) != "app" {
 		t.Errorf("the file has the content %q", n.content)
 	}
+}
+
+func TestAppendLayerDirectoryCacheOverlap(t *testing.T) {
+	parent := t.TempDir()
+	cacheDir := filepath.Join(parent, "cache")
+	cache, err := newCacheAt(cacheDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg := newFakeRegistry(t)
+	pullTagged(t, reg, cache, newTestImage(t, storeArch, "A=1", layerOf(t, "base", "old")), "v1")
+	base := listImages(t, cache)[0]
+	original := mustReference(t, reg.ref("v1"))
+	child := filepath.Join(cacheDir, "child")
+	sibling := cacheDir + "-folder"
+	for _, dir := range []string{child, sibling} {
+		if err := os.Mkdir(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(sibling, "added"), []byte("new"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	entries := func() []string {
+		t.Helper()
+		dirs, err := os.ReadDir(cacheDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		names := make([]string, len(dirs))
+		for i, d := range dirs {
+			names[i] = d.Name()
+		}
+		return names
+	}
+	before := entries()
+	reject := func(t *testing.T, c *LayerCache, source string) {
+		t.Helper()
+		if _, err := c.AppendLayer(base, source, original); err == nil || !strings.Contains(err.Error(), "overlaps the layer cache directory") {
+			t.Fatalf("AppendLayer(%q) = %v, want a cache overlap error", source, err)
+		}
+		if after := entries(); !slices.Equal(before, after) {
+			t.Errorf("cache contents changed: %v, want %v", after, before)
+		}
+		if imgs := listImages(t, c); len(imgs) != 1 || imgs[0].ID != base.ID || !slices.Equal(imgs[0].RepoTags(), base.RepoTags()) {
+			t.Errorf("the failed append changed the base tag: %+v", imgs)
+		}
+	}
+	t.Run("equal", func(t *testing.T) { reject(t, cache, cacheDir) })
+	t.Run("above", func(t *testing.T) { reject(t, cache, parent) })
+	t.Run("below", func(t *testing.T) { reject(t, cache, child) })
+	t.Run("symlinks", func(t *testing.T) {
+		alias := filepath.Join(t.TempDir(), "alias")
+		if err := os.Symlink(parent, alias); err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skipf("cannot create symlinks: %v", err)
+			}
+			t.Fatal(err)
+		}
+		reject(t, cache, filepath.Join(alias, "cache"))
+		reject(t, cache, alias)
+		reject(t, cache, filepath.Join(alias, "cache", "child"))
+		aliasedCache, err := newCacheAt(filepath.Join(alias, "cache"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		reject(t, aliasedCache, parent)
+		reject(t, aliasedCache, child)
+
+		link := filepath.Join("..", "cache")
+		if err := os.Symlink(link, filepath.Join(sibling, "link")); err != nil {
+			t.Fatal(err)
+		}
+		target := mustReference(t, "mine:linked")
+		if _, err := cache.AppendLayer(base, filepath.Join(alias, filepath.Base(sibling)), target); err != nil {
+			t.Fatal(err)
+		}
+		_, tree := topLayer(t, cache, target)
+		if got := tree["/link"]; got == nil || got.target != filepath.ToSlash(link) {
+			t.Errorf("link into cache = %+v, want symlink to %s", got, filepath.ToSlash(link))
+		}
+	})
+	t.Run("sibling with shared prefix", func(t *testing.T) {
+		target := mustReference(t, "mine:sibling")
+		if _, err := cache.AppendLayer(base, sibling, target); err != nil {
+			t.Fatal(err)
+		}
+		_, tree := topLayer(t, cache, target)
+		if got := tree["/added"]; got == nil || string(got.content) != "new" {
+			t.Errorf("sibling layer file = %+v, want content new", got)
+		}
+	})
 }
 
 func ownedDir(name string, mode int64, uid int) tarEntry {

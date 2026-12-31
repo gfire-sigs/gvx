@@ -40,9 +40,9 @@ const (
 // AppendLayer registers a new image under target. It has the layers of base and one more layer above
 // them. The rest of the config stays the same. The cache must hold the layers of base.
 //
-// path names a tar archive, optionally gzip or zstd compressed, or a folder. The files of a folder belong
-// to root in the image, and a folder that base has keeps its owner and mode. The same base and the same
-// layer give the same image ID.
+// path names a regular tar archive, optionally gzip or zstd compressed, or a folder that does not
+// overlap the cache directory. The files of a folder belong to root in the image, and a folder that
+// base has keeps its owner and mode. The same base and the same layer give the same image ID.
 func (c *LayerCache) AppendLayer(base Image, path string, target Reference) (LoadedImage, error) {
 	if target.Tag == "" || target.Digest != "" {
 		return LoadedImage{}, fmt.Errorf("oci: the name %s of the new image must have a tag and no digest", target.Familiar())
@@ -104,29 +104,42 @@ func dockerLayerType(oci string) string {
 // stay in it.
 func appendToConfig(raw []byte, layers int, diffID digest.Digest) ([]byte, error) {
 	var cfg map[string]json.RawMessage
-	var known struct {
-		RootFS  ocispec.RootFS    `json:"rootfs"`
-		History []json.RawMessage `json:"history"`
-	}
-	if err := errors.Join(json.Unmarshal(raw, &cfg), json.Unmarshal(raw, &known)); err != nil {
+	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return nil, fmt.Errorf("oci: read the config of the image: %w", err)
 	}
 	if cfg == nil {
 		return nil, errors.New("oci: the config of the image is empty")
 	}
-	if n := len(known.RootFS.DiffIDs); n != layers {
+	var rootFS map[string]json.RawMessage
+	if b := cfg["rootfs"]; b != nil {
+		if err := json.Unmarshal(b, &rootFS); err != nil {
+			return nil, fmt.Errorf("oci: read rootfs of the image: %w", err)
+		}
+	}
+	var diffIDs []digest.Digest
+	if b := rootFS["diff_ids"]; b != nil {
+		if err := json.Unmarshal(b, &diffIDs); err != nil {
+			return nil, fmt.Errorf("oci: read diff IDs of the image: %w", err)
+		}
+	}
+	if n := len(diffIDs); n != layers {
 		return nil, fmt.Errorf("oci: the config of the image lists %d diff IDs for %d layers", n, layers)
 	}
-	known.RootFS.DiffIDs = append(known.RootFS.DiffIDs, diffID)
-	entry, err := json.Marshal(ocispec.History{CreatedBy: "rungvx image append"})
-	if err != nil {
-		return nil, fmt.Errorf("oci: encode the history of the new image: %w", err)
+	if err := appendToHistory(cfg, layers); err != nil {
+		return nil, err
 	}
-	if cfg["rootfs"], err = json.Marshal(known.RootFS); err != nil {
-		return nil, fmt.Errorf("oci: encode the layers of the new image: %w", err)
+	if rootFS == nil {
+		rootFS = make(map[string]json.RawMessage)
 	}
-	if cfg["history"], err = json.Marshal(append(known.History, entry)); err != nil {
-		return nil, fmt.Errorf("oci: encode the history of the new image: %w", err)
+	if rootFS["type"] == nil {
+		rootFS["type"] = json.RawMessage(`"layers"`)
+	}
+	var err error
+	if rootFS["diff_ids"], err = json.Marshal(append(diffIDs, diffID)); err != nil {
+		return nil, fmt.Errorf("oci: encode diff IDs of the new image: %w", err)
+	}
+	if cfg["rootfs"], err = json.Marshal(rootFS); err != nil {
+		return nil, fmt.Errorf("oci: encode rootfs of the new image: %w", err)
 	}
 	out, err := json.Marshal(cfg)
 	if err != nil {
@@ -135,9 +148,49 @@ func appendToConfig(raw []byte, layers int, diffID digest.Digest) ([]byte, error
 	return out, nil
 }
 
+func appendToHistory(cfg map[string]json.RawMessage, layers int) error {
+	raw := cfg["history"]
+	if raw == nil {
+		return nil
+	}
+	var history []json.RawMessage
+	if err := json.Unmarshal(raw, &history); err != nil {
+		return fmt.Errorf("oci: read history of the image: %w", err)
+	}
+	// An image with no history supplies no metadata for its existing layers.
+	if len(history) == 0 {
+		return nil
+	}
+	n := 0
+	for i, entry := range history {
+		var fields *struct {
+			EmptyLayer json.RawMessage `json:"empty_layer"`
+		}
+		if err := json.Unmarshal(entry, &fields); err != nil || fields == nil {
+			return fmt.Errorf("oci: history entry %d of the image must be an object", i)
+		}
+		switch string(fields.EmptyLayer) {
+		case "true":
+		case "", "false":
+			n++
+		default:
+			return fmt.Errorf("oci: history entry %d of the image has a non-boolean empty_layer", i)
+		}
+	}
+	if n != layers {
+		return fmt.Errorf("oci: the config of the image has %d history entries with layers for %d layers", n, layers)
+	}
+	var err error
+	cfg["history"], err = json.Marshal(append(history, json.RawMessage(`{"created_by":"rungvx image append"}`)))
+	if err != nil {
+		return fmt.Errorf("oci: encode the history of the new image: %w", err)
+	}
+	return nil
+}
+
 // describeLayer reads the layer at path one time. It returns the descriptor of its bytes and its diff ID.
 func (c *LayerCache) describeLayer(path string, base baseTree) (ocispec.Descriptor, digest.Digest, error) {
-	src, err := openLayerSource(path, base)
+	src, err := c.openLayerSource(path, base)
 	if err != nil {
 		return ocispec.Descriptor{}, "", err
 	}
@@ -180,7 +233,7 @@ func (c *LayerCache) addLayer(path string, base baseTree, desc ocispec.Descripto
 	if compiled && !needBlob {
 		return nil
 	}
-	src, err := openLayerSource(path, base)
+	src, err := c.openLayerSource(path, base)
 	if err != nil {
 		return err
 	}
@@ -199,19 +252,36 @@ func (c *LayerCache) addLayer(path string, base baseTree, desc ocispec.Descripto
 
 // openLayerSource opens a tar archive, or a folder as a tar archive for a layer above base. The caller must
 // close it.
-func openLayerSource(path string, base baseTree) (io.ReadCloser, error) {
+func (c *LayerCache) openLayerSource(path string, base baseTree) (io.ReadCloser, error) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil, fmt.Errorf("oci: open the layer: %w", err)
 	}
 	if !info.IsDir() {
-		f, err := os.Open(path)
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("oci: layer source %q must be a regular file or a directory", path)
+		}
+		f, err := openLayerArchive(path)
 		if err != nil {
 			return nil, fmt.Errorf("oci: open the layer: %w", err)
 		}
+		// The path can change between Stat and Open.
+		opened, err := f.Stat()
+		if err != nil {
+			_ = f.Close()
+			return nil, fmt.Errorf("oci: stat the open layer: %w", err)
+		}
+		if !opened.Mode().IsRegular() {
+			_ = f.Close()
+			return nil, fmt.Errorf("oci: layer source %q must be a regular file", path)
+		}
 		return f, nil
 	}
-	root, err := os.OpenRoot(path)
+	dir, err := c.checkLayerDirectory(path, info)
+	if err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(dir)
 	if err != nil {
 		return nil, fmt.Errorf("oci: open the layer: %w", err)
 	}
@@ -223,6 +293,64 @@ func openLayerSource(path string, base baseTree) (io.ReadCloser, error) {
 		_ = w.CloseWithError(errors.Join(err, root.Close()))
 	}()
 	return s, nil
+}
+
+func (c *LayerCache) checkLayerDirectory(path string, info fs.FileInfo) (string, error) {
+	dir, err := resolvedLayerPath(path)
+	if err != nil {
+		return "", fmt.Errorf("oci: resolve the layer directory: %w", err)
+	}
+	cache, err := resolvedLayerPath(c.dir)
+	if err != nil {
+		return "", fmt.Errorf("oci: resolve the layer cache directory: %w", err)
+	}
+	cacheInfo, err := os.Stat(cache)
+	if err != nil {
+		return "", fmt.Errorf("oci: stat the layer cache directory: %w", err)
+	}
+	for _, pair := range [...]struct {
+		parent fs.FileInfo
+		child  string
+	}{
+		{cacheInfo, dir},
+		{info, cache},
+	} {
+		overlap, err := directoryContains(pair.parent, pair.child)
+		if err != nil {
+			return "", fmt.Errorf("oci: check layer directory overlap: %w", err)
+		}
+		if overlap {
+			return "", fmt.Errorf("oci: layer directory %q overlaps the layer cache directory %q", path, c.dir)
+		}
+	}
+	return dir, nil
+}
+
+func resolvedLayerPath(path string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Abs(resolved)
+}
+
+// directoryContains compares filesystem identities because even resolved paths can spell a directory
+// differently, for example on case-insensitive filesystems or through a directory mount alias.
+func directoryContains(parent fs.FileInfo, child string) (bool, error) {
+	for {
+		info, err := os.Stat(child)
+		if err != nil {
+			return false, err
+		}
+		if os.SameFile(parent, info) {
+			return true, nil
+		}
+		next := filepath.Dir(child)
+		if next == child {
+			return false, nil
+		}
+		child = next
+	}
 }
 
 // folderSource is the tar archive of a folder. Close waits until no file of the folder is open.

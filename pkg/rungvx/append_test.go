@@ -112,6 +112,7 @@ func TestImageAppendReportsErrors(t *testing.T) {
 		{"unknown image", []string{"absent:1", folder, "mine:dev"}, 1, "no such image: absent:1"},
 		{"no layer", []string{reg.ref("v1"), filepath.Join(folder, "absent"), "mine:dev"}, 1, "open the layer"},
 		{"not a tar archive", []string{reg.ref("v1"), notTar, "mine:dev"}, 1, "tar"},
+		{"layer is the cache", []string{reg.ref("v1"), env.cacheDir, "mine:dev"}, 1, "overlaps the layer cache directory"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			res := env.appendImage(tc.args...)

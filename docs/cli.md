@@ -537,7 +537,7 @@ The layer cache lives under `%LOCALAPPDATA%\gvx\cache\layers` (Windows), `~/Libr
 | `rungvx image load` (`load`) | Import images for the target architecture from a tar archive (`-keep-blobs` supported). |
 | `rungvx image prune [-a] [-f]` | Remove dangling (or all `-a`) images and orphan layers; report reclaimed bytes. |
 
-These rules apply to the `LAYER` of `rungvx image append`:
+For `rungvx image append`, pass a regular tar file (plain, gzip or zstd) or a folder as `LAYER`. Keep the folder and the layer cache separate. Neither may contain the other, even through a path alias. The command stores symlinks inside the folder as links.
 
 | `LAYER` | Owner and mode in the new image |
 | :--- | :--- |
