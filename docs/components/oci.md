@@ -77,6 +77,6 @@ Consult [`../compatibility.md`](../compatibility.md) for host-wide limits; the i
 | :--- | :--- |
 | `pkg/oci/reference.go`, `registry.go`, `credentials.go`, `resolver.go`, `pull.go`, `push.go` | Reference parser, OCI Distribution v1.1 client, Docker credential helpers, pull/push. |
 | `pkg/oci/tar2erofs.go`, `erofs_layout.go`, `compress.go`, `limits.go` | Streaming Tar-to-EROFS compiler, 4 KiB deduplication, whiteouts, decompression caps. |
-| `pkg/oci/cache.go`, `fileid_*.go`, `store.go`, `blobs.go`, `archive.go`, `save.go`, `load.go`, `prune.go` | Layer cache index, file-identity verification, blob store, OCI/Docker tar save and load, pruning. |
+| `pkg/oci/cache.go`, `fileid_*.go`, `store.go`, `blobs.go`, `archive.go`, `save.go`, `load.go`, `append.go`, `base_tree.go`, `prune.go` | Layer cache index, file-identity verification, blob store, OCI/Docker tar save and load, images with one more layer, pruning. |
 | `pkg/gvx/hostcerts/` & `pkg/gvx/hostcacerts.go` | Cross-platform trust-store reader and upper-layer PEM injector. |
 | Tests | `pkg/oci/*_test.go`, `pkg/gvx/hostcerts/*_test.go`, `e2e/gate_m3_test.go`, `e2e/hostcacerts_e2e_test.go`. |

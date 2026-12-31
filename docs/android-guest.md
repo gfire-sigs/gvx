@@ -19,7 +19,7 @@ The first Android release is done when four results hold on Windows. The list gi
 | Viewer | `ggfx` and `ggwd` window that shows a VNC server of a Linux guest | Implemented in the separate module `gvx-viewer`, which is not part of this tree yet. In runs of 2026-12-21 with the Android image, the viewer showed the screen and sent two touch contacts. On 2026-12-21, the VNC guest gate with a Debian guest printed `VIEWER-GATE-OK`. |
 | Decoder start | `virgl` decoder on `ggfx`; one clear and one triangle from unmodified Mesa | Implemented on Windows with `whpx`. The worker draws the launcher of the unmodified image with this decoder. See [GPU Path on Windows](#gpu-path-on-windows). |
 | Guest GPU | Decoder behind `virtgpu.Renderer`; PRIME; WHPX blob memory | Implemented on Windows with `whpx` in the `virgl` mode, with PRIME. Blob memory and `venus` stay open on Windows. See [GPU Path on Windows](#gpu-path-on-windows). |
-| Apps | `arm64-v8a` apps through the translator of the image; Google Play services gate | Partly. `adb install` of Termux, Termux:X11, and Cromite worked in the tests of 2026-11-27 with an earlier build. In the app tests of 2026-11-28 with an earlier build, Termux ran LXQt on Termux:X11. No test covers the `arm64-v8a` install or Google Play services. |
+| Apps | `arm64-v8a` apps through the translator of the image; Google Play services gate | Partly. `adb install` of Termux, Termux:X11, and Cromite worked in the tests of 2026-11-27 with an earlier build. In the app tests of 2026-11-28 with an earlier build, Termux ran LXQt on Termux:X11. On 2026-12-30, a privileged test app from an [own image layer](#apps-in-the-image-procedural-module) worked. No test covers the `arm64-v8a` install or Google Play services. |
 
 ## Measured Results (Reference Module)
 
@@ -91,6 +91,26 @@ rungvx exec -n android /system/bin/sh -c "start"
 rungvx exec -n android /system/bin/sh -c "service check package"
 rungvx exec -n android /system/bin/sh -c "am start --windowingMode 5 -a android.settings.SETTINGS"
 ```
+
+### Apps in the Image (Procedural Module)
+
+The image contains no Google apps, and `gvx` does not supply them. The command `rungvx image append` puts a layer with your own apps above the image. The original image stays unchanged.
+
+On 2026-12-30, Android 16 started a test app from such a layer as a privileged app with the permission `INSTALL_PACKAGES`. An update with `pm install -r` kept these rights. No test covers Google Play services.
+
+> [!IMPORTANT]
+> Use the path `system/product` in the layer. `/product` is a link in the image, and the command refuses a folder in its place.
+
+1. Put each app in `layer/system/product/priv-app/NAME/NAME.apk`. Its native code must be for `x86_64`.
+2. Put the permission files and other settings of the apps in `layer/system/product/etc`.
+3. Create the image.
+
+   ```sh
+   rungvx pull redroid/redroid:16.0.0_64only-latest
+   rungvx image append redroid/redroid:16.0.0_64only-latest ./layer my/android:apps
+   ```
+
+4. Start `my/android:apps` in place of the original image.
 
 ## GPU Path on Windows
 

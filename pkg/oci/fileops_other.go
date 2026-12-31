@@ -16,12 +16,20 @@
 
 package oci
 
-import "os"
+import (
+	"os"
+	"syscall"
+)
 
 // A POSIX rename replaces a file that another process holds open, and an open
 // file never blocks a delete, so the plain calls suffice.
 
 func openShared(path string) (*os.File, error) { return os.Open(path) }
+
+// A concurrent replacement with a FIFO must not block before the caller can stat the open file.
+func openLayerArchive(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOCTTY, 0)
+}
 
 func readFileShared(path string) ([]byte, error) { return os.ReadFile(path) }
 

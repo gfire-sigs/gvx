@@ -91,7 +91,7 @@ This table maps each file in `pkg/rungvx` to its role.
 | `mount_cmd.go`, `mount_watch.go`, `mount_watch_unix.go`, `mount_watch_darwin.go`, `mount_watch_linux.go`, `mount_watch_other.go` | `mount` and the `mount serve` host watcher that polls watched paths under `os.Root`. |
 | `cp.go` | `cp` and `export`: tar streams through `fs.export` and `fs.import` with host-side path validation. |
 | `imagecmd.go`, `image_group.go`, `images.go`, `inspect.go` | Shared image flags, the `image` group, `images`, and `inspect`. |
-| `pull.go`, `push.go`, `push_auth_unix.go`, `push_auth_other.go`, `rmi.go`, `tag.go`, `save.go`, `load.go`, `login.go` | The registry and store commands: `pull`, `push`, `rmi`, `tag`, `save`, `load`, `login`, and `logout`. |
+| `pull.go`, `push.go`, `push_auth_unix.go`, `push_auth_other.go`, `rmi.go`, `tag.go`, `append.go`, `save.go`, `load.go`, `login.go` | The registry and store commands: `pull`, `push`, `rmi`, `tag`, `image append`, `save`, `load`, `login`, and `logout`. |
 | `volume.go`, `system.go` | The `volume` and `system` groups and the top-level `info`. |
 | `format.go`, `template_eval.go` | `--format` output as table, JSON, or Go template, and the template evaluator without `text/template`. |
 | `completion.go` | `completion` and the embedded bash, zsh, fish, and PowerShell scripts. |
