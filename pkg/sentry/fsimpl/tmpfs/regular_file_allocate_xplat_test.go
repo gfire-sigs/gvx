@@ -273,19 +273,21 @@ func (allocationTestPlatform) SupportsAddressSpaceIO() bool  { return false }
 func (allocationTestPlatform) MinUserAddress() hostarch.Addr { return hostarch.Addr(fallocPage) }
 func (allocationTestPlatform) MaxUserAddress() hostarch.Addr { return 0x0000_7fff_ffff_f000 }
 func (allocationTestPlatform) MapUnit() uint64               { return 0 }
+func (p allocationTestPlatform) HostBlockSize() uint64       { return p.as.blockSize }
 func (p allocationTestPlatform) NewAddressSpace(platform.AddressSpaceOptions) (platform.AddressSpace, error) {
 	return p.as, nil
 }
 
 type allocationTestAddressSpace struct {
 	platform.AddressSpace
-	onUnmap func()
+	blockSize uint64
+	onUnmap   func(hostarch.Addr, uint64)
 }
 
 func (*allocationTestAddressSpace) Release() {}
-func (as *allocationTestAddressSpace) Unmap(hostarch.Addr, uint64) {
+func (as *allocationTestAddressSpace) Unmap(addr hostarch.Addr, length uint64) {
 	if as.onUnmap != nil {
-		as.onUnmap()
+		as.onUnmap(addr, length)
 	}
 }
 
@@ -440,6 +442,42 @@ func TestFallocateInterruptedReservationRollback(t *testing.T) {
 	allocateFile(t, f, other, fallocKeep, 0, 3*fallocPage)
 }
 
+func TestFallocatePunchInsideHostBlock(t *testing.T) {
+	const block = 16 << 10
+	if fallocPage >= block {
+		t.Skip("host block must contain multiple guest pages")
+	}
+	f := newTmpfsTestMount(t, vfs.GetFilesystemOptions{})
+	fd := openFallocateFile(t, f, "hostblock", linux.O_RDWR|linux.O_CREAT)
+	defer fd.DecRef(f.ctx)
+	data := bytes.Repeat([]byte{0x47}, 3*block)
+	writeAllocation(t, f, fd, 0, data)
+	as := &allocationTestAddressSpace{blockSize: block}
+	m := newAllocationManager(t, f, as)
+	addr := mapAllocation(t, f, fd, m, uint64(len(data)), false)
+	if _, err := m.CopyIn(f.ctx, addr, data, usermem.IOOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	base := (addr + block - 1) &^ hostarch.Addr(block-1)
+	offset := uint64(base-addr) + fallocPage
+	unmapped := false
+	as.onUnmap = func(start hostarch.Addr, length uint64) {
+		unmapped = true
+		if start > base || start+hostarch.Addr(length) < base+block {
+			t.Errorf("partial platform unmap at %#x length %#x leaves punched page pending for repopulation", start, length)
+		}
+	}
+	allocateFile(t, f, fd, fallocPunch, offset, fallocPage)
+	as.onUnmap = nil
+	if !unmapped {
+		t.Fatal("punch did not invalidate the host mapping")
+	}
+	statAllocation(t, f, fd, uint64(len(data)), uint64(len(data))/fallocPage-1)
+	f.checkAllocationSeek(fd, 0, linux.SEEK_HOLE, offset, nil)
+	checkAllocationContents(t, f, fd, offset-1, []byte{0x47, 0})
+	checkAllocationContents(t, f, fd, offset+fallocPage, []byte{0x47})
+}
+
 func TestFallocatePunchMappedAliases(t *testing.T) {
 	f := newTmpfsTestMount(t, vfs.GetFilesystemOptions{})
 	fd := openFallocateFile(t, f, "mapped", linux.O_RDWR|linux.O_CREAT)
@@ -478,7 +516,7 @@ func TestFallocatePunchMappedAliases(t *testing.T) {
 	// A fault in another mapping space can translate while this space is
 	// being invalidated. At that point it must not find the old extent.
 	rf := fd.Impl().(*regularFileFD).inode().impl.(*regularFile)
-	primaryAS.onUnmap = func() {
+	primaryAS.onUnmap = func(hostarch.Addr, uint64) {
 		if off, err := rf.seekData(int64(fallocPage)); off != int64(2*fallocPage) || err != nil {
 			t.Errorf("next data during invalidation = %d, %v, want %d", off, err, 2*fallocPage)
 		}
