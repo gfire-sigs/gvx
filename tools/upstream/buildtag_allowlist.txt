@@ -20,7 +20,7 @@
 pkg/sentry/kernel/kernel.go
 pkg/sentry/arch/arch.go
 pkg/ring0/ring0.go
-pkg/sentry/vfs/vfs.go
+seam pkg/sentry/vfs/vfs.go
 pkg/sentry/fsimpl/tmpfs/tmpfs.go
 seam pkg/tcpip/tcpip.go
 seam pkg/tcpip/tcpip_state_autogen.go

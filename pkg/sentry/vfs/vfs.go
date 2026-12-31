@@ -1195,7 +1195,7 @@ func (vfs *VirtualFilesystem) DrainDentryCache(ctx context.Context, creds *auth.
 // SyncAllFilesystems has the semantics of Linux's sync(2).
 func (vfs *VirtualFilesystem) SyncAllFilesystems(ctx context.Context) error {
 	var retErr error
-	for _, fs := range vfs.GetFilesystems() {
+	for _, fs := range vfs.GetFilesystemsFunc(syncs) {
 		if err := fs.impl.Sync(ctx); err != nil && retErr == nil {
 			retErr = err
 		}
