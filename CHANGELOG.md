@@ -8,6 +8,14 @@ This file records the observable changes of each `gvx` release. The release work
 - `rungvx update` changes the link on a running sandbox with `--eth0-tx-bps`, `--eth0-rx-bps`, and `--eth0-delay`. The control protocol has the new feature `eth0_link` with the fields `eth0_tx_bps`, `eth0_rx_bps`, and `eth0_delay_usec`.
 - `-net=nat,capture=FILE` (and `Config.Eth0Capture`) records the packets of guest `eth0` in the `pcap` format, up to `1 GiB`. The record has no packets of published ports, and `rungvx` prints a warning when it ends early.
 
+## [v0.45.10042026122900] - 2026-12-31
+
+**Finish or restart workloads before upgrading.** This security update changes the checkpoint format. Older checkpoints won't load, even if the guest didn't use `io_uring`.
+
+- Asynchronous file operations retain the submitting process's credentials and namespaces until completion. Pending Linux AIO requests can finish after the submitting task exits.
+- Reads across adjacent file mappings now return the complete requested range in file order.
+- On macOS, `hvf` can map read-only EROFS image pages directly from the host file cache. If the hypervisor requires a copy, the copy stays read-only.
+
 ## [v0.45.10032026122900] - 2026-12-30
 
 - Programs such as `cat` can inspect redirected standard output on macOS without getting “Remote address changed”. Nonblocking reads on an empty pipe now report that the operation would block.
