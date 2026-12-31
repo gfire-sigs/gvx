@@ -1372,6 +1372,7 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/kernel", "pkg/sentry/syscalls/linux"}, "pkg/sentry/time", "unit tests initialize kernel Timekeeper clocks"},
 	{[]string{"pkg/sentry/fsimpl/hostfs"}, "pkg/errors", "unit tests compare errors.Error values returned by VFS"},
 	{[]string{"pkg/sentry/platform/hvf", "pkg/sentry/platform/systrap", "pkg/sentry/arch", "pkg/sentry/loader", "pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/syscalls/linux"}, "pkg/cpuid", "unit tests initialize CPUID feature sets before constructing contexts"},
+	{[]string{"pkg/sentry/platform/hvf"}, "pkg/erofs", "the guest mapping test reads a real image opened by erofs.OpenImage"},
 	{[]string{"pkg/sentry/platform/systrap", "pkg/sentry/platform/hvf", "pkg/sentry/platform/whpx"}, "pkg/sentry/pgalloc", "unit tests allocate pgalloc.MemoryFile for guest pages"},
 	{[]string{"pkg/sentry/platform/systrap", "pkg/sentry/platform/hvf", "pkg/sentry/platform/whpx"}, "pkg/sentry/usage", "pgalloc.AllocOpts requires usage.MemoryKind"},
 	{[]string{"pkg/hostlockdown"}, "pkg/seccomp", "Linux lockdown tests install a seccomp filter via Options.InstallSyscallFilter"},
