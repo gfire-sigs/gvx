@@ -16,6 +16,9 @@ package kernel
 
 import "z.gfire.dev/gvx/internal/xsys/unix"
 
+// hostReportsCPUTime is true where hostCPUTime works.
+const hostReportsCPUTime = true
+
 // hostCPUTime returns the CPU time that the host gave to this process, on all
 // threads and vCPUs, in nanoseconds. It returns false if the host does not tell.
 func hostCPUTime() (int64, bool) {

@@ -15,6 +15,9 @@
 
 package kernel
 
+// hostReportsCPUTime is true where hostCPUTime works.
+const hostReportsCPUTime = false
+
 // hostCPUTime returns false: this host does not report CPU time to the budget
 // yet, so the budget bills the wall time in which tasks run.
 func hostCPUTime() (int64, bool) { return 0, false }

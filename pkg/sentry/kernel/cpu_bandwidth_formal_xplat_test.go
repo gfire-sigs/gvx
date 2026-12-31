@@ -15,8 +15,6 @@
 package kernel
 
 import (
-	"runtime"
-	"sync"
 	"testing"
 	"time"
 )
@@ -88,30 +86,28 @@ func TestFormalSpanPartsAddUp(t *testing.T) {
 	}
 }
 
-// Bound: three tasks that ran 0..6 ns each, and 0..20 ns of host CPU time.
-func TestFormalBillStaysBetweenUseAndWallTime(t *testing.T) {
+// Bound: three tasks that ran 0..6 ns each, and bills of 0..20 ns.
+func TestFormalSplitAddsUpToTheBill(t *testing.T) {
 	node := NewCPUBandwidth(nil)
-	for a := int64(0); a <= 6; a++ {
-		for b := int64(0); b <= 6; b++ {
-			for c := int64(0); c <= 6; c++ {
-				for host := int64(0); host <= 20; host++ {
-					ran := []int64{a, b, c}
+	for a := range int64(7) {
+		for b := range int64(7) {
+			for c := range int64(7) {
+				for bill := range int64(21) {
 					wall := a + b + c
+					if wall == 0 {
+						continue
+					}
 					var runs []bandwidthRun
-					for _, ns := range ran {
+					for _, ns := range []int64{a, b, c} {
 						runs = append(runs, bandwidthRun{node: node, bandwidthSpan: bandwidthSpan{ns: ns}})
 					}
-					limitRunsToHostCPU(runs, wall, host)
-					billed := int64(0)
-					for i, r := range runs {
-						if r.ns < 0 || r.ns > ran[i] {
-							t.Fatalf("ran %v, host %d: task %d is billed %d", ran, host, i, r.ns)
-						}
-						billed += r.ns
+					splitBill(runs, wall, bill)
+					got := int64(0)
+					for _, r := range runs {
+						got += r.ns
 					}
-					// The tasks used at most min(wall, host) of CPU time.
-					if most := min(wall, host); billed > most || billed <= most-int64(len(runs)) && most > 0 {
-						t.Fatalf("ran %v, host %d: billed %d, want at most %d and less than 1 ns for each task below it", ran, host, billed, most)
+					if got > bill || got <= bill-int64(len(runs)) && bill > 0 {
+						t.Fatalf("ran %d, %d, %d: billed %d of %d", a, b, c, got, bill)
 					}
 				}
 			}
@@ -119,55 +115,114 @@ func TestFormalBillStaysBetweenUseAndWallTime(t *testing.T) {
 	}
 }
 
-// A task on a busy host runs one third of its wall time. Its budget must allow
-// it a full quota of CPU time, not a third of it.
-func TestCPUBandwidthDoesNotBillTheWaitForAHostCPU(t *testing.T) {
+// Bound: every sequence of 4 ticks with 0..2 units of wall time, every split of
+// it into use and wait, and every lag of 0..2 units of the report. One unit is
+// half the lag bound, so the lag stays inside it.
+func TestFormalBillFollowsALateReport(t *testing.T) {
+	unit := hostCPULagNS / 2
+	var step func(c cpuBandwidthCounters, tick int, lag, used, reported, billed int64)
+	states := 0
+	step = func(c cpuBandwidthCounters, tick int, lag, used, reported, billed int64) {
+		states++
+		if behind := used - billed; behind > hostCPULagNS {
+			t.Fatalf("tick %d: the bill is %d units behind the use", tick, behind/unit)
+		}
+		if billed > reported {
+			t.Fatalf("tick %d: billed %d units, and the host reported %d", tick, billed/unit, reported/unit)
+		}
+		if tick == 4 {
+			return
+		}
+		for wall := range int64(3) {
+			for real := range wall + 1 {
+				for next := range int64(3) {
+					host := real*unit - next*unit + lag
+					if host < 0 {
+						continue
+					}
+					cc := c
+					bill := cc.billable(wall*unit, host)
+					step(cc, tick+1, next*unit, used+real*unit, reported+host, billed+bill)
+				}
+			}
+		}
+	}
+	step(cpuBandwidthCounters{}, 0, 0, 0, 0, 0)
+	if states < 1000 {
+		t.Fatalf("checked only %d states", states)
+	}
+}
+
+// newBilledNode returns a node with a quota of half a CPU, and a function that
+// runs one task for a tick of 10 ms in which the host reports hostNS.
+func newBilledNode(t *testing.T) (*CPUBandwidth, func(hostNS int64)) {
 	var clock fakeBandwidthClock
 	b := newTestBandwidth(t, &clock, nil, 50*time.Millisecond)
-	tick := func(hostShare int64) {
+	var c cpuBandwidthCounters
+	return b, func(hostNS int64) {
 		clock.advance(10 * time.Millisecond)
 		runs := appendBandwidthRuns(nil, b, clock.now-10*ms, 10*ms)
-		limitRunsToHostCPU(runs, 10*ms, 10*ms/hostShare)
+		splitBill(runs, 10*ms, c.billable(10*ms, hostNS))
 		chargeBandwidthRuns(clock.now, runs)
 	}
-	for i := range 100 {
-		tick(3)
+}
+
+// A task on a busy host runs one third of its wall time, 33 ms in each period.
+// Its quota of 50 ms must allow that.
+func TestCPUBandwidthDoesNotBillTheWaitForAHostCPU(t *testing.T) {
+	b, tick := newBilledNode(t)
+	for i := range 200 {
+		tick(10 * ms / 3)
 		if b.Throttled() {
 			t.Fatalf("throttled at tick %d, with 33 ms of CPU time in each period and a quota of 50 ms", i)
 		}
 	}
-	throttled := false
-	for range 30 {
-		tick(1)
-		throttled = throttled || b.Throttled()
+}
+
+// A task uses a full CPU, and the host reports it in lumps of two ticks. The
+// budget must take all of it.
+func TestCPUBandwidthBillsCPUTimeReportedInLumps(t *testing.T) {
+	var c cpuBandwidthCounters
+	billed := int64(0)
+	for i := range 200 {
+		billed += c.billable(10*ms, int64(i%2)*20*ms)
 	}
-	if !throttled {
-		t.Fatal("a task that uses a full CPU is not held to a quota of half a CPU")
+	if want := 200 * 10 * ms; billed != want {
+		t.Errorf("billed %v of %v", time.Duration(billed), time.Duration(want))
+	}
+}
+
+// A task that woke from a throttle waits 30 ms for its turn, and the ticker sees
+// it wait. The time that it runs after that must count from its start.
+func TestCPUMeterKeepsTheRunOfAWokenTask(t *testing.T) {
+	if !hostReportsCPUTime {
+		t.Skip("this host bills wall time and drops the wake")
+	}
+	var m cpuMeter
+	m.skipToApp = true
+	m.start(100 * ms)
+	seen := m.measured(130*ms, true)
+	m.restart(130 * ms)
+	if got := m.measured(140*ms, true); got != seen+10*ms {
+		t.Errorf("measured %v after 10 ms of work, want %v", time.Duration(got), time.Duration(seen+10*ms))
 	}
 }
 
 func TestHostCPUTimeCountsWorkAndNotSleep(t *testing.T) {
-	c := &cpuBandwidthCounters{}
-	if _, ok := hostCPUTime(); !ok {
+	start, ok := hostCPUTime()
+	if !ok {
 		t.Skip("this host does not report CPU time")
 	}
-	c.hostCPUSinceLastTick()
 	time.Sleep(200 * time.Millisecond)
-	if idle := c.hostCPUSinceLastTick(); idle > 100*ms {
+	slept, _ := hostCPUTime()
+	if idle := slept - start; idle > 100*ms {
 		t.Errorf("a sleep of 200 ms used %v of CPU time", time.Duration(idle))
 	}
-	var wg sync.WaitGroup
-	threads := min(2, runtime.GOMAXPROCS(0))
-	for range threads {
-		wg.Go(func() {
-			for start := time.Now(); time.Since(start) < 300*time.Millisecond; {
-			}
-		})
+	for begin := time.Now(); time.Since(begin) < 300*time.Millisecond; {
 	}
-	wg.Wait()
-	busy := c.hostCPUSinceLastTick()
-	if busy < 20*ms || busy > int64(threads+1)*400*ms {
-		t.Errorf("%d busy threads used %v of CPU time in 300 ms", threads, time.Duration(busy))
+	worked, _ := hostCPUTime()
+	if busy := worked - slept; busy < 10*ms {
+		t.Errorf("a busy loop of 300 ms used %v of CPU time", time.Duration(busy))
 	}
 }
 

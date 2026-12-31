@@ -87,7 +87,7 @@ prove("limit invariant survives a refill", [inv, quota > 0, r <= quota], used <=
 prove("a node that does not throttle has billed at most (k+1) quotas and the slack",
       [inv, r >= -slack], used <= (k + 1) * quota + slack)
 
-# 4. Billing. In one tick the tasks of the process ran `wall` ns by the wall clock and `real` ns on
+# 4. Billing with an exact report. In one tick the tasks of the process ran `wall` ns by the wall clock and `real` ns on
 #    a CPU. The host reports `host` ns of CPU for the process, which includes the Sentry itself.
 wall, real, host = Ints("wall real host")
 tick = [real >= 0, real <= wall, real <= host]
@@ -101,14 +101,43 @@ over = Int("overhead")
 prove("a sandbox that throttles used its quota, but for the CPU time of the Sentry itself",
       tick + [over >= 0, host == real + over, r == quota, r - billed < -slack], real > quota + slack - over)
 
-# 5. The bill of the tick is split over the tasks in proportion to their wall time w1, w2, rounded down.
-w1, w2, b1, bb2, t1, t2 = Ints("w1 w2 billed1 billed2 real1 real2")
-split = [w1 >= 0, w2 >= 0, w1 + w2 == wall, wall > 0, host >= 0, host < wall,
-         is_div(b1, w1, host, wall), is_div(bb2, w2, host, wall)]
-prove("the split loses less than 1 ns for each task", split, And(b1 + bb2 <= host, b1 + bb2 > host - 2))
-prove("no task is billed more than its wall time", split, And(b1 <= w1, bb2 <= w2))
+# 5. The host reports CPU time in lumps: a running thread shows up to one scheduler quantum late. Billing
+#    min(wall, host) of each tick alone loses the late part. billable() carries the rest of both sides to
+#    the next tick, each up to `cap`. The true CPU time of the tick is r, the report runs `lag` behind.
+cap, wc, hc, lag, lag2, deficit, rt, extra = Ints("cap wallCarry hostCarry lag lag2 deficit r_tick extra")
+
+
+def least(x, y):
+    return If(x < y, x, y)
+
+
+w, h = wall + wc, host + hc
+bill = least(w, h)
+wc2, hc2 = least(w - bill, cap), least(h - bill, cap)
+carry = [cap >= 0, wc >= 0, wc <= cap, hc >= 0, hc <= cap, wall >= 0, host >= 0]
+prove("the carries stay in [0, cap]", carry, And(wc2 >= 0, wc2 <= cap, hc2 >= 0, hc2 <= cap))
+prove("a tick bills at most the host CPU time and the cap", carry, And(bill >= 0, bill <= host + cap, bill <= wall + cap))
+lossy = least(wall, host)
+witness("without the carry, a late report loses CPU time",
+        carry[0], wc == 0, hc == 0, lag == 0, lag2 > 0, rt == wall, rt > 0, host == rt - lag2, host >= 0, lossy < rt)
+# `deficit` is the true CPU time of all ticks so far less the bill of all ticks so far.
+ok = [deficit <= lag + hc, deficit <= wc, lag >= 0, lag <= cap]
+step = carry + ok + [lag2 >= 0, lag2 <= cap, rt >= 0, rt <= wall, extra >= 0, host == rt - lag2 + lag + extra]
+prove("a tick with running tasks keeps the deficit within the lag of the report", step,
+      And(deficit + rt - bill <= lag2 + hc2, deficit + rt - bill <= wc2))
+prove("a tick without running tasks keeps it too", step + [wall == 0],
+      And(deficit <= lag2 + least(hc + host, cap), deficit <= wc))
+prove("so the bill is never more than `cap` behind the CPU time that the tasks used", carry + ok, deficit <= cap)
+
+# 6. The bill of the tick is split over the tasks in proportion to their wall time w1, w2, rounded down. The
+#    bill can pass the wall time of the tick by a carry.
+w1, w2, b1, bb2, t1, t2, total = Ints("w1 w2 billed1 billed2 real1 real2 bill")
+split = [w1 >= 0, w2 >= 0, w1 + w2 == wall, wall > 0, total >= 0,
+         is_div(b1, w1, total, wall), is_div(bb2, w2, total, wall)]
+prove("the split loses less than 1 ns for each task", split, And(b1 + bb2 <= total, b1 + bb2 > total - 2))
+prove("no task is billed more than the whole bill, so the 128-bit division cannot overflow", split, And(b1 <= total, bb2 <= total))
 witness("LIMITATION: with uneven host scheduling, one cgroup can be billed less than it used",
-        w1 == 10_000_000, w2 == 10_000_000, wall == 20_000_000, host == 10_000_000, *split,
-        t1 >= 0, t2 >= 0, t1 <= w1, t2 <= w2, t1 + t2 == host, b1 < t1)
+        w1 == 10_000_000, w2 == 10_000_000, wall == 20_000_000, total == 10_000_000, *split,
+        t1 >= 0, t2 >= 0, t1 <= w1, t2 <= w2, t1 + t2 == total, b1 < t1)
 
 sys.exit(failed)

@@ -18,6 +18,7 @@ import (
 	"context"
 	"math"
 	"math/bits"
+	"runtime"
 	"sync/atomic"
 	"time"
 	"weak"
@@ -61,21 +62,54 @@ type cpuBandwidthCounters struct {
 	// lastHostCPU is the CPU time of the host process at the last tick. Only the
 	// CPU clock ticker uses it.
 	lastHostCPU int64
+
+	// wallCarry and hostCarry are the wall time and the host CPU time that the
+	// last ticks did not bill. Only the CPU clock ticker uses them.
+	wallCarry, hostCarry int64
 }
 
-// hostCPUSinceLastTick returns the CPU time that the host gave to this process
-// since the last call. The first call returns the time since the process
-// started. It returns math.MaxInt64 when the host does not tell.
+// hostCPULagNS bounds the time that the host reports late. A thread that runs
+// shows its CPU time when the host scheduler looks at it, at most one quantum of
+// 10 ms later, so the report comes in lumps.
+var hostCPULagNS = int64(runtime.NumCPU()) * 10 * int64(time.Millisecond)
+
+// billable returns the time that the budgets take for one tick, in which the
+// tasks ran wall ns by the wall clock and the host gave host ns of CPU time to
+// the process. It is the smaller of the two, so waiting for a host CPU is not
+// billed. The rest of each side carries into the next tick, up to
+// hostCPULagNS. Without the carry, the late part of a lump would be lost, and a
+// cgroup could run past its quota. A wait can be billed for at most
+// hostCPULagNS after the host becomes busy.
+//
+// The host time includes the threads of the Sentry and of other sandboxes in the
+// process, so the bill of all tasks falls behind the CPU time that they used by
+// at most hostCPULagNS. tools/formal/cpu_bandwidth.py proves these bounds.
 //
 // Preconditions: The caller must be the CPU clock ticker.
-func (c *cpuBandwidthCounters) hostCPUSinceLastTick() int64 {
+func (c *cpuBandwidthCounters) billable(wall, host int64) int64 {
+	if wall <= 0 {
+		c.hostCarry = min(c.hostCarry+host, hostCPULagNS)
+		return 0
+	}
+	w, h := wall+c.wallCarry, host+c.hostCarry
+	bill := min(w, h)
+	c.wallCarry = min(w-bill, hostCPULagNS)
+	c.hostCarry = min(h-bill, hostCPULagNS)
+	return bill
+}
+
+// billableSinceLastTick returns billable for the CPU time that the host gave to
+// this process since the last call. It returns wall if the host does not tell.
+//
+// Preconditions: The caller must be the CPU clock ticker.
+func (c *cpuBandwidthCounters) billableSinceLastTick(wall int64) int64 {
 	cpu, ok := hostCPUTime()
 	if !ok {
-		return math.MaxInt64
+		return wall
 	}
 	used := max(cpu-c.lastHostCPU, 0)
 	c.lastHostCPU = cpu
-	return used
+	return c.billable(wall, used)
 }
 
 // kernelBandwidth maps each Kernel to its counters. The map does not keep the
@@ -427,7 +461,8 @@ func (r bandwidthSpan) start(end, maxSpan int64) int64 {
 	return min(max(r.from, end-maxSpan), end)
 }
 
-// mulDiv returns a*b/c without overflow. It needs 0 <= b <= c and 0 <= a.
+// mulDiv returns a*b/c without overflow. It needs 0 <= a, 0 <= b, 0 < c, and
+// a <= c or b <= c, so that the result fits.
 func mulDiv(a, b, c int64) int64 {
 	hi, lo := bits.Mul64(uint64(a), uint64(b))
 	q, _ := bits.Div64(hi, lo, uint64(c))
@@ -451,20 +486,17 @@ func appendBandwidthRuns(runs []bandwidthRun, node *CPUBandwidth, from, ns int64
 	return runs
 }
 
-// limitRunsToHostCPU shrinks the time of the runs so that all tasks together
-// are billed at most hostCPU. The argument wall is the wall time in which the
-// tasks ran, also of the tasks without a run. The host time includes the threads
-// of the Sentry and of other sandboxes in the process, so the bill of all tasks
-// is never less than the CPU time that they used, except for less than 1 ns for
-// each run. The host does not tell which task waited, so each task gets the same
-// share: a cgroup whose tasks waited less than others is billed too little.
-// tools/formal/cpu_bandwidth.py proves these bounds.
-func limitRunsToHostCPU(runs []bandwidthRun, wall, hostCPU int64) {
-	if hostCPU >= wall {
+// splitBill changes the time of the runs so that all tasks together are billed
+// bill ns. The argument wall is the wall time in which the tasks ran, also of the
+// tasks without a run. The host does not tell which task waited, so each task
+// gets the same share: a cgroup whose tasks waited less than others is billed
+// too little. The split loses less than 1 ns for each run.
+func splitBill(runs []bandwidthRun, wall, bill int64) {
+	if bill == wall {
 		return
 	}
 	for i := range runs {
-		runs[i].ns = mulDiv(runs[i].ns, hostCPU, wall)
+		runs[i].ns = mulDiv(runs[i].ns, bill, wall)
 	}
 }
 
