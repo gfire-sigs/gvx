@@ -1517,6 +1517,8 @@ var boundaryTestExceptions = []importException{
 	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/sentry/pgalloc", "blob and VFS tests for virtgpu allocate pgalloc.MemoryFile"},
 	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/sentry/platform", "blob tests for virtgpu exercise platform.AddressSpace mappings"},
 	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/sentry/platform/hvf", "Darwin HVF tests for virtgpu map shared blobs into HVF"},
+	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/sentry/platform/systrap", "Linux systrap tests for virtgpu map imported blobs into the real systrap stub"},
+	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/cpuid", "Linux systrap tests for virtgpu initialize host CPU features before starting the systrap platform"},
 	{[]string{"ext/extensions/gpu/virtgpu"}, "pkg/sentry/uniqueid", "VFS fixtures for virtgpu provide uniqueid.Provider on test contexts"},
 	{[]string{"ext/workers/gpu-renderer-windows"}, "ext/extensions/gpu/client", "program tests drive the Windows worker through the real renderer client"},
 	{[]string{"ext/workers/gpu-renderer-windows"}, "pkg/gvx", "helper process tests start the Windows worker with the sandbox spawn of pkg/gvx"},

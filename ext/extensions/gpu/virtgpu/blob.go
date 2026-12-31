@@ -226,10 +226,33 @@ func (b *blob) Translate(ctx context.Context, required, optional memmap.Mappable
 	return ts, nil
 }
 
-// DataFD implements memmap.File.DataFD. newBlob closes the descriptor after it
-// maps the view, and hvf maps the view through MapInternal.
-func (b *blob) DataFD(memmap.FileRange) (int, error) {
-	return -1, linuxerr.ENODEV
+// DataFD implements memmap.File.DataFD. It delegates to the live imported
+// region so the Linux systrap backend can MAP_SHARED the retained CLOEXEC
+// duplicate of the sealed renderer descriptor through subprocess.MapFile.
+// newBlob closes the original renderer handle; the returned fd is the
+// importer's borrowed duplicate and the caller must not close it. Only
+// well-formed, non-empty ranges within the guest-visible size are exportable,
+// so the alignment padding above guestSize never reaches the descriptor.
+// After the last owner and page reference release the view, DataFD fails with
+// EIO instead of returning a closed descriptor. Backends without an exportable
+// fd report the historical ENODEV unsupported error.
+func (b *blob) DataFD(fr memmap.FileRange) (int, error) {
+	if !fr.WellFormed() || fr.Length() == 0 || fr.End > b.guestSize {
+		return -1, linuxerr.EINVAL
+	}
+	b.viewMu.Lock()
+	reg := b.region
+	b.viewMu.Unlock()
+	if reg == nil {
+		return -1, linuxerr.EIO
+	}
+	fd, err := reg.DataFD(fr)
+	if linuxerr.Equals(linuxerr.ENOSYS, err) {
+		// hvf and whpx map through MapInternal, and winsystrap exports a
+		// section file; those backends retain no POSIX descriptor to return.
+		return -1, linuxerr.ENODEV
+	}
+	return fd, err
 }
 
 // FD implements memmap.File.FD.
