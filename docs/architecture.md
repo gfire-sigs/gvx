@@ -526,7 +526,7 @@ An embedder can run several sandboxes in one process, so each sandbox needs its 
 | `hvf` shared VM (`vmGlobal`) | `platform/hvf` | XNU permits one VM per process; platforms reference-count it with separate page tables. |
 | Atomic copy-on-write task hook registries (`RegisterTaskExitHook`, `RegisterTaskExecHook`, `RegisterTaskPreExecHook`) | `pkg/sentry/kernel` | Lock-free snapshot dispatch (`atomic.Pointer`) with mutex-serialized registration and idempotent unregister handles; callbacks carry no guest-visible global state and dispatch against the exiting or execing `*kernel.Task`. |
 | `hostfs` watch budget (`processWatches`) | `fsimpl/hostfs` | Host descriptor limits are process-wide; all workspaces share one cap. |
-| Capability probes, `cachedHostTHP`, `memutil` arena index, `lastPIDNSID`, `hostlockdown` state, `procLockdownMu`, `extLockdownRecvMsgFD`, `extLockdownDevices`, `hostDevDirFD`, `nvproxy.hostDevDirFDPlusOne`, `nvproxy.cachedHostProbe`, `liveHelpers`, `tuning` registry, `log.SetLevel` | Respective packages | Host facts, monotonic counters, one-way lockdown serialization (`ErrLockdownActive` on incompatible spawns), pinned `/dev` descriptor for extension device grants, or `CapDebug` logging. |
+| Capability probes, `cachedHostTHP`, `memutil` arena index, `lastPIDNSID`, `hostlockdown` state, `procLockdownMu`, `lockdownOwnership`, `extLockdownRecvMsgFD`, `extLockdownDevices`, `hostDevDirFD`, `nvproxy.hostDevDirFDPlusOne`, `nvproxy.cachedHostProbe`, `liveHelpers`, `tuning` registry, `log.SetLevel` | Respective packages | Host facts, monotonic counters, one-way lockdown serialization (`ErrLockdownActive` on incompatible spawns), exclusive process lockdown ownership reservation for helper-dependent extensions (competing `applyHostLockdown` fails immediately; raw `hostlockdown.Apply` outside `pkg/gvx` is not serialized), pinned `/dev` descriptor for extension device grants, or `CapDebug` logging. |
 | `io_uring` test hooks (`test*Hook` `atomic.Pointer` variables) and `quiesceMaxPasses` (`atomic.Int32`) | `pkg/sentry/iouring` | Only package tests set them; production code leaves each hook nil and the pass bound at 16. They hold no guest-visible state. |
 | `GVX_STRACE` trace bits (`traceOnce`) | `pkg/gvx`, `pkg/sentry/strace` | The syscall tables are process-wide. The variable is read once, at the first kernel start, and applies to every later sandbox. A value that is not a list of known call names traces every call. It never fails a sandbox. |
 | Identity map of ext4lite ACL IDs (`initialUserNS`) | `fsimpl/ext4lite` | Maps each ID to itself and never changes, so no sandbox needs its own copy. |
@@ -595,12 +595,14 @@ During restore, `gvx.Restore` validates `IOUring.Enabled` equality across manife
 > [!IMPORTANT]
 > Open any new host resource in `New` or `Restore` before the lockdown stage. Resources opened afterward fail under active lockdown. See [`components/sandbox.md` Section 2.1](components/sandbox.md#21-lifecycle-of-a-fresh-sandbox-new) for `New` steps and [Section 2.5](components/sandbox.md#25-restore-path) for `Restore` differences.
 
+A `Sandbox` whose extension implements `gvx.HelperSpawnExtension` reserves process lockdown ownership in `New` before any other host setup. A competing `Sandbox` that tries to apply process lockdown gets `ErrLockdownActive` immediately instead of waiting. The reservation lasts until the owner applies lockdown successfully or finishes extension and helper teardown in `Close`. Raw `hostlockdown.Apply` calls outside `pkg/gvx` do not take this reservation and are outside that serialization boundary.
+
 | Stage | Owner | Host Resources Opened or Bound |
 | :--- | :--- | :--- |
 | Configuration | `Config.normalize` | None. An invalid configuration fails before any handle opens. |
 | Host certificates | `hostcerts.Collect` | Host trust stores, when `Config.HostCACerts` is set. |
 | Platform | `openPlatform` | Hypervisor partition or `systrap` stub host. |
-| Extensions | `openExtensions` | Helper processes and shared-memory importer. |
+| Extensions | `openExtensions` | Helper processes and shared-memory importer. A helper-dependent extension is refused before its callback under active lockdown or another owner reservation. |
 | Image | `initOCILayers` | One read-only handle per EROFS layer. |
 | Mounts | `openMounts` | `hostfs` workspaces and `ext4lite` images. |
 | Network | `initNetstack` | Published port listeners and the WireGuard UDP socket. |
@@ -727,7 +729,7 @@ The Darwin core job runs storage and runtime tests on one runner after audit and
 | `ci.yml` (`test linux/*`, `repro`, `dind-build`, `snapshot-image`) | `ubuntu-24.04`, `ubuntu-24.04-arm` | `-race` owned tests, `GVX_SYSTRAP_SUBBLOCKS=1`, offline `e2e/`, required `linux/amd64` KVM `e2e/`, SHA-256 reproducible build, local-registry `docker:dind` build, snapshot image restore in Docker. |
 | `ci.yml` (`test android/arm64 on linux/arm64`) | `ubuntu-24.04-arm` | `tools/androidprobe`, Android-path package and `ext4lite` tests (4 skipped), and offline `e2e/` through the glibc loader. |
 | `ci.yml` (`test darwin/arm64`, `windows/*`) | `macos-26`, `windows-latest`, `windows-11-arm` | Signed owned tests (`codesign-exec.sh`), real `whpx` + `winsystrap` (`windows/amd64`), `winsystrap` + shim (`windows/arm64`). |
-| `ext.yml` (`build`, `test-*`) | `ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-26`, `windows-latest` | Cross-compiles, vets, tests (`-race` and `CGO_ENABLED=0`), and repro-verifies `ext/` with `-tags ext_gpu` and `-tags ext_all`. |
+| `ext.yml` (`build`, `test-*`, `gpu-renderer*`) | `ubuntu-24.04`, `ubuntu-24.04-arm`, `macos-26`, `windows-latest` | Cross-compiles, vets, tests (`-race` and `CGO_ENABLED=0`), and repro-verifies `ext/` with `-tags ext_gpu` and `-tags ext_all`, including the `spi: 3` assertion. Linux runners build the VirGL worker with Meson from the pinned `virglrenderer` commit and run the GPU-free Meson confinement, EGL/GBM callback, and watchdog tests. `macos-26` builds the macOS worker, with Metal self-test gated on `GVX_CI_METAL=1`. |
 | `android.yml`, `linux16k.yml` | `ubuntu-24.04` (KVM), `ubuntu-24.04-arm` (QEMU) | Android 16 emulator smoke + APK launch; Debian trixie `arm64-16k` QEMU suite. |
 | `pjdfstest.yml`, `e2e-images.yml` | Linux & Windows runners | POSIX `pjdfstest` against `known-failures.txt`; weekly real-registry Docker and K3s gates. |
 | `benchmark.yml`, `release.yml` | Multi-OS runners | Longitudinal `TestE2EMicroBench` (`bench-results` branch); 9-archive SLSA-attested releases and the `ghcr.io` runtime image. |

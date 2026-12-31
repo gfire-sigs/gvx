@@ -241,7 +241,7 @@ func TestKVMDeferredMmapSeccompRuleOrder(t *testing.T) {
 		}
 		rules, denyRules := config.Rules(opt)
 		rules.Merge(embedderRules(Config{}, false, false))
-		prog := buildSyscallFilterProgram(rules, denyRules, trapRule, config.SeccompOptions(opt))
+		prog := buildSyscallFilterProgram(rules, denyRules, trapRule, config.SeccompOptions(opt), nil)
 		insns, _, err := prog.Build()
 		if err != nil {
 			t.Fatalf("seccomp Program.Build: %v", err)
@@ -359,6 +359,7 @@ type kvmPreLockdownProbeExtension struct {
 
 func (*kvmPreLockdownProbeExtension) Name() string                 { return "kvm-prelockdown-probe" }
 func (*kvmPreLockdownProbeExtension) Validate(ValidationEnv) error { return nil }
+func (*kvmPreLockdownProbeExtension) NeedsHelperSpawn() bool       { return true }
 
 func (e *kvmPreLockdownProbeExtension) OpenPreLockdown(ctx context.Context, env PreLockdownEnv) (BoundExtension, error) {
 	if env.PlatformName != string(PlatformKVM) {

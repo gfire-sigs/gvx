@@ -7,6 +7,7 @@ This file records the observable changes of each `gvx` release. The release work
 - `-net=nat,eth0-tx-bps=N,eth0-rx-bps=N,eth0-delay=DURATION` (and `Config.Eth0Link`) simulates a slow link at guest `eth0`, such as a mobile network. The delay adds up to `10s` to each round trip. Published ports keep their speed, which is the difference from `tx-bps` and `rx-bps`.
 - `rungvx update` changes the link on a running sandbox with `--eth0-tx-bps`, `--eth0-rx-bps`, and `--eth0-delay`. The control protocol has the new feature `eth0_link` with the fields `eth0_tx_bps`, `eth0_rx_bps`, and `eth0_delay_usec`.
 - `-net=nat,capture=FILE` (and `Config.Eth0Capture`) records the packets of guest `eth0` in the `pcap` format, up to `1 GiB`. The record has no packets of published ports, and `rungvx` prints a warning when it ends early.
+- `-gpu=virgl` enables OpenGL on Linux amd64 and arm64 on KVM with a separately built EGL/GBM renderer. Linux requires usable `/dev/kvm` and explicit `--backend=kvm`; `auto` resolves to `systrap` and is rejected. The worker opens one DRM render node, `/dev/dri/renderD128` by default or `GVX_GPU_RENDER_NODE`. Required renderer context failures exit with `GVX_GPU_EXIT_INIT`, and the memory watchdog exits even when stderr is a full pipe. The Linux G3 gate selects `kvm` and skips without `/dev/kvm`. See [GPU extension options](docs/cli.md#415-gpu-extension--tags-ext_gpu).
 
 ## [v0.45.10042026122900] - 2026-12-31
 

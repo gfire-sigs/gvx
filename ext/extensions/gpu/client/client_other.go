@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build !darwin && !windows
+//go:build !darwin && !windows && (!linux || android)
 
 package gpurender
 
@@ -22,8 +22,9 @@ import (
 	"z.gfire.dev/gvx/ext/extensions/gpu/gpuproto"
 )
 
-// Client is a stub on a host that is neither darwin nor Windows. Start always
-// returns ErrUnsupported.
+// Client is a stub on a host without the POSIX or Windows transport. Start
+// always returns ErrUnsupported. Android uses this stub even though it sets the
+// linux build tag, because the Linux renderer worker is not an Android host.
 type Client struct{}
 
 // Start returns ErrUnsupported on this host.
