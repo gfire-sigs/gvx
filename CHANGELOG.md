@@ -14,6 +14,7 @@ This file records the observable changes of each `gvx` release. The release work
 ### Fixes
 
 - On macOS hosts, `cpu.max` and `--cpus` no longer charge the time in which a task waits for a host CPU. `hvf` measures the wait of each task. Sixteen busy threads under `--cpus 2` got 1.38 CPUs before and get 2.02 now.
+- `sync` no longer flushes the volume below once for each overlay, as on Linux. With 129 overlays on a volume with 20,000 cached files it took 120 ms and takes 3 ms.
 - Reads of `memory.current` and `memory.stat` no longer ask the host about nearly every page of the memory file. A scan of one cgroup among 40,000 sparse regions took 53 ms and takes 1.5 ms.
 - `fsync` and reads of a file with a writable shared mapping on `ext4lite` read each 64 KiB of the file with one host call, not 16.
 - A netfilter batch gets one datagram for each acknowledgement, as on Linux. Clients that use `github.com/google/nftables` no longer wait forever.
