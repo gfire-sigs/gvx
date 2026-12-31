@@ -22,6 +22,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -515,6 +516,20 @@ func main() {
 		}
 		fmt.Printf("EVENT mask=0x%x name=%s\n", evMask, name)
 
+	case "create":
+		if err := os.WriteFile(os.Args[2], []byte("from-guest\n"), 0o600); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		for _, name := range os.Args[2:] {
+			var st syscall.Stat_t
+			if err := syscall.Lstat(name, &st); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			fmt.Printf("%d:%d %o\n", st.Uid, st.Gid, st.Mode)
+		}
+
 	default:
 		fmt.Fprintln(os.Stderr, "unknown subcommand")
 		os.Exit(2)
@@ -732,6 +747,64 @@ func TestMountServeEndToEndSendfileReaddirInotifyAndSingleFile(t *testing.T) {
 		case <-time.After(10 * time.Second):
 			t.Fatalf("timed out waiting for single-file inotify event (out=%q err=%q)", watchOut.String(), watchErr.String())
 		}
+	}
+
+	// 5. A guest user that is not root writes to a directory that the flags give to its group.
+	ownDir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(ownDir, "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ownCtx, ownCancel := context.WithCancel(context.Background())
+	ownOut := newSyncNotifyBuffer()
+	ownErr := newSyncNotifyBuffer()
+	ownDone := make(chan struct{})
+	go func() {
+		defer close(ownDone)
+		executeCLI(ownCtx, []string{"mount", "serve", "-S", sockPath, "-uid", "1000", "-gid", "1023", "-umask", "007", ownDir + ":/mnt/own"}, nil, ownOut, ownErr)
+		fmt.Fprintln(ownOut, "Serving ended:", ownErr.String())
+	}()
+	t.Cleanup(func() {
+		ownCancel()
+		<-ownDone
+	})
+	ownOut.waitForSubstring(t, "Serving ", 10*time.Second)
+	var probeOut, probeErr bytes.Buffer
+	code := executeCLI(context.Background(), []string{
+		"exec", "-S", sockPath, "-u", "2000:1023", "-e", "GODEBUG=asyncpreemptoff=1", "--",
+		"/bin/probe", "create", "/mnt/own/sub/new.txt", "/mnt/own/sub", "/mnt/own",
+	}, nil, &probeOut, &probeErr)
+	if want := "1000:1023 100770\n1000:1023 40770\n1000:1023 40770\n"; code != 0 || probeOut.String() != want {
+		t.Fatalf("create as another user of the group = (%d, %q, %q), want %q; serve: %q", code, probeOut.String(), probeErr.String(), want, ownOut.String())
+	}
+	if data, err := os.ReadFile(filepath.Join(ownDir, "sub", "new.txt")); err != nil || string(data) != "from-guest\n" {
+		t.Fatalf("host file = (%q, %v), want the text of the guest", data, err)
+	}
+
+	// 6. The mount ends with the standard input.
+	eofIn, eofEnd := io.Pipe()
+	t.Cleanup(func() { eofEnd.Close() })
+	eofOut := newSyncNotifyBuffer()
+	go func() {
+		code := executeCLI(context.Background(), []string{"mount", "serve", "-until-eof", "-S", sockPath, ownDir + ":/mnt/eof"}, eofIn, eofOut, eofOut)
+		fmt.Fprintln(eofOut, "end with code", code)
+	}()
+	eofOut.waitForSubstring(t, "Serving ", 10*time.Second)
+	eofEnd.Close()
+	eofOut.waitForSubstring(t, "end with code 0", 10*time.Second)
+	mounts := func() string {
+		probeOut.Reset()
+		if code := executeCLI(context.Background(), []string{"mount", "ls", "-S", sockPath}, nil, &probeOut, &probeErr); code != 0 {
+			t.Fatalf("mount ls = (%d, %q)", code, probeErr.String())
+		}
+		return probeOut.String()
+	}
+	for deadline := time.Now().Add(10 * time.Second); strings.Contains(mounts(), "/mnt/eof"); time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the mount stays after the end of the input: %s", mounts())
+		}
+	}
+	if !strings.Contains(mounts(), "/mnt/own") {
+		t.Errorf("mount ls = %q, want the other mount to stay", mounts())
 	}
 
 	singleCancel()

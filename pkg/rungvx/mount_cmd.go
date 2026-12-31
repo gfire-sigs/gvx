@@ -25,6 +25,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"text/tabwriter"
@@ -64,7 +65,7 @@ func mountGroupSubcommand(ctx context.Context, args []string, streams cliIO) int
 	case "rm", "remove":
 		return mountRemoveSubcommand(ctx, args[1:], streams.stdout, streams.stderr)
 	case "serve":
-		return mountServeSubcommand(ctx, args[1:], streams.stdout, streams.stderr)
+		return mountServeSubcommand(ctx, args[1:], streams)
 	default:
 		return controlUsageError(streams.stderr, "mount", "unknown subcommand %q (want ls, add, remount, rm, or serve)", args[0])
 	}
@@ -461,24 +462,39 @@ func sendRPCFSResponse(ctx context.Context, stream *control.Stream, resp control
 	return err
 }
 
-func mountServeSubcommand(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+func mountServeSubcommand(ctx context.Context, args []string, streams cliIO) int {
 	const cmdName = "mount serve"
+	stdout, stderr := streams.stdout, streams.stderr
 	fs := newImageFlagSet(cmdName, stderr)
 	target := addControlFlags(fs, 0)
 	var readOnly bool
 	registerAlias([]string{"ro", "readonly"}, func(n string) {
 		fs.BoolVar(&readOnly, n, false, "Serve the host path read-only")
 	})
+	untilEOF := fs.Bool("until-eof", false, "End the mount when the standard input ends, so it also ends with the program that started rungvx")
+	var owner rpcfsOwner
+	fs.Func("uid", "Guest user `ID` that owns all entries (default 0)", parseUint32(&owner.uid, 10, maxGuestID))
+	fs.Func("gid", "Guest group `ID` of all entries (default 0)", parseUint32(&owner.gid, 10, maxGuestID))
+	fs.Func("umask", "Give all entries the permission bits 0777 without the bits of this octal `MASK` (default: the bits of the host)", func(s string) error {
+		owner.umask = new(uint32)
+		return parseUint32(owner.umask, 8, 0o777)(s)
+	})
 	if code, stop := parseImageFlags(fs, args); stop {
 		return code
 	}
-	if fs.NArg() != 1 {
-		return controlUsageError(stderr, cmdName, "specify HOST_PATH:GUEST_PATH")
-	}
-
-	hostPath, guestTarget, err := parseServeMountSpec(fs.Arg(0))
-	if err != nil {
-		return controlUsageError(stderr, cmdName, "%v", err)
+	hostPath, guestTarget := fs.Arg(0), fs.Arg(1)
+	var err error
+	switch fs.NArg() {
+	case 1:
+		if hostPath, guestTarget, err = parseServeMountSpec(hostPath); err != nil {
+			return controlUsageError(stderr, cmdName, "%v", err)
+		}
+	case 2:
+		if hostPath == "" || guestTarget == "" {
+			return controlUsageError(stderr, cmdName, "HOST_PATH and GUEST_PATH must not be empty")
+		}
+	default:
+		return controlUsageError(stderr, cmdName, "specify HOST_PATH:GUEST_PATH, or HOST_PATH and GUEST_PATH")
 	}
 	absHost, err := filepath.Abs(hostPath)
 	if err != nil {
@@ -489,6 +505,16 @@ func mountServeSubcommand(ctx context.Context, args []string, stdout, stderr io.
 		return controlFail(stderr, cmdName, err)
 	}
 	defer root.Close()
+
+	if *untilEOF {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		go func() {
+			io.Copy(io.Discard, streams.stdin)
+			cancel()
+		}()
+	}
 
 	client, err := target.dial(ctx, "")
 	if err != nil {
@@ -542,6 +568,8 @@ func mountServeSubcommand(ctx context.Context, args []string, stdout, stderr io.
 		maxReadBytes:  maxReadBytes,
 		maxEventBytes: maxEventBytes,
 		watcher:       watcher,
+		owner:         owner,
+		written:       newWrittenFiles(),
 	}
 
 	workerLimit := min(max(runtime.GOMAXPROCS(0), 4), 16)
@@ -652,6 +680,72 @@ func lstatRegularInRoot(root *os.Root, rel string) int {
 	default:
 		return 0
 	}
+}
+
+// writtenFiles remembers the regular files that the guest writes, so the next write of a file needs no Lstat.
+// Lstat opens the file for reading. After each change, a virus scanner on Windows then reads the file first,
+// and this takes several milliseconds. A FIFO can block at its open for writing, so other systems do not use it.
+type writtenFiles struct {
+	mu    sync.Mutex
+	files map[string]os.FileInfo // by path
+}
+
+func newWrittenFiles() *writtenFiles {
+	if runtime.GOOS != "windows" {
+		return nil
+	}
+	return new(writtenFiles)
+}
+
+// maxWrittenFiles limits the memory of writtenFiles.
+const maxWrittenFiles = 64
+
+// open opens the regular file rel for writing, or it returns a Linux errno. It follows no symlink in the last
+// part of rel, unless the symlink leads to the file that rel named at the last write.
+func (w *writtenFiles) open(root *os.Root, rel string) (*os.File, int) {
+	if known := w.get(rel); known != nil {
+		if f, err := root.OpenFile(rel, os.O_WRONLY, 0); err == nil {
+			if fi, err := f.Stat(); err == nil && os.SameFile(known, fi) {
+				return f, 0
+			}
+			_ = f.Close()
+		}
+	}
+	if errno := lstatRegularInRoot(root, rel); errno != 0 {
+		return nil, errno
+	}
+	f, err := root.OpenFile(rel, os.O_WRONLY, 0)
+	if err != nil {
+		return nil, control.HostErrorToLinuxErrno(err)
+	}
+	w.put(rel, f)
+	return f, 0
+}
+
+func (w *writtenFiles) get(rel string) os.FileInfo {
+	if w == nil {
+		return nil
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.files[rel]
+}
+
+// put remembers the open file f of rel.
+func (w *writtenFiles) put(rel string, f *os.File) {
+	if w == nil {
+		return
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.files == nil || len(w.files) >= maxWrittenFiles {
+		w.files = make(map[string]os.FileInfo)
+	}
+	w.files[rel] = fi
 }
 
 func rpcfsRelDepth(rel string) int {
@@ -776,6 +870,49 @@ type rpcfsServeConfig struct {
 	maxReadBytes  int64
 	maxEventBytes int
 	watcher       *rpcfsHostWatcher
+	owner         rpcfsOwner
+	written       *writtenFiles // nil verifies the path before each write
+}
+
+// entry describes one host file for the guest.
+func (cfg rpcfsServeConfig) entry(rel, name string, fi os.FileInfo, root *os.Root) control.RPCFSEntry {
+	e := entryFromFileInfo(rel, name, fi, root)
+	cfg.owner.apply(&e)
+	return e
+}
+
+// maxGuestID is the largest user or group ID. Linux uses the next number for "no change".
+const maxGuestID = 1<<32 - 2
+
+// rpcfsOwner is the owner that the guest sees for all entries. The host files stay unchanged.
+type rpcfsOwner struct {
+	uid, gid uint32
+	umask    *uint32 // nil keeps the permission bits of the host
+}
+
+func (o rpcfsOwner) apply(e *control.RPCFSEntry) {
+	e.UID, e.GID = o.uid, o.gid
+	if o.umask == nil || e.Mode&control.LinuxSIFMT == control.LinuxSIFLNK {
+		return
+	}
+	perm := 0o777 &^ *o.umask
+	if e.Mode&0o222 == 0 && (runtime.GOOS != "windows" || e.Mode&control.LinuxSIFMT != control.LinuxSIFDIR) {
+		// The host entry is read-only. Windows permits new files in a folder with this attribute.
+		perm &^= 0o222
+	}
+	e.Mode = e.Mode&control.LinuxSIFMT | perm
+}
+
+// parseUint32 returns a flag function that stores a number from 0 to limit in p.
+func parseUint32(p *uint32, base int, limit uint32) func(string) error {
+	return func(s string) error {
+		v, err := strconv.ParseUint(s, base, 32)
+		if err != nil || uint32(v) > limit {
+			return fmt.Errorf("want a number from 0 to %s in base %d", strconv.FormatUint(uint64(limit), base), base)
+		}
+		*p = uint32(v)
+		return nil
+	}
 }
 
 func serveRPCFSRequest(root *os.Root, readOnly bool, maxReadBytes int64, req control.RPCFSRequest) control.RPCFSResponse {
@@ -848,7 +985,7 @@ func serveRPCFSRequestWithConfig(cfg rpcfsServeConfig, req control.RPCFSRequest)
 			name = ""
 			statRoot = nil
 		}
-		entry := entryFromFileInfo(hostRel, name, fi, statRoot)
+		entry := cfg.entry(hostRel, name, fi, statRoot)
 		if cfg.singleFile {
 			entry.Ino = 1
 		} else {
@@ -895,7 +1032,7 @@ func serveRPCFSRequestWithConfig(cfg rpcfsServeConfig, req control.RPCFSRequest)
 			if err != nil {
 				continue
 			}
-			entry := entryFromFileInfo(childRel, de.Name(), fi, root)
+			entry := cfg.entry(childRel, de.Name(), fi, root)
 			encoded, mErr := json.Marshal(entry)
 			if mErr != nil {
 				continue
@@ -958,16 +1095,12 @@ func serveRPCFSRequestWithConfig(cfg rpcfsServeConfig, req control.RPCFSRequest)
 			resp.Errno = control.LinuxEINVAL
 			return resp
 		}
-		if errno := lstatRegularInRoot(root, hostRel); errno != 0 {
+		f, errno := cfg.written.open(root, hostRel)
+		if errno != 0 {
 			resp.Errno = errno
 			return resp
 		}
 		defer beginMut(rel)()
-		f, err := root.OpenFile(hostRel, os.O_WRONLY, 0)
-		if err != nil {
-			resp.Errno = control.HostErrorToLinuxErrno(err)
-			return resp
-		}
 		n, err := f.WriteAt(req.Data, req.Offset)
 		closeErr := f.Close()
 		if err != nil {
@@ -1016,7 +1149,7 @@ func serveRPCFSRequestWithConfig(cfg rpcfsServeConfig, req control.RPCFSRequest)
 			resp.Errno = control.HostErrorToLinuxErrno(err)
 			return resp
 		}
-		entry := entryFromFileInfo(rel, path.Base(rel), fi, root)
+		entry := cfg.entry(rel, path.Base(rel), fi, root)
 		resp.Entry = &entry
 		return resp
 
@@ -1036,7 +1169,7 @@ func serveRPCFSRequestWithConfig(cfg rpcfsServeConfig, req control.RPCFSRequest)
 			resp.Errno = control.HostErrorToLinuxErrno(err)
 			return resp
 		}
-		entry := entryFromFileInfo(rel, path.Base(rel), fi, root)
+		entry := cfg.entry(rel, path.Base(rel), fi, root)
 		resp.Entry = &entry
 		return resp
 
