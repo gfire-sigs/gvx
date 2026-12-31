@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build darwin
+//go:build (darwin || linux) && !android
 
 package gpurender
 
@@ -39,23 +39,14 @@ type process struct {
 	tail   *stderrTail      // last 8 sanitized stderr lines
 }
 
-// defaultDriverEnv holds the fixed driver environment variables passed to the
-// renderer child process before optional test-mode variables.
-var defaultDriverEnv []string
-
-// rendererCommandLine builds the argv and scrubbed environment of the renderer
-// child process from opts so no ambient host variable reaches the child.
+// rendererCommandLine uses the mode already resolved by Start.
 func rendererCommandLine(opts Options) (args, env []string) {
-	mode := opts.Mode
-	if mode == 0 {
-		mode = gpuproto.ModeVenus
-	}
-	args = []string{opts.Path, gpuproto.ArgMode + mode.String()}
+	args = []string{opts.Path, gpuproto.ArgMode + opts.Mode.String()}
 	if opts.MemoryLimit > 0 {
 		args = append(args, fmt.Sprintf("%s%d", gpuproto.ArgMemoryLimit, opts.MemoryLimit))
 	}
 	// Keep env non-nil so exec.Cmd does not inherit os.Environ().
-	env = append([]string{}, defaultDriverEnv...)
+	env = append([]string{}, platformDriverEnv()...)
 	needTestMode := opts.TestOps
 	if opts.StallFences {
 		args = append(args, gpuproto.ArgStallFences)
