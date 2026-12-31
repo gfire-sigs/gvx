@@ -373,10 +373,9 @@ func TestMemoryGuardLimitsTheCostOfTheBound(t *testing.T) {
 			b.interval = time.Millisecond
 			b.maxUsed = func() uint64 {
 				calls.Add(1)
-				select {
-				case <-t.Context().Done():
-				case <-time.After(tc.cost):
-				}
+				ctx, cancel := context.WithTimeout(t.Context(), tc.cost)
+				defer cancel()
+				<-ctx.Done()
 				return tc.bound
 			}
 			b.start(t)
