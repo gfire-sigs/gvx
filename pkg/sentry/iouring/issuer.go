@@ -47,6 +47,7 @@ type capturedIdentity struct {
 	pidns    *kernel.PIDNamespace
 	utsns    *kernel.UTSNamespace
 	ipcns    *kernel.IPCNamespace
+	cgroupns *kernel.CgroupNamespace
 	netns    *inet.Namespace
 	creds    *auth.Credentials
 	mm       *mm.MemoryManager
@@ -60,17 +61,18 @@ type capturedIdentity struct {
 	tgid     int32
 	umask    uint32
 
-	hasMM    bool
-	hasFD    bool
-	hasFS    bool
-	hasMntNS bool
-	hasUTSNS bool
-	hasIPCNS bool
-	hasNetNS bool
+	hasMM       bool
+	hasFD       bool
+	hasFS       bool
+	hasMntNS    bool
+	hasUTSNS    bool
+	hasIPCNS    bool
+	hasNetNS    bool
+	hasCgroupNS bool
 }
 
 func (id *capturedIdentity) hasRefs() bool {
-	return id.hasMM || id.hasFD || id.hasFS || id.hasMntNS || id.hasUTSNS || id.hasIPCNS || id.hasNetNS
+	return id.hasMM || id.hasFD || id.hasFS || id.hasMntNS || id.hasUTSNS || id.hasIPCNS || id.hasNetNS || id.hasCgroupNS
 }
 
 // credContext overrides auth.CtxCredentials on a base context while delegating
@@ -117,10 +119,12 @@ func captureIdentityWithCreds(ctx context.Context, t *kernel.Task, credsOverride
 		}
 		id := capturedIdentity{
 			k:      kernel.KernelFromContext(ctx),
+			tg:     kernel.CallerThreadGroup(ctx),
 			pidns:  kernel.PIDNamespaceFromContext(ctx),
 			creds:  creds,
 			limits: limits.FromContext(ctx),
 		}
+		id.tgid, _ = auth.ThreadGroupIDFromContext(ctx)
 		if id.k != nil {
 			id.memCgID = pgalloc.MemoryCgroupIDFromContext(ctx)
 		}
@@ -131,6 +135,14 @@ func captureIdentityWithCreds(ctx context.Context, t *kernel.Task, credsOverride
 		if ipcns := kernel.IPCNamespaceFromContext(ctx); ipcns != nil {
 			id.ipcns = ipcns
 			id.hasIPCNS = true
+		}
+		if netns, _ := inet.NamespaceFromContext(ctx); netns != nil {
+			id.netns = netns
+			id.hasNetNS = true
+		}
+		if cgroupns := kernel.GetCgroupNamespaceFromContext(ctx); cgroupns != nil {
+			id.cgroupns = cgroupns
+			id.hasCgroupNS = true
 		}
 		return id, nil
 	}
@@ -161,6 +173,10 @@ func captureIdentityWithCreds(ctx context.Context, t *kernel.Task, credsOverride
 	if netns := t.GetNetworkNamespace(); netns != nil {
 		id.netns = netns
 		id.hasNetNS = true
+	}
+	if cgroupns := t.GetCgroupNamespace(); cgroupns != nil {
+		id.cgroupns = cgroupns
+		id.hasCgroupNS = true
 	}
 
 	if holdMM {
@@ -256,6 +272,11 @@ func (id *capturedIdentity) release(ctx context.Context) {
 		id.netns.DecRef(ctx)
 		id.netns = nil
 		id.hasNetNS = false
+	}
+	if id.hasCgroupNS && id.cgroupns != nil {
+		id.cgroupns.DecRef(ctx)
+		id.cgroupns = nil
+		id.hasCgroupNS = false
 	}
 }
 
@@ -424,6 +445,12 @@ func (w *workerContext) Value(key any) any {
 			return w.id.ipcns
 		}
 		return nil
+	case kernel.CtxCgroupNamespace:
+		// kernel.GetCgroupNamespaceFromContext takes the reference.
+		if w.id != nil && w.id.cgroupns != nil {
+			return w.id.cgroupns
+		}
+		return nil
 	case inet.CtxNamespace:
 		if w.id == nil || w.id.netns == nil {
 			return (*inet.Namespace)(nil)
@@ -433,6 +460,11 @@ func (w *workerContext) Value(key any) any {
 	case inet.CtxStack:
 		if w.id != nil && w.id.netns != nil {
 			return w.id.netns.Stack()
+		}
+		return nil
+	case kernel.CtxThreadGroup:
+		if w.id != nil && w.id.tg != nil {
+			return w.id.tg
 		}
 		return nil
 	case kernel.CtxCanTrace:

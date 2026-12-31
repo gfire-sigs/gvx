@@ -147,16 +147,12 @@ func (fs *filesystem) MountRootPath(ctx context.Context, vd vfs.VirtualDentry) s
 	if !ok {
 		return ""
 	}
-	var path string
-	if t := kernel.TaskFromContext(ctx); t != nil {
-		if cgns := t.CgroupNamespace(); cgns != nil {
-			path = c.PathFrom(cgns.Root())
-		}
+	cgns := kernel.CallerCgroupNamespace(ctx)
+	if cgns == nil {
+		return ""
 	}
-	if path == "" {
-		path = c.Path()
-	}
-	return path
+	defer cgns.DecRef(ctx)
+	return c.PathFrom(cgns.Root())
 }
 
 // NewInternalMount returns a disconnected mount of the cgroup2fs singleton,

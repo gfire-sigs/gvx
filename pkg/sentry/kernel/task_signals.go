@@ -523,10 +523,16 @@ func (tg *ThreadGroup) sendSignal(info *linux.SignalInfo, forced bool) error {
 // kernel/signal.c:send_signal_locked(). A nil sender is the sentry itself,
 // whose signals are always forced, analogous to Linux's SEND_SIG_PRIV.
 func (tg *ThreadGroup) signalForcedFrom(sender *Task) bool {
+	return sender == nil || tg.signalForcedFromGroup(sender.tg)
+}
+
+// signalForcedFromGroup is signalForcedFrom for a sender that is known by its
+// thread group. A nil sender is the sentry itself.
+func (tg *ThreadGroup) signalForcedFromGroup(sender *ThreadGroup) bool {
 	if sender == nil {
 		return true
 	}
-	for ns := sender.tg.pidns; ns != nil; ns = ns.parent {
+	for ns := sender.pidns; ns != nil; ns = ns.parent {
 		if ns == tg.pidns {
 			return false
 		}
