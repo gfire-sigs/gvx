@@ -222,6 +222,15 @@ func (v *volume) hasHeld() bool {
 	return v.heldBlocksTotal > 0 || v.heldInodesTotal > 0 || v.punchingTotal > 0
 }
 
+// hasRoomFor reports whether the volume has free blocks for the given number
+// of data blocks and for the extent tree to grow by one block at each level. It
+// counts neither blocks that wait for a flush nor growth of the volume.
+func (v *volume) hasRoomFor(blocks uint64) bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.freeBlocksTotal >= v.heldBlocksTotal+v.punchingTotal+blocks+maxExtentDepth
+}
+
 // writeOnce writes as much of p at off as one mapping step allows. A back write
 // stops at the current size.
 func (n *node) writeOnce(p []byte, off int64, back bool, policy allocPolicy) (int, error) {
@@ -306,8 +315,8 @@ func (n *node) writeExtentsLocked(p []byte, off, end uint64, policy allocPolicy)
 // the number of bytes that it reports. A fresh block counts as filled only when
 // the write reached its last byte. A fresh block that the failure cut short is
 // dropped, so no block stays mapped beyond the size of the file. A block that
-// was uninitialized needs no such rule: writeListLocked counts whole runs, so
-// wrote ends at a block boundary there.
+// was uninitialized needs no such rule: writeListLocked counts a failed run up
+// to its last full block, so wrote ends at a block boundary there.
 func cutAfterFailure(fresh []extent, off, wrote uint64) (keep, reported uint64) {
 	good := off + wrote
 	if good%blockSize != 0 && isFreshBlock(fresh, good/blockSize) {
@@ -535,7 +544,12 @@ func (n *node) writeListLocked(list []extent, p []byte, off uint64) (int, error)
 			return done, corrupt("inode %d block %d lost its mapping", n.ino, lblk)
 		}
 		span := min(len(p)-done, int(uint64(e.end()-lblk)*blockSize)-within)
-		if _, err := n.v.hf.WriteAt(p[done:done+span], int64(e.pbn(lblk))*blockSize+int64(within)); err != nil {
+		if w, err := n.v.hf.WriteAt(p[done:done+span], int64(e.pbn(lblk))*blockSize+int64(within)); err != nil {
+			// Count the blocks that the host took in full. The rest of the span
+			// counts as not written, as if the extent ended there.
+			if end := (within + w) / blockSize * blockSize; end > within {
+				done += end - within
+			}
 			return done, hostError(err)
 		}
 		done += span
