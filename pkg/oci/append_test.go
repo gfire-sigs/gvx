@@ -715,6 +715,20 @@ func (f lockedFS) ReadDir(name string) ([]fs.DirEntry, error) {
 	return f.MapFS.ReadDir(name)
 }
 
+func TestWriteFolderRefusesNestedCacheIdentity(t *testing.T) {
+	dir := writeFiles(t, "nested/cache/blob")
+	cache, err := os.Stat(filepath.Join(dir, "nested", "cache"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Exercise the walk independently of the preflight path checks. A bind
+	// mount exposes the same directory identity under a different name.
+	err = writeFolder(io.Discard, os.DirFS(dir), nil, cache)
+	if err == nil || !strings.Contains(err.Error(), "overlaps the layer cache directory") {
+		t.Fatalf("walking a nested cache: got %v, want overlap error", err)
+	}
+}
+
 func TestWriteFolder(t *testing.T) {
 	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
 	var out bytes.Buffer
@@ -722,7 +736,7 @@ func TestWriteFolder(t *testing.T) {
 		"d":      {Mode: fs.ModeDir | 0o755, ModTime: at},
 		"d/file": {Data: []byte("data"), Mode: 0o644, ModTime: at},
 		"d/link": {Data: []byte("file"), Mode: fs.ModeSymlink | 0o777, ModTime: at},
-	}, nil)
+	}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -759,7 +773,7 @@ func TestWriteFolderRefusals(t *testing.T) {
 		if tc.only != "" && tc.only != runtime.GOOS {
 			continue
 		}
-		if err := writeFolder(io.Discard, tc.fsys, nil); err == nil || !strings.Contains(err.Error(), tc.want) {
+		if err := writeFolder(io.Discard, tc.fsys, nil, nil); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%s gives %v, want %q", tc.name, err, tc.want)
 		}
 	}

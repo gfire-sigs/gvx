@@ -277,7 +277,7 @@ func (c *LayerCache) openLayerSource(path string, base baseTree) (io.ReadCloser,
 		}
 		return f, nil
 	}
-	dir, err := c.checkLayerDirectory(path, info)
+	dir, cacheInfo, err := c.checkLayerDirectory(path, info)
 	if err != nil {
 		return nil, err
 	}
@@ -289,24 +289,24 @@ func (c *LayerCache) openLayerSource(path string, base baseTree) (io.ReadCloser,
 	s := &folderSource{PipeReader: r, done: make(chan struct{})}
 	go func() {
 		defer close(s.done)
-		err := writeFolder(w, root.FS(), base)
+		err := writeFolder(w, root.FS(), base, cacheInfo)
 		_ = w.CloseWithError(errors.Join(err, root.Close()))
 	}()
 	return s, nil
 }
 
-func (c *LayerCache) checkLayerDirectory(path string, info fs.FileInfo) (string, error) {
+func (c *LayerCache) checkLayerDirectory(path string, info fs.FileInfo) (string, fs.FileInfo, error) {
 	dir, err := resolvedLayerPath(path)
 	if err != nil {
-		return "", fmt.Errorf("oci: resolve the layer directory: %w", err)
+		return "", nil, fmt.Errorf("oci: resolve the layer directory: %w", err)
 	}
 	cache, err := resolvedLayerPath(c.dir)
 	if err != nil {
-		return "", fmt.Errorf("oci: resolve the layer cache directory: %w", err)
+		return "", nil, fmt.Errorf("oci: resolve the layer cache directory: %w", err)
 	}
 	cacheInfo, err := os.Stat(cache)
 	if err != nil {
-		return "", fmt.Errorf("oci: stat the layer cache directory: %w", err)
+		return "", nil, fmt.Errorf("oci: stat the layer cache directory: %w", err)
 	}
 	for _, pair := range [...]struct {
 		parent fs.FileInfo
@@ -317,13 +317,13 @@ func (c *LayerCache) checkLayerDirectory(path string, info fs.FileInfo) (string,
 	} {
 		overlap, err := directoryContains(pair.parent, pair.child)
 		if err != nil {
-			return "", fmt.Errorf("oci: check layer directory overlap: %w", err)
+			return "", nil, fmt.Errorf("oci: check layer directory overlap: %w", err)
 		}
 		if overlap {
-			return "", fmt.Errorf("oci: layer directory %q overlaps the layer cache directory %q", path, c.dir)
+			return "", nil, fmt.Errorf("oci: layer directory %q overlaps the layer cache directory %q", path, c.dir)
 		}
 	}
-	return dir, nil
+	return dir, cacheInfo, nil
 }
 
 func resolvedLayerPath(path string) (string, error) {
@@ -367,13 +367,24 @@ func (s *folderSource) Close() error {
 
 // writeFolder writes the files of fsys as a tar archive. Each file belongs to root and keeps its time. A
 // folder that base has keeps the owner, the mode, and the time from there.
-func writeFolder(w io.Writer, fsys fs.FS, base baseTree) error {
+func writeFolder(w io.Writer, fsys fs.FS, base baseTree, cacheInfo fs.FileInfo) error {
 	tw := tar.NewWriter(w)
 	err := fs.WalkDir(fsys, ".", func(name string, _ fs.DirEntry, err error) error {
-		if err != nil || name == "." {
+		if err != nil {
 			return err
 		}
-		return writeFolderEntry(tw, fsys, name, base)
+		info, err := fs.Lstat(fsys, name)
+		if err != nil {
+			return err
+		}
+		// A bind mount can expose the cache below an unrelated source path.
+		if info.IsDir() && cacheInfo != nil && os.SameFile(info, cacheInfo) {
+			return fmt.Errorf("oci: %q overlaps the layer cache directory", name)
+		}
+		if name == "." {
+			return nil
+		}
+		return writeFolderEntry(tw, fsys, name, base, info)
 	})
 	if err != nil {
 		return err
@@ -381,11 +392,7 @@ func writeFolder(w io.Writer, fsys fs.FS, base baseTree) error {
 	return tw.Close()
 }
 
-func writeFolderEntry(tw *tar.Writer, fsys fs.FS, name string, base baseTree) error {
-	info, err := fs.Lstat(fsys, name) // the entry of the folder can have an old time on Windows
-	if err != nil {
-		return err
-	}
+func writeFolderEntry(tw *tar.Writer, fsys fs.FS, name string, base baseTree, info fs.FileInfo) error {
 	h := &tar.Header{Mode: layerMode(info.Mode()), ModTime: info.ModTime()}
 	if info.IsDir() {
 		old, err := base.folder(name)
