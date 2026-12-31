@@ -37,9 +37,22 @@ import (
 
 type watchTestClient struct {
 	*localRootClient
-	wmu     sync.Mutex
-	watched map[string]int
-	handler func(NotifyEvent)
+	rootAttrs *RootAttributes
+	wmu       sync.Mutex
+	watched   map[string]int
+	handler   func(NotifyEvent)
+}
+
+func (c *watchTestClient) InitialRootAttrs() *RootAttributes {
+	return c.rootAttrs
+}
+
+func (c *watchTestClient) Stat(ctx goContext.Context, rel string) (Entry, error) {
+	e, err := c.localRootClient.Stat(ctx, rel)
+	if err == nil && rel == "." && c.rootAttrs != nil {
+		e.Mode, e.UID, e.GID = c.rootAttrs.Mode, c.rootAttrs.UID, c.rootAttrs.GID
+	}
+	return e, err
 }
 
 func newWatchTestClient(root *os.Root) *watchTestClient {
@@ -134,6 +147,7 @@ func TestRPCFSSaveRestoreDetachedReconnectAndWatches(t *testing.T) {
 		t.Fatal(err)
 	}
 	cli1 := newWatchTestClient(root1)
+	cli1.rootAttrs = &RootAttributes{Mode: linux.S_IFDIR | 0o770, UID: 3000, GID: 1024}
 
 	ctx := gvcontext.Background()
 	creds := auth.NewRootCredentials(auth.NewRootUserNamespace())
@@ -242,17 +256,92 @@ func TestRPCFSSaveRestoreDetachedReconnectAndWatches(t *testing.T) {
 		t.Fatalf("detached Read err = %v, want EIO", err)
 	}
 
+	// A failed permissive reconnect must not affect a later legacy client.
+	groupCreds := auth.NewUserCredentials(2000, 1023, nil, nil, creds.UserNamespace)
+	failedRoot, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed := newWatchTestClient(failedRoot)
+	defer failed.Close()
+	failed.rootAttrs = &RootAttributes{Mode: linux.S_IFDIR | 0o770, UID: 1000, GID: 1023}
+	finish, err := restoredHandle.AttachClientPending(failed, false, "failed-reconnect")
+	if err != nil {
+		t.Fatalf("attach client before failed response: %v", err)
+	}
+	checkPendingWatch := func(client *watchTestClient) {
+		t.Helper()
+		// Force a reconciliation pass while the response is stalled. This
+		// also covers watch changes from a guest during reconnection.
+		fs := restoredHandle.fs
+		fs.clientMu.Lock()
+		wctx := fs.watchCtx
+		fs.clientMu.Unlock()
+		fs.reconcileWatches(wctx)
+		if client.hasWatch(".") {
+			t.Fatal("watch reached a client before its mount was acknowledged")
+		}
+	}
+	checkPendingWatch(failed)
+	if err := restored.vfsObj.PrepareSave(restoreCtx, vfs.PrepareSaveOptions{}); !errors.Is(err, linuxerr.EBUSY) {
+		t.Fatalf("PrepareSave during a pending reconnect = %v, want EBUSY", err)
+	}
+	finish(false)
+	if !restoredHandle.Detached() || restoredHandle.Label() != dir {
+		t.Fatalf("failed reattach left detached=%t, label=%q", restoredHandle.Detached(), restoredHandle.Label())
+	}
+
+	legacyRoot, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := &localRootClient{root: legacyRoot}
+	defer legacy.Close()
+	if err := restoredHandle.AttachClient(legacy, false, ""); err != nil {
+		t.Fatalf("legacy AttachClient: %v", err)
+	}
+	if err := restored.vfsObj.MkdirAt(restoreCtx, groupCreds, &vfs.PathOperation{
+		Root: restored.rootVD, Start: restored.rootVD, Path: fspath.Parse("/denied"),
+	}, &vfs.MkdirOptions{Mode: 0o700}); !errors.Is(err, linuxerr.EACCES) {
+		t.Fatalf("mkdir without Stat after legacy reconnect = %v, want EACCES", err)
+	}
+	savedGroupCreds := auth.NewUserCredentials(2000, 1024, nil, nil, creds.UserNamespace)
+	if err := restored.vfsObj.MkdirAt(restoreCtx, savedGroupCreds, &vfs.PathOperation{
+		Root: restored.rootVD, Start: restored.rootVD, Path: fspath.Parse("/saved-group"),
+	}, &vfs.MkdirOptions{Mode: 0o700}); err != nil {
+		t.Fatalf("mkdir as saved group after legacy reconnect: %v", err)
+	}
+	restoredHandle.DetachClient()
+
 	// Reattach a fresh WatchClient and verify open FD resumes from exact offset 6.
 	root2, err := os.OpenRoot(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cli2 := newWatchTestClient(root2)
-	if err := restoredHandle.AttachClient(cli2, false, dir); err != nil {
-		t.Fatalf("AttachClient: %v", err)
+	cli2.rootAttrs = &RootAttributes{Mode: linux.S_IFDIR | 0o770, UID: 1000, GID: 1023}
+	finish, err = restoredHandle.AttachClientPending(cli2, false, dir)
+	if err != nil {
+		t.Fatalf("AttachClientPending: %v", err)
 	}
+	checkPendingWatch(cli2)
+	finish(true)
+	if err := restored.vfsObj.PrepareSave(restoreCtx, vfs.PrepareSaveOptions{}); err != nil {
+		t.Fatalf("PrepareSave after committed reconnect: %v", err)
+	}
+	restored.vfsObj.BeforeResume(restoreCtx)
 	if restoredHandle.Detached() {
 		t.Fatal("handle still reports Detached after AttachClient")
+	}
+
+	// Create directly in the reattached root without refreshing it via Stat.
+	if err := restored.vfsObj.MkdirAt(restoreCtx, groupCreds, &vfs.PathOperation{
+		Root: restored.rootVD, Start: restored.rootVD, Path: fspath.Parse("/group-dir"),
+	}, &vfs.MkdirOptions{Mode: 0o700}); err != nil {
+		t.Fatalf("MkdirAt as reattached group: %v", err)
+	}
+	if fi, err := os.Stat(filepath.Join(dir, "group-dir")); err != nil || !fi.IsDir() {
+		t.Fatalf("host group-dir = (%v, %v), want a directory", fi, err)
 	}
 
 	tail := make([]byte, 10)
