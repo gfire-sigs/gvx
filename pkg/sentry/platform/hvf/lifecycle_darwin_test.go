@@ -17,9 +17,11 @@
 package hvf
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"os"
+	"path/filepath"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -272,6 +274,59 @@ type testFile struct {
 
 func (f *testFile) MapInternal(fr memmap.FileRange, _ hostarch.AccessType) (safemem.BlockSeq, error) {
 	return safemem.BlockSeqOf(safemem.BlockFromSafeSlice(f.mem[fr.Start:fr.End])), nil
+}
+
+// immutableTestFile reports immutable content, as an EROFS image does.
+type immutableTestFile struct {
+	testFile
+}
+
+func (*immutableTestFile) ImmutableReadOnly() bool { return true }
+
+// The Sentry maps an EROFS image with MAP_PRIVATE from a read-only descriptor.
+// The guest reads such a page in place, without a copy. A writable mapping of
+// the immutable file fails, and the file keeps its content.
+func TestImmutablePrivateFileMappingNeedsNoCopy(t *testing.T) {
+	plat := newTestPlatform(t)
+	regions := plat.vm.regions
+
+	path := filepath.Join(t.TempDir(), "image")
+	content := make([]byte, hostPageSize)
+	binary.LittleEndian.PutUint64(content, 0xfeedc0de)
+	if err := os.WriteFile(path, content, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	ro, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ro.Close()
+	mem, err := unix.Mmap(int(ro.Fd()), 0, hostPageSize, unix.PROT_READ, unix.MAP_PRIVATE)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Munmap(mem)
+
+	g := newGuest(t, plat, insnLdrX1X0, insnSVC0)
+	defer g.as.Release()
+	baseCopies := regions.copyCount()
+	file := &immutableTestFile{testFile{mem: mem}}
+	fr := memmap.FileRange{Start: 0, End: pageSize4K}
+	if err := g.as.MapFile(guestDataAddr+0x10000, file, fr, hostarch.Read, false); err != nil {
+		t.Fatalf("read-only MapFile: %v", err)
+	}
+	if got := regions.copyCount(); got != baseCopies {
+		t.Errorf("private copies = %d, want %d: the image page was copied", got, baseCopies)
+	}
+	if got, sig, err := g.read64(guestDataAddr + 0x10000); sig != nil || err != nil || got != 0xfeedc0de {
+		t.Errorf("the guest read (%#x, %v, %v), want the file content 0xfeedc0de", got, sig, err)
+	}
+	if err := g.as.MapFile(guestDataAddr+0x20000, file, fr, hostarch.ReadWrite, false); !errors.Is(err, errHostBlockRejected) {
+		t.Errorf("writable MapFile of an immutable file = %v, want errHostBlockRejected", err)
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, content) {
+		t.Errorf("the file changed after guest use (error %v)", err)
+	}
 }
 
 func TestReadOnlyFileDescriptorMappingUsesACopy(t *testing.T) {

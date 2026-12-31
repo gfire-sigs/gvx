@@ -57,7 +57,9 @@ type ChunkedFile interface {
 }
 
 // ImmutableReadOnlyFile is a memmap.File whose backing bytes never change for
-// the lifetime of the file instance (for example an EROFS image). When
+// the lifetime of the file instance (for example an EROFS image). Without
+// RegionMapConfig.SeparateReadOnly, RegionMap refuses a writable mapping of it
+// and maps it without write access. When
 // RegionMapConfig.MaxIdleCopyBytes is non-zero, Stage-2 private read-only
 // copies for an ImmutableReadOnlyFile remain cached in a bounded LRU pool
 // across AddressSpace unmaps and releases.
@@ -605,6 +607,9 @@ func (m *RegionMap) coverLocked(o *ownerRegions, f memmap.File, b HostBlock, wri
 	// gap allocation cannot evict them out from under this resolveBlocks call.
 	m.pinOverlappingLocked(o.rw, start, end, tempPins)
 	if !m.separateReadOnly || write {
+		if !m.separateReadOnly && write && o.cacheReadOnly {
+			return fmt.Errorf("%s: writable mapping of immutable host range %#x-%#x: %w", m.logPrefix, start, end, m.errRejected)
+		}
 		if o.rw.covers(start, end) {
 			return nil
 		}
@@ -617,7 +622,9 @@ func (m *RegionMap) coverLocked(o *ownerRegions, f memmap.File, b HostBlock, wri
 		}
 		mapWrite := write
 		if !m.separateReadOnly {
-			mapWrite = true
+			// Immutable bytes get no write access in Stage-2, so a private
+			// mapping of a file keeps the clean pages of the host file cache.
+			mapWrite = !o.cacheReadOnly
 		}
 		for _, gap := range o.rw.gaps(start, end) {
 			r, err := m.addLocked(o, &o.rw, b.Slice, gap[0], gap[1], write, mapWrite)

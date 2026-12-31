@@ -16,8 +16,8 @@ package erofs
 
 // ImmutableReadOnly reports that an EROFS image mapping is read-only and
 // immutable for the lifetime of the filesystem instance. Hypervisor backends
-// use this to retain Stage-2 private read-only copies in a bounded LRU cache
-// across AddressSpace releases.
+// use this to map image pages without write access. A backend that must copy
+// them retains the copies in a bounded LRU cache across AddressSpace releases.
 func (*imageMemmapFile) ImmutableReadOnly() bool { return true }
 
 // NoPosixACL reports that EROFS images never carry POSIX ACL extended

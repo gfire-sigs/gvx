@@ -50,12 +50,14 @@ type fakeMapCall struct {
 	host uintptr
 	ipa  uint64
 	size uintptr
+	// writable is the write access of a mapHost call.
+	writable bool
 }
 
-func (f *fakeStage2) mapHost(host uintptr, ipa uint64, size uintptr) error {
+func (f *fakeStage2) mapHost(host uintptr, ipa uint64, size uintptr, writable bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.maps = append(f.maps, fakeMapCall{host, ipa, size})
+	f.maps = append(f.maps, fakeMapCall{host, ipa, size, writable})
 	if f.refuse != nil && f.refuse(host) {
 		return fmt.Errorf("fake hv_vm_map: %w", errTestRefused)
 	}
@@ -321,6 +323,38 @@ func TestUnhashableFileIsNotCached(t *testing.T) {
 		t.Errorf("unmaps = %d, want 2", unmaps)
 	}
 }
+
+// The guest gets no write access to immutable memory. Other memory keeps it.
+func TestImmutableMemoryIsNotWritableInStage2(t *testing.T) {
+	be := &fakeStage2{}
+	m := newTestRegionMap(be, testIPABase+1<<30)
+	var u regionUser
+	fr := memmap.FileRange{Start: 0, End: 16 << 10}
+	immutable := &immutablePlainFile{plainFile{mem: alignedMem(16 << 10)}}
+	bs, _ := immutable.MapInternal(fr, hostarch.Read)
+	if _, err := m.resolve(&u, immutable, bs, true); !errors.Is(err, errHostBlockRejected) {
+		t.Fatalf("writable resolve of immutable memory = %v, want errHostBlockRejected", err)
+	}
+	if _, err := m.resolve(&u, immutable, bs, false); err != nil {
+		t.Fatalf("read-only resolve of immutable memory: %v", err)
+	}
+	other := &plainFile{mem: alignedMem(16 << 10)}
+	bs, _ = other.MapInternal(fr, hostarch.Read)
+	if _, err := m.resolve(&u, other, bs, false); err != nil {
+		t.Fatalf("read-only resolve of other memory: %v", err)
+	}
+	if len(be.maps) != 2 || be.maps[0].writable || !be.maps[1].writable {
+		t.Errorf("Stage-2 calls = %+v, want immutable memory without write access, then other memory with it", be.maps)
+	}
+	m.release(&u)
+}
+
+// immutablePlainFile reports immutable content, as an EROFS image does.
+type immutablePlainFile struct {
+	plainFile
+}
+
+func (*immutablePlainFile) ImmutableReadOnly() bool { return true }
 
 func TestReadOnlyMemoryGetsACopyForReadsOnly(t *testing.T) {
 	be := &fakeStage2{}
