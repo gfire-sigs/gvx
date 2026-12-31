@@ -75,6 +75,9 @@ func (t *Task) contextValue(key any, isTaskGoroutine bool) any {
 			defer t.mu.Unlock()
 		}
 		utsns := t.utsns
+		if utsns == nil {
+			return nil
+		}
 		utsns.IncRef()
 		return utsns
 	case ipc.CtxIPCNamespace:
@@ -83,6 +86,9 @@ func (t *Task) contextValue(key any, isTaskGoroutine bool) any {
 			defer t.mu.Unlock()
 		}
 		ipcns := t.ipcns
+		if ipcns == nil {
+			return nil
+		}
 		ipcns.IncRef()
 		return ipcns
 	case CtxTask:
@@ -96,24 +102,40 @@ func (t *Task) contextValue(key any, isTaskGoroutine bool) any {
 			t.mu.Lock()
 			defer t.mu.Unlock()
 		}
-		return t.FSContext().RootDirectory()
+		if fsctx := t.FSContext(); fsctx != nil {
+			return fsctx.RootDirectory()
+		}
+		return vfs.VirtualDentry{}
 	case vfs.CtxWorkingDirectory:
 		if !isTaskGoroutine {
 			t.mu.Lock()
 			defer t.mu.Unlock()
 		}
-		return t.FSContext().WorkingDirectory()
+		if fsctx := t.FSContext(); fsctx != nil {
+			return fsctx.WorkingDirectory()
+		}
+		return vfs.VirtualDentry{}
 	case vfs.CtxMountNamespace:
 		if !isTaskGoroutine {
 			t.mu.Lock()
 			defer t.mu.Unlock()
+		}
+		if t.mountNamespace == nil {
+			return nil
 		}
 		t.mountNamespace.IncRef()
 		return t.mountNamespace
 	case devutil.CtxDevGoferClient:
 		return t.k.GetDevGoferClient(t.k.ContainerName(t.containerID))
 	case inet.CtxStack:
-		return t.NetworkContext()
+		if !isTaskGoroutine {
+			t.mu.Lock()
+			defer t.mu.Unlock()
+		}
+		if t.netns == nil {
+			return nil
+		}
+		return t.netns.Stack()
 	case inet.CtxNamespaceByFD:
 		return t.NetworkNamespaceByFD
 	case ktime.CtxRealtimeClock:

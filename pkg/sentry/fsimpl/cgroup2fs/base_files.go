@@ -53,14 +53,10 @@ func (f *cgroupInterfaceFile) Open(ctx context.Context, rp *vfs.ResolvingPath, d
 	if err != nil {
 		return nil, err
 	}
-	var ns *kernel.CgroupNamespace
-	if t := kernel.TaskFromContext(ctx); t != nil {
-		ns = t.GetCgroupNamespace() // ref taken
-	}
-	fd := &interfaceFD{ns: ns}
+	fd := &interfaceFD{ns: kernel.CallerCgroupNamespace(ctx)} // ref taken
 	if err := fd.InitWithImpl(fd, rp.Mount(), d, data, f.Locks(), opts.Flags, rp.Credentials()); err != nil {
-		if ns != nil {
-			ns.DecRef(ctx)
+		if fd.ns != nil {
+			fd.ns.DecRef(ctx)
 		}
 		return nil, err
 	}
@@ -74,7 +70,8 @@ func (f *cgroupInterfaceFile) Open(ctx context.Context, rp *vfs.ResolvingPath, d
 type interfaceFD struct {
 	kernfs.DynamicBytesFD
 
-	// ns is the cgroup namespace of the task that opened this fd at open time.
+	// ns is the cgroup namespace of the caller that opened this fd at open
+	// time, or nil if that caller had none.
 	ns *kernel.CgroupNamespace
 }
 
@@ -205,14 +202,7 @@ func (cf *cgroupProcs) Generate(ctx context.Context, buf *bytes.Buffer) error {
 	if cf.c.deleted.Load() {
 		return linuxerr.ENODEV
 	}
-	var currPidns *kernel.PIDNamespace
-	if t := kernel.TaskFromContext(ctx); t != nil {
-		currPidns = t.PIDNamespace()
-	} else if k := kernel.KernelFromContext(ctx); k != nil {
-		currPidns = k.RootPIDNamespace()
-	}
-	pids := cf.c.getPIDsInNamespace(currPidns)
-	for _, pid := range pids {
+	for _, pid := range cf.c.getPIDsInNamespace(kernel.PIDNamespaceFromContext(ctx)) {
 		fmt.Fprintf(buf, "%d\n", pid)
 	}
 
@@ -240,6 +230,9 @@ func (cf *cgroupProcs) Write(ctx context.Context, fd *vfs.FileDescription, src u
 		creds = fd.Credentials()
 		if ifd, ok := fd.Impl().(*interfaceFD); ok && ifd.ns != nil {
 			nsRoot = ifd.ns.Root().(*cgroup)
+		} else if cf.c.fs.nsDelegate.Load() {
+			// No cgroup is reachable for an opener without a namespace.
+			return 0, linuxerr.ENOENT
 		}
 	} else {
 		// If fd is nil, this write originates from outside the sandbox

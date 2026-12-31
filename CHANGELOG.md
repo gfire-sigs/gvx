@@ -2,6 +2,18 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [Unreleased]
+
+- `-gpu=virgl` enables OpenGL on Linux amd64 and arm64 on KVM with a separately built EGL/GBM renderer. Linux requires usable `/dev/kvm` and explicit `--backend=kvm`; `auto` resolves to `systrap` and is rejected. The worker opens one DRM render node, `/dev/dri/renderD128` by default or `GVX_GPU_RENDER_NODE`. Required renderer context failures exit with `GVX_GPU_EXIT_INIT`, and the memory watchdog exits even when stderr is a full pipe. The Linux G3 gate selects `kvm` and skips without `/dev/kvm`. See [GPU extension options](docs/cli.md#415-gpu-extension--tags-ext_gpu).
+
+## [v0.45.10042026122900] - 2026-12-31
+
+**Finish or restart workloads before upgrading.** This security update changes the checkpoint format. Older checkpoints won't load, even if the guest didn't use `io_uring`.
+
+- Asynchronous file operations retain the submitting process's credentials and namespaces until completion. Pending Linux AIO requests can finish after the submitting task exits.
+- Reads across adjacent file mappings now return the complete requested range in file order.
+- On macOS, `hvf` can map read-only EROFS image pages directly from the host file cache. If the hypervisor requires a copy, the copy stays read-only.
+
 ## [v0.45.10032026122900] - 2026-12-30
 
 - Programs such as `cat` can inspect redirected standard output on macOS without getting “Remote address changed”. Nonblocking reads on an empty pipe now report that the operation would block.

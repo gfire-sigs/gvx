@@ -214,6 +214,7 @@ func (id *capturedIdentity) StateFields() []string {
 		"pidns",
 		"utsns",
 		"ipcns",
+		"cgroupns",
 		"netns",
 		"creds",
 		"mm",
@@ -233,6 +234,7 @@ func (id *capturedIdentity) StateFields() []string {
 		"hasUTSNS",
 		"hasIPCNS",
 		"hasNetNS",
+		"hasCgroupNS",
 	}
 }
 
@@ -246,25 +248,27 @@ func (id *capturedIdentity) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(2, &id.pidns)
 	stateSinkObject.Save(3, &id.utsns)
 	stateSinkObject.Save(4, &id.ipcns)
-	stateSinkObject.Save(5, &id.netns)
-	stateSinkObject.Save(6, &id.creds)
-	stateSinkObject.Save(7, &id.mm)
-	stateSinkObject.Save(8, &id.fdTable)
-	stateSinkObject.Save(9, &id.root)
-	stateSinkObject.Save(10, &id.wd)
-	stateSinkObject.Save(11, &id.mntns)
-	stateSinkObject.Save(12, &id.limits)
-	stateSinkObject.Save(13, &id.futexMgr)
-	stateSinkObject.SaveUint32(14, &id.memCgID)
-	stateSinkObject.SaveInt32(15, &id.tgid)
-	stateSinkObject.SaveUint32(16, &id.umask)
-	stateSinkObject.SaveBool(17, &id.hasMM)
-	stateSinkObject.SaveBool(18, &id.hasFD)
-	stateSinkObject.SaveBool(19, &id.hasFS)
-	stateSinkObject.SaveBool(20, &id.hasMntNS)
-	stateSinkObject.SaveBool(21, &id.hasUTSNS)
-	stateSinkObject.SaveBool(22, &id.hasIPCNS)
-	stateSinkObject.SaveBool(23, &id.hasNetNS)
+	stateSinkObject.Save(5, &id.cgroupns)
+	stateSinkObject.Save(6, &id.netns)
+	stateSinkObject.Save(7, &id.creds)
+	stateSinkObject.Save(8, &id.mm)
+	stateSinkObject.Save(9, &id.fdTable)
+	stateSinkObject.Save(10, &id.root)
+	stateSinkObject.Save(11, &id.wd)
+	stateSinkObject.Save(12, &id.mntns)
+	stateSinkObject.Save(13, &id.limits)
+	stateSinkObject.Save(14, &id.futexMgr)
+	stateSinkObject.SaveUint32(15, &id.memCgID)
+	stateSinkObject.SaveInt32(16, &id.tgid)
+	stateSinkObject.SaveUint32(17, &id.umask)
+	stateSinkObject.SaveBool(18, &id.hasMM)
+	stateSinkObject.SaveBool(19, &id.hasFD)
+	stateSinkObject.SaveBool(20, &id.hasFS)
+	stateSinkObject.SaveBool(21, &id.hasMntNS)
+	stateSinkObject.SaveBool(22, &id.hasUTSNS)
+	stateSinkObject.SaveBool(23, &id.hasIPCNS)
+	stateSinkObject.SaveBool(24, &id.hasNetNS)
+	stateSinkObject.SaveBool(25, &id.hasCgroupNS)
 }
 
 func (id *capturedIdentity) afterLoad(context.Context) {}
@@ -276,25 +280,27 @@ func (id *capturedIdentity) StateLoad(ctx context.Context, stateSourceObject sta
 	stateSourceObject.Load(2, &id.pidns)
 	stateSourceObject.Load(3, &id.utsns)
 	stateSourceObject.Load(4, &id.ipcns)
-	stateSourceObject.Load(5, &id.netns)
-	stateSourceObject.Load(6, &id.creds)
-	stateSourceObject.Load(7, &id.mm)
-	stateSourceObject.Load(8, &id.fdTable)
-	stateSourceObject.Load(9, &id.root)
-	stateSourceObject.Load(10, &id.wd)
-	stateSourceObject.Load(11, &id.mntns)
-	stateSourceObject.Load(12, &id.limits)
-	stateSourceObject.Load(13, &id.futexMgr)
-	stateSourceObject.LoadUint32(14, &id.memCgID)
-	stateSourceObject.LoadInt32(15, &id.tgid)
-	stateSourceObject.LoadUint32(16, &id.umask)
-	stateSourceObject.LoadBool(17, &id.hasMM)
-	stateSourceObject.LoadBool(18, &id.hasFD)
-	stateSourceObject.LoadBool(19, &id.hasFS)
-	stateSourceObject.LoadBool(20, &id.hasMntNS)
-	stateSourceObject.LoadBool(21, &id.hasUTSNS)
-	stateSourceObject.LoadBool(22, &id.hasIPCNS)
-	stateSourceObject.LoadBool(23, &id.hasNetNS)
+	stateSourceObject.Load(5, &id.cgroupns)
+	stateSourceObject.Load(6, &id.netns)
+	stateSourceObject.Load(7, &id.creds)
+	stateSourceObject.Load(8, &id.mm)
+	stateSourceObject.Load(9, &id.fdTable)
+	stateSourceObject.Load(10, &id.root)
+	stateSourceObject.Load(11, &id.wd)
+	stateSourceObject.Load(12, &id.mntns)
+	stateSourceObject.Load(13, &id.limits)
+	stateSourceObject.Load(14, &id.futexMgr)
+	stateSourceObject.LoadUint32(15, &id.memCgID)
+	stateSourceObject.LoadInt32(16, &id.tgid)
+	stateSourceObject.LoadUint32(17, &id.umask)
+	stateSourceObject.LoadBool(18, &id.hasMM)
+	stateSourceObject.LoadBool(19, &id.hasFD)
+	stateSourceObject.LoadBool(20, &id.hasFS)
+	stateSourceObject.LoadBool(21, &id.hasMntNS)
+	stateSourceObject.LoadBool(22, &id.hasUTSNS)
+	stateSourceObject.LoadBool(23, &id.hasIPCNS)
+	stateSourceObject.LoadBool(24, &id.hasNetNS)
+	stateSourceObject.LoadBool(25, &id.hasCgroupNS)
 }
 
 func (m *regionMappable) StateTypeName() string {
@@ -1370,6 +1376,7 @@ func (sp *sqPoll) StateFields() []string {
 		"creatorUTSNS",
 		"creatorIPCNS",
 		"creatorNetNS",
+		"creatorCgroupNS",
 		"creatorCreds",
 		"creatorLimits",
 		"creatorFutex",
@@ -1400,21 +1407,22 @@ func (sp *sqPoll) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(4, &sp.creatorUTSNS)
 	stateSinkObject.Save(5, &sp.creatorIPCNS)
 	stateSinkObject.Save(6, &sp.creatorNetNS)
-	stateSinkObject.Save(7, &sp.creatorCreds)
-	stateSinkObject.Save(8, &sp.creatorLimits)
-	stateSinkObject.Save(9, &sp.creatorFutex)
-	stateSinkObject.SaveUint32(10, &sp.creatorMemCgID)
-	stateSinkObject.SaveInt32(11, &sp.creatorTGID)
-	stateSinkObject.Save(12, &sp.creatorMM)
-	stateSinkObject.Save(13, &sp.creatorFDTable)
-	stateSinkObject.Save(14, &sp.creatorFSContext)
-	stateSinkObject.Save(15, &sp.creatorMntNS)
-	stateSinkObject.Save(16, &sp.dead)
-	stateSinkObject.SaveBool(17, &sp.started)
-	stateSinkObject.SaveBool(18, &sp.stopped)
-	stateSinkObject.SaveBool(19, &sp.paused)
-	stateSinkObject.SaveBool(20, &sp.capReleased)
-	stateSinkObject.Save(21, &sp.ownerTask)
+	stateSinkObject.Save(7, &sp.creatorCgroupNS)
+	stateSinkObject.Save(8, &sp.creatorCreds)
+	stateSinkObject.Save(9, &sp.creatorLimits)
+	stateSinkObject.Save(10, &sp.creatorFutex)
+	stateSinkObject.SaveUint32(11, &sp.creatorMemCgID)
+	stateSinkObject.SaveInt32(12, &sp.creatorTGID)
+	stateSinkObject.Save(13, &sp.creatorMM)
+	stateSinkObject.Save(14, &sp.creatorFDTable)
+	stateSinkObject.Save(15, &sp.creatorFSContext)
+	stateSinkObject.Save(16, &sp.creatorMntNS)
+	stateSinkObject.Save(17, &sp.dead)
+	stateSinkObject.SaveBool(18, &sp.started)
+	stateSinkObject.SaveBool(19, &sp.stopped)
+	stateSinkObject.SaveBool(20, &sp.paused)
+	stateSinkObject.SaveBool(21, &sp.capReleased)
+	stateSinkObject.Save(22, &sp.ownerTask)
 }
 
 // +checklocksignore
@@ -1426,21 +1434,22 @@ func (sp *sqPoll) StateLoad(ctx context.Context, stateSourceObject state.Source)
 	stateSourceObject.Load(4, &sp.creatorUTSNS)
 	stateSourceObject.Load(5, &sp.creatorIPCNS)
 	stateSourceObject.Load(6, &sp.creatorNetNS)
-	stateSourceObject.Load(7, &sp.creatorCreds)
-	stateSourceObject.Load(8, &sp.creatorLimits)
-	stateSourceObject.Load(9, &sp.creatorFutex)
-	stateSourceObject.LoadUint32(10, &sp.creatorMemCgID)
-	stateSourceObject.LoadInt32(11, &sp.creatorTGID)
-	stateSourceObject.Load(12, &sp.creatorMM)
-	stateSourceObject.Load(13, &sp.creatorFDTable)
-	stateSourceObject.Load(14, &sp.creatorFSContext)
-	stateSourceObject.Load(15, &sp.creatorMntNS)
-	stateSourceObject.Load(16, &sp.dead)
-	stateSourceObject.LoadBool(17, &sp.started)
-	stateSourceObject.LoadBool(18, &sp.stopped)
-	stateSourceObject.LoadBool(19, &sp.paused)
-	stateSourceObject.LoadBool(20, &sp.capReleased)
-	stateSourceObject.Load(21, &sp.ownerTask)
+	stateSourceObject.Load(7, &sp.creatorCgroupNS)
+	stateSourceObject.Load(8, &sp.creatorCreds)
+	stateSourceObject.Load(9, &sp.creatorLimits)
+	stateSourceObject.Load(10, &sp.creatorFutex)
+	stateSourceObject.LoadUint32(11, &sp.creatorMemCgID)
+	stateSourceObject.LoadInt32(12, &sp.creatorTGID)
+	stateSourceObject.Load(13, &sp.creatorMM)
+	stateSourceObject.Load(14, &sp.creatorFDTable)
+	stateSourceObject.Load(15, &sp.creatorFSContext)
+	stateSourceObject.Load(16, &sp.creatorMntNS)
+	stateSourceObject.Load(17, &sp.dead)
+	stateSourceObject.LoadBool(18, &sp.started)
+	stateSourceObject.LoadBool(19, &sp.stopped)
+	stateSourceObject.LoadBool(20, &sp.paused)
+	stateSourceObject.LoadBool(21, &sp.capReleased)
+	stateSourceObject.Load(22, &sp.ownerTask)
 	stateSourceObject.AfterLoadTo(sp)
 }
 

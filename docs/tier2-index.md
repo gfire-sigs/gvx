@@ -78,6 +78,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/fsimpl/cgroup2fs/io_xplat.go` | ioCtrl implements the cgroup v2 "io" block I/O accounting controller. |
 | `pkg/sentry/fsimpl/cgroup2fs/memory_oom_log_xplat.go` | The OOM killer of Linux writes a report to the kernel log for each kill. |
 | `pkg/sentry/fsimpl/cgroup2fs/memory_xplat.go` | This file adds two parts of the memory controller that runc, containerd, and docker read: the file memory.stat, and the enforcement of memory.max. |
+| `pkg/sentry/fsimpl/cgroup2fs/migration_xplat.go` | migrationTarget returns a task of the process that a write of pid to cgroup.procs moves, or nil if there is none. |
 | `pkg/sentry/fsimpl/cgroup2fs/pids_xplat.go` | SetRootPidsMax sets the tamper-proof sandbox-wide PID limit on the root cgroup2 pids controller of k. |
 | `pkg/sentry/fsimpl/devpts/vmin_xplat.go` | vtimeUnit is the 0.1-second step of termios c_cc\[VTIME\]. |
 | `pkg/sentry/fsimpl/erofs/blockstats_xplat.go` | The image file of an EROFS file system is a disk of the sandbox when the mount passes InternalFilesystemOptions.BlockStats. |
@@ -133,8 +134,10 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/inet/context_xplat.go` | CtxNamespace is a Context.Value key for a referenced \*Namespace carried by off-task contexts (such as io_uring workerContext). |
 | `pkg/sentry/inet/namespace_restore_xplat.go` | StackCreatorProvider is an optional interface implemented by Stack values that supply a NetworkStackCreator during namespace creation or restore. |
 | `pkg/sentry/kernel/addrhole_xplat.go` | UserAddressHoles implements platform.AddressHolePlatform. |
+| `pkg/sentry/kernel/aio_xplat.go` | aioContext wraps Task.AsyncContext with references captured at QueueAIO time. |
 | `pkg/sentry/kernel/android_xplat.go` | androidGuests holds the kernels that run an Android guest. |
 | `pkg/sentry/kernel/auth/keyset_xplat.go` | RemoveKeyrings drops each keyring in unused if the set still contains that exact key. |
+| `pkg/sentry/kernel/caller_context_xplat.go` | callerContextID is the type of the Context.Value keys in this file. |
 | `pkg/sentry/kernel/copyunit_xplat.go` | CopyUnit implements platform.CopyUnitPlatform. |
 | `pkg/sentry/kernel/cpu_bandwidth_xplat.go` | This file holds the budget of the CPU bandwidth control of cgroup v2 (cpu.max). |
 | `pkg/sentry/kernel/cpu_meter_xplat.go` | cpuMeter measures the wall time in which a task goroutine runs, in the state RunningApp or RunningSys. |

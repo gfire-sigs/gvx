@@ -176,7 +176,7 @@ Verbose output (`rungvx version -V`) appends deterministic key-value lines:
 compiler: gc
 buildmode: exe
 trimpath: true
-spi: 2
+spi: 3
 extension gpu: modes=venus,virgl
 ```
 
@@ -199,7 +199,11 @@ package gvx
 // SPIVersion increments when an exported Extension SPI contract changes.
 // Version 2 added ExtensionLockdown.HostDevices, ExtensionLockdown.DeviceFilters,
 // and KernelEnv.HostDevDirFD.
-const SPIVersion = 2
+// Version 3 changed the RecvMsgFDs grant: after lockdown core reserves each
+// descriptor number for process life and rejects close and descriptor
+// replacement on it; the extension disconnects the socket with shutdown(2)
+// instead of releasing it. Additive optional interfaces keep the same version.
+const SPIVersion = 3
 
 // Extension configures an optional host-backed capability for one Sandbox.
 // Implementations must be immutable and safe to reuse across Sandboxes.
@@ -207,6 +211,16 @@ type Extension interface {
 	Name() string
 	Validate(env ValidationEnv) error
 	OpenPreLockdown(ctx context.Context, env PreLockdownEnv) (BoundExtension, error)
+}
+
+// HelperSpawnExtension is an optional Extension interface for an extension
+// whose OpenPreLockdown can start helper processes. Core reserves process
+// lockdown ownership before calling OpenPreLockdown on such an extension, so
+// a competing sandbox cannot apply host lockdown first. Under active lockdown
+// or another owner reservation, core returns ErrLockdownActive without calling
+// OpenPreLockdown.
+type HelperSpawnExtension interface {
+	NeedsHelperSpawn() bool
 }
 
 type ValidationEnv struct {
@@ -249,7 +263,7 @@ type BoundExtension interface {
 
 Seam 1 enforces these mandatory contracts:
 
-- **Process-wide lockdown guard**: Before calling `OpenPreLockdown`, the runner reads `hostlockdown.IsLockedDown()`. When the process is locked down, `gvx.New` returns a typed `ErrLockdownActive` error if an extension needs helper spawning. It also returns that error if a requested grant (a `RecvMsgFDs` descriptor, a `HostDevices` path, or a `DeviceFilters` rule set or nvproxy capability) is absent from the recorded status. Non-spawning extensions whose grants already hold remain allowed. Record this rule in `docs/architecture.md` Section 3.12.
+- **Process-wide lockdown guard**: `gvx.New` reserves exclusive process lockdown ownership before other host setup when an extension implements `HelperSpawnExtension` and reports `NeedsHelperSpawn`. A competing sandbox that calls `applyHostLockdown` gets `ErrLockdownActive` immediately, not a blocking wait on `procLockdownMu`. The owner retains the reservation until its own apply succeeds or `Close` finishes extension and helper teardown; an owner started with `Config.DisableHostLockdown` retains it until `Close`, including when cleanup returns errors after joined resources are inert. `openExtensions` rejects a helper-dependent extension with `ErrLockdownActive` before calling `OpenPreLockdown` when the process is locked down or another owner holds the reservation. It also returns that error if a requested grant (a `RecvMsgFDs` descriptor, a `HostDevices` path, or a `DeviceFilters` rule set or nvproxy capability) is absent from the recorded status. Non-spawning extensions whose grants already hold remain allowed. Raw `hostlockdown.Apply` calls outside `pkg/gvx` bypass this reservation and are outside the supported boundary. Record this rule in `docs/architecture.md` Section 3.12.
 - **No global registry**: Callers pass extensions per sandbox via `Config.Extensions`. Core defines no `init()` extension registry.
 - **Kernel attachment order**: The runner calls `AttachKernel` once per kernel before mounting `/proc`, `/sys`, and `devtmpfs` so procfs (for example `/proc/driver/nvidia/params`) and character device nodes register on time. `KernelEnv` never exposes `*kernel.Kernel`.
 - **Immutable checkpoint policy**: Core computes checkpoint eligibility once from the bound extensions and importer usage. Both `Sandbox.Checkpoint` and `CheckpointStream` (over `-S ctl.sock` without `CheckpointDir`) enforce that cached policy, and `gvx.Restore` rejects unsupported extensions.
@@ -264,7 +278,7 @@ When `Sandbox.Close()` runs with active extensions, it first calls `unpauseForSh
 | :--- | :--- |
 | **Kernel and platform stop cleanly** | Drop importer claims (`ReleaseAll`), then call `Close(true)` on extensions in reverse open order, joining all errors. |
 | **Kernel does not stop within 30 s** | Call `Close(false)` on extensions in reverse open order, close control endpoints, retain platform, memory, and mounts, return an error, and keep `Sandbox` open for a retryable second `Close()`. |
-| **`Platform.Close` returns an error** | Call `Close(false)` on extensions in reverse open order, retain memory and mounts, and return joined errors. |
+| **`Platform.Close` returns an error** | Call `Close(false)` on extensions in reverse open order. Join remaining helpers before releasing lockdown ownership. Retain memory and mounts. Return joined errors. |
 
 Extensions must satisfy four cleanup invariants:
 
@@ -277,14 +291,14 @@ Extensions must satisfy four cleanup invariants:
 
 `pkg/gvx/shm` wraps host descriptors or Win32 sections into `ImportedRegion` values that implement `memmap.Mappable` and `memmap.File`. `pkg/gvx/shm` must never import `pkg/gvx`, because device packages consume it directly.
 
-`pkg/gvx/shm` includes the `Importer` interface, the trust contract, and per-OS importers (`import_darwin.go`, `import_linux.go`, `import_windows.go`), with `hvf` (`darwin/arm64`) as the first real producer. Each remaining backend requires a dedicated pull request alongside its first real producer.
+`pkg/gvx/shm` includes the `Importer` interface, the trust contract, and per-OS importers (`import_darwin.go`, `import_linux.go`, `import_windows.go`). `hvf` (`darwin/arm64`) was the first real producer, and Linux uses `kvm` (`linux/{amd64,arm64}`). Each remaining backend requires a dedicated pull request alongside its first real producer.
 
 | Backend | Rollout Stage | Guest Mapping Mechanism |
 | :--- | :--- | :--- |
 | **`hvf` (`darwin/arm64`)** | Stage 2 | Maps one `MAP_SHARED` view in Sentry; `MapInternal` feeds `hvcommon.RegionMap` (`hv_vm_map`). |
+| **`kvm` (`linux/{amd64,arm64}`)** | With Linux GPU producer | Maps one `MAP_SHARED` view in Sentry; `MapInternal` feeds KVM address-space mappings. |
 | **`whpx` (`windows/{amd64,arm64}`)** | With Windows GPU producer | Maps one `MapViewOfFile` view in Sentry; `MapInternal` feeds `whpx` `resolvePinnedBlocks` (`WHvMapGpaRange`). |
 | **`winsystrap` (`windows/{amd64,arm64}`)** | With Windows GPU producer | Exports `memmap.WindowsSectionFile` (`ChunkSection`) and connects it in `address_space_windows.go`. |
-| **Linux `systrap` (4K and 16K)** | With Linux producer | Retains a duplicated `FD_CLOEXEC` descriptor and returns it from `DataFD()`. |
 
 Because an untrusted host worker owns the backing memory, `pkg/gvx/shm` enforces five trust invariants on every import:
 
@@ -314,7 +328,7 @@ Extensions never supply raw BPF programs or raw Seatbelt SBPL text. Core owns ev
 | Host OS | Core Mechanism | Security Constraint |
 | :--- | :--- | :--- |
 | **Linux device grants (`pkg/gvx/extension_devices.go`, `pkg/gvx/extension_devices_linux.go`)** | `ExtensionLockdown.HostDevices` lists absolute, clean paths below `/dev`. Core pins one `O_PATH` `/dev` descriptor per process, passes it as `KernelEnv.HostDevDirFD`, grants Landlock `READ_FILE`, `WRITE_FILE`, and `IOCTL_DEV` on exactly those paths, and allows `openat(2)` relative to that descriptor only. `ExtensionLockdown.DeviceFilters` names core-owned seccomp rule sets: `nvproxy` or `nvproxy:<caps>` enables the nvproxy ioctl, `mmap`, `mremap`, and `madvise` rules. | Core refuses device grants under lockdown unless Landlock ABI v5 or later is enforced (or ABI v4 with `Config.DeviceLandlockV4`, which warns that the allowed ioctls also reach device nodes inside mounted host directories), so a kernel without Landlock, an older ABI, Android, and `AllowBindAttach` fail. Unknown filter names fail, and `nvproxy` fails in builds without `-tags nvproxy`. Core never closes the pinned descriptor, because the seccomp rule names its number. |
-| **Linux (`pkg/gvx/syscallfilter_linux.go`)** | `ExtensionLockdown.RecvMsgFDs` registers pre-opened socketpair descriptor numbers before lockdown. | Allow `SYS_RECVMSG` pinned to each reserved FD with `seccomp.EqualTo`. Do not allow `SYS_SENDMSG`, because seccomp cannot inspect `SCM_RIGHTS` payloads and a compromised Sentry could leak `os.Root` or layer FDs. Defer `AllowSharedFutex`, because `runsc/boot/filter/config/config_main.go` already allows non-private `FUTEX_WAIT` and `FUTEX_WAKE`. |
+| **Linux (`pkg/gvx/syscallfilter_linux.go`)** | `ExtensionLockdown.RecvMsgFDs` registers pre-opened socketpair descriptor numbers before lockdown. | Allow `SYS_RECVMSG` pinned to each reserved FD with `seccomp.EqualTo`. Do not allow `SYS_SENDMSG`, because seccomp cannot inspect `SCM_RIGHTS` payloads and a compromised Sentry could leak `os.Root` or layer FDs. After lockdown, core returns `EPERM` for `close` on a granted descriptor and for `dup3` that overwrites that slot, so the number cannot be released or reused. The extension ends a finished or lost socket with `shutdown(2)` (`SHUT_RDWR`), which closes the connection without freeing the descriptor. Seccomp keeps the slot reserved until exit, so the receive rule cannot outlive the socket identity it authorizes. When a valid grant exists, core also allows `fcntl(fd, F_GET_SEALS, 0)` on a non-negative descriptor for received memfds and never allows `F_ADD_SEALS`. Defer `AllowSharedFutex`, because `runsc/boot/filter/config/config_main.go` already allows non-private `FUTEX_WAIT` and `FUTEX_WAKE`. |
 | **macOS (`pkg/hostlockdown/lockdown_darwin.go`)** | Zero Seatbelt profile edits required. | `OpenPreLockdown` opens descriptors and `mmap` rings before `sandbox_init_with_parameters`; `(allow signal (target children))` already allows worker termination. |
 | **Windows (`pkg/gvx/helper_proc_windows.go`)** | `PreLockdownEnv.SpawnHelper` launches workers before Sentry enters its single-process job. | Core confines every worker with a restricted token and a dedicated job carrying UI limits and `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Sentry retains `PROCESS_DUP_HANDLE` toward the worker; the worker receives no duplication right into Sentry. |
 

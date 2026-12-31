@@ -2465,6 +2465,8 @@ func (ctx *supervisorContext) Value(key any) any {
 		return ctx.Kernel
 	case CtxPIDNamespace:
 		return ctx.Kernel.tasks.Root
+	case CtxCgroupNamespace:
+		return ctx.Kernel.rootCgroupNamespace
 	case CtxUTSNamespace:
 		utsns := ctx.Kernel.rootUTSNamespace
 		utsns.IncRef()

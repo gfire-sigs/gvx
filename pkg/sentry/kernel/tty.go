@@ -130,15 +130,15 @@ func (tty *TTY) SignalForegroundProcessGroup(info *linux.SignalInfo) {
 // +checklocksexclude:tty.mu
 func (tty *TTY) CheckChange(ctx context.Context, sig linux.Signal) error {
 	task := TaskFromContext(ctx)
-	if task == nil {
-		// No task? Linux does not have an analog for this case, but
+	tg := CallerThreadGroup(ctx)
+	if tg == nil {
+		// No caller? Linux does not have an analog for this case, but
 		// tty_check_change only blocks specific cases and is
 		// surprisingly permissive. Allowing the change seems
 		// appropriate.
 		return nil
 	}
 
-	tg := task.ThreadGroup()
 	pg := tg.ProcessGroup()
 	ttyTG := tty.ThreadGroup()
 
@@ -156,8 +156,9 @@ func (tty *TTY) CheckChange(ctx context.Context, sig linux.Signal) error {
 
 	// We are not the foreground process group.
 
-	// Is the provided signal blocked or ignored?
-	if (task.SignalMask()&linux.SignalSetOf(sig) != 0) || tg.SignalHandlers().IsIgnored(sig) {
+	// Is the provided signal blocked or ignored? A caller without a task is a
+	// worker of io_uring, and Linux blocks every signal there.
+	if task == nil || (task.SignalMask()&linux.SignalSetOf(sig) != 0) || tg.SignalHandlers().IsIgnored(sig) {
 		// If the signal is SIGTTIN, then we are attempting to read
 		// from the TTY. Don't send the signal and return EIO.
 		if sig == linux.SIGTTIN {

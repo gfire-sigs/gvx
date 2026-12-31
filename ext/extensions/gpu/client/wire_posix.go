@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build darwin
+//go:build (darwin || linux) && !android
 
 package gpurender
 
@@ -107,8 +107,10 @@ func (c *Client) readPayload(buf []byte, deadlineArmed *bool) error {
 // readExact fills buf through recvmsg with a control buffer so XNU cannot
 // silently externalize smuggled SCM_RIGHTS descriptors through plain read(2).
 // When allowFirstFD is true, at most one descriptor may arrive with byte 0;
-// every unexpected descriptor is closed and fails the read. Once any byte of
-// the frame has arrived, readExact arms a read deadline of RequestTimeout.
+// every unexpected descriptor is closed and fails the read. The first header
+// byte is read in its own recvmsg so a coalesced stream cannot hide that a
+// descriptor arrived with a later byte. Once any byte of the frame has
+// arrived, readExact arms a read deadline of RequestTimeout.
 func (c *Client) readExact(buf []byte, allowFirstFD bool, deadlineArmed *bool) (*fd.HostHandle, error) {
 	if len(c.readOOB) == 0 {
 		c.readOOB = make([]byte, unix.CmsgSpace(maxControlFDs*4))
@@ -160,11 +162,21 @@ func (c *Client) readExact(buf []byte, allowFirstFD bool, deadlineArmed *bool) (
 			rerr, perr      error
 		)
 		chunkFDs = chunkFDs[:0]
+		// Read byte 0 of an FD-bearing header in its own recvmsg. The
+		// kernel pairs a descriptor with the sendmsg that carried it, but
+		// one recvmsg can coalesce that sendmsg with earlier bytes. A
+		// one-byte first read proves a returned descriptor accompanies
+		// byte 0; a descriptor on a later iteration has got > 0 and the
+		// placement check below rejects it.
+		recvBuf := buf[got:]
+		if allowFirstFD && got == 0 {
+			recvBuf = recvBuf[:1]
+		}
 		err := c.raw.Read(func(fdnum uintptr) bool {
 			// Without ForkLock, a concurrent exec can inherit a received
 			// descriptor before CloseOnExec marks it close-on-exec.
 			syscall.ForkLock.RLock()
-			n, oobn, rflags, _, rerr = unix.Recvmsg(int(fdnum), buf[got:], oob, unix.MSG_DONTWAIT)
+			n, oobn, rflags, _, rerr = unix.Recvmsg(int(fdnum), recvBuf, oob, unix.MSG_DONTWAIT)
 			if rerr == nil && oobn > 0 {
 				chunkFDs, perr = extractAndCloexecFDs(oob[:oobn], chunkFDs[:0])
 			}
