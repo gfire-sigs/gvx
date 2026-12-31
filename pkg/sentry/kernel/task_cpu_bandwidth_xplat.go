@@ -65,6 +65,11 @@ func (t *Task) cpuBandwidthThrottled() bool {
 // one tick to the budgets together, so that a stall of the ticker is split over
 // the periods that it covers.
 //
+// The meter of a task reads the wall clock. On a busy host a task also waits for
+// a host CPU in that time, and Linux does not charge such a wait. So the
+// function bills at most the CPU time that the host gave to the process since
+// the last tick, split over the tasks in proportion to their wall time.
+//
 // The function then interrupts the tasks that run application code in a
 // throttled cgroup. The interrupted task returns to its run loop, which blocks
 // it in throttleCPUBandwidth.
@@ -77,6 +82,8 @@ func (k *Kernel) accountCPUBandwidth(all []*Task) {
 	now := meterNow()
 	counters := bandwidthCountersOf(k)
 	gen := counters.generation.Load()
+	hostCPU := counters.hostCPUSinceLastTick()
+	var wall int64
 	var stack [32]bandwidthRun
 	runs := stack[:0]
 	for _, t := range all {
@@ -97,12 +104,14 @@ func (k *Kernel) accountCPUBandwidth(all []*Task) {
 			m.billedAt = now
 			continue
 		}
+		wall += cur - m.billed
 		runs = appendBandwidthRuns(runs, t.cpuBandwidth(), m.billedAt, cur-m.billed)
 		if rootBW := counters.sandboxRoot.Load(); rootBW != nil && rootBW.limited() {
 			runs = append(runs, bandwidthRun{node: rootBW, bandwidthSpan: bandwidthSpan{from: m.billedAt, ns: cur - m.billed}})
 		}
 		m.billed, m.billedAt = cur, now
 	}
+	limitRunsToHostCPU(runs, wall, hostCPU)
 	chargeBandwidthRuns(now, runs)
 	if counters.throttled.Load() == 0 {
 		return

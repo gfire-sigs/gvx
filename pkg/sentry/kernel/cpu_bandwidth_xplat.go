@@ -57,6 +57,25 @@ type cpuBandwidthCounters struct {
 	// sandboxRoot holds the host-enforced per-sandbox CPU bandwidth budget
 	// above all guest cgroups. Guest root cannot raise or remove this budget.
 	sandboxRoot atomic.Pointer[CPUBandwidth]
+
+	// lastHostCPU is the CPU time of the host process at the last tick. Only the
+	// CPU clock ticker uses it.
+	lastHostCPU int64
+}
+
+// hostCPUSinceLastTick returns the CPU time that the host gave to this process
+// since the last call. The first call returns the time since the process
+// started. It returns math.MaxInt64 when the host does not tell.
+//
+// Preconditions: The caller must be the CPU clock ticker.
+func (c *cpuBandwidthCounters) hostCPUSinceLastTick() int64 {
+	cpu, ok := hostCPUTime()
+	if !ok {
+		return math.MaxInt64
+	}
+	used := max(cpu-c.lastHostCPU, 0)
+	c.lastHostCPU = cpu
+	return used
 }
 
 // kernelBandwidth maps each Kernel to its counters. The map does not keep the
@@ -430,6 +449,23 @@ func appendBandwidthRuns(runs []bandwidthRun, node *CPUBandwidth, from, ns int64
 		}
 	}
 	return runs
+}
+
+// limitRunsToHostCPU shrinks the time of the runs so that all tasks together
+// are billed at most hostCPU. The argument wall is the wall time in which the
+// tasks ran, also of the tasks without a run. The host time includes the threads
+// of the Sentry and of other sandboxes in the process, so the bill of all tasks
+// is never less than the CPU time that they used, except for less than 1 ns for
+// each run. The host does not tell which task waited, so each task gets the same
+// share: a cgroup whose tasks waited less than others is billed too little.
+// tools/formal/cpu_bandwidth.py proves these bounds.
+func limitRunsToHostCPU(runs []bandwidthRun, wall, hostCPU int64) {
+	if hostCPU >= wall {
+		return
+	}
+	for i := range runs {
+		runs[i].ns = mulDiv(runs[i].ns, hostCPU, wall)
+	}
 }
 
 // chargeBandwidthRuns takes the CPU time of the runs from their nodes. Each run
