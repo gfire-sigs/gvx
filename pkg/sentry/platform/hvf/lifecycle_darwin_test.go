@@ -32,6 +32,7 @@ import (
 	"z.gfire.dev/gvx/internal/xsys/unix"
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/context"
+	"z.gfire.dev/gvx/pkg/erofs"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/memutil"
 	"z.gfire.dev/gvx/pkg/safemem"
@@ -283,16 +284,16 @@ type immutableTestFile struct {
 
 func (*immutableTestFile) ImmutableReadOnly() bool { return true }
 
-// The Sentry maps an EROFS image with MAP_PRIVATE from a read-only descriptor.
-// The guest reads such a page in place, without a copy. A writable mapping of
-// the immutable file fails, and the file keeps its content.
-func TestImmutablePrivateFileMappingNeedsNoCopy(t *testing.T) {
+func TestEROFSImageMappingIsImmutableAndAvoidsCopy(t *testing.T) {
 	plat := newTestPlatform(t)
-	regions := plat.vm.regions
 
-	path := filepath.Join(t.TempDir(), "image")
-	content := make([]byte, hostPageSize)
-	binary.LittleEndian.PutUint64(content, 0xfeedc0de)
+	// OpenImage only needs a superblock. Put the guest data in a separate block.
+	const marker = 0xfeedc0de
+	path := filepath.Join(t.TempDir(), "image.erofs")
+	content := make([]byte, 2*hostPageSize)
+	sb := erofs.SuperBlock{Magic: erofs.SuperBlockMagicV1, BlockSizeBits: 14, Blocks: 2}
+	sb.MarshalBytes(content[erofs.SuperBlockOffset:])
+	binary.LittleEndian.PutUint64(content[hostPageSize:], marker)
 	if err := os.WriteFile(path, content, 0o400); err != nil {
 		t.Fatal(err)
 	}
@@ -300,33 +301,79 @@ func TestImmutablePrivateFileMappingNeedsNoCopy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ro.Close()
-	mem, err := unix.Mmap(int(ro.Fd()), 0, hostPageSize, unix.PROT_READ, unix.MAP_PRIVATE)
+	img, err := erofs.OpenImage(ro)
+	if err != nil {
+		ro.Close()
+		t.Fatalf("OpenImage: %v", err)
+	}
+	defer img.Close()
+
+	canMapDirectly := supportsReadOnlyPrivateMapping(t, img.FD())
+	mem, err := img.BytesAt(hostPageSize, hostPageSize)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer unix.Munmap(mem)
-
-	g := newGuest(t, plat, insnLdrX1X0, insnSVC0)
+	g := newGuest(t, plat, insnLdrX1X0, insnSVC0, insnStrX1X2, insnSVC0)
 	defer g.as.Release()
+	regions := plat.vm.regions
 	baseCopies := regions.copyCount()
 	file := &immutableTestFile{testFile{mem: mem}}
+	const va = guestDataAddr + 0x10000
 	fr := memmap.FileRange{Start: 0, End: pageSize4K}
-	if err := g.as.MapFile(guestDataAddr+0x10000, file, fr, hostarch.Read, false); err != nil {
+	if err := g.as.MapFile(va, file, fr, hostarch.Read, false); err != nil {
 		t.Fatalf("read-only MapFile: %v", err)
 	}
-	if got := regions.copyCount(); got != baseCopies {
-		t.Errorf("private copies = %d, want %d: the image page was copied", got, baseCopies)
+	t.Run("zero-copy", func(t *testing.T) {
+		if !canMapDirectly {
+			t.Skip("Hypervisor.framework refuses private mappings of read-only files")
+		}
+		if got := regions.copyCount() - baseCopies; got != 0 {
+			t.Errorf("mapping the image page created %d copies, want none", got)
+		}
+	})
+	if got, sig, err := g.read64(va); sig != nil || err != nil || got != marker {
+		t.Fatalf("the guest read (%#x, %v, %v), want %#x", got, sig, err, marker)
 	}
-	if got, sig, err := g.read64(guestDataAddr + 0x10000); sig != nil || err != nil || got != 0xfeedc0de {
-		t.Errorf("the guest read (%#x, %v, %v), want the file content 0xfeedc0de", got, sig, err)
+	if err := g.as.MapFile(va, file, fr, hostarch.ReadWrite, false); !errors.Is(err, errHostBlockRejected) {
+		t.Fatalf("writable MapFile of an immutable file = %v, want errHostBlockRejected", err)
 	}
-	if err := g.as.MapFile(guestDataAddr+0x20000, file, fr, hostarch.ReadWrite, false); !errors.Is(err, errHostBlockRejected) {
-		t.Errorf("writable MapFile of an immutable file = %v, want errHostBlockRejected", err)
+
+	g.ac.SetIP(uintptr(guestCodeAddr + 8)) // STR X1, [X2].
+	g.regs().Regs[1], g.regs().Regs[2] = 0, uint64(va)
+	sig, at, err := g.switchOnce()
+	if !errors.Is(err, platform.ErrContextSignal) || sig == nil || sig.Signo != int32(linux.SIGSEGV) ||
+		sig.Code != sigSegvAcc || sig.Addr() != uint64(va) || at != hostarch.Write {
+		t.Fatalf("guest store returned (%v, %v, %v), want a write permission fault at %#x", sig, at, err, va)
+	}
+	if got := binary.LittleEndian.Uint64(mem); got != marker {
+		t.Errorf("image mapping holds %#x after guest use, want %#x", got, marker)
 	}
 	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, content) {
 		t.Errorf("the file changed after guest use (error %v)", err)
 	}
+}
+
+// Probe independently of OpenImage and of the production Stage-2 mapper so
+// their behavior cannot make the zero-copy assertion skip. Run before the
+// region registry has allocated any IPA at hostBaseIPA.
+func supportsReadOnlyPrivateMapping(t *testing.T, fd int) bool {
+	t.Helper()
+	mem, err := unix.Mmap(fd, hostPageSize, hostPageSize, unix.PROT_READ, unix.MAP_PRIVATE)
+	if err != nil {
+		t.Fatalf("mmap for Hypervisor.framework capability probe: %v", err)
+	}
+	defer unix.Munmap(mem)
+
+	if err := hvVMMap(uintptr(unsafe.Pointer(&mem[0])), hostBaseIPA, hostPageSize, hvMemoryRead|hvMemoryExec); err != nil {
+		if code, ok := hvCode(err); ok && code == hvErrGeneral {
+			return false
+		}
+		t.Fatalf("hv_vm_map capability probe: %v", err)
+	}
+	if err := hvVMUnmap(hostBaseIPA, hostPageSize); err != nil {
+		t.Fatalf("hv_vm_unmap capability probe: %v", err)
+	}
+	return true
 }
 
 func TestReadOnlyFileDescriptorMappingUsesACopy(t *testing.T) {

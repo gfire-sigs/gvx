@@ -356,6 +356,34 @@ type immutablePlainFile struct {
 
 func (*immutablePlainFile) ImmutableReadOnly() bool { return true }
 
+type immutableSliceFile struct{ sliceKeyFile }
+
+func (immutableSliceFile) ImmutableReadOnly() bool { return true }
+
+func TestImmutableFallbackPermissions(t *testing.T) {
+	mem := alignedMem(testGranule)
+	for _, file := range []memmap.File{
+		&immutablePlainFile{plainFile{mem: mem}},
+		immutableSliceFile{sliceKeyFile{mem: mem}},
+	} {
+		be := &fakeStage2{}
+		refuseAll(be, mem)
+		m := newTestRegionMap(be, testIPABase+1<<30)
+		var u regionUser
+		bs := blocksOf(mem)
+		if _, err := m.resolve(&u, file, bs, true); !errors.Is(err, errHostBlockRejected) || len(be.maps) != 0 {
+			t.Fatalf("%T: writable request reached the backend or returned %v", file, err)
+		}
+		if _, err := m.resolve(&u, file, bs, false); err != nil {
+			t.Fatalf("%T: resolve: %v", file, err)
+		}
+		if len(be.maps) != 2 || be.maps[0].writable || be.maps[1].writable || be.copies != 1 {
+			t.Errorf("%T: direct and fallback mappings must be read-only: %+v, copies=%d", file, be.maps, be.copies)
+		}
+		m.release(&u)
+	}
+}
+
 func TestReadOnlyMemoryGetsACopyForReadsOnly(t *testing.T) {
 	be := &fakeStage2{}
 	mem := alignedMem(64 << 10)
