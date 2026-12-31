@@ -33,6 +33,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -860,6 +861,11 @@ func (i *inode) statTo(stat *linux.Statx) {
 	stat.DevMinor = i.fs.devMinor
 	switch impl := i.impl.(type) {
 	case *regularFile:
+		if impl.memfd {
+			// Tell nested allocators the preferred I/O granularity. Punching
+			// only part of a host page fragments shared systrap mappings.
+			stat.Blksize = uint32(os.Getpagesize())
+		}
 		stat.Size = uint64(impl.size.Load())
 		stat.Blocks = impl.pages.Load() * (uint64(hostarch.PageSize) / 512)
 	case *directory:

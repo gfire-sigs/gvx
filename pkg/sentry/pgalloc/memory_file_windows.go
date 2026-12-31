@@ -47,6 +47,10 @@ var (
 	nextWinMemFileID atomic.Uintptr
 )
 
+func backingReleaseUnit(_ *os.File, _ MemoryFileOpts) uint64 {
+	return uint64(os.Getpagesize())
+}
+
 type windowsBacking struct {
 	mu           sync.RWMutex
 	fileID       uintptr
@@ -415,7 +419,7 @@ func (f *MemoryFile) totalUsage() (uint64, error) {
 	return f.knownCommittedBytes, nil
 }
 
-func alignSmallAllocRange(gap memmap.FileRange, length uint64, dir Direction) (memmap.FileRange, bool) {
+func alignSmallAllocRange(gap memmap.FileRange, length uint64, dir Direction, _ uint64) (memmap.FileRange, bool) {
 	if gap.Length() < length {
 		return memmap.FileRange{}, false
 	}

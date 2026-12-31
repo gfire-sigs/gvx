@@ -66,6 +66,69 @@ func awaitDestroy(t *testing.T, mf *MemoryFile) {
 	}
 }
 
+func TestAlignedAllocationGrowsPastShortTail(t *testing.T) {
+	if runtime.GOOS == "windows" || hostarch.PageSize != 4096 {
+		t.Skip("requires sub-block allocation")
+	}
+	// Exercise chunk selection without mapping or touching gigabytes.
+	mf := &MemoryFile{releaseUnit: 16 << 10}
+	mf.initFields()
+	mf.mu.Lock()
+	defer mf.mu.Unlock()
+	alloc := allocState{length: 20 << 10, alignment: mf.releaseUnit, opts: AllocOpts{Dir: BottomUp}}
+	if err := mf.extendChunksLocked(&alloc); err != nil {
+		t.Fatal(err)
+	}
+	mf.unfreeSmall.InsertRange(memmap.FileRange{Start: 0, End: chunkSize - alloc.length}, unfreeInfo{refs: 1})
+	var fr memmap.FileRange
+	if findUnfreeAllocGap(&mf.unfreeSmall, &alloc, &fr).Ok() {
+		t.Fatalf("unaligned tail accepted for %v", fr)
+	}
+	if err := mf.extendChunksLocked(&alloc); err != nil {
+		t.Fatal(err)
+	}
+	if !findUnfreeAllocGap(&mf.unfreeSmall, &alloc, &fr).Ok() || fr.Start%alloc.alignment != 0 || fr.End > uint64(len(mf.chunksLoad()))*chunkSize {
+		t.Fatalf("range %v must be aligned inside the extended file", fr)
+	}
+}
+
+func TestNestedMemoryFileReleasesWholeBlocks(t *testing.T) {
+	if runtime.GOOS != "linux" || os.Getpagesize() != 4096 {
+		t.Skip("requires a 4 KiB Linux memfd")
+	}
+	mf := newTestMemoryFile(t, MemoryFileOpts{AdviseNoHugepage: true})
+	defer awaitDestroy(t, mf)
+	// Model a 4 KiB guest on a 16 KiB backing store.
+	const block = 16 << 10
+	mf.releaseUnit = block
+	opts := AllocOpts{Kind: usage.Anonymous, Dir: TopDown}
+	prefix, err := mf.Allocate(8192, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mf.DecRef(prefix)
+	fr, err := mf.Allocate(block, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mf.DecRef(fr)
+	if fr.Start%block != 0 {
+		t.Fatalf("shared range %v splits backing blocks", fr)
+	}
+	want := writePattern(t, mf, fr, 5)
+	mf.Decommit(memmap.FileRange{Start: fr.Start + 4096, End: fr.Start + 8192})
+	clear(want[4096:8192])
+	// Reading a hole through the mapping can allocate a page.
+	if n, err := mf.TotalUsage(); err != nil || n != block {
+		t.Fatalf("partial decommit usage = %d, %v, want intact block", n, err)
+	}
+	assertRangeEquals(t, mf, "partial decommit", fr, want)
+	mf.Decommit(fr)
+	if n, err := mf.TotalUsage(); err != nil || n != 0 {
+		t.Fatalf("whole-block decommit usage = %d, %v, want 0", n, err)
+	}
+}
+
 func writePattern(t *testing.T, mf *MemoryFile, fr memmap.FileRange, seed byte) []byte {
 	t.Helper()
 	want := make([]byte, fr.Length())

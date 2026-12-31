@@ -192,7 +192,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/pgalloc/memory_file_darwin.go` | darwinAnonCommitMask matches the XNU mincore(2) dirty and paged-out bits that distinguish a committed anonymous page from an untouched (0x80), MADV_FREE_REUSABLE (0x81), or zero-read-only (0x83) page. |
 | `pkg/sentry/pgalloc/memory_file_non_darwin_xplat.go` | No file comment. |
 | `pkg/sentry/pgalloc/memory_file_windows.go` | NewDefaultMemoryFile creates a Windows MemoryFile backed by anonymous virtual memory (or pagefile-backed sections when opts.SharedSection is set). |
-| `pkg/sentry/pgalloc/memory_file_xplat.go` | expandReleaseRangeLocked extends fr to cover the start and end host pages when their remaining 4KB sub-pages are already free in f.unfreeSmall. |
+| `pkg/sentry/pgalloc/memory_file_xplat.go` | backingReleaseUnit honors a larger preferred block size on memory files inside a nested Linux sandbox. |
 | `pkg/sentry/pgalloc/residency_windows.go` | ObserveResidency registers fn to inspect pages that appear non-resident in the Sentry mapping of f. |
 | `pkg/sentry/pgalloc/residency_xplat.go` | No file comment. |
 | `pkg/sentry/pgalloc/save_restore_xplat.go` | saveRestoreXplat stores per-file save, restore, and destruction state. |

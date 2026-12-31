@@ -19,6 +19,8 @@ package pgalloc
 import (
 	"errors"
 	"fmt"
+	"os"
+	"runtime"
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
 	"z.gfire.dev/gvx/pkg/hostarch"
@@ -27,6 +29,21 @@ import (
 )
 
 type windowsBacking struct{}
+
+// backingReleaseUnit honors a larger preferred block size on memory files
+// inside a nested Linux sandbox. An inner 4 KiB punch can otherwise split
+// a direct mapping in the outer 16 KiB address space into composite pages
+// that need synchronization on every guest switch.
+func backingReleaseUnit(file *os.File, opts MemoryFileOpts) uint64 {
+	page := uint64(unix.Getpagesize())
+	if runtime.GOOS == "linux" && runtime.GOARCH == "arm64" && page == 4096 && !opts.DiskBackedFile {
+		var st unix.Stat_t
+		if unix.Fstat(int(file.Fd()), &st) == nil && st.Blksize == 16<<10 {
+			return 16 << 10
+		}
+	}
+	return page
+}
 
 func (f *MemoryFile) truncateBackingFile(size int64) error {
 	if f.usesAnonBacking() {
@@ -134,7 +151,7 @@ func (f *MemoryFile) totalUsage() (uint64, error) {
 //
 // Preconditions: f.mu must be locked.
 func (f *MemoryFile) expandReleaseRangeLocked(fr memmap.FileRange) memmap.FileRange {
-	hostPage := uint64(unix.Getpagesize())
+	hostPage := f.releaseUnit
 	if hostPage <= uint64(hostarch.PageSize) || fr.Length() == 0 {
 		return fr
 	}
@@ -170,7 +187,7 @@ func (f *MemoryFile) expandReleaseRangeLocked(fr memmap.FileRange) memmap.FileRa
 // decommitRange punches holes for whole host pages in fr with f.decommitFile
 // and zeroes any unaligned sub-host-page head or tail in memory.
 func (f *MemoryFile) decommitRange(fr memmap.FileRange) {
-	hostPage := uint64(unix.Getpagesize())
+	hostPage := f.releaseUnit
 	if hostPage <= uint64(hostarch.PageSize) {
 		if f.usesAnonBacking() {
 			f.decommitAnonWholeHostPages(fr)
@@ -204,11 +221,10 @@ func (f *MemoryFile) decommitRange(fr memmap.FileRange) {
 
 // alignSmallAllocRange chooses a range of length bytes inside gap, aligned to
 // the host page size when possible.
-func alignSmallAllocRange(gap memmap.FileRange, length uint64, dir Direction) (memmap.FileRange, bool) {
+func alignSmallAllocRange(gap memmap.FileRange, length uint64, dir Direction, hostPage uint64) (memmap.FileRange, bool) {
 	if gap.Length() < length {
 		return memmap.FileRange{}, false
 	}
-	hostPage := uint64(unix.Getpagesize())
 	if hostPage > uint64(hostarch.PageSize) {
 		mask := hostPage - 1
 		if dir == BottomUp {
