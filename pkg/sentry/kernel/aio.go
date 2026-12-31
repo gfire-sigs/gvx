@@ -23,11 +23,12 @@ type AIOCallback func(context.Context)
 
 // QueueAIO queues an AIOCallback which will be run asynchronously.
 func (t *Task) QueueAIO(cb AIOCallback) {
-	ctx := t.AsyncContext()
+	ctx := t.newAIOContext()
 	wg := &t.TaskSet().aioGoroutines
 	wg.Add(1)
 	go func() {
+		defer wg.Done()
+		defer ctx.release()
 		cb(ctx)
-		wg.Done()
 	}()
 }

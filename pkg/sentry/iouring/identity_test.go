@@ -579,14 +579,20 @@ func TestWorkerContextKeySweep(t *testing.T) {
 	defer netns.DecRef(nsCtx)
 
 	emptyW := newWorkerContext(&capturedIdentity{k: k})
+	cgroupns := &kernel.CgroupNamespace{}
+	cgroupns.SetInode(nsfs.NewInode(nsCtx, mnt, cgroupns))
+	defer cgroupns.DecRef(nsCtx)
+	tg := &kernel.ThreadGroup{}
 	populatedW := newWorkerContext(&capturedIdentity{
-		k:       k,
-		pidns:   pidns,
-		netns:   netns,
-		creds:   creds,
-		limits:  lim,
-		memCgID: 42,
-		tgid:    1234,
+		k:        k,
+		tg:       tg,
+		pidns:    pidns,
+		netns:    netns,
+		cgroupns: cgroupns,
+		creds:    creds,
+		limits:   lim,
+		memCgID:  42,
+		tgid:     1234,
 	})
 
 	type keyCase struct {
@@ -801,7 +807,21 @@ func TestWorkerContextKeySweep(t *testing.T) {
 			name:      "kernel.CtxCgroupNamespace",
 			key:       kernel.CtxCgroupNamespace,
 			checkZero: wantNil,
-			checkPop:  wantNil,
+			checkPop: func(t *testing.T, v any) {
+				if v != cgroupns {
+					t.Fatalf("got %v, want captured cgroupns %p", v, cgroupns)
+				}
+			},
+		},
+		{
+			name:      "kernel.CtxThreadGroup",
+			key:       kernel.CtxThreadGroup,
+			checkZero: wantNil,
+			checkPop: func(t *testing.T, v any) {
+				if v != tg {
+					t.Fatalf("got %v, want captured thread group %p", v, tg)
+				}
+			},
 		},
 		{
 			name:      "kernel.CtxFSRestore",
@@ -813,7 +833,11 @@ func TestWorkerContextKeySweep(t *testing.T) {
 			name:      "linux.CtxSignalNoInfoFunc",
 			key:       linux.CtxSignalNoInfoFunc,
 			checkZero: wantNil,
-			checkPop:  wantNil,
+			checkPop: func(t *testing.T, v any) {
+				if _, ok := v.(func(linux.Signal) error); !ok {
+					t.Fatalf("got %v (%T), want a signal func for the captured thread group", v, v)
+				}
+			},
 		},
 		{
 			name:      "ktime.CtxRealtimeClock",
@@ -828,6 +852,24 @@ func TestWorkerContextKeySweep(t *testing.T) {
 			checkPop:  wantNil,
 		},
 	}
+
+	t.Run("recapture", func(t *testing.T) {
+		netRefs, cgRefs := netns.GetInode().ReadRefs(), cgroupns.GetInode().ReadRefs()
+		id, err := captureIdentityWithCreds(populatedW, nil, nil, false, false, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if id.tg != tg || id.tgid != 1234 || id.netns != netns || id.cgroupns != cgroupns {
+			t.Error("worker did not retain the original caller and namespaces")
+		}
+		if netns.GetInode().ReadRefs() != netRefs+1 || cgroupns.GetInode().ReadRefs() != cgRefs+1 {
+			t.Error("nested request does not own its namespace references")
+		}
+		id.release(nsCtx)
+		if netns.GetInode().ReadRefs() != netRefs || cgroupns.GetInode().ReadRefs() != cgRefs {
+			t.Error("nested request did not release its namespace references")
+		}
+	})
 
 	ns, bound := inet.NamespaceFromContext(populatedW)
 	if !bound || ns != netns {

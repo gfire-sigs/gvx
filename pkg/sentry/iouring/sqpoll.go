@@ -109,18 +109,20 @@ type sqPoll struct {
 	// creatorMM and creatorFDTable are immutable. Those two hold no long-lived
 	// references, avoiding Ring.Release cycles; batches borrow temporary refs.
 	// A permanent stop clears both pointers under mu (sqPoll.snapshot).
-	// creatorFSContext, creatorMntNS, creatorUTSNS, creatorIPCNS, and
-	// creatorNetNS hold real references for the life of sqPoll (BL-1).
-	creatorTG      *kernel.ThreadGroup
-	creatorPIDNS   *kernel.PIDNamespace
-	creatorUTSNS   *kernel.UTSNamespace
-	creatorIPCNS   *kernel.IPCNamespace
-	creatorNetNS   *inet.Namespace
-	creatorCreds   *auth.Credentials
-	creatorLimits  *limits.LimitSet
-	creatorFutex   *futex.Manager
-	creatorMemCgID uint32
-	creatorTGID    int32
+	// creatorFSContext, creatorMntNS, creatorUTSNS, creatorIPCNS,
+	// creatorNetNS, and creatorCgroupNS hold real references for the life of
+	// sqPoll (BL-1).
+	creatorTG       *kernel.ThreadGroup
+	creatorPIDNS    *kernel.PIDNamespace
+	creatorUTSNS    *kernel.UTSNamespace
+	creatorIPCNS    *kernel.IPCNamespace
+	creatorNetNS    *inet.Namespace
+	creatorCgroupNS *kernel.CgroupNamespace
+	creatorCreds    *auth.Credentials
+	creatorLimits   *limits.LimitSet
+	creatorFutex    *futex.Manager
+	creatorMemCgID  uint32
+	creatorTGID     int32
 	// +checklocks:mu
 	creatorMM *mm.MemoryManager
 	// +checklocks:mu
@@ -494,6 +496,7 @@ func validateAndInitSQPoll(ctx context.Context, k *kernel.Kernel, reg *Registry,
 		sp.creatorUTSNS = t.GetUTSNamespace()
 		sp.creatorIPCNS = t.GetIPCNamespace()
 		sp.creatorNetNS = t.GetNetworkNamespace()
+		sp.creatorCgroupNS = t.GetCgroupNamespace()
 		sp.creatorCreds = t.Credentials()
 		sp.creatorLimits = t.Limits()
 		sp.creatorFutex = t.Futex()
@@ -511,9 +514,13 @@ func validateAndInitSQPoll(ctx context.Context, k *kernel.Kernel, reg *Registry,
 		}
 		sp.ownerTask = t
 	} else {
+		sp.creatorTG = kernel.CallerThreadGroup(ctx)
+		sp.creatorTGID, _ = auth.ThreadGroupIDFromContext(ctx)
+		sp.creatorNetNS, _ = inet.NamespaceFromContext(ctx)
 		sp.creatorPIDNS = kernel.PIDNamespaceFromContext(ctx)
 		sp.creatorUTSNS = kernel.UTSNamespaceFromContext(ctx)
 		sp.creatorIPCNS = kernel.IPCNamespaceFromContext(ctx)
+		sp.creatorCgroupNS = kernel.GetCgroupNamespaceFromContext(ctx)
 		sp.creatorCreds = auth.CredentialsFromContext(ctx)
 		sp.creatorLimits = limits.FromContext(ctx)
 		sp.creatorMemCgID = pgalloc.MemoryCgroupIDFromContext(ctx)
@@ -719,11 +726,13 @@ func (sp *sqPoll) releaseCreatorRefs(ctx context.Context) {
 	utsns := sp.creatorUTSNS
 	ipcns := sp.creatorIPCNS
 	netns := sp.creatorNetNS
+	cgroupns := sp.creatorCgroupNS
 	sp.creatorFSContext = nil
 	sp.creatorMntNS = nil
 	sp.creatorUTSNS = nil
 	sp.creatorIPCNS = nil
 	sp.creatorNetNS = nil
+	sp.creatorCgroupNS = nil
 	sp.mu.Unlock()
 
 	if fsCtx != nil {
@@ -740,6 +749,9 @@ func (sp *sqPoll) releaseCreatorRefs(ctx context.Context) {
 	}
 	if netns != nil {
 		netns.DecRef(ctx)
+	}
+	if cgroupns != nil {
+		cgroupns.DecRef(ctx)
 	}
 }
 
@@ -1143,6 +1155,7 @@ func (sp *sqPoll) borrowBatch() (*sqPollBatch, bool) {
 		utsns:    sp.creatorUTSNS,
 		ipcns:    sp.creatorIPCNS,
 		netns:    sp.creatorNetNS,
+		cgroupns: sp.creatorCgroupNS,
 		creds:    sp.creatorCreds,
 		limits:   sp.creatorLimits,
 		futexMgr: sp.creatorFutex,
@@ -1201,7 +1214,7 @@ func (b *sqPollBatch) releaseAll() {
 	// namespaces, from starting, so sp witnesses them.
 	sp := b.sp
 	reg := sp.ring.registry
-	w := nsWitness{mnt: sp.creatorMntNS, uts: sp.creatorUTSNS, ipc: sp.creatorIPCNS, net: sp.creatorNetNS}
+	w := nsWitness{mnt: sp.creatorMntNS, uts: sp.creatorUTSNS, ipc: sp.creatorIPCNS, net: sp.creatorNetNS, cgroup: sp.creatorCgroupNS}
 	for i := range b.deferredDrops {
 		b.deferredDrops[i].dropNotLast(&w)
 	}
@@ -1264,6 +1277,11 @@ func (r *Ring) captureSQPollIdentity(sub *sqPollBatch, req *Request, needMM, nee
 		sp.creatorNetNS.IncRef()
 		id.netns = sp.creatorNetNS
 		id.hasNetNS = true
+	}
+	if sp.creatorCgroupNS != nil {
+		sp.creatorCgroupNS.IncRef()
+		id.cgroupns = sp.creatorCgroupNS
+		id.hasCgroupNS = true
 	}
 
 	if needMM {

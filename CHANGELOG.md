@@ -2,6 +2,14 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [v0.45.10042026122900] - 2026-12-31
+
+**Finish or restart workloads before upgrading.** This security update changes the checkpoint format. Older checkpoints won't load, even if the guest didn't use `io_uring`.
+
+- Asynchronous file operations retain the submitting process's credentials and namespaces until completion. Pending Linux AIO requests can finish after the submitting task exits.
+- Reads across adjacent file mappings now return the complete requested range in file order.
+- On macOS, `hvf` can map read-only EROFS image pages directly from the host file cache. If the hypervisor requires a copy, the copy stays read-only.
+
 ## [v0.45.10032026122900] - 2026-12-30
 
 - Programs such as `cat` can inspect redirected standard output on macOS without getting “Remote address changed”. Nonblocking reads on an empty pipe now report that the operation would block.

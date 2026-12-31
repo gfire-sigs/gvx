@@ -338,10 +338,11 @@ func releaseByCap(c execCap, reg *Registry, pb poolBase, ds []droppedRefs, owned
 // its sqPoll, which Ring.Release drops only after the batch drops its ring
 // reference.
 type nsWitness struct {
-	mnt *vfs.MountNamespace
-	uts *kernel.UTSNamespace
-	ipc *kernel.IPCNamespace
-	net *inet.Namespace
+	mnt    *vfs.MountNamespace
+	uts    *kernel.UTSNamespace
+	ipc    *kernel.IPCNamespace
+	net    *inet.Namespace
+	cgroup *kernel.CgroupNamespace
 }
 
 // dropNotLast drops inline each reference of d that cannot be the last, as
@@ -393,12 +394,12 @@ func (d *droppedRefs) dropNotLast(w *nsWitness) {
 	if id.hasFD && id.fdTable != nil && id.fdTable.TryDecRefNotLast() {
 		id.fdTable, id.hasFD = nil, false
 	}
-	if !id.hasMntNS && !id.hasUTSNS && !id.hasIPCNS && !id.hasNetNS {
+	if !id.hasMntNS && !id.hasUTSNS && !id.hasIPCNS && !id.hasNetNS && !id.hasCgroupNS {
 		return
 	}
 	var root nsWitness
 	if id.k != nil {
-		root = nsWitness{uts: id.k.RootUTSNamespace(), ipc: id.k.RootIPCNamespace(), net: id.k.RootNetworkNamespace()}
+		root = nsWitness{uts: id.k.RootUTSNamespace(), ipc: id.k.RootIPCNamespace(), net: id.k.RootNetworkNamespace(), cgroup: id.k.RootCgroupNamespace()}
 	}
 	if w == nil {
 		w = &nsWitness{}
@@ -420,6 +421,10 @@ func (d *droppedRefs) dropNotLast(w *nsWitness) {
 	if id.hasNetNS && id.netns != nil && (id.netns == w.net || id.netns == root.net) {
 		id.netns.DecRef(ctx)
 		id.netns, id.hasNetNS = nil, false
+	}
+	if id.hasCgroupNS && id.cgroupns != nil && (id.cgroupns == w.cgroup || id.cgroupns == root.cgroup) {
+		id.cgroupns.DecRef(ctx)
+		id.cgroupns, id.hasCgroupNS = nil, false
 	}
 }
 

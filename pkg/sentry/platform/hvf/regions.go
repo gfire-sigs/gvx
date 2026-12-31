@@ -33,9 +33,10 @@ var (
 // stage2Backend is the call boundary to the hypervisor and to the host memory
 // that backs private copies. Tests replace it to count Stage-2 calls.
 type stage2Backend interface {
-	// mapHost maps size bytes of host memory at ipa with read, write and
-	// execute permission. Host address and size are multiples of the host page.
-	mapHost(host uintptr, ipa uint64, size uintptr) error
+	// mapHost maps size bytes of host memory at ipa with read and execute
+	// permission, and with write permission when writable is set. Host address
+	// and size are multiples of the host page.
+	mapHost(host uintptr, ipa uint64, size uintptr, writable bool) error
 	// unmapIPA removes the mapping that mapHost created at ipa.
 	unmapIPA(ipa uint64, size uintptr) error
 	// refusedMemory reports whether err means that the hypervisor refuses
@@ -51,8 +52,8 @@ type stage2Adapter struct {
 	be stage2Backend
 }
 
-func (a stage2Adapter) MapHost(host uintptr, gpa uint64, size uintptr, _ bool) error {
-	return a.be.mapHost(host, gpa, size)
+func (a stage2Adapter) MapHost(host uintptr, gpa uint64, size uintptr, writable bool) error {
+	return a.be.mapHost(host, gpa, size, writable)
 }
 
 func (a stage2Adapter) UnmapGPA(gpa uint64, size uintptr) error {
