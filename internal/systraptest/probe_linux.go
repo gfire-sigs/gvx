@@ -17,16 +17,35 @@
 package systraptest
 
 import (
+	"sync"
+
 	"z.gfire.dev/gvx/pkg/sentry/platform"
 	"z.gfire.dev/gvx/pkg/sentry/platform/systrap"
 )
+
+// sharedPlatform keeps one Linux systrap platform for the test process. Each
+// New call allocates a host memory file and keeps process-wide stub state, so
+// repeated probes and test repetitions must reuse this instance.
+var sharedPlatform = sync.OnceValues(func() (*systrap.Systrap, error) {
+	return systrap.New(platform.Options{})
+})
 
 // probe starts the upstream systrap platform. Linux has no typed
 // missing-prerequisite error, so any start failure counts as one: the host
 // forbids what the platform needs, for example ptrace of a child.
 func probe() (missing bool, err error) {
-	if _, err := systrap.New(platform.Options{}); err != nil {
+	if _, err := sharedPlatform(); err != nil {
 		return true, err
 	}
 	return false, nil
+}
+
+// HostBlockSize reports the Linux systrap host block size, or an error when
+// the engine cannot start in this build.
+func HostBlockSize() (uint64, error) {
+	p, err := sharedPlatform()
+	if err != nil {
+		return 0, err
+	}
+	return p.HostBlockSize(), nil
 }

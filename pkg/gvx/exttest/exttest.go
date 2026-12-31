@@ -21,17 +21,18 @@ package exttest
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
 
 	"z.gfire.dev/gvx/internal/hvtest"
 	"z.gfire.dev/gvx/internal/systraptest"
 	"z.gfire.dev/gvx/internal/testimage"
 	"z.gfire.dev/gvx/pkg/gvx"
-	"z.gfire.dev/gvx/pkg/hostarch"
 )
 
 // GuestFile describes one file packed into a synthetic OCI layer tar for tests.
@@ -59,27 +60,58 @@ func RequireSystrap(t testing.TB) {
 	systraptest.Require(t)
 }
 
-// RequireKVM skips t when the Linux KVM backend is unavailable. When
-// GVX_E2E_REQUIRE_KVM=1, an unavailable /dev/kvm fails the test instead.
-func RequireKVM(t testing.TB) {
+// SystrapHostBlockSize reports the Linux systrap host block size. It returns
+// an error when the engine cannot start in this build; other hosts report zero.
+func SystrapHostBlockSize(t testing.TB) (uint64, error) {
 	t.Helper()
 	if runtime.GOOS != "linux" {
-		t.Skipf("KVM backend needs linux, not %s", runtime.GOOS)
+		return 0, nil
 	}
-	if err := hostarch.CheckHostPageSize(); err != nil {
-		if os.Getenv("GVX_E2E_REQUIRE_KVM") == "1" {
-			t.Fatalf("KVM backend unavailable although GVX_E2E_REQUIRE_KVM=1: %v", err)
-		}
-		t.Skipf("KVM backend unavailable: %v", err)
+	return systraptest.HostBlockSize()
+}
+
+// KVMBackendAvailable reports whether info lists the Linux KVM backend. The
+// detail explains why it is unavailable. When GVX_E2E_REQUIRE_KVM=1, an
+// unavailable backend fails the test.
+func KVMBackendAvailable(t testing.TB, info gvx.SystemInfo) (available bool, detail string) {
+	t.Helper()
+	if slices.Contains(info.AvailableBackends, string(gvx.PlatformKVM)) {
+		return true, ""
 	}
-	f, err := os.OpenFile("/dev/kvm", os.O_RDWR, 0)
+	detail = info.BackendDetails[string(gvx.PlatformKVM)]
+	if detail == "" {
+		detail = "kvm backend unavailable"
+	}
+	if os.Getenv("GVX_E2E_REQUIRE_KVM") == "1" {
+		t.Fatalf("KVM backend unavailable although GVX_E2E_REQUIRE_KVM=1 (%s)", detail)
+	}
+	return false, detail
+}
+
+// KVMAvailable probes the KVM backend in the current test process. Use it for
+// tests that run guests in-process; subprocess gates must probe the runner
+// binary they invoke so its build flags and race instrumentation match.
+func KVMAvailable(t testing.TB) (available bool, detail string) {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		return false, fmt.Sprintf("KVM backend needs linux, not %s", runtime.GOOS)
+	}
+	info, err := gvx.ProbeSystemInfoWithOptions(gvx.SystemInfoOptions{
+		CacheDir:  t.TempDir(),
+		VolumeDir: t.TempDir(),
+	})
 	if err != nil {
-		if os.Getenv("GVX_E2E_REQUIRE_KVM") == "1" {
-			t.Fatalf("KVM backend unavailable although GVX_E2E_REQUIRE_KVM=1: %v", err)
-		}
-		t.Skipf("KVM backend unavailable: open /dev/kvm: %v", err)
+		t.Fatalf("ProbeSystemInfoWithOptions: %v", err)
 	}
-	_ = f.Close()
+	return KVMBackendAvailable(t, info)
+}
+
+// RequireKVM skips t when the Linux KVM backend is unavailable.
+func RequireKVM(t testing.TB) {
+	t.Helper()
+	if available, detail := KVMAvailable(t); !available {
+		t.Skipf("KVM backend unavailable (%s)", detail)
+	}
 }
 
 // RequireGuestBackend skips t when neither the host hardware hypervisor nor

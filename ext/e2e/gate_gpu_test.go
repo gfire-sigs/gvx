@@ -100,8 +100,8 @@ func requireGPURendererPath(t *testing.T) {
 // requireGPUGate skips the calling macOS GPU gate unless the user asked for
 // the GPU gates and the darwin/arm64 hvf host can run them. The Venus and
 // macOS-only gates G1/G2, guard, kill, and WebGL CTS use it; the virgl GL gate
-// G3 also runs on Linux KVM and uses requireG3Gate. With the opt-in set, a
-// missing renderer is a failure, not a skip.
+// G3 also runs on Linux and uses requireG3Gate. With the opt-in set, a missing
+// renderer is a failure, not a skip.
 func requireGPUGate(t *testing.T) {
 	t.Helper()
 	requireGPUOptIn(t)
@@ -503,16 +503,11 @@ func newGPUHostRecord(start time.Time) gpuHostRecord {
 	if commandText("git", "status", "--porcelain", "--untracked-files=no") != "" {
 		commit += "+dirty"
 	}
-	var cpu, osVersion string
-	if runtime.GOOS == "darwin" {
-		cpu = commandText("sysctl", "-n", "machdep.cpu.brand_string")
-		osVersion = commandText("sw_vers", "-productVersion")
-	}
 	return gpuHostRecord{
 		GOOS:       runtime.GOOS,
 		GOARCH:     runtime.GOARCH,
-		CPU:        cpu,
-		OSVersion:  osVersion,
+		CPU:        hostCPUName(),
+		OSVersion:  hostOSVersion(),
 		GVXCommit:  commit,
 		Renderer:   renderer,
 		BuildInfo:  strings.TrimSpace(string(buildInfo)),
@@ -520,6 +515,48 @@ func newGPUHostRecord(start time.Time) gpuHostRecord {
 		DebugLog:   2,
 		StartedUTC: start.UTC().Format(time.RFC3339),
 	}
+}
+
+// hostCPUName returns the host CPU brand string for a gate record. The
+// macOS gates use sysctl; Linux reads the "model name" line of /proc/cpuinfo.
+// It is best effort and returns "" when the source is unavailable.
+func hostCPUName() string {
+	switch runtime.GOOS {
+	case "darwin":
+		return commandText("sysctl", "-n", "machdep.cpu.brand_string")
+	case "linux":
+		data, err := os.ReadFile("/proc/cpuinfo")
+		if err != nil {
+			return ""
+		}
+		for line := range strings.SplitSeq(string(data), "\n") {
+			if key, val, ok := strings.Cut(line, ":"); ok && strings.TrimSpace(key) == "model name" {
+				return strings.TrimSpace(val)
+			}
+		}
+	}
+	return ""
+}
+
+// hostOSVersion returns the host OS version for a gate record. The macOS
+// gates use sw_vers; Linux reads VERSION_ID from /etc/os-release. It is best
+// effort and returns "" when the source is unavailable.
+func hostOSVersion() string {
+	switch runtime.GOOS {
+	case "darwin":
+		return commandText("sw_vers", "-productVersion")
+	case "linux":
+		data, err := os.ReadFile("/etc/os-release")
+		if err != nil {
+			return ""
+		}
+		for line := range strings.SplitSeq(string(data), "\n") {
+			if val, ok := strings.CutPrefix(line, "VERSION_ID="); ok {
+				return strings.Trim(strings.TrimSpace(val), `"'`)
+			}
+		}
+	}
+	return ""
 }
 
 // keyValues collects the "<prefix>key=value" lines of text. The first value
