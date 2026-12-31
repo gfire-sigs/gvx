@@ -4,7 +4,11 @@ This file records the observable changes of each `gvx` release. The release work
 
 ## [Unreleased]
 
-- On macOS, guests use the pages of an image from the host file cache instead of private copies. A sandbox that runs large programs from its image needs less memory.
+**Finish or restart workloads before upgrading.** This security update changes the checkpoint format. Older checkpoints won't load, even if the guest didn't use `io_uring`.
+
+- Asynchronous file operations retain the submitting process's credentials and namespaces until completion. Pending Linux AIO requests can finish after the submitting task exits.
+- Reads across adjacent file mappings now return the complete requested range in file order.
+- On macOS, `hvf` can map read-only EROFS image pages directly from the host file cache. If the hypervisor requires a copy, the copy stays read-only.
 
 ## [v0.45.10032026122900] - 2026-12-30
 
