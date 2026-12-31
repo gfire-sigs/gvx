@@ -118,7 +118,7 @@ func TestExtRungvxBuildTagsAndVersionOutput(t *testing.T) {
 				t.Fatalf("%s -V failed: %v\n%s", bin, err, out)
 			}
 			text := strings.ReplaceAll(string(out), "\r\n", "\n")
-			const wantSPI = "spi: 3"
+			const wantSPI = "spi: 4"
 			if !slices.Contains(strings.Split(text, "\n"), wantSPI) {
 				t.Fatalf("output =\n%s\nmissing line %q", text, wantSPI)
 			}

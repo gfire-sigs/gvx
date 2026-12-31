@@ -30,7 +30,7 @@ import (
 // SPIVersion increments when an exported Extension SPI contract changes.
 // Additive optional interfaces that existing Extension and BoundExtension
 // implementations do not need keep the same version.
-const SPIVersion = 3
+const SPIVersion = 4
 
 var (
 	// ErrLockdownActive reports that host lockdown is already active in this
@@ -180,6 +180,7 @@ type ValidationEnv struct {
 type PreLockdownEnv struct {
 	PlatformName     string // "hvf", "whpx", "kvm", or "systrap"
 	HostMappingAlign uint64 // 16384 on hvf and 16K Linux; 4096 on whpx, 4K Linux, winsystrap
+	HostBlockSize    uint64 // resolved backend host block size; 0 when the platform maps single guest pages
 	HostRAMBytes     uint64
 	SharedMemory     *shm.Importer
 	SpawnHelper      func(ctx context.Context, spec HelperSpec) (*HelperProcess, error)

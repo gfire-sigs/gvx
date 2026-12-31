@@ -22,6 +22,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -150,6 +151,9 @@ type Extension struct {
 	opts Options
 	// macOSVersion overrides hostMacOSVersion in unit tests when non-nil.
 	macOSVersion func() string
+	// hostGOOS overrides runtime.GOOS in the resolved-backend check when
+	// non-nil, so tests can simulate another host operating system.
+	hostGOOS func() string
 }
 
 var _ gvx.HelperSpawnExtension = (*Extension)(nil)
@@ -157,6 +161,16 @@ var _ gvx.HelperSpawnExtension = (*Extension)(nil)
 // NewExtension constructs an immutable GPU Extension from opts.
 func NewExtension(opts Options) *Extension {
 	return &Extension{opts: opts}
+}
+
+// resolvedGOOS returns the host operating system for the resolved-backend
+// check. Production uses runtime.GOOS. Tests set hostGOOS to simulate a
+// Windows host on Linux without changing the extension SPI.
+func (e *Extension) resolvedGOOS() string {
+	if e.hostGOOS != nil {
+		return e.hostGOOS()
+	}
+	return runtime.GOOS
 }
 
 // NeedsHelperSpawn implements gvx.HelperSpawnExtension. OpenPreLockdown locates
@@ -240,16 +254,19 @@ func requireWindowsMode(mode Mode) error {
 }
 
 // validateLinux applies the rules of a linux/amd64 or linux/arm64 host. Only
-// the virgl mode runs there, and only on the kvm backend. Platform auto is not
-// accepted because it resolves to systrap on Linux.
+// the virgl mode runs there, on the kvm or systrap backend. The auto platform
+// is valid because it resolves to systrap on Linux; OpenPreLockdown rechecks the
+// resolved backend.
 func validateLinux(mode Mode, platform gvx.PlatformType) error {
 	if err := requireLinuxMode(mode); err != nil {
 		return err
 	}
-	if platform == gvx.PlatformKVM {
+	switch platform {
+	case "", gvx.PlatformAuto, gvx.PlatformKVM, gvx.PlatformSystrap:
 		return nil
+	default:
+		return fmt.Errorf("%w: GPU mode %s requires the kvm or systrap backend on Linux, got %q", gvx.ErrPlatformUnavailable, mode, platform)
 	}
-	return fmt.Errorf("%w: GPU mode %s on Linux requires the kvm backend, got %q; pass --backend kvm", gvx.ErrPlatformUnavailable, mode, platform)
 }
 
 // requireLinuxMode refuses each mode that a Linux host cannot run yet. The
@@ -263,21 +280,49 @@ func requireLinuxMode(mode Mode) error {
 }
 
 // requireBackend refuses a resolved backend that the host or mode cannot run.
-// The accepted names map to one host each: hvf to darwin, whpx to Windows, and
-// kvm to Linux. The systrap name is rejected everywhere, including the Windows
-// fallback when platform auto cannot select whpx, before the renderer worker
-// is located or spawned.
-func requireBackend(mode Mode, name string) error {
-	switch name {
-	case string(gvx.PlatformHVF):
+// goos is the host operating system and name is the resolved backend. The name
+// is hvf on darwin, whpx on Windows, and kvm or systrap on Linux. The systrap
+// name is valid on Linux but unsupported on Windows, where it is only the
+// fallback when platform auto cannot select whpx. The host check rejects that
+// Windows fallback before the renderer worker is located or spawned.
+func requireBackend(mode Mode, goos, name string) error {
+	switch goos {
+	case "darwin":
+		if name != string(gvx.PlatformHVF) {
+			return fmt.Errorf("%w: GPU mode %s on darwin requires the hvf backend, got resolved backend %q", gvx.ErrPlatformUnavailable, mode, name)
+		}
 		// hvf runs both venus and virgl.
 		return nil
-	case string(gvx.PlatformWHPX):
+	case "windows":
+		if name != string(gvx.PlatformWHPX) {
+			return fmt.Errorf("%w: GPU mode %s on windows requires the whpx backend, got resolved backend %q", gvx.ErrPlatformUnavailable, mode, name)
+		}
 		return requireWindowsMode(mode)
-	case string(gvx.PlatformKVM):
-		return requireLinuxMode(mode)
+	case "linux":
+		switch name {
+		case string(gvx.PlatformKVM), string(gvx.PlatformSystrap):
+			return requireLinuxMode(mode)
+		}
+		return fmt.Errorf("%w: GPU mode %s on linux requires the kvm or systrap backend, got resolved backend %q", gvx.ErrPlatformUnavailable, mode, name)
 	}
-	return fmt.Errorf("%w: GPU mode %s requires resolved backend hvf on darwin, whpx on windows, or kvm on linux, got %q", gvx.ErrPlatformUnavailable, mode, name)
+	return fmt.Errorf("%w: GPU mode %s requires a supported host (darwin, windows, linux), got GOOS %q", gvx.ErrPlatformUnavailable, mode, goos)
+}
+
+// rejectSystrapSubBlockBlobs fails closed when systrap maps guest memory in
+// host blocks larger than a guest page. On a 16 KiB host, or when
+// GVX_SYSTRAP_SUBBLOCKS=1 forces the layer on a 4 KiB host, an imported renderer
+// buffer takes the composite copy path. The separate renderer worker writes
+// the source memfd, and systrap refreshes the private composite page only at a
+// guest resume. A guest running continuously in the stub reaches no resume, so
+// it reads the stale composite copy; the direct mapping has no copy and stays
+// coherent. A zero block size means ordinary 4 KiB systrap and is allowed, and
+// the systrap name gate keeps kvm and every other backend out. The check runs
+// before the renderer worker is located or spawned.
+func rejectSystrapSubBlockBlobs(platformName string, hostBlockSize uint64) error {
+	if platformName == string(gvx.PlatformSystrap) && hostBlockSize != 0 {
+		return fmt.Errorf("%w: GPU virgl on systrap is unavailable with %d-byte host blocks: the external renderer worker writes imported buffers through private composite pages that systrap refreshes only at guest resume, so a continuously running guest can read stale renderer data; use the kvm backend or a 4 KiB host without GVX_SYSTRAP_SUBBLOCKS=1", gvx.ErrPlatformUnavailable, hostBlockSize)
+	}
+	return nil
 }
 
 // OpenPreLockdown implements gvx.Extension.OpenPreLockdown. It locates and
@@ -291,7 +336,10 @@ func (e *Extension) OpenPreLockdown(ctx context.Context, env gvx.PreLockdownEnv)
 	if err != nil {
 		return nil, err
 	}
-	if err := requireBackend(mode, env.PlatformName); err != nil {
+	if err := requireBackend(mode, e.resolvedGOOS(), env.PlatformName); err != nil {
+		return nil, err
+	}
+	if err := rejectSystrapSubBlockBlobs(env.PlatformName, env.HostBlockSize); err != nil {
 		return nil, err
 	}
 	path, err := gpurender.Locate(e.opts.RendererPath)
