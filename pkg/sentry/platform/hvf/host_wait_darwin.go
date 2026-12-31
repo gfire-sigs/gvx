@@ -21,11 +21,10 @@ import (
 	"time"
 )
 
-// minHostWait is the shortest gap that counts as a wait for the host. The
-// hand-off to the vCPU thread and the entry to the guest take a few
-// microseconds of CPU time in each Switch. That time is work, so a shorter gap
-// stays on the bill of the task. The error is always a bill that is too high.
-const minHostWait = 20 * time.Microsecond
+// handOffWork bounds the CPU time that a Switch uses outside the vCPU thread: the
+// spin of the caller for callerSpin, and the wake-ups. It always stays on the
+// bill. The error is a bill that is too high by at most this time.
+const handOffWork = callerSpin + 20*time.Microsecond
 
 // hostWait measures the time in which a Context waits for the host: for a free
 // vCPU, or for a host CPU that runs its vCPU thread.
@@ -59,15 +58,32 @@ func (h *hostWait) begin(now int64) {
 // wait for a vCPU and for the two hand-offs.
 func (h *hostWait) end(now, busy int64) {
 	h.seq.Add(1)
-	h.done.Add(countedWait(now-h.start, busy))
+	h.done.Add(max(now-h.start-busy-int64(handOffWork), 0))
 }
 
-// countedWait returns the wait in a wall time of which busy ns were work.
-func countedWait(wall, busy int64) int64 {
-	if wait := wall - busy; wait >= int64(minHostWait) {
-		return wait
-	}
-	return 0
+const (
+	// minRunWait is the shortest gap in hv_vcpu_run that can be a wait. A shorter
+	// one is the entry to the guest, and it is not worth a reading.
+	minRunWait = 20 * time.Microsecond
+	// cpuMarkAge is the longest time between two readings of the CPU clock of a
+	// vCPU thread that runs guests. It bounds the work that a wait can hide.
+	cpuMarkAge = 200 * time.Microsecond
+)
+
+// cpuMark is a reading of the clocks of a vCPU thread at one time: the monotonic
+// clock, the CPU time of the thread, and the run time of its vCPU.
+type cpuMark struct {
+	at, cpu, exec int64
+	ok            bool
+}
+
+// runWait returns the time in which the host did not run a vCPU thread during an
+// hv_vcpu_run that took wall ns and began when the vCPU had run for exec ns.
+// The CPU time since the mark, less the guest time before the run, is at least
+// the CPU time of the run. So the wait is never too high. It counts the work of
+// the host kernel for the guest, such as page faults, as work.
+func (m cpuMark) runWait(wall, exec, cpuNow int64) int64 {
+	return max(wall-((cpuNow-m.cpu)-(exec-m.exec)), 0)
 }
 
 // total returns the wait of all finished Switches, and an estimate for an active

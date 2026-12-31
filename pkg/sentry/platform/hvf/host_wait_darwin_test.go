@@ -30,8 +30,8 @@ var _ platform.HostWaiter = (*Context)(nil)
 // Bound: every Switch of 1..4 steps, with every choice of run or wait in each
 // step, every number of steps before a vCPU is found, and every set of steps
 // after which the reader looks. A reader never sees more wait than there was,
-// and after the end it sees exactly the wait.
-func TestFormalHostWaitIsExactAfterASwitch(t *testing.T) {
+// and after the end it sees the wait less handOffWork.
+func TestFormalHostWaitIsNeverTooHigh(t *testing.T) {
 	const step = int64(time.Millisecond)
 	for steps := 1; steps <= 4; steps++ {
 		for ran := range 1 << steps {
@@ -56,8 +56,8 @@ func TestFormalHostWaitIsExactAfterASwitch(t *testing.T) {
 						}
 					}
 					h.end(now, cpu)
-					if got := h.total(now, nil, nil); got != waited {
-						t.Fatalf("steps %d ran %b free %d look %b: wait %d, want %d", steps, ran, free, look, got, waited)
+					if got, want := h.total(now, nil, nil), max(waited-int64(handOffWork), 0); got != want {
+						t.Fatalf("steps %d ran %b free %d look %b: wait %d, want %d", steps, ran, free, look, got, want)
 					}
 				}
 			}
@@ -66,11 +66,36 @@ func TestFormalHostWaitIsExactAfterASwitch(t *testing.T) {
 }
 
 func TestHostWaitKeepsTheHandOffOnTheBill(t *testing.T) {
-	var h hostWait
-	h.begin(0)
-	h.end(int64(minHostWait)-1, 0)
-	if got := h.total(0, nil, nil); got != 0 {
-		t.Errorf("a gap of less than minHostWait counts as a wait of %d ns", got)
+	for _, gap := range []time.Duration{0, callerSpin, handOffWork, time.Second} {
+		var h hostWait
+		h.begin(0)
+		h.end(int64(gap), 0)
+		if got, want := h.total(0, nil, nil), int64(max(gap-handOffWork, 0)); got != want {
+			t.Errorf("a gap of %v is a wait of %d ns, want %d", gap, got, want)
+		}
+	}
+}
+
+// Bound: every split of 0..4 units of time before a run, and of 0..4 units in
+// it, into guest time, other work of the thread, and wait. The mark is taken
+// before both. The result is never more than the wait of the run, and it is
+// exact if the thread did no other work before it.
+func TestFormalRunWaitIsNeverTooHigh(t *testing.T) {
+	const n = 5
+	for guest0 := range int64(n) {
+		for work0 := range int64(n) {
+			for guest := range int64(n) {
+				for work := range int64(n) {
+					for wait := range int64(n) {
+						m := cpuMark{cpu: 100, exec: 50, ok: true}
+						got := m.runWait(guest+work+wait, 50+guest0, 100+guest0+work0+guest+work)
+						if got > wait || got < 0 || work0 == 0 && got != wait {
+							t.Fatalf("before %d+%d, run %d+%d+%d: wait %d", guest0, work0, guest, work, wait, got)
+						}
+					}
+				}
+			}
+		}
 	}
 }
 
@@ -108,9 +133,9 @@ func TestHostWaitBillsTheWorkBetweenRuns(t *testing.T) {
 	const ms = int64(time.Millisecond)
 	var h hostWait
 	h.begin(0)
-	waited := countedWait(10*ms, 4*ms) + countedWait(10*ms, 10*ms)
-	h.end(25*ms, 25*ms-waited)
-	if got := h.total(0, nil, nil); got != 6*ms {
+	const waited = 6 * ms // In the first of two runs of 10 ms.
+	h.end(25*ms+int64(handOffWork), 25*ms-waited)
+	if got := h.total(0, nil, nil); got != waited {
 		t.Errorf("wait %v, want 6ms", time.Duration(got))
 	}
 }

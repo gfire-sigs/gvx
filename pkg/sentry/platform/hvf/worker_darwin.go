@@ -238,6 +238,8 @@ type vcpuWorker struct {
 	// waited is the wait inside hv_vcpu_run for the current request in
 	// nanoseconds. Only the worker thread uses it.
 	waited int64
+	// mark is a reading of the clocks. Only the worker thread uses it.
+	mark cpuMark
 
 	// Request hand-off.
 	req    atomic.Pointer[switchReq]

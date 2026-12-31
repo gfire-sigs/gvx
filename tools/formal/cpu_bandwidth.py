@@ -95,13 +95,19 @@ witness("billing by the wall clock throttles a sandbox that used half its quota"
         real * 2 <= quota, real > 0, r - wall < -slack, wall <= 12 * 100_000_000)
 
 # 5. The bill of one task. Its wall time is run + wait + sentry: the guest ran, the task waited for the host,
-#    and the Sentry worked for it. The platform reports `seen`: a gap below `floor` is not a wait. No other task
-#    is part of the sum.
+#    and the Sentry or the host worked for it. The platform reports `seen`, which leaves up to `floor` of the wait
+#    on the bill, and more if the thread worked between a clock reading and the run. No other task is in the sum.
 run, wait_, sentry, seen, floor, billed0, cur, share, total = Ints("run wait sentry seen floor billed0 cur share total")
-task = [run >= 0, wait_ >= 0, sentry >= 0, floor > 0, seen == If(wait_ < floor, 0, wait_)]
+before_g, before_w, guest_t, kernel_t = Ints("guest_before work_before guest_in_run host_work_in_run")
+nonneg = [before_g >= 0, before_w >= 0, guest_t >= 0, kernel_t >= 0, wait_ >= 0]
+since_mark = before_g + before_w + guest_t + kernel_t
+run_wait = (guest_t + kernel_t + wait_) - (since_mark - before_g)
+prove("the wait of a run is never too high, also with work of the host kernel in it", nonneg, run_wait <= wait_)
+prove("it is too low by at most the work since the last clock reading", nonneg, run_wait == wait_ - before_w)
+task = [run >= 0, wait_ >= 0, sentry >= 0, floor >= 0, seen >= 0, seen <= wait_, seen >= wait_ - floor]
 cost = run + wait_ + sentry - seen
-prove("a task is billed at least the time that the guest and the Sentry ran", task, cost >= run + sentry)
-prove("a Switch is billed less than `floor` for a wait", task, cost < run + sentry + floor)
+prove("a task is billed at least the time that the guest, the host and the Sentry worked", task, cost >= run + sentry)
+prove("a task is billed at most `floor` for a wait", task, cost <= run + sentry + floor)
 # The estimate for an active Switch can be too low for a tick. `billed` keeps the highest total so far.
 paid = If(cur > billed0, cur - billed0, 0)
 prove("a corrected estimate bills no time twice and gives no time away", [billed0 >= 0, cur >= 0],

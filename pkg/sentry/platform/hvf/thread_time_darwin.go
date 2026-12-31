@@ -41,8 +41,8 @@ type threadTimes struct {
 }
 
 type threadSymbols struct {
-	pthreadSelf, pthreadMachThread, threadInfo, vcpuGetExecTime uintptr
-	numer, denom                                                uint32
+	pthreadSelf, pthreadMachThread, threadInfo, clockGettime, vcpuGetExecTime uintptr
+	numer, denom                                                              uint32
 }
 
 // loadThreadSymbols returns nil if the host lacks one of the functions. The
@@ -60,6 +60,7 @@ var loadThreadSymbols = sync.OnceValue(func() *threadSymbols {
 		{"pthread_self", &s.pthreadSelf},
 		{"pthread_mach_thread_np", &s.pthreadMachThread},
 		{"thread_info", &s.threadInfo},
+		{"clock_gettime_nsec_np", &s.clockGettime},
 		{"mach_timebase_info", &timebaseInfo},
 		{"hv_vcpu_get_exec_time", &s.vcpuGetExecTime},
 	} {
@@ -121,16 +122,39 @@ func vcpuExecTime(id uint64) (int64, bool) {
 	return int64(ticks * uint64(s.numer) / uint64(s.denom)), uint32(r1) == hvSuccess
 }
 
+// ownCPUTime returns the CPU time of the calling thread in nanoseconds.
+func ownCPUTime() (int64, bool) {
+	s := loadThreadSymbols()
+	if s == nil {
+		return 0, false
+	}
+	ns, _, _ := darwinRawSyscall6(s.clockGettime, unix.CLOCK_THREAD_CPUTIME_ID, 0, 0, 0, 0, 0)
+	return int64(ns), ns != 0
+}
+
 // runMeasured runs the vCPU until the next exit, and adds to w.waited the time
-// in which the host did not run it. Work of the thread between two runs is not
-// part of that time. A run that the host cannot measure has no wait.
+// in which the host did not run the thread. Work of the thread between two runs
+// is not part of that time. A run that the host cannot measure has no wait.
 func (w *vcpuWorker) runMeasured() error {
-	ran0, ok0 := vcpuExecTime(w.id)
+	exec0, ok0 := vcpuExecTime(w.id)
 	start := monotonic()
+	if ok0 && (!w.mark.ok || start-w.mark.at > int64(cpuMarkAge)) {
+		w.mark.at, w.mark.exec = start, exec0
+		w.mark.cpu, w.mark.ok = ownCPUTime()
+	}
 	err := hvVCPURun(w.id)
 	wall := monotonic() - start
-	if ran1, ok1 := vcpuExecTime(w.id); ok0 && ok1 {
-		w.waited += countedWait(wall, ran1-ran0)
+	exec1, ok1 := vcpuExecTime(w.id)
+	if !ok0 || !ok1 || !w.mark.ok {
+		w.mark.ok = false
+		return err
+	}
+	if wall-(exec1-exec0) >= int64(minRunWait) {
+		cpu, ok := ownCPUTime()
+		if ok {
+			w.waited += w.mark.runWait(wall, exec0, cpu)
+		}
+		w.mark = cpuMark{at: start + wall, cpu: cpu, exec: exec1, ok: ok}
 	}
 	return err
 }
