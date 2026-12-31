@@ -65,11 +65,11 @@ func (t *Task) cpuBandwidthThrottled() bool {
 // one tick to the budgets together, so that a stall of the ticker is split over
 // the periods that it covers.
 //
-// The meter of a task reads the wall clock. On a busy host a task also waits for
-// a host CPU in that time, and Linux does not charge such a wait. So the
-// function bills at most the CPU time that the host gave to the process since
-// the last tick, split over the tasks in proportion to their wall time.
-// See billable.
+// The meter of a task reads the wall clock. On a busy host a task that runs
+// application code also waits for a host CPU, and Linux does not charge such a
+// wait. So the function subtracts the wait that the platform measured for that
+// task. Time in the Sentry counts in full. The bill of a task never depends on
+// other tasks.
 //
 // The function then interrupts the tasks that run application code in a
 // throttled cgroup. The interrupted task returns to its run loop, which blocks
@@ -83,17 +83,21 @@ func (k *Kernel) accountCPUBandwidth(all []*Task) {
 	now := meterNow()
 	counters := bandwidthCountersOf(k)
 	gen := counters.generation.Load()
-	var wall int64
 	var stack [32]bandwidthRun
 	runs := stack[:0]
 	for _, t := range all {
 		m := &t.cpuMeter
 		running := t.running()
-		if !running && m.total.Load() == m.billed {
+		total := m.total.Load()
+		if !running && total == m.seenTotal {
 			m.billedAt = now
 			continue
 		}
-		cur := m.measured(now, running)
+		m.seenTotal = total
+		// The wait comes first: a Switch that ends between the two reads then
+		// makes the bill too high for one tick, and never too low.
+		wait := t.hostWaitNS()
+		cur := m.measured(now, running) - wait
 		if m.billedGen != gen {
 			// The first limit appeared after the task last ran under a limit.
 			// The time before then belongs to no budget.
@@ -104,14 +108,12 @@ func (k *Kernel) accountCPUBandwidth(all []*Task) {
 			m.billedAt = now
 			continue
 		}
-		wall += cur - m.billed
 		runs = appendBandwidthRuns(runs, t.cpuBandwidth(), m.billedAt, cur-m.billed)
 		if rootBW := counters.sandboxRoot.Load(); rootBW != nil && rootBW.limited() {
 			runs = append(runs, bandwidthRun{node: rootBW, bandwidthSpan: bandwidthSpan{from: m.billedAt, ns: cur - m.billed}})
 		}
 		m.billed, m.billedAt = cur, now
 	}
-	splitBill(runs, wall, counters.billableSinceLastTick(wall))
 	chargeBandwidthRuns(now, runs)
 	if counters.throttled.Load() == 0 {
 		return
