@@ -88,7 +88,7 @@ func TestFormalRunWaitIsNeverTooHigh(t *testing.T) {
 				for work := range int64(n) {
 					for wait := range int64(n) {
 						m := cpuMark{cpu: 100, exec: 50, ok: true}
-						got := m.runWait(guest+work+wait, 50+guest0, 100+guest0+work0+guest+work)
+						got := m.runWait(guest+work+wait, 50+guest0, 50+guest0+guest, 100+guest0+work0+guest+work)
 						if got > wait || got < 0 || work0 == 0 && got != wait {
 							t.Fatalf("before %d+%d, run %d+%d+%d: wait %d", guest0, work0, guest, work, wait, got)
 						}
@@ -96,6 +96,14 @@ func TestFormalRunWaitIsNeverTooHigh(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// The CPU clock of the thread lags behind the run time of the vCPU.
+func TestRunWaitKeepsTheGuestTimeOnTheBill(t *testing.T) {
+	m := cpuMark{cpu: 100, exec: 50, ok: true}
+	if got := m.runWait(10, 90, 97, 100); got != 3 {
+		t.Errorf("wait %d of a run of 10 with 7 of guest time, want 3", got)
 	}
 }
 

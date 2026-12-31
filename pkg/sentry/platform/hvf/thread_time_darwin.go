@@ -152,7 +152,7 @@ func (w *vcpuWorker) runMeasured() error {
 	if wall-(exec1-exec0) >= int64(minRunWait) {
 		cpu, ok := ownCPUTime()
 		if ok {
-			w.waited += w.mark.runWait(wall, exec0, cpu)
+			w.waited += w.mark.runWait(wall, exec0, exec1, cpu)
 		}
 		w.mark = cpuMark{at: start + wall, cpu: cpu, exec: exec1, ok: ok}
 	}

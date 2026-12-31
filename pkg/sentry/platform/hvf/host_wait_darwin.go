@@ -78,12 +78,15 @@ type cpuMark struct {
 }
 
 // runWait returns the time in which the host did not run a vCPU thread during an
-// hv_vcpu_run that took wall ns and began when the vCPU had run for exec ns.
+// hv_vcpu_run that took wall ns. The run time of the vCPU was exec0 before it
+// and exec1 after it.
 // The CPU time since the mark, less the guest time before the run, is at least
 // the CPU time of the run. So the wait is never too high. It counts the work of
-// the host kernel for the guest, such as page faults, as work.
-func (m cpuMark) runWait(wall, exec, cpuNow int64) int64 {
-	return max(wall-((cpuNow-m.cpu)-(exec-m.exec)), 0)
+// the host kernel for the guest, such as page faults, as work. If the two clocks
+// disagree, the guest time of the run still is no wait.
+func (m cpuMark) runWait(wall, exec0, exec1, cpuNow int64) int64 {
+	cpu := max((cpuNow-m.cpu)-(exec0-m.exec), exec1-exec0, 0)
+	return max(wall-cpu, 0)
 }
 
 // total returns the wait of all finished Switches, and an estimate for an active
