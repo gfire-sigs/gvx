@@ -24,6 +24,7 @@ import (
 	"weak"
 
 	"z.gfire.dev/gvx/internal/weakmap"
+	"z.gfire.dev/gvx/pkg/sentry/hostcpu"
 	"z.gfire.dev/gvx/pkg/sync"
 )
 
@@ -103,7 +104,7 @@ func (c *cpuBandwidthCounters) billable(wall, host int64) int64 {
 //
 // Preconditions: The caller must be the CPU clock ticker.
 func (c *cpuBandwidthCounters) billableSinceLastTick(wall int64) int64 {
-	cpu, ok := hostCPUTime()
+	cpu, ok := hostcpu.ProcessTime()
 	if !ok {
 		return wall
 	}

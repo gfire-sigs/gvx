@@ -17,6 +17,8 @@ package kernel
 import (
 	"testing"
 	"time"
+
+	"z.gfire.dev/gvx/pkg/sentry/hostcpu"
 )
 
 // The tests in this file tie the model of tools/formal/cpu_bandwidth.py to the
@@ -195,7 +197,7 @@ func TestCPUBandwidthBillsCPUTimeReportedInLumps(t *testing.T) {
 // A task that woke from a throttle waits 30 ms for its turn, and the ticker sees
 // it wait. The time that it runs after that must count from its start.
 func TestCPUMeterKeepsTheRunOfAWokenTask(t *testing.T) {
-	if !hostReportsCPUTime {
+	if !hostcpu.ReportsProcessTime {
 		t.Skip("this host bills wall time and drops the wake")
 	}
 	var m cpuMeter
@@ -208,19 +210,34 @@ func TestCPUMeterKeepsTheRunOfAWokenTask(t *testing.T) {
 	}
 }
 
+// Two sandboxes in one process see the CPU time of both. Neither may be billed
+// less than its own use, and neither changes the bill of the other.
+func TestCPUBandwidthBillsTwoSandboxesOfOneProcess(t *testing.T) {
+	var a, b cpuBandwidthCounters
+	billedA, billedB := int64(0), int64(0)
+	for range 100 {
+		// Sandbox a runs 8 of 10 ms on a CPU and b runs 2 of 10 ms.
+		billedA += a.billable(10*ms, 10*ms)
+		billedB += b.billable(10*ms, 10*ms)
+	}
+	if billedA < 800*ms || billedA > 1000*ms || billedB < 200*ms || billedB > 1000*ms {
+		t.Errorf("billed %v and %v, want at least 800ms and 200ms, and at most 1s", time.Duration(billedA), time.Duration(billedB))
+	}
+}
+
 func TestHostCPUTimeCountsWorkAndNotSleep(t *testing.T) {
-	start, ok := hostCPUTime()
+	start, ok := hostcpu.ProcessTime()
 	if !ok {
 		t.Skip("this host does not report CPU time")
 	}
 	time.Sleep(200 * time.Millisecond)
-	slept, _ := hostCPUTime()
+	slept, _ := hostcpu.ProcessTime()
 	if idle := slept - start; idle > 100*ms {
 		t.Errorf("a sleep of 200 ms used %v of CPU time", time.Duration(idle))
 	}
 	for begin := time.Now(); time.Since(begin) < 300*time.Millisecond; {
 	}
-	worked, _ := hostCPUTime()
+	worked, _ := hostcpu.ProcessTime()
 	if busy := worked - slept; busy < 10*ms {
 		t.Errorf("a busy loop of 300 ms used %v of CPU time", time.Duration(busy))
 	}
@@ -228,6 +245,6 @@ func TestHostCPUTimeCountsWorkAndNotSleep(t *testing.T) {
 
 func BenchmarkHostCPUTime(b *testing.B) {
 	for b.Loop() {
-		hostCPUTime()
+		hostcpu.ProcessTime()
 	}
 }

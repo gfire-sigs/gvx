@@ -24,6 +24,7 @@ Execute these steps before editing repository files.
 | **API and Signatures** | [`api-design`](.agents/skills/api-design/SKILL.md) | Explicit resource ownership, typed options, and constructor dependency injection. |
 | **Code Health** | [`code-health`](.agents/skills/code-health/SKILL.md) | Shallow control flow, domain naming, and separation of pure logic from I/O. |
 | **Testing** | [`testing-practices`](.agents/skills/testing-practices/SKILL.md) | Hermetic fixtures, `testing/synctest`, and behavioral boundary assertions. |
+| **Performance and Limits** | [`performance-proof`](.agents/skills/performance-proof/SKILL.md) | Measured cause first, invariants proved with Z3, and exhaustive tests that tie the model to the code. |
 | **Writing and Anti-Slop** | [`deslop`](.agents/skills/deslop/SKILL.md) & [`zero-slop`](.agents/skills/zero-slop/SKILL.md) | Controlled concise prose, zero em-dashes, zero buzzwords, and behavioral tests. |
 | **Diff and PR Review** | [`code-review`](.agents/skills/code-review/SKILL.md) | Atomic commits, risk classification, and evidence-backed verification reports. |
 

@@ -13,6 +13,9 @@ This file records the observable changes of each `gvx` release. The release work
 
 ### Fixes
 
+- On macOS hosts, `cpu.max` and `--cpus` no longer charge the time in which a task waits for a host CPU. Sixteen busy threads under `--cpus 2` got 1.05 CPUs before and get 1.99 now.
+- Reads of `memory.current` and `memory.stat` no longer ask the host about nearly every page of the memory file. A scan of one cgroup among 40,000 sparse regions took 53 ms and takes 1.5 ms.
+- `fsync` and reads of a file with a writable shared mapping on `ext4lite` read each 64 KiB of the file with one host call, not 16.
 - A netfilter batch gets one datagram for each acknowledgement, as on Linux. Clients that use `github.com/google/nftables` no longer wait forever.
 - Session keyrings that no task uses are freed when their set is full, and root may hold as many as on Linux. A guest no longer refuses containers with `Quota exceeded` after 200 containers or commands in them.
 - Extended attributes work through an open directory of `cgroup2`, not only by path. `runsc` stores its device rules there.

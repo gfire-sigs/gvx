@@ -12,16 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package kernel
+package hostcpu
 
 import "z.gfire.dev/gvx/internal/xsys/unix"
 
-// hostReportsCPUTime is true where hostCPUTime works.
-const hostReportsCPUTime = true
+// ReportsProcessTime is true where ProcessTime works.
+const ReportsProcessTime = true
 
-// hostCPUTime returns the CPU time that the host gave to this process, on all
+// ProcessTime returns the CPU time that the host gave to this process, on all
 // threads and vCPUs, in nanoseconds. It returns false if the host does not tell.
-func hostCPUTime() (int64, bool) {
+func ProcessTime() (int64, bool) {
 	var ru unix.Rusage
 	if err := unix.Getrusage(unix.RUSAGE_SELF, &ru); err != nil {
 		return 0, false

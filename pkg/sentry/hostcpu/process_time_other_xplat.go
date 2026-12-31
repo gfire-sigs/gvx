@@ -10,14 +10,15 @@
 // distributed under the License is distributed on an "AS IS" BASIS,
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
+// limitations under the License.
 
 //go:build !darwin
 
-package kernel
+package hostcpu
 
-// hostReportsCPUTime is true where hostCPUTime works.
-const hostReportsCPUTime = false
+// ReportsProcessTime is true where ProcessTime works.
+const ReportsProcessTime = false
 
-// hostCPUTime returns false: this host does not report CPU time to the budget
-// yet, so the budget bills the wall time in which tasks run.
-func hostCPUTime() (int64, bool) { return 0, false }
+// ProcessTime returns false: this host does not report its CPU time yet, so the
+// CPU budget bills the wall time in which tasks run.
+func ProcessTime() (int64, bool) { return 0, false }

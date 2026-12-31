@@ -18,6 +18,8 @@ import (
 	"context"
 	"sync/atomic"
 	"time"
+
+	"z.gfire.dev/gvx/pkg/sentry/hostcpu"
 )
 
 // cpuMeter measures the wall time in which a task goroutine runs, in the state
@@ -85,7 +87,7 @@ func (m *cpuMeter) stop(now int64) {
 // time already, and the task would then run that long without a bill.
 func (m *cpuMeter) restart(now int64) {
 	m.skipToApp = false
-	if hostReportsCPUTime {
+	if hostcpu.ReportsProcessTime {
 		return
 	}
 	m.runStart.Store(now)
