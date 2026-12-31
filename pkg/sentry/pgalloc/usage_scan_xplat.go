@@ -159,9 +159,12 @@ func (f *MemoryFile) CommitScanDelay() time.Duration {
 }
 
 // coalesceScanRangeLocked extends the scan range of maseg across subsequent
-// uncommitted segments in the same 16 MiB window and chunk, bridging committed
-// gaps of up to 64 KiB so sparse page faults do not issue thousands of
-// single-segment mincore calls.
+// uncommitted segments in the same 16 MiB window and chunk, bridging runs of
+// pages that need no scan of up to 64 KiB so sparse page faults do not issue
+// thousands of single-segment mincore calls. The run counts every page between
+// two segments to scan, whether a committed segment, a segment of another
+// cgroup, or unallocated space covers it. A longer run ends the range, because
+// the host charges mincore for each page that the range spans.
 //
 // +checklocks:f.mu
 func (f *MemoryFile) coalesceScanRangeLocked(maseg memAcctIterator, unscannedStart uint64, memCgIDs map[uint32]struct{}) memmap.FileRange {
@@ -176,19 +179,19 @@ func (f *MemoryFile) coalesceScanRangeLocked(maseg memAcctIterator, unscannedSta
 		return fr
 	}
 	for seg := maseg.NextSegment(); seg.Ok() && seg.Start() < maxEnd; seg = seg.NextSegment() {
+		if seg.Start()-fr.End > maxCoalescedScanBridge {
+			break
+		}
 		ma := seg.ValuePtr()
 		needsScan := !ma.wasteOrReleasing && !ma.knownCommitted
 		if needsScan && memCgIDs != nil {
 			_, needsScan = memCgIDs[ma.memCgID]
 		}
-		if needsScan {
-			fr.End = min(seg.End(), maxEnd)
-			if seg.End() >= maxEnd {
-				break
-			}
+		if !needsScan {
 			continue
 		}
-		if seg.End() > maxEnd || seg.Range().Length() > maxCoalescedScanBridge {
+		fr.End = min(seg.End(), maxEnd)
+		if seg.End() >= maxEnd {
 			break
 		}
 	}

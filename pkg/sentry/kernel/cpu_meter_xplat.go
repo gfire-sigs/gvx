@@ -18,6 +18,8 @@ import (
 	"context"
 	"sync/atomic"
 	"time"
+
+	"z.gfire.dev/gvx/pkg/sentry/hostcpu"
 )
 
 // cpuMeter measures the wall time in which a task goroutine runs, in the state
@@ -80,9 +82,14 @@ func (m *cpuMeter) stop(now int64) {
 }
 
 // restart drops the unbilled time since the wake of a throttled task and starts
-// a new run.
+// a new run. It keeps the run where the host reports CPU time: the budget does not
+// bill the wait for a CPU there. The ticker can have billed a part of the dropped
+// time already, and the task would then run that long without a bill.
 func (m *cpuMeter) restart(now int64) {
 	m.skipToApp = false
+	if hostcpu.ReportsProcessTime {
+		return
+	}
 	m.runStart.Store(now)
 }
 

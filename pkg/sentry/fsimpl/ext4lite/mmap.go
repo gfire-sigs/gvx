@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sync"
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
 	gverrors "z.gfire.dev/gvx/pkg/errors"
@@ -197,24 +198,51 @@ func (i *inode) flushMapped(start, end uint64) error {
 	return i.data.FlushRange(start, end)
 }
 
+// chunkReadPool holds the buffers that a write-back reads a whole chunk into.
+var chunkReadPool = sync.Pool{New: func() any { return new([chunkSize]byte) }}
+
 // FlushLocked writes the dirty chunks that overlap [start, end) to the engine.
 // The caller holds DataMu.
+//
+// A range that spans fewer chunks than the cache holds visits those chunks by
+// index. A read(2) of a few pages of a large mapped file then costs a lookup
+// for each chunk of the range and not a walk over every cached chunk.
 func (c *fileData) FlushLocked(start, end uint64) error {
-	if len(c.Chunks) == 0 {
+	if len(c.Chunks) == 0 || start >= end {
 		return nil
 	}
 	var errs []error
 	wrote := false
-	for idx, ch := range c.Chunks {
-		base := idx << chunkShift
-		if !ch.Dirty || base >= end || base+chunkSize <= start {
-			continue
+	var buf *[chunkSize]byte
+	flush := func(idx uint64, ch *cacheChunk) {
+		if !ch.Dirty {
+			return
 		}
-		if err := c.writeChunkLocked(ch, base, &wrote); err != nil {
+		if buf == nil {
+			buf = chunkReadPool.Get().(*[chunkSize]byte)
+		}
+		if err := c.writeChunkLocked(ch, idx<<chunkShift, buf[:], &wrote); err != nil {
 			errs = append(errs, err)
-			continue
+			return
 		}
 		ch.Dirty = c.WritableMaps > 0
+	}
+	first, last := start>>chunkShift, (end-1)>>chunkShift
+	if last-first < uint64(len(c.Chunks)) {
+		for idx := first; idx <= last; idx++ {
+			if ch, ok := c.Chunks[idx]; ok {
+				flush(idx, ch)
+			}
+		}
+	} else {
+		for idx, ch := range c.Chunks {
+			if idx >= first && idx <= last {
+				flush(idx, ch)
+			}
+		}
+	}
+	if buf != nil {
+		chunkReadPool.Put(buf)
 	}
 	if wrote {
 		c.ino.touchMCtime()
@@ -223,22 +251,23 @@ func (c *fileData) FlushLocked(start, end uint64) error {
 }
 
 // writeChunkLocked writes the pages of ch whose bytes differ from the file. Its
-// base is the file offset of the chunk. A page that matches the file costs no
-// write, and the times of the file stay as they are for it.
-func (c *fileData) writeChunkLocked(ch *cacheChunk, base uint64, wrote *bool) error {
+// base is the file offset of the chunk, and cur is scratch space of one chunk.
+// It reads the chunk from the file with one call, and it writes only the pages
+// that differ. A page that matches the file costs no write, and the times of
+// the file stay as they are for it.
+func (c *fileData) writeChunkLocked(ch *cacheChunk, base uint64, cur []byte, wrote *bool) error {
 	n := c.ino.n
-	var cur [blockSize]byte
-	for off := uint64(0); off < chunkSize; off += blockSize {
-		pos := base + off
-		page := ch.Buf[off : off+blockSize]
-		k, err := n.readAt(cur[:], int64(pos))
-		if err != nil && !errors.Is(err, io.EOF) {
-			return err
-		}
-		if k == 0 || bytes.Equal(cur[:k], page[:k]) {
+	k, err := n.readAt(cur[:chunkSize], int64(base))
+	if err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	for off := 0; off < k; off += blockSize {
+		pageLen := min(blockSize, k-off)
+		page := ch.Buf[off : off+pageLen]
+		if bytes.Equal(cur[off:off+pageLen], page) {
 			continue
 		}
-		w, err := n.writeBackAt(page[:k], int64(pos))
+		w, err := n.writeBackAt(page, int64(base)+int64(off))
 		if err != nil {
 			return err
 		}

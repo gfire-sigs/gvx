@@ -130,6 +130,8 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/hostcpu/getcpu_windows.go` | processorNumber is PROCESSOR_NUMBER from winnt.h. |
 | `pkg/sentry/hostcpu/hostcpu_darwin.go` | CurrentCPU returns the active logical CPU index on macOS. |
 | `pkg/sentry/hostcpu/hostcpu_windows.go` | CurrentCPU returns the active logical CPU index on Windows. |
+| `pkg/sentry/hostcpu/process_time_darwin.go` | ReportsProcessTime is true where ProcessTime works. |
+| `pkg/sentry/hostcpu/process_time_other_xplat.go` | ReportsProcessTime is true where ProcessTime works. |
 | `pkg/sentry/hostfd/hostfd_darwin.go` | No file comment. |
 | `pkg/sentry/hostfd/hostfd_windows.go` | No file comment. |
 | `pkg/sentry/inet/context_xplat.go` | CtxNamespace is a Context.Value key for a referenced \*Namespace carried by off-task contexts (such as io_uring workerContext). |
