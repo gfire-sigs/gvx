@@ -2,6 +2,10 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [Unreleased]
+
+- `-gpu=virgl` enables OpenGL on Linux amd64 and arm64 on KVM with a separately built EGL/GBM renderer. Linux requires usable `/dev/kvm` and explicit `--backend=kvm`; `auto` resolves to `systrap` and is rejected. The worker opens one DRM render node, `/dev/dri/renderD128` by default or `GVX_GPU_RENDER_NODE`. Required renderer context failures exit with `GVX_GPU_EXIT_INIT`, and the memory watchdog exits even when stderr is a full pipe. The Linux G3 gate selects `kvm` and skips without `/dev/kvm`. See [GPU extension options](docs/cli.md#415-gpu-extension--tags-ext_gpu).
+
 ## [v0.45.10042026122900] - 2026-12-31
 
 **Finish or restart workloads before upgrading.** This security update changes the checkpoint format. Older checkpoints won't load, even if the guest didn't use `io_uring`.
