@@ -118,7 +118,7 @@ Use these subcommands to pull, push, inspect, tag, archive, and remove local OCI
 | `rmi` | Remove an image tag or delete an unreferenced image. |
 | `save` | Export cached images to an OCI and `docker save` tar archive. |
 | `load` | Import images from a tar archive (`-keep-blobs` retains original compressed blobs). |
-| `image` | Group command for `ls`, `pull`, `push`, `rm`, `inspect`, `tag`, `save`, `load`, and `prune`. |
+| `image` | Group command for `ls`, `pull`, `push`, `rm`, `inspect`, `tag`, `append`, `save`, `load`, and `prune`. |
 | `login` | Authenticate and store registry credentials in Docker config. |
 | `logout` | Remove stored registry credentials. |
 
@@ -532,9 +532,20 @@ The layer cache lives under `%LOCALAPPDATA%\gvx\cache\layers` (Windows), `~/Libr
 | `rungvx image inspect` (`inspect`) | Print JSON metadata array or evaluate `-f`/`--format`. |
 | `rungvx image rm` (`rmi`) | Untag or delete unreferenced layers and kept blobs (`-f` for multi-tagged IDs). |
 | `rungvx image tag` (`tag`) | Add a second reference to a cached image. |
+| `rungvx image append IMAGE LAYER NEW_IMAGE` | Create an image from a cached image and one more layer. `LAYER` is a tar archive or a folder (`-keep-blobs` supported). |
 | `rungvx image save` (`save`) | Write an OCI and `docker save` tar archive (offline when `-keep-blobs` retained all layers). |
 | `rungvx image load` (`load`) | Import images for the target architecture from a tar archive (`-keep-blobs` supported). |
 | `rungvx image prune [-a] [-f]` | Remove dangling (or all `-a`) images and orphan layers; report reclaimed bytes. |
+
+These rules apply to the `LAYER` of `rungvx image append`:
+
+| `LAYER` | Owner and mode in the new image |
+| :--- | :--- |
+| Folder: new files and new folders | Root owns them. Each one keeps its permission bits and its sticky bit, but not its setuid and setgid bits. On Windows, the mode is `0755`. |
+| Folder: folders that `IMAGE` also has | Each one keeps the owner, the mode, and the time from `IMAGE`. The command refuses a folder in place of a link or a file of `IMAGE`. |
+| Tar archive: each entry | It has the owner and the mode of the archive. A folder without an own entry belongs to root with the mode `0755`, also when `IMAGE` has that folder. |
+
+`rungvx save` and `rungvx push` need the original blobs of all layers of the new image. Use `-keep-blobs` for the pull of `IMAGE` and for `rungvx image append`.
 
 ### 6.2 Named Volumes (`rungvx volume`)
 
@@ -624,6 +635,10 @@ rungvx system df -v
 # Export and re-import an image archive
 rungvx save -o alpine.tar alpine:3.20
 rungvx load -i alpine.tar
+
+# Put the files of a folder above an image, without a Dockerfile
+rungvx image append alpine:3.20 ./rootfs my/alpine:tools
+rungvx run my/alpine:tools sh
 ```
 
 ---
