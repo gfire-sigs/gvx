@@ -387,21 +387,22 @@ type filesystem struct {
 	// Never acquired by guest RPCs or VFS callbacks.
 	clientLifecycleMu sync.Mutex `state:"nosave"`
 	// clientMu is a leaf lock protecting client, watcher, clientReadOnly,
-	// label, maxChunk, quiesceCh, inFlight, inFlightZero, pendingMutations,
-	// and watchCtx/watchCancel/watchNotify/watchDone. It also serializes
-	// root permission checks with metadata updates during reconnect.
-	clientMu         sync.Mutex           `state:"nosave"`
-	client           Client               `state:"nosave"`
-	watcher          WatchClient          `state:"nosave"`
-	clientReadOnly   bool                 `state:"nosave"`
-	quiesceCh        chan struct{}        `state:"nosave"`
-	inFlight         int                  `state:"nosave"`
-	inFlightZero     chan struct{}        `state:"nosave"`
-	pendingMutations int                  `state:"nosave"`
-	watchCtx         goContext.Context    `state:"nosave"`
-	watchCancel      goContext.CancelFunc `state:"nosave"`
-	watchNotify      chan struct{}        `state:"nosave"`
-	watchDone        chan struct{}        `state:"nosave"`
+	// label, maxChunk, pendingAttachment, quiesceCh, inFlight, inFlightZero,
+	// pendingMutations, and watchCtx/watchCancel/watchNotify/watchDone.
+	// It also serializes root permission checks with updates during reconnect.
+	clientMu          sync.Mutex           `state:"nosave"`
+	client            Client               `state:"nosave"`
+	watcher           WatchClient          `state:"nosave"`
+	clientReadOnly    bool                 `state:"nosave"`
+	pendingAttachment *attachmentState     `state:"nosave"`
+	quiesceCh         chan struct{}        `state:"nosave"`
+	inFlight          int                  `state:"nosave"`
+	inFlightZero      chan struct{}        `state:"nosave"`
+	pendingMutations  int                  `state:"nosave"`
+	watchCtx          goContext.Context    `state:"nosave"`
+	watchCancel       goContext.CancelFunc `state:"nosave"`
+	watchNotify       chan struct{}        `state:"nosave"`
+	watchDone         chan struct{}        `state:"nosave"`
 
 	// mu protects the dentry child maps. Lock order: fs.mu before fs.ancestryMu.
 	mu sync.Mutex `state:"nosave"`
@@ -461,7 +462,7 @@ func (fs *filesystem) acquireClient(ctx context.Context, mutating bool) (Client,
 
 func (fs *filesystem) acquireWatcher(expectedCtx goContext.Context) (WatchClient, goContext.Context, func(), bool) {
 	fs.clientMu.Lock()
-	if fs.quiesceCh != nil || fs.watcher == nil || (expectedCtx != nil && fs.watchCtx != expectedCtx) {
+	if fs.pendingAttachment != nil || fs.quiesceCh != nil || fs.watcher == nil || (expectedCtx != nil && fs.watchCtx != expectedCtx) {
 		fs.clientMu.Unlock()
 		return nil, nil, nil, false
 	}
@@ -677,7 +678,7 @@ func cleanNotifyPath(raw string) string {
 
 func (fs *filesystem) deliverNotify(ev NotifyEvent) {
 	fs.clientMu.Lock()
-	if fs.quiesceCh != nil || fs.watcher == nil {
+	if fs.pendingAttachment != nil || fs.quiesceCh != nil || fs.watcher == nil {
 		fs.clientMu.Unlock()
 		return
 	}
@@ -1928,11 +1929,19 @@ func (fs *filesystem) setStatDentry(ctx context.Context, creds *auth.Credentials
 	if opts.Stat.Mask&linux.STATX_MODE != 0 {
 		newPerm := uint32(opts.Stat.Mode) & 0o7777
 		if err := doMutatingRPCErr(ctx, fs, mnt, func(c goContext.Context, cli Client) error {
-			return cli.Chmod(c, rel, newPerm)
+			if err := cli.Chmod(c, rel, newPerm); err != nil {
+				return err
+			}
+			// The peer may project permissions that differ from the requested mode.
+			e, err := cli.Stat(c, rel)
+			if err != nil {
+				return err
+			}
+			d.updateAttr(e)
+			return nil
 		}); err != nil {
 			return err
 		}
-		d.mode.Store((d.mode.Load() & linux.S_IFMT) | newPerm)
 	}
 	setA := opts.Stat.Mask&linux.STATX_ATIME != 0
 	setM := opts.Stat.Mask&linux.STATX_MTIME != 0

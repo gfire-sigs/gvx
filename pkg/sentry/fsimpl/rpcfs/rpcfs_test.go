@@ -1496,6 +1496,24 @@ func (e *checkReadableEnv) assertGetDentryReadable(creds *auth.Credentials, path
 	}
 }
 
+func TestRPCFSChmodKeepsProjectedRootPermissions(t *testing.T) {
+	env := setupMountedRPCFSForCheckReadable(t)
+	env.client.setMode(".", 0o700)
+	if err := env.vfsObj.SetStatAt(env.ctx, env.creds, &vfs.PathOperation{
+		Root: env.rootVD, Start: env.rootVD, Path: fspath.Parse("/mnt"),
+	}, &vfs.SetStatOptions{Stat: linux.Statx{Mask: linux.STATX_MODE, Mode: 0o777}}); err != nil {
+		t.Fatalf("chmod mount root: %v", err)
+	}
+
+	// A root Stat here would hide a stale permission cache.
+	unpriv := auth.NewUserCredentials(1000, 1000, nil, nil, env.creds.UserNamespace)
+	if err := env.vfsObj.MkdirAt(env.ctx, unpriv, &vfs.PathOperation{
+		Root: env.rootVD, Start: env.rootVD, Path: fspath.Parse("/mnt/denied"),
+	}, &vfs.MkdirOptions{Mode: 0o700}); !errors.Is(err, linuxerr.EACCES) {
+		t.Fatalf("mkdir under projected 0700 root after chmod 0777 = %v, want EACCES", err)
+	}
+}
+
 func TestRPCFSGetDentryAtCheckReadable(t *testing.T) {
 	env := setupMountedRPCFSForCheckReadable(t)
 	env.createModeFile("/mnt/secret", 0o600)

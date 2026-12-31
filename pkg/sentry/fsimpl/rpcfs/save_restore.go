@@ -172,10 +172,55 @@ func (h *Handle) AttachClient(client Client, readOnly bool, label string) error 
 	return h.fs.attachClient(client, readOnly, label)
 }
 
+type attachmentState struct {
+	label string
+	root  RootAttributes
+}
+
+// AttachClientPending binds a client to a detached mount while the attachment
+// response is being sent. Call finish once with the result of that send.
+// Keep the client from serving RPCs until finish commits the attachment.
+func (h *Handle) AttachClientPending(client Client, readOnly bool, label string) (finish func(commit bool), err error) {
+	fs := h.fs
+	fs.clientLifecycleMu.Lock()
+	defer fs.clientLifecycleMu.Unlock()
+	previous := new(attachmentState)
+	if err := fs.attachClientLocked(client, readOnly, label, previous); err != nil {
+		return nil, err
+	}
+	return func(commit bool) {
+		if commit {
+			fs.clientMu.Lock()
+			if fs.pendingAttachment != previous {
+				fs.clientMu.Unlock()
+				return
+			}
+			fs.pendingAttachment = nil
+			fs.clientMu.Unlock()
+			// Reconcile only after the server has acknowledged the mount.
+			// A failed watch call would otherwise discard the saved watch.
+			fs.signalWatchReconcile()
+			return
+		}
+		fs.clientLifecycleMu.Lock()
+		defer fs.clientLifecycleMu.Unlock()
+		fs.clientMu.Lock()
+		pending := fs.pendingAttachment == previous
+		fs.clientMu.Unlock()
+		if pending {
+			fs.detachClientLocked()
+		}
+	}, nil
+}
+
 const saveDrainTimeout = 5 * time.Second
 
 func (fs *filesystem) quiesceForSave(ctx goContext.Context) error {
 	fs.clientMu.Lock()
+	if fs.pendingAttachment != nil {
+		fs.clientMu.Unlock()
+		return linuxerr.EBUSY
+	}
 	if fs.quiesceCh == nil {
 		fs.quiesceCh = make(chan struct{})
 	}
@@ -236,6 +281,12 @@ func (fs *filesystem) detachClientLocked() {
 	oldWatcher := fs.watcher
 	oldCancel := fs.watchCancel
 	oldDone := fs.watchDone
+	if previous := fs.pendingAttachment; previous != nil {
+		fs.label = previous.label
+		attrs := previous.root
+		fs.root.setPermissions(attrs.Mode, attrs.UID, attrs.GID)
+		fs.pendingAttachment = nil
+	}
 	fs.client = nil
 	fs.watcher = nil
 	fs.clientReadOnly = false
@@ -275,10 +326,10 @@ func (fs *filesystem) detachClient() {
 func (fs *filesystem) attachClient(client Client, readOnly bool, label string) error {
 	fs.clientLifecycleMu.Lock()
 	defer fs.clientLifecycleMu.Unlock()
-	return fs.attachClientLocked(client, readOnly, label)
+	return fs.attachClientLocked(client, readOnly, label, nil)
 }
 
-func (fs *filesystem) attachClientLocked(client Client, readOnly bool, label string) error {
+func (fs *filesystem) attachClientLocked(client Client, readOnly bool, label string, previous *attachmentState) error {
 	if client == nil {
 		fs.detachClientLocked()
 		return nil
@@ -326,6 +377,13 @@ func (fs *filesystem) attachClientLocked(client Client, readOnly bool, label str
 
 	attrs := initialRootAttrs(client)
 	fs.clientMu.Lock()
+	if previous != nil {
+		*previous = attachmentState{
+			label: fs.label,
+			root:  RootAttributes{Mode: fs.root.mode.Load(), UID: fs.root.uid.Load(), GID: fs.root.gid.Load()},
+		}
+		fs.pendingAttachment = previous
+	}
 	if attrs != nil {
 		fs.root.setPermissions(attrs.Mode, attrs.UID, attrs.GID)
 	}
@@ -345,7 +403,7 @@ func (fs *filesystem) attachClientLocked(client Client, readOnly bool, label str
 	if wc != nil {
 		wc.SetNotifyHandler(fs.deliverNotify)
 		go fs.watchLoop(watchCtx, watchNotify, watchDone)
-		if hasWatched {
+		if hasWatched && previous == nil {
 			fs.signalWatchReconcile()
 		}
 	}
