@@ -12,19 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package hostcpu
+package platform
 
-import "z.gfire.dev/gvx/internal/xsys/unix"
+import "time"
 
-// ReportsProcessTime is true where ProcessTime works.
-const ReportsProcessTime = true
-
-// ProcessTime returns the CPU time that the host gave to this process, on all
-// threads and vCPUs, in nanoseconds. It returns false if the host does not tell.
-func ProcessTime() (int64, bool) {
-	var ru unix.Rusage
-	if err := unix.Getrusage(unix.RUSAGE_SELF, &ru); err != nil {
-		return 0, false
-	}
-	return ru.Utime.Nano() + ru.Stime.Nano(), true
+// HostWaiter is implemented by a Context that knows how long its thread waited
+// for the host while a Switch ran. A caller that charges a task for CPU time
+// subtracts it from the wall time of the task.
+type HostWaiter interface {
+	// HostWait returns the total time in which a Switch of the Context was
+	// active and the host did not run the guest, by the monotonic clock of the
+	// Go runtime. The value for a Switch that still runs is an estimate, and it
+	// can go down when the Switch ends. Only one goroutine may call HostWait.
+	HostWait() time.Duration
 }

@@ -19,7 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"z.gfire.dev/gvx/pkg/sentry/hostcpu"
+	"z.gfire.dev/gvx/pkg/sentry/platform"
 )
 
 // cpuMeter measures the wall time in which a task goroutine runs, in the state
@@ -37,9 +37,14 @@ type cpuMeter struct {
 	// blocked, and before the first reading of a task that never blocked.
 	runStart atomic.Int64 `state:"nosave"`
 
-	// billed is the measured time that the budget already took. Only the CPU
-	// clock ticker uses it.
+	// billed is the time that the budget already took: the measured time less the
+	// wait for the host. Only the CPU clock ticker uses it.
 	billed int64 `state:"nosave"`
+
+	// seenTotal is the value of total at the last reading of the ticker. A task
+	// that is blocked and still has it did not run since. Only the CPU clock
+	// ticker uses it.
+	seenTotal int64 `state:"nosave"`
 
 	// billedAt is the time of the last reading of the ticker. The next charge
 	// spreads the unbilled time over the interval since then. Only the CPU
@@ -82,14 +87,9 @@ func (m *cpuMeter) stop(now int64) {
 }
 
 // restart drops the unbilled time since the wake of a throttled task and starts
-// a new run. It keeps the run where the host reports CPU time: the budget does not
-// bill the wait for a CPU there. The ticker can have billed a part of the dropped
-// time already, and the task would then run that long without a bill.
+// a new run.
 func (m *cpuMeter) restart(now int64) {
 	m.skipToApp = false
-	if hostcpu.ReportsProcessTime {
-		return
-	}
 	m.runStart.Store(now)
 }
 
@@ -111,6 +111,17 @@ func (m *cpuMeter) measured(now int64, running bool) int64 {
 	return total + max(now-s, 0)
 }
 
+// hostWaitNS returns the time in which t ran application code by the wall clock
+// and waited for the host. It is 0 on a platform that does not measure it.
+//
+// Preconditions: The caller must be the CPU clock ticker.
+func (t *Task) hostWaitNS() int64 {
+	if w, ok := t.p.(platform.HostWaiter); ok {
+		return w.HostWait().Nanoseconds()
+	}
+	return 0
+}
+
 // CPUTimeMeasured returns the wall time that the task goroutine of t ran in
 // application and Sentry code. It is exact to the clock, unlike the clocks of
 // CPUClock, which count whole ticks of sampled tasks.
@@ -125,6 +136,8 @@ func (t *Task) SetCPUTimeMeasured(d time.Duration) {
 	t.cpuMeter.runStart.Store(0)
 	t.cpuMeter.total.Store(ns)
 	t.cpuMeter.billed = ns
+	// The next tick reads the wait of the task and starts from there.
+	t.cpuMeter.billedGen = -1
 }
 
 // SaveTaskCPUMeters returns the non-zero measured CPU time in nanoseconds for
@@ -161,6 +174,8 @@ func (k *Kernel) LoadTaskCPUMeters(meters map[*Task]int64) {
 		t.cpuMeter.runStart.Store(0)
 		t.cpuMeter.total.Store(ns)
 		t.cpuMeter.billed = ns
+		// The next tick reads the wait of the task and starts from there.
+		t.cpuMeter.billedGen = -1
 	}
 }
 

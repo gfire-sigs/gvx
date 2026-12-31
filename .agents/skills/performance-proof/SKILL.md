@@ -46,7 +46,9 @@ Keep proofs in `tools/formal/`. Run them with `python3` and the `z3-solver` pack
 > [!IMPORTANT]
 > A proof covers its model only. Check each assumption against a measurement of the real host.
 
-One proof in `tools/formal/cpu_bandwidth.py` first assumed an exact clock. A measurement showed that macOS reports CPU time in lumps of up to 1.6 ticks. The proof held, and the code still lost time.
+One proof first assumed an exact clock. A measurement showed that macOS reports CPU time in lumps of up to 1.6 ticks. The proof held, and the code still lost time.
+
+Treat a `LIMITATION` witness as an open defect until you know its bound. One witness showed a task billed below its use. It looked small, but it had no bound. Measuring each task alone removed it.
 
 ## Tie the Model to the Code
 
@@ -60,6 +62,8 @@ One proof in `tools/formal/cpu_bandwidth.py` first assumed an exact clock. A mea
 
 - Print a marker from the test program, such as the thread count. A stale binary otherwise passes unnoticed.
 - Divide by the elapsed time. Threads that wait can stretch a run of 8 s to 16 s.
+- Put different kinds of neighbors beside a limited task: busy loops and disk writers. Equal neighbors can hide an unfair split.
+- Repeat a surprising result before you report it. One run showed a task at 0.63 CPU under a limit of 0.5; three more runs did not.
 - Vary the thread count. A defect of waiting threads does not show with one thread.
 - Run the builds in turns, because the host load drifts.
 - Find the missing time with counters before you change the code again.

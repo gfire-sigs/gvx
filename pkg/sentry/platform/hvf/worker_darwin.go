@@ -178,6 +178,7 @@ type switchReq struct {
 	info *linux.SignalInfo
 	at   hostarch.AccessType
 	err  error
+	busy int64 // Time in ns of the worker for this request, less its waits.
 
 	done   atomic.Uint32
 	parked atomic.Uint32
@@ -201,6 +202,7 @@ type contextHW struct {
 	// waitIntr wakes a Switch that waits for a free worker.
 	waitIntr chan struct{}
 	req      switchReq
+	wait     hostWait
 }
 
 func (h *contextHW) init() {
@@ -230,6 +232,14 @@ type vcpuWorker struct {
 	// never change.
 	id   uint64
 	exit *hvVCPUExit
+	// thread is the Mach port of the worker thread, or 0 if the host cannot
+	// report its CPU time. It is set before the worker reports ready.
+	thread uint32
+	// waited is the wait inside hv_vcpu_run for the current request in
+	// nanoseconds. Only the worker thread uses it.
+	waited int64
+	// mark is a reading of the clocks. Only the worker thread uses it.
+	mark cpuMark
 
 	// Request hand-off.
 	req    atomic.Pointer[switchReq]
@@ -546,13 +556,17 @@ func (w *vcpuWorker) run(ready chan<- error, wg *sync.WaitGroup, record func(err
 		ready <- err
 		return
 	}
+	w.thread = currentThreadPort()
 	ready <- nil
 	for {
 		r := w.nextRequest()
 		if r == nil {
 			break
 		}
+		start := monotonic()
+		w.waited = 0
 		r.info, r.at, r.err = w.runSwitch(r)
+		r.busy = monotonic() - start - w.waited
 		r.finish()
 	}
 	w.exited.Store(true)
@@ -1046,8 +1060,10 @@ func (p *workerPool) startedCount() int {
 // switchContext runs one guest slice of c on a pooled vCPU.
 func (v *vmState) switchContext(ctx context.Context, mm platform.MemoryManager, c *Context, as *AddressSpace, ac *arch.Context64) (*linux.SignalInfo, hostarch.AccessType, error) {
 	ptID := as.pt.id
+	c.hw.wait.begin(monotonic())
 	w, err := v.pool.acquire(c, ptID)
 	if err != nil {
+		c.hw.wait.end(monotonic(), 0)
 		if errors.Is(err, errInterruptedWait) {
 			return nil, hostarch.NoAccess, platform.ErrContextInterrupt
 		}
@@ -1066,6 +1082,7 @@ func (v *vmState) switchContext(ctx context.Context, mm platform.MemoryManager, 
 
 	c.hw.worker.Store(nil)
 	v.pool.release(w, ptID)
+	c.hw.wait.end(monotonic(), r.busy)
 
 	info, at, err := r.info, r.at, r.err
 	r.ctx, r.mm, r.c, r.as, r.ac, r.info, r.err = nil, nil, nil, nil, nil, nil, nil

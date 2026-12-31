@@ -130,8 +130,6 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/hostcpu/getcpu_windows.go` | processorNumber is PROCESSOR_NUMBER from winnt.h. |
 | `pkg/sentry/hostcpu/hostcpu_darwin.go` | CurrentCPU returns the active logical CPU index on macOS. |
 | `pkg/sentry/hostcpu/hostcpu_windows.go` | CurrentCPU returns the active logical CPU index on Windows. |
-| `pkg/sentry/hostcpu/process_time_darwin.go` | ReportsProcessTime is true where ProcessTime works. |
-| `pkg/sentry/hostcpu/process_time_other_xplat.go` | ReportsProcessTime is true where ProcessTime works. |
 | `pkg/sentry/hostfd/hostfd_darwin.go` | No file comment. |
 | `pkg/sentry/hostfd/hostfd_windows.go` | No file comment. |
 | `pkg/sentry/inet/context_xplat.go` | CtxNamespace is a Context.Value key for a referenced \*Namespace carried by off-task contexts (such as io_uring workerContext). |
@@ -194,6 +192,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/platform/context_error_xplat.go` | Unwrap returns the underlying error so errors.Is and errors.As inspect wrapped causes inside ContextError. |
 | `pkg/sentry/platform/copyunit_xplat.go` | CopyUnitPlatform is an optional interface of a Platform. |
 | `pkg/sentry/platform/exec_image_xplat.go` | MappingKind says what backs the virtual memory area that holds an address. |
+| `pkg/sentry/platform/host_wait_xplat.go` | HostWaiter is implemented by a Context that knows how long its thread waited for the host while a Switch ran. |
 | `pkg/sentry/platform/kvm/machine_nocgo_xplat.go` | init defaults direct kvm.New callers on linux/amd64 to full bounded address space mapping and clamps PhysicalAddressBits to at most 40 bits. |
 | `pkg/sentry/platform/kvm/mmap_defer_amd64_nocgo_xplat.go` | NewDeferredMmap opens KVM on linux/amd64 (!cgo) without mapping the entire address space or installing a SYS_MMAP seccomp trap yet. |
 | `pkg/sentry/platform/kvm/mmap_defer_other_xplat.go` | NewDeferredMmap delegates to New on arm64 and cgo builds, where KVM maps the full bounded address space directly instead of trapping SYS_MMAP. |
