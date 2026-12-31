@@ -256,6 +256,9 @@ func (w *vcpuWorker) runSwitch(r *switchReq) (*linux.SignalInfo, hostarch.Access
 	// curPT after they mark the table dead or bump its generation.
 	w.curPT.Store(pt)
 	defer w.curPT.Store(nil)
+	if as.epoch != w.vm.epoch.Load() {
+		return nil, hostarch.NoAccess, errPlatformClosed
+	}
 
 	if err := w.loadContext(comm, ac); err != nil {
 		return nil, hostarch.NoAccess, err

@@ -19,5 +19,8 @@ package hvf
 // Platform in the process. A test of a memmap.File outside this package uses
 // it to prove that an unmapped file leaves the guest physical address space.
 func (p *Platform) Stage2RegionCount() int {
-	return p.vm.regions.regionCount()
+	p.vm.mu.Lock()
+	regions := p.vm.regions
+	p.vm.mu.Unlock()
+	return regions.regionCount()
 }

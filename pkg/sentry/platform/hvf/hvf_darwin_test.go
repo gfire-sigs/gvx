@@ -98,6 +98,7 @@ func newTestPlatform(t testing.TB) *Platform {
 }
 
 // limitWorkers lowers the vCPU limit of a Platform that has not started a worker.
+// All its vCPUs belong to pool workers.
 func limitWorkers(t testing.TB, p *Platform, n int) {
 	t.Helper()
 	pool := &p.vm.pool
@@ -107,6 +108,7 @@ func limitWorkers(t testing.TB, p *Platform, n int) {
 		t.Fatalf("limitWorkers(%d): started=%d free=%d", n, pool.started, len(pool.freeSlots))
 	}
 	pool.freeSlots = pool.freeSlots[len(pool.freeSlots)-n:]
+	pool.directReserve = n
 	pool.limit = n
 }
 

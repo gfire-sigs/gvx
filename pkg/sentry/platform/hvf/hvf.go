@@ -154,8 +154,9 @@ func (p *Platform) NewContext(_ context.Context) platform.Context {
 }
 
 // ConcurrencyCount implements platform.Platform.ConcurrencyCount. It is the
-// vCPU limit of the VM. The kernel preempts running tasks when more tasks run
-// than vCPUs exist, so every task makes progress.
+// number of vCPUs in the worker pool. The kernel preempts running tasks when more
+// tasks run. The workers then serve the tasks whose threads own no vCPU, so every
+// task makes progress.
 func (p *Platform) ConcurrencyCount() int {
 	if n := p.vm.concurrency(); n > 0 {
 		return n
@@ -204,8 +205,8 @@ func (p *Platform) CheckCounterDrift() {
 
 // Context implements platform.Context for macOS Hypervisor.framework.
 //
-// A Context owns no vCPU. Each Switch borrows a vCPU thread from the pool for
-// the duration of one guest run. The Sentry-side state in arch.Context64 is
+// A Context owns no vCPU. Each Switch uses the vCPU of its thread, or borrows a
+// vCPU thread from the pool, for the duration of one guest run. The Sentry-side state in arch.Context64 is
 // always complete: every exit copies all registers and the V registers back.
 type Context struct {
 	platform.NoCPUNumbers
@@ -213,7 +214,9 @@ type Context struct {
 	platform *Platform
 	// interrupted is the pending Interrupt flag. Switch consumes it.
 	interrupted atomic.Bool
-	hw          contextHW
+	// preempted reports that the pending interrupt came from Preempt.
+	preempted atomic.Bool
+	hw        contextHW
 }
 
 func newContext(p *Platform) *Context {
@@ -222,11 +225,11 @@ func newContext(p *Platform) *Context {
 	return c
 }
 
-// Switch implements platform.Context.Switch. The vCPU thread locks its OS
-// thread for its whole life, which satisfies the thread-affinity rule of
-// hv_vcpu_run, so Switch itself does not lock the caller's thread.
+// Switch implements platform.Context.Switch. It locks its OS thread while the
+// guest runs on the vCPU of that thread. See direct_darwin.go.
 func (c *Context) Switch(ctx context.Context, mm platform.MemoryManager, ac *arch.Context64, _ int32) (*linux.SignalInfo, hostarch.AccessType, error) {
 	if c.interrupted.CompareAndSwap(true, false) {
+		c.preempted.Store(false)
 		return nil, hostarch.NoAccess, platform.ErrContextInterrupt
 	}
 	var as *AddressSpace
@@ -244,8 +247,8 @@ func (c *Context) Switch(ctx context.Context, mm platform.MemoryManager, ac *arc
 // into ac.
 //
 // WHY: SPEC 3.4 item 1 keeps V0..V31 in the vCPU between exits. This backend
-// deliberately differs. A vCPU thread serves many Contexts and a Context moves
-// between vCPU threads, so register contents cannot stay in one vCPU. The EL1
+// deliberately differs. A vCPU serves many Contexts and a Context moves
+// between vCPUs, so register contents cannot stay in one vCPU. The EL1
 // stub spills and reloads the 32 Q registers with 16 store pairs and 16 load
 // pairs per exit, which costs well under 100ns.
 func (*Context) PullFullState(platform.AddressSpace, *arch.Context64) error {
@@ -266,6 +269,7 @@ func (c *Context) Interrupt() {
 
 // Preempt implements platform.Context.Preempt.
 func (c *Context) Preempt() {
+	c.preempted.Store(true)
 	c.Interrupt()
 }
 
