@@ -298,82 +298,101 @@ func TestMappedWriteBackJoinsAdjacentPages(t *testing.T) {
 // joined write-back. The blocks that fit must stay, the rest of a hole must
 // read as zeros, the times must change, and the error must reach the caller.
 func TestMappedWriteBackKeepsBlocksThatFit(t *testing.T) {
-	const size = 4 * blockSize
-	const oldTime = 1000
-	want := bytes.Repeat([]byte{7}, size)
 	for _, kind := range []string{"hole", "unwritten", "written"} {
 		for _, room := range []int{blockSize, blockSize + 100} {
 			for _, live := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/room=%d/live=%t", kind, room, live), func(t *testing.T) {
 					forEachChunkMode(t, func(t *testing.T, e *env) {
-						fd := e.mustOpen("f", linux.O_CREAT|linux.O_RDWR)
-						defer fd.DecRef(e.ctx)
-						var err error
-						switch kind {
-						case "hole":
-							err = fd.SetStat(e.ctx, vfs.SetStatOptions{Stat: linux.Statx{Mask: linux.STATX_SIZE, Size: size}})
-						case "unwritten":
-							err = fd.Allocate(e.ctx, 0, 0, size)
-						case "written":
-							e.writeFile("f", make([]byte, size))
-						}
-						if err != nil {
-							t.Fatal(err)
-						}
-						mp := e.mapFile(fd, size, true)
-						mp.store(0, want)
-						if err := fd.SetStat(e.ctx, vfs.SetStatOptions{Stat: linux.Statx{
-							Mask:  linux.STATX_MTIME,
-							Mtime: linux.StatxTimestamp{Sec: oldTime},
-						}}); err != nil {
-							t.Fatal(err)
-						}
-
-						n := e.nodeOf("f")
-						host := n.v.hf
-						n.v.hf = &fullDisk{hostFile: host, room: room}
-						if live {
-							err = fd.Impl().(*regularFD).dentry.inode.data.SyncData()
-						} else {
-							mp.remove()
-						}
-						n.v.hf = host
-						if !live {
-							err = fd.Sync(e.ctx)
-						}
-						if !errors.Is(err, linuxerr.ENOSPC) {
-							t.Errorf("the write-back on a full disk reports %v, want ENOSPC", err)
-						}
-
-						got := make([]byte, size)
-						if _, err := n.readAt(got, 0); err != nil {
-							t.Fatal(err)
-						}
-						if !bytes.Equal(got[:blockSize], want[:blockSize]) {
-							t.Error("the block that fits was lost")
-						}
-						rest := got[blockSize:]
-						if kind == "written" {
-							rest = got[room:]
-						}
-						if !isZero(rest) {
-							t.Error("bytes that did not reach the disk in a full block show in the file")
-						}
-						st, err := fd.Stat(e.ctx, vfs.StatOptions{Mask: linux.STATX_MTIME})
-						if err != nil {
-							t.Fatal(err)
-						}
-						if st.Mtime.Sec == oldTime {
-							t.Error("the modification time did not change")
-						}
-						if live {
-							mp.remove()
-							wantBytes(t, "content after space returns", e.readFile("f"), want)
-						}
+						testWriteBackOnFullDisk(t, e, kind, room, live)
 					})
 				})
 			}
 		}
+	}
+}
+
+// testWriteBackOnFullDisk stores four pages through a mapping of a file of the
+// given kind and writes them back to a disk with room for room bytes. With
+// live, the mapping stays, and a second write-back must complete the file.
+func testWriteBackOnFullDisk(t *testing.T, e *env, kind string, room int, live bool) {
+	const size = 4 * blockSize
+	want := bytes.Repeat([]byte{7}, size)
+	fd := e.mustOpen("f", linux.O_CREAT|linux.O_RDWR)
+	defer fd.DecRef(e.ctx)
+	var err error
+	switch kind {
+	case "hole":
+		err = fd.SetStat(e.ctx, vfs.SetStatOptions{Stat: linux.Statx{Mask: linux.STATX_SIZE, Size: size}})
+	case "unwritten":
+		err = fd.Allocate(e.ctx, 0, 0, size)
+	case "written":
+		e.writeFile("f", make([]byte, size))
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	mp := e.mapFile(fd, size, true)
+	mp.store(0, want)
+	setOldMtime(t, e, fd)
+
+	n := e.nodeOf("f")
+	host := n.v.hf
+	n.v.hf = &fullDisk{hostFile: host, room: room}
+	if live {
+		err = fd.Impl().(*regularFD).dentry.inode.data.SyncData()
+	} else {
+		mp.remove()
+	}
+	n.v.hf = host
+	if !live {
+		err = fd.Sync(e.ctx)
+	}
+	if !errors.Is(err, linuxerr.ENOSPC) {
+		t.Errorf("the write-back on a full disk reports %v, want ENOSPC", err)
+	}
+
+	got := make([]byte, size)
+	if _, err := n.readAt(got, 0); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got[:blockSize], want[:blockSize]) {
+		t.Error("the block that fits was lost")
+	}
+	rest := got[blockSize:]
+	if kind == "written" {
+		rest = got[room:]
+	}
+	if !isZero(rest) {
+		t.Error("bytes that did not reach the disk in a full block show in the file")
+	}
+	wantNewMtime(t, e, fd)
+	if live {
+		mp.remove()
+		wantBytes(t, "content after space returns", e.readFile("f"), want)
+	}
+}
+
+// oldMtime is a modification time in seconds that no write sets.
+const oldMtime = 1000
+
+func setOldMtime(t *testing.T, e *env, fd *vfs.FileDescription) {
+	t.Helper()
+	if err := fd.SetStat(e.ctx, vfs.SetStatOptions{Stat: linux.Statx{
+		Mask:  linux.STATX_MTIME,
+		Mtime: linux.StatxTimestamp{Sec: oldMtime},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func wantNewMtime(t *testing.T, e *env, fd *vfs.FileDescription) {
+	t.Helper()
+	st, err := fd.Stat(e.ctx, vfs.StatOptions{Mask: linux.STATX_MTIME})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mtime.Sec == oldMtime {
+		t.Error("the modification time did not change")
 	}
 }
 
@@ -383,7 +402,6 @@ func TestMappedWriteBackKeepsBlocksThatFit(t *testing.T) {
 // the file. Data of the third page must not take the block of that leaf.
 func TestMappedWriteBackLeavesRoomForExtents(t *testing.T) {
 	const size = 10 * blockSize
-	const oldTime = 1000
 	d := newAuDrvCapped(t, tierNative, MinVolumeBytes)
 	e := d.e
 	fd := e.mustOpen("/out", linux.O_CREAT|linux.O_RDWR)
@@ -414,12 +432,7 @@ func TestMappedWriteBackLeavesRoomForExtents(t *testing.T) {
 
 	mp := e.mapFile(fd, size, true)
 	mp.store(6*blockSize, bytes.Repeat([]byte{7}, 3*blockSize))
-	if err := fd.SetStat(e.ctx, vfs.SetStatOptions{Stat: linux.Statx{
-		Mask:  linux.STATX_MTIME,
-		Mtime: linux.StatxTimestamp{Sec: oldTime},
-	}}); err != nil {
-		t.Fatal(err)
-	}
+	setOldMtime(t, e, fd)
 	mp.remove()
 
 	got := make([]byte, size)
@@ -429,13 +442,7 @@ func TestMappedWriteBackLeavesRoomForExtents(t *testing.T) {
 	if a, b, c := got[6*blockSize], got[7*blockSize], got[8*blockSize]; a != 7 || b != 7 || c != 0 {
 		t.Errorf("the pages start with %d, %d, %d, want 7, 7, 0", a, b, c)
 	}
-	st, err := fd.Stat(e.ctx, vfs.StatOptions{Mask: linux.STATX_MTIME})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if st.Mtime.Sec == oldTime {
-		t.Error("the modification time did not change")
-	}
+	wantNewMtime(t, e, fd)
 	if err := fd.Sync(e.ctx); !errors.Is(err, linuxerr.ENOSPC) {
 		t.Errorf("fsync = %v, want ENOSPC", err)
 	}
