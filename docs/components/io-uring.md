@@ -1003,7 +1003,7 @@ A feature bit is advertised only from the milestone that satisfies its obligatio
 | 22 | `READ` | Implement (buffer select) | Worker or poll | No | M3 | Yes |
 | 23 | `WRITE` | Implement | Worker or poll | No | M3 | Yes |
 | 24 | `FADVISE` | Implement | Inline | No | M10b | Yes |
-| 25 | `MADVISE` | Implement | Inline | No | M10b | Yes |
+| 25 | `MADVISE` | Implement | Worker | No | M10b | Yes |
 | 26 | `SEND` | Implement | Poll | Yes | M9 | Yes |
 | 27 | `RECV` | Implement (multishot) | Poll | Yes | M9 | Yes |
 | 28 | `OPENAT2` | Implement (direct) | Worker | No | M10a | Yes |
@@ -1117,7 +1117,7 @@ The tables below record each item moved between "implement" and "refuse", and ea
 | Guest-memory buffer ring after `munmap` or remap | Selection reads the current mapping in the registering memory manager; unmapped pages return `EFAULT`. | Pinned pages stay usable. |
 | `PIPE` with an explicit direct slot | The guest receives the two slot indices. A failed copy to the guest removes both files. When the second slot is out of range, the request fails and the table does not change. | `io_pipe_fixed` copies zeros for an explicit slot. A failed copy removes the file of slot 0. When the second install fails, the first slot has already lost its old file. |
 | File opcodes that share the body of a system call | `SYNC_FILE_RANGE` with only `WAIT_BEFORE` returns `ENOSYS`, as `sync_file_range(2)` does in gVisor. `MADVISE` accepts an unaligned range for advice that has no effect. `FALLOCATE` compares the end of the range with `RLIMIT_FSIZE`, also when the file does not grow. | Linux waits for writeback, returns `EINVAL`, and compares only the new size. |
-| `MADVISE` advice values | `MADVISE` accepts the values of `madvise(2)` in gVisor. `MADV_FREE`, `MADV_COLD`, `MADV_PAGEOUT`, `MADV_POPULATE_READ`, `MADV_POPULATE_WRITE`, and other later values return `EINVAL`. `MADV_REMOVE` returns `ENOSYS`. | `madvise_behavior_valid` accepts these values (`mm/madvise.c`). |
+| `MADVISE` advice values | `MADV_REMOVE` punches holes in shared mappings that allow writes and whose backing files support hole punching, including tmpfs and memfds. `MADV_FREE`, `MADV_COLD`, `MADV_PAGEOUT`, `MADV_POPULATE_READ` and `MADV_POPULATE_WRITE` return `EINVAL`. | `madvise_behavior_valid` accepts these values (`mm/madvise.c`). |
 | Metadata attributes of read and write opcodes | `IORING_FEAT_RW_ATTR` is not advertised, and the engine ignores `attr_type_mask`. | Supports `IORING_RW_ATTR_FLAG_PI`, and returns `EINVAL` for another nonzero mask. |
 | Unknown `rw_flags` bits of `READ`, `WRITE`, `READV`, and `WRITEV` | Checked at prep. The request fails with `EOPNOTSUPP` before the file lookup and ends the submission. | `kiocb_set_rw_flags` checks them at issue, after the file and its mode. `EBADF` therefore wins, and the submission continues. |
 | `F_SETPIPE_SZ` that enlarges a full pipe | `Pipe.SetFifoSize` sends no event. A `SPLICE`, `TEE`, or `WRITE` that waits for room continues only after the next read of the pipe. `write(2)` and `poll(2)` in gVisor have the same limit. | `pipe_resize_ring` wakes the writers. |

@@ -62,6 +62,10 @@ seam pkg/sentry/fsimpl/overlay/overlay.go
 seam pkg/sentry/fsimpl/overlay/filesystem.go
 # Imported descriptors return native errno values from statx and nonblocking I/O.
 seam pkg/sentry/fsimpl/host/host.go
+# Classify imported terminals with native ioctls and snapshot status flags
+# before any duplicate descriptor switches to nonblocking I/O.
+seam pkg/sentry/fsimpl/host/ioctl_unsafe.go
+seam pkg/sentry/fdimport/fdimport.go
 seam pkg/sentry/fsimpl/host/util.go
 # Only kernfs rmdir accepts a missing mount namespace. Reject it before
 # deleting an entry in callers that require a namespace reference.
@@ -525,6 +529,13 @@ seam pkg/tcpip/network/arp/arp.go
 # The sysmsg thread may wake the Sentry with any val3.
 seam pkg/abi/linux/mm.go
 seam pkg/sentry/mm/syscalls.go
+# MADV_REMOVE punches the backing file of a shared mapping.
+seam pkg/sentry/syscalls/linux/sys_mmap.go
+# tmpfs handles KEEP_SIZE reservations and punches holes without changing EOF.
+seam pkg/sentry/fsimpl/tmpfs/regular_file.go
+seam pkg/sentry/fsimpl/tmpfs/fscheckpoint.go
+seam pkg/sentry/fsimpl/tmpfs/tmpfs_state_autogen.go
+seam pkg/sentry/fsutil/file_range_set.go
 seam pkg/sentry/arch/arch_arm64.go
 seam pkg/sentry/arch/signal_arm64.go
 seam pkg/sentry/platform/systrap/stubfilter/stubfilter.go

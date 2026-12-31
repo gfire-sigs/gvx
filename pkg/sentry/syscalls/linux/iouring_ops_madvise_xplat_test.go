@@ -63,7 +63,7 @@ func TestIOUringMadvise(t *testing.T) {
 			}
 		}
 		return r.expectStages(false, []ringStep{
-			{"MADV_REMOVE", madviseSQE(page, size, linux.MADV_REMOVE), errRes(linuxerr.ENOSYS)},
+			{"MADV_REMOVE on private anonymous memory", madviseSQE(page, size, linux.MADV_REMOVE), errRes(linuxerr.EINVAL)},
 			{"MADV_HWPOISON", madviseSQE(page, size, linux.MADV_HWPOISON), errRes(linuxerr.EPERM)},
 			{"unknown advice", madviseSQE(page, size, 0x7fff), errRes(linuxerr.EINVAL)},
 		})
@@ -74,6 +74,15 @@ func TestIOUringMadvise(t *testing.T) {
 // MADVISE fails with ECANCELED after its submitter released the memory manager,
 // and that it does not touch another one.
 func TestIOUringMadviseAfterSubmitterExitReturnsECANCELED(t *testing.T) {
+	t.Run("explicit async", func(t *testing.T) {
+		testMadviseAfterExit(t, withAsync(madviseSQE(0, uint32(hostarch.PageSize), linux.MADV_DONTNEED)))
+	})
+	t.Run("remove requires a worker", func(t *testing.T) {
+		testMadviseAfterExit(t, madviseSQE(0, uint32(hostarch.PageSize), linux.MADV_REMOVE))
+	})
+}
+
+func testMadviseAfterExit(t *testing.T, sqe rawIOUringSQE) {
 	h := bootIOUringTestTask(t, "iouring-madvise-after-exit")
 	if err := iouring.SetLimits(h.k, iouring.Limits{MaxWorkers: 1}); err != nil {
 		t.Fatalf("SetLimits: %v", err)
@@ -102,7 +111,7 @@ func TestIOUringMadviseAfterSubmitterExitReturnsECANCELED(t *testing.T) {
 	ringFile := shareRing(t, h, r.taskRingHelper)
 	defer ringFile.DecRef(h.k.SupervisorContext())
 	peer := spawnPeerTaskWithCreds(t, h, h.task.Credentials())
-	submitPeerMadvise(t, peer, ringFile, r)
+	submitPeerMadvise(t, peer, ringFile, r, sqe)
 	killPeer(t, peer)
 
 	close(gate.release)
@@ -112,7 +121,7 @@ func TestIOUringMadviseAfterSubmitterExitReturnsECANCELED(t *testing.T) {
 }
 
 // submitPeerMadvise submits a MADVISE of the memory of peer for a worker.
-func submitPeerMadvise(t *testing.T, peer *ioUringTaskHarness, ringFile *vfs.FileDescription, r *ringRig) {
+func submitPeerMadvise(t *testing.T, peer *ioUringTaskHarness, ringFile *vfs.FileDescription, r *ringRig, sqe rawIOUringSQE) {
 	t.Helper()
 	peer.run(t, func(task *kernel.Task) error {
 		ring, err := attachTaskRing(task, ringFile, r.params)
@@ -124,8 +133,8 @@ func submitPeerMadvise(t *testing.T, peer *ioUringTaskHarness, ringFile *vfs.Fil
 		if err != nil {
 			return err
 		}
-		sqe := madviseSQE(page, uint32(hostarch.PageSize), linux.MADV_DONTNEED)
-		return ring.submitOnly(withUserData(withAsync(sqe), 2))
+		sqe.addr = uint64(page)
+		return ring.submitOnly(withUserData(sqe, 2))
 	})
 }
 

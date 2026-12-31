@@ -37,12 +37,6 @@ func ioctlGetTermios(fd int) (*linux.Termios, error) {
 	return &t, nil
 }
 
-// IsTTY returns whether the given file descriptor is a terminal.
-func IsTTY(fd int) bool {
-	_, err := ioctlGetTermios(fd)
-	return err == nil
-}
-
 func ioctlSetTermios(fd int, req uint64, t *linux.Termios) error {
 	if fd < 0 {
 		return unix.EBADF

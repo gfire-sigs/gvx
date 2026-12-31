@@ -54,8 +54,13 @@ func FSCheckpointWrite(ctx context.Context, vfsfs *vfs.Filesystem, dst io.Writer
 // offsets containing regular file data in the tar archive.
 type fsckptTarWriterCallbacks struct{}
 
-// fsckptRegularFileSegment is equivalent to fsutil.FileRangeFlatSegment, but
-// is marshalable.
+// fsckptUnwritten marks a reservation in the segment's backing offset.
+// MemoryFile offsets fit in a signed file offset, so older checkpoints
+// always have this bit clear.
+const fsckptUnwritten = uint64(1) << 63
+
+// fsckptRegularFileSegment describes a range and its MemoryFile backing.
+// Value also carries the fsckptUnwritten flag.
 //
 // +marshal slice:CheckpointRegularFileSegmentSlice
 type fsckptRegularFileSegment struct {
@@ -69,12 +74,25 @@ func (fsckptTarWriterCallbacks) writeRegularFile(ctx context.Context, rf *regula
 	rf.dataMu.RLock()
 	size := rf.size.RacyLoad()
 	var data []fsckptRegularFileSegment
+	unwritten := rf.unwritten.FirstSegment()
 	for seg := rf.data.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
-		data = append(data, fsckptRegularFileSegment{
-			Start: seg.Start(),
-			End:   seg.End(),
-			Value: seg.Value(),
-		})
+		for start := seg.Start(); start < seg.End(); {
+			for unwritten.Ok() && unwritten.End() <= start {
+				unwritten = unwritten.NextSegment()
+			}
+			end := seg.End()
+			value := seg.Value() + (start - seg.Start())
+			if unwritten.Ok() {
+				if start < unwritten.Start() {
+					end = min(end, unwritten.Start())
+				} else {
+					end = min(end, unwritten.End())
+					value |= fsckptUnwritten
+				}
+			}
+			data = append(data, fsckptRegularFileSegment{Start: start, End: end, Value: value})
+			start = end
+		}
 	}
 	rf.dataMu.RUnlock()
 
@@ -132,7 +150,11 @@ func (cb *fsckptTarReaderCallbacks) regularFileRead(ctx context.Context, hdr *ta
 	rf.pages.Store(n)
 	gap := rf.data.FirstGap()
 	for _, seg := range segs {
-		gap = rf.data.Insert(gap, memmap.MappableRange{seg.Start, seg.End}, seg.Value).NextGap()
+		mr := memmap.MappableRange{Start: seg.Start, End: seg.End}
+		gap = rf.data.Insert(gap, mr, seg.Value&^fsckptUnwritten).NextGap()
+		if seg.Value&fsckptUnwritten != 0 {
+			rf.unwritten.InsertRange(mr, mr.Start)
+		}
 	}
 	return nil
 }

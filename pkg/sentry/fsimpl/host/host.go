@@ -107,22 +107,6 @@ func (v *virtualOwner) atomicMode() uint32 {
 	return v.mode.Load()
 }
 
-func isEpollable(fd int) bool {
-	epollfd, err := unix.EpollCreate1(0)
-	if err != nil {
-		// This shouldn't happen. If it does, just say file doesn't support epoll.
-		return false
-	}
-	defer unix.Close(epollfd)
-
-	event := unix.EpollEvent{
-		Fd:     int32(fd),
-		Events: unix.EPOLLIN,
-	}
-	err = unix.EpollCtl(epollfd, unix.EPOLL_CTL_ADD, fd, &event)
-	return err == nil
-}
-
 // inode implements kernfs.Inode.
 //
 // +stateify savable
@@ -165,8 +149,8 @@ type inode struct {
 	// This field is initialized at creation time and is immutable.
 	ftype uint16
 
-	// epollable indicates whether the hostFD can be used with epoll_ctl(2). This
-	// also indicates that hostFD has been set to non-blocking.
+	// epollable indicates whether hostFD supports asynchronous notification
+	// and has been set to non-blocking.
 	//
 	// This field is initialized at creation time and is immutable.
 	epollable bool
@@ -269,7 +253,7 @@ func newInode(ctx context.Context, fs *filesystem, hostFD int, savable bool, res
 		ino:        fs.NextIno(),
 		ftype:      uint16(fileType),
 		devMinor:   fs.devMinor,
-		epollable:  isEpollable(hostFD),
+		epollable:  isHostFDNotifiable(hostFD, fileType),
 		seekable:   seekable,
 		savable:    savable,
 		restoreKey: restoreKey,
@@ -334,6 +318,17 @@ type NewFDOptions struct {
 	Readonly bool
 }
 
+// GetFDStatusFlags returns the host descriptor's current status flags in Linux
+// format. Snapshot these flags before importing descriptors that may alias the
+// same open file description: an import may set native O_NONBLOCK.
+func GetFDStatusFlags(fd int) (uint32, error) {
+	flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
+	if err != nil {
+		return 0, err
+	}
+	return hostStatusFlagsToLinux(uint32(flags)), nil
+}
+
 // NewFD returns a vfs.FileDescription representing the given host file
 // descriptor. mnt must be Kernel.HostMount().
 func NewFD(ctx context.Context, mnt *vfs.Mount, hostFD int, opts *NewFDOptions) (*vfs.FileDescription, error) {
@@ -368,11 +363,11 @@ func NewFD(ctx context.Context, mnt *vfs.Mount, hostFD int, opts *NewFDOptions) 
 	flags := opts.Flags
 	if !opts.HaveFlags {
 		// Get flags for the imported FD.
-		flagsInt, err := unix.FcntlInt(uintptr(hostFD), unix.F_GETFL, 0)
+		var err error
+		flags, err = GetFDStatusFlags(hostFD)
 		if err != nil {
 			return nil, err
 		}
-		flags = uint32(flagsInt)
 	}
 
 	fileType := linux.FileMode(stat.Mode).FileType()
@@ -782,7 +777,7 @@ func (i *inode) Open(ctx context.Context, rp *vfs.ResolvingPath, d *kernfs.Dentr
 // Supported flags for Open.
 //
 // TODO(gvisor.dev/issue/2601): Support O_NONBLOCK by adding RWF_NOWAIT to pread/pwrite calls.
-const supportedOpenFlags = unix.O_ACCMODE | unix.O_NONBLOCK | unix.O_DSYNC | unix.O_SYNC | unix.O_APPEND
+const supportedOpenFlags = linux.O_ACCMODE | linux.O_NONBLOCK | linux.O_DSYNC | linux.O_SYNC | linux.O_APPEND
 
 func (i *inode) open(ctx context.Context, d *kernfs.Dentry, mnt *vfs.Mount, fileType linux.FileMode, flags uint32) (*vfs.FileDescription, error) {
 	flags &= supportedOpenFlags
@@ -1253,6 +1248,11 @@ func (f *fileDescription) Readiness(mask waiter.EventMask) waiter.EventMask {
 		// Report the file as ready and hung up, so that a waiter tries its
 		// operation and gets an error. There is no priority data.
 		return (waiter.ReadableEvents | waiter.WritableEvents | waiter.EventHUp | waiter.EventErr) & mask
+	}
+	// Checkpointing drains native pipes into the inode. Restored epoll
+	// interests recheck readiness, including these bytes, on their first wait.
+	if readable := mask & waiter.ReadableEvents; readable != 0 && f.inode.haveBuf.Load() != 0 {
+		return readable | fdnotifier.NonBlockingPoll(int32(fd), mask&^readable)
 	}
 	return fdnotifier.NonBlockingPoll(int32(fd), mask)
 }

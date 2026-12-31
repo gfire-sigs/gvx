@@ -68,13 +68,19 @@ func fromDarwinPoll(revents int16, mask waiter.EventMask) waiter.EventMask {
 
 // NonBlockingPoll polls the given FD in non-blocking fashion.
 func NonBlockingPoll(fd int32, mask waiter.EventMask) waiter.EventMask {
+	events := toDarwinPoll(mask)
+	if events == 0 {
+		// Darwin's poll needs a filter to detect EOF. Linux reports HUP
+		// even with no read/write interest.
+		events = darwinPollHUp
+	}
 	e := struct {
 		fd      int32
 		events  int16
 		revents int16
 	}{
 		fd:     fd,
-		events: toDarwinPoll(mask),
+		events: events,
 	}
 	for {
 		n, _, err := unix.RawSyscall(unix.SYS_POLL, uintptr(unsafe.Pointer(&e)), 1, 0)
@@ -87,6 +93,23 @@ func NonBlockingPoll(fd int32, mask waiter.EventMask) waiter.EventMask {
 		if n == 0 {
 			return 0
 		}
-		return fromDarwinPoll(e.revents, mask)
+		out := fromDarwinPoll(e.revents, mask)
+		if out&waiter.EventHUp != 0 {
+			flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
+			if err == nil && isPipeWriter(int(fd), flags&unix.O_ACCMODE) {
+				return waiter.EventErr
+			}
+		}
+		return out
 	}
+}
+
+// Darwin reports EOF/HUP on both ends of a pipe when the peer closes. Linux
+// uses ERR, not HUP, on its write end. Do not apply that rule to terminals.
+func isPipeWriter(fd, access int) bool {
+	if access != unix.O_WRONLY {
+		return false
+	}
+	var stat unix.Stat_t
+	return unix.Fstat(fd, &stat) == nil && stat.Mode&unix.S_IFMT == unix.S_IFIFO
 }
