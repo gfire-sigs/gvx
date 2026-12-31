@@ -5,6 +5,7 @@ This file records the observable changes of each `gvx` release. The release work
 ## [Unreleased]
 
 - `-gpu=virgl` enables OpenGL on Linux amd64 and arm64 on KVM with a separately built EGL/GBM renderer. Linux requires usable `/dev/kvm` and explicit `--backend=kvm`; `auto` resolves to `systrap` and is rejected. The worker opens one DRM render node, `/dev/dri/renderD128` by default or `GVX_GPU_RENDER_NODE`. Required renderer context failures exit with `GVX_GPU_EXIT_INIT`, and the memory watchdog exits even when stderr is a full pipe. The Linux G3 gate selects `kvm` and skips without `/dev/kvm`. See [GPU extension options](docs/cli.md#415-gpu-extension--tags-ext_gpu).
+- With `--memory` set, the memory guard skips most scans of guest memory while all allocated memory fits below the limit. On macOS, this lowers the host CPU use of guests with periodic timers.
 
 ## [v0.45.10042026122900] - 2026-12-31
 
