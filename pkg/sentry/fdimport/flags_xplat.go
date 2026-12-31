@@ -27,7 +27,7 @@ import (
 func getImportFlags(f *fd.FD) (importFlags, error) {
 	fdflags, _, errno := unix.Syscall(unix.SYS_FCNTL, uintptr(f.FD()), unix.F_GETFD, 0)
 	if errno != 0 {
-		return importFlags{}, fmt.Errorf("failed to get fd flags for fd %d (errno=%d)", f, errno)
+		return importFlags{}, fmt.Errorf("get descriptor flags for fd %d: %w", f.FD(), errno)
 	}
 	return importFlags{descriptor: kernel.FDFlags{
 		CloseOnExec: fdflags&unix.O_CLOEXEC != 0,

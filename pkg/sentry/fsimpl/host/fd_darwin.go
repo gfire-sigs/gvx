@@ -32,6 +32,10 @@ func isHostFDNotifiable(fd int, fileType linux.FileMode) bool {
 	}
 }
 
+func (i *inode) retryShortPipeWrite() bool {
+	return i.epollable && i.ftype == unix.S_IFIFO
+}
+
 // IsTTY returns whether the given file descriptor is a terminal.
 func IsTTY(fd int) bool {
 	_, err := unix.IoctlGetTermios(fd, unix.TIOCGETA)

@@ -548,6 +548,7 @@ func (fd *regularFileFD) Allocate(ctx context.Context, mode, offset, length uint
 		if err := f.punchHoleLocked(offset, end); err != nil {
 			return err
 		}
+		f.dropWritePrivilegesLocked()
 		f.inode.touchCMtimeLocked()
 		return nil
 	}
@@ -601,12 +602,25 @@ func (fd *regularFileFD) Allocate(ctx context.Context, mode, offset, length uint
 		// Advance curPgStart.
 		curPgStart = curPgEnd
 	}
-	if !keepSize && end > f.size.RacyLoad() {
-		// inode.mu has serialized us with both size changes and AddSeals.
-		f.dataMu.Lock()
-		f.size.Store(end)
-		f.dataMu.Unlock()
+	f.dataMu.Lock()
+	// A second fallocate initializes previously reserved pages. Only the
+	// gaps filled by this call can still be unwritten. A concurrent fault
+	// may already have populated some of those pages, so don't reinsert them.
+	start := hostarch.PageRoundDown(offset)
+	for _, mr := range reserved {
+		if start < mr.Start {
+			f.unwritten.RemoveRange(memmap.MappableRange{Start: start, End: mr.Start})
+		}
+		start = mr.End
 	}
+	if start < pgEnd {
+		f.unwritten.RemoveRange(memmap.MappableRange{Start: start, End: pgEnd})
+	}
+	if !keepSize && end > f.size.RacyLoad() {
+		f.size.Store(end)
+	}
+	f.dataMu.Unlock()
+	f.dropWritePrivilegesLocked()
 	f.inode.touchCMtimeLocked()
 	return nil
 }
@@ -741,16 +755,21 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 	n, err := src.CopyInTo(ctx, rw)
 
 	f.inode.touchCMtimeLocked()
+	f.dropWritePrivilegesLocked()
+	putRegularFileReadWriter(rw)
+	return n, n + offset, err
+}
+
+// Preconditions: f.inode.mu is locked.
+func (f *regularFile) dropWritePrivilegesLocked() {
 	for {
 		old := f.inode.mode.Load()
 		new := vfs.ClearSUIDAndSGID(old)
-		if swapped := f.inode.mode.CompareAndSwap(old, new); swapped {
+		if old == new || f.inode.mode.CompareAndSwap(old, new) {
 			break
 		}
 	}
 	f.inode.xattrs.KillPriv()
-	putRegularFileReadWriter(rw)
-	return n, n + offset, err
 }
 
 // Write implements vfs.FileDescriptionImpl.Write.

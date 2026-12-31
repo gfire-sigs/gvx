@@ -283,6 +283,85 @@ func TestKqueueReportsPipeStatusWithoutReadWriteInterest(t *testing.T) {
 	}
 }
 
+func TestKqueuePipeEOFSeparatesReadiness(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		writer bool
+		data   bool
+		full   bool
+		want   waiter.EventMask
+	}{
+		{name: "empty read end", want: waiter.EventHUp},
+		{name: "read end with buffered data", data: true, want: waiter.EventHUp | waiter.ReadableEvents},
+		{name: "empty write end", writer: true, want: waiter.EventErr},
+		{name: "full write end", writer: true, full: true, want: waiter.EventErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, w, closeEnd := pipePair(t)
+			fd, peer := r, w
+			if tc.writer {
+				fd, peer = w, r
+			}
+			if tc.full {
+				if err := unix.SetNonblock(int(w), true); err != nil {
+					t.Fatal(err)
+				}
+				var b [4096]byte
+				for filled := 0; ; {
+					n, err := unix.Write(int(w), b[:])
+					if err == unix.EAGAIN {
+						break
+					}
+					filled += n
+					if err != nil || n <= 0 || filled > 2<<20 {
+						t.Fatalf("filling pipe: write = %d, %v; total = %d", n, err, filled)
+					}
+				}
+			}
+			n := testNotifier(t)
+			const requested = waiter.ReadableEvents | waiter.WritableEvents | waiter.EventHUp | waiter.EventErr
+			var q waiter.Queue
+			var got waiter.EventMask
+			entry := waiter.NewFunctionEntry(requested, func(mask waiter.EventMask) { got |= mask })
+			q.EventRegister(&entry)
+			if err := n.addFD(fd, &q); err != nil {
+				t.Fatal(err)
+			}
+			// Check the live state before the reader closes and discards
+			// the buffer. A full pipe has no initial writable edge.
+			n.notify(readyBatch(t, n))
+			var live waiter.EventMask
+			if tc.writer && !tc.full {
+				live = waiter.WritableEvents
+			}
+			if got != live {
+				t.Errorf("kqueue notification before peer close = %#x, want %#x", got, live)
+			}
+			if got := NonBlockingPoll(fd, requested); got != live {
+				t.Errorf("poll before peer close = %#x, want %#x", got, live)
+			}
+			got = 0
+			if tc.data {
+				writeByte(t, w)
+			}
+			closeEnd(peer)
+			n.notify(readyBatch(t, n))
+			if got != tc.want {
+				t.Errorf("kqueue notification after peer close = %#x, want %#x", got, tc.want)
+			}
+			if got := NonBlockingPoll(fd, requested); got != tc.want {
+				t.Errorf("poll after peer close = %#x, want %#x", got, tc.want)
+			}
+			if tc.data {
+				readByte(t, r)
+				if got := NonBlockingPoll(r, requested); got != waiter.EventHUp {
+					t.Errorf("poll after draining the last byte = %#x, want only HUP", got)
+				}
+			}
+		})
+	}
+}
+
 func TestKqueuePauseAllowsRegistrationAndDefersWakeup(t *testing.T) {
 	r, w, _ := pipePair(t)
 	var q waiter.Queue

@@ -317,7 +317,8 @@ func mapAllocation(t *testing.T, f *tmpfsTestMount, fd *vfs.FileDescription, m *
 	return addr
 }
 
-func checkAllocationSeek(t *testing.T, f *tmpfsTestMount, fd *vfs.FileDescription, offset uint64, whence int32, want uint64, wantErr error) {
+func (f *tmpfsTestMount) checkAllocationSeek(fd *vfs.FileDescription, offset uint64, whence int32, want uint64, wantErr error) {
+	t := f.t
 	t.Helper()
 	got, err := fd.Seek(f.ctx, int64(offset), whence)
 	if got != int64(want) || err != wantErr {
@@ -325,29 +326,76 @@ func checkAllocationSeek(t *testing.T, f *tmpfsTestMount, fd *vfs.FileDescriptio
 	}
 }
 
+func TestFallocateDropsPrivileges(t *testing.T) {
+	f := newTmpfsTestMount(t, vfs.GetFilesystemOptions{Data: "nr_blocks=1"})
+	fd := openFallocateFile(t, f, "privileged", linux.O_RDWR|linux.O_CREAT)
+	defer fd.DecRef(f.ctx)
+	writeAllocation(t, f, fd, 0, []byte{1})
+	for _, mode := range []uint64{fallocPunch, fallocKeep, 0} {
+		if err := fd.SetStat(f.ctx, vfs.SetStatOptions{Stat: linux.Statx{Mask: linux.STATX_MODE, Mode: 0o6755}}); err != nil {
+			t.Fatal(err)
+		}
+		// VFS_CAP_REVISION_2 with an empty capability set.
+		value := make([]byte, 20)
+		value[3] = 2
+		if err := f.setAs(f.creds, "privileged", linux.XATTR_SECURITY_CAPABILITY, string(value)); err != nil {
+			t.Fatal(err)
+		}
+		if err := fd.Allocate(f.ctx, fallocKeep, 0, 2*fallocPage); !linuxerr.Equals(linuxerr.ENOSPC, err) {
+			t.Fatalf("over-quota reservation = %v, want ENOSPC", err)
+		}
+		if st, err := fd.Stat(f.ctx, vfs.StatOptions{Mask: linux.STATX_MODE}); err != nil || st.Mode&0o6000 != 0o6000 {
+			t.Fatalf("mode after failed reservation = %#o, %v", st.Mode, err)
+		}
+		if _, err := f.vfs.GetXattrAt(f.ctx, f.creds, f.pop("privileged"), &vfs.GetXattrOptions{Name: linux.XATTR_SECURITY_CAPABILITY, Size: 64}); err != nil {
+			t.Fatalf("capabilities after failed reservation: %v", err)
+		}
+		allocateFile(t, f, fd, mode, 0, fallocPage)
+		if st, err := fd.Stat(f.ctx, vfs.StatOptions{Mask: linux.STATX_MODE}); err != nil || st.Mode&0o6000 != 0 {
+			t.Fatalf("mode after fallocate(%#x) = %#o, %v", mode, st.Mode, err)
+		}
+		if _, err := f.vfs.GetXattrAt(f.ctx, f.creds, f.pop("privileged"), &vfs.GetXattrOptions{Name: linux.XATTR_SECURITY_CAPABILITY, Size: 64}); !linuxerr.Equals(linuxerr.ENODATA, err) {
+			t.Fatalf("capabilities after fallocate(%#x): %v, want ENODATA", mode, err)
+		}
+	}
+}
+
+func TestFallocateRepeatedReservation(t *testing.T) {
+	f := newTmpfsTestMount(t, vfs.GetFilesystemOptions{})
+	fd := openFallocateFile(t, f, "repeat", linux.O_RDWR|linux.O_CREAT)
+	defer fd.DecRef(f.ctx)
+	allocateFile(t, f, fd, fallocKeep, fallocPage, fallocPage)
+	allocateFile(t, f, fd, 0, 0, 3*fallocPage)
+	f.checkAllocationSeek(fd, 0, linux.SEEK_DATA, fallocPage, nil)
+	f.checkAllocationSeek(fd, fallocPage, linux.SEEK_HOLE, 2*fallocPage, nil)
+	allocateFile(t, f, fd, fallocKeep, 0, 3*fallocPage)
+	f.checkAllocationSeek(fd, 0, linux.SEEK_HOLE, 3*fallocPage, nil)
+	statAllocation(t, f, fd, 3*fallocPage, 3)
+}
+
 func TestFallocateSparseSeeks(t *testing.T) {
 	for _, mode := range []uint64{0, fallocKeep} {
 		f := newTmpfsTestMount(t, vfs.GetFilesystemOptions{})
 		fd := openFallocateFile(t, f, "seek", linux.O_RDWR|linux.O_CREAT)
-		defer fd.DecRef(f.ctx)
+		t.Cleanup(func() { fd.DecRef(f.ctx) })
 		truncateAllocation(t, f, fd, 4*fallocPage)
 		allocateFile(t, f, fd, mode, 0, 4*fallocPage)
 		statAllocation(t, f, fd, 4*fallocPage, 4)
 		checkAllocationContents(t, f, fd, 0, make([]byte, 4*fallocPage))
-		checkAllocationSeek(t, f, fd, 0, linux.SEEK_DATA, 0, linuxerr.ENXIO)
-		checkAllocationSeek(t, f, fd, 0, linux.SEEK_HOLE, 0, nil)
+		f.checkAllocationSeek(fd, 0, linux.SEEK_DATA, 0, linuxerr.ENXIO)
+		f.checkAllocationSeek(fd, 0, linux.SEEK_HOLE, 0, nil)
 
 		writeAllocation(t, f, fd, fallocPage+5, []byte{0x57})
-		checkAllocationSeek(t, f, fd, 0, linux.SEEK_DATA, fallocPage, nil)
-		checkAllocationSeek(t, f, fd, fallocPage, linux.SEEK_HOLE, 2*fallocPage, nil)
+		f.checkAllocationSeek(fd, 0, linux.SEEK_DATA, fallocPage, nil)
+		f.checkAllocationSeek(fd, fallocPage, linux.SEEK_HOLE, 2*fallocPage, nil)
 		m := newAllocationManager(t, f, &allocationTestAddressSpace{})
 		addr := mapAllocation(t, f, fd, m, 4*fallocPage, false)
 		var got [1]byte
 		if n, err := m.CopyIn(f.ctx, addr+hostarch.Addr(2*fallocPage), got[:], usermem.IOOpts{}); n != 1 || err != nil || got[0] != 0 {
 			t.Fatalf("mapped reservation read = %d, %v, byte %x", n, err, got[0])
 		}
-		checkAllocationSeek(t, f, fd, fallocPage, linux.SEEK_HOLE, 3*fallocPage, nil)
-		checkAllocationSeek(t, f, fd, 3*fallocPage, linux.SEEK_DATA, 0, linuxerr.ENXIO)
+		f.checkAllocationSeek(fd, fallocPage, linux.SEEK_HOLE, 3*fallocPage, nil)
+		f.checkAllocationSeek(fd, 3*fallocPage, linux.SEEK_DATA, 0, linuxerr.ENXIO)
 	}
 }
 
@@ -381,9 +429,9 @@ func TestFallocateInterruptedReservationRollback(t *testing.T) {
 		t.Fatalf("interrupted reserve = %v, want EINTR", err)
 	}
 	statAllocation(t, f, fd, 5*fallocPage, 3)
-	checkAllocationSeek(t, f, fd, 0, linux.SEEK_DATA, fallocPage, nil)
-	checkAllocationSeek(t, f, fd, 2*fallocPage, linux.SEEK_DATA, 3*fallocPage, nil)
-	checkAllocationSeek(t, f, fd, 3*fallocPage, linux.SEEK_HOLE, 4*fallocPage, nil)
+	f.checkAllocationSeek(fd, 0, linux.SEEK_DATA, fallocPage, nil)
+	f.checkAllocationSeek(fd, 2*fallocPage, linux.SEEK_DATA, 3*fallocPage, nil)
+	f.checkAllocationSeek(fd, 3*fallocPage, linux.SEEK_HOLE, 4*fallocPage, nil)
 	checkAllocationContents(t, f, fd, fallocPage, []byte{0x13})
 	checkAllocationContents(t, f, fd, 3*fallocPage, []byte{0x9b})
 
@@ -510,8 +558,8 @@ func TestFallocateReservationCheckpoint(t *testing.T) {
 		checkAllocationContents(t, r, restored, fallocPage, make([]byte, fallocPage))
 		checkAllocationContents(t, r, restored, 2*fallocPage, page)
 		checkAllocationContents(t, r, restored, 4*fallocPage, page)
-		checkAllocationSeek(t, r, restored, 2*fallocPage, linux.SEEK_HOLE, 3*fallocPage, nil)
-		checkAllocationSeek(t, r, restored, 3*fallocPage, linux.SEEK_DATA, 4*fallocPage, nil)
+		r.checkAllocationSeek(restored, 2*fallocPage, linux.SEEK_HOLE, 3*fallocPage, nil)
+		r.checkAllocationSeek(restored, 3*fallocPage, linux.SEEK_DATA, 4*fallocPage, nil)
 		if err := restored.Allocate(r.ctx, fallocKeep, 6*fallocPage, fallocPage); !linuxerr.Equals(linuxerr.ENOSPC, err) {
 			t.Fatalf("reservation on full restored tmpfs = %v, want ENOSPC", err)
 		}
@@ -580,8 +628,8 @@ func TestFallocateReservationFullState(t *testing.T) {
 	}
 	r := &tmpfsTestMount{t: t, ctx: ctx, vfs: restoredVFS, root: root, creds: f.creds}
 	statAllocation(t, r, restored, 2*fallocPage, 3)
-	checkAllocationSeek(t, r, restored, 0, linux.SEEK_HOLE, 0, nil)
-	checkAllocationSeek(t, r, restored, 0, linux.SEEK_DATA, fallocPage, nil)
+	r.checkAllocationSeek(restored, 0, linux.SEEK_HOLE, 0, nil)
+	r.checkAllocationSeek(restored, 0, linux.SEEK_DATA, fallocPage, nil)
 	checkAllocationContents(t, r, restored, fallocPage, []byte{0xb4})
 	if seals, err := GetSeals(restored); err != nil || seals != linux.F_SEAL_GROW {
 		t.Fatalf("restored seals = %#x, %v, want F_SEAL_GROW", seals, err)

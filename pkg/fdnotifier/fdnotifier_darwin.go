@@ -19,6 +19,9 @@ const (
 	darwinPollErr    = 0x8
 	darwinPollHUp    = 0x10
 	darwinPollRdNorm = 0x40
+
+	darwinFIONREAD = 0x4004667f // _IOR('f', 127, int) in <sys/filio.h>.
+	darwinPIPEBUF  = 512        // PIPE_BUF in <sys/syslimits.h>.
 )
 
 // toDarwinPoll translates the events that a caller asks for into macOS poll(2)
@@ -95,21 +98,68 @@ func NonBlockingPoll(fd int32, mask waiter.EventMask) waiter.EventMask {
 		}
 		out := fromDarwinPoll(e.revents, mask)
 		if out&waiter.EventHUp != 0 {
-			flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
-			if err == nil && isPipeWriter(int(fd), flags&unix.O_ACCMODE) {
-				return waiter.EventErr
-			}
+			out = pollPipeEOF(int(fd), mask, out)
 		}
 		return out
 	}
 }
 
-// Darwin reports EOF/HUP on both ends of a pipe when the peer closes. Linux
-// uses ERR, not HUP, on its write end. Do not apply that rule to terminals.
-func isPipeWriter(fd, access int) bool {
-	if access != unix.O_WRONLY {
-		return false
-	}
+func pollPipeEOF(fd int, requested, out waiter.EventMask) waiter.EventMask {
 	var stat unix.Stat_t
-	return unix.Fstat(fd, &stat) == nil && stat.Mode&unix.S_IFMT == unix.S_IFIFO
+	if unix.Fstat(fd, &stat) != nil || stat.Mode&unix.S_IFMT != unix.S_IFIFO {
+		return out
+	}
+	flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
+	if err != nil {
+		return out
+	}
+	if flags&unix.O_ACCMODE == unix.O_WRONLY {
+		// Darwin poll suppresses POLLOUT at EOF regardless of available
+		// space. Linux checks space independently and uses ERR, not HUP.
+		out = waiter.EventErr
+		if requested&waiter.WritableEvents != 0 && pipeWriteSpaceAtEOF(fd, &stat, nil) >= darwinPIPEBUF {
+			out |= requested & waiter.WritableEvents
+		}
+	} else if out&waiter.ReadableEvents != 0 {
+		// Darwin poll reports requested read bits even for a drained pipe.
+		// FIONREAD also works for named FIFOs, whose stat size is unrelated
+		// to the current amount of buffered data.
+		if bytes, err := unix.IoctlGetInt(fd, darwinFIONREAD); err == nil && bytes == 0 {
+			out &^= waiter.ReadableEvents
+		}
+	}
+	return out
+}
+
+func pipeWriteSpaceAtEOF(fd int, stat *unix.Stat_t, event *kqueueEvent) int64 {
+	if stat.Dev == 0 {
+		// XNU discards the anonymous pipe's reader buffer at disconnect.
+		// fstat then reports size zero and a default capacity, and the
+		// write filter reports data zero. Neither reflects the last real
+		// occupancy, which external readers and writers can change until
+		// close. Report ERR without guessing that space was available.
+		return 0
+	}
+	// Named FIFOs are socket-backed on Darwin. Their write filter reports
+	// space even at EOF, unlike poll and unlike the anonymous pipe filter.
+	if event != nil {
+		return event.data
+	}
+	kq, err := unix.Kqueue()
+	if err != nil {
+		return 0
+	}
+	defer unix.Close(kq)
+	change := [...]kqueueEvent{{ident: uint64(fd), filter: unix.EVFILT_WRITE, flags: unix.EV_ADD | unix.EV_ONESHOT}}
+	var events [1]kqueueEvent
+	for {
+		count, err := kevent(kq, change[:], events[:], &unix.Timespec{})
+		if err == unix.EINTR {
+			continue
+		}
+		if err != nil || count == 0 || events[0].flags&unix.EV_ERROR != 0 {
+			return 0
+		}
+		return events[0].data
+	}
 }

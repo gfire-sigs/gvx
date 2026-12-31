@@ -308,6 +308,8 @@ Each major subsystem has a dedicated specification under [`components/`](compone
 | `internal/xsys/unix` | Linux syscalls and structs | Translates `SYS_MMAP`/`PREAD64` to Win32 | Bridges 48-byte `darwinMsghdr`, `Stat_t`, `Dirent`, `Fallocate` |
 | `pkg/sentry/iouring` | Pure-Go Sentry engine (opt-in `-io-uring`; default `-ENOSYS`) | Pure-Go Sentry engine (opt-in `-io-uring`; default `-ENOSYS`) | Pure-Go Sentry engine (opt-in `-io-uring`; default `-ENOSYS`) |
 
+On Darwin, an imported anonymous pipe reports `EPOLLERR` without `EPOLLOUT` when its last reader closes. Darwin discards the buffer on disconnect, so gvx cannot tell whether it had space for another write. Linux can report both flags in that case.
+
 On 16 KiB hosts (macOS, Android 16, Debian `arm64-16k`), `pgalloc` aligns allocations `>= 16 KiB` to 16 KiB boundaries. It punches whole 16 KiB host holes, zeroes reclaimed 4 KiB sub-pages, and expands `mincore(2)` four-to-one (`mincoreExpandHostPages`). Each `MemoryFile` owns a per-sandbox `usage.Memory` ledger (`MemoryFileOpts.Accounting`) and notifies registered write observers (`ObserveHostWrites`).
 
 ### 3.2 Hardware Hypervisor Backends: `whpx` and `hvf`

@@ -67,12 +67,16 @@ func (rf *regularFile) punchHoleLocked(start, end uint64) error {
 	if start < fullStart {
 		if err := rf.data.ZeroPartialPage(memmap.MappableRange{Start: start, End: min(end, fullStart)}, mf); err != nil {
 			rf.dataMu.Unlock()
+			// A backing-store error may have left a partially zeroed page.
+			rf.dropWritePrivilegesLocked()
 			return err
 		}
 	}
 	if end > fullEnd && fullEnd >= fullStart {
 		if err := rf.data.ZeroPartialPage(memmap.MappableRange{Start: fullEnd, End: end}, mf); err != nil {
 			rf.dataMu.Unlock()
+			// A backing-store error may have left a partially zeroed page.
+			rf.dropWritePrivilegesLocked()
 			return err
 		}
 	}

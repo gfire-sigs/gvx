@@ -267,14 +267,7 @@ func (n *notifier) notify(events []kqueueEvent) bool {
 		case event.flags&unix.EV_ERROR != 0:
 			mask = waiter.EventErr
 		case event.flags&unix.EV_EOF != 0:
-			if isPipeWriter(int(event.ident), fi.access) {
-				mask = waiter.EventErr
-			} else {
-				mask |= waiter.EventHUp
-				if event.fflags != 0 {
-					mask |= waiter.EventErr
-				}
-			}
+			mask = kqueueEOFMask(&event, fi.access, mask)
 		}
 		if mask&fi.mask != 0 {
 			fi.queue.Notify(mask)
@@ -282,6 +275,27 @@ func (n *notifier) notify(events []kqueueEvent) bool {
 		}
 	}
 	return notified
+}
+
+func kqueueEOFMask(event *kqueueEvent, access int, mask waiter.EventMask) waiter.EventMask {
+	fd := int(event.ident)
+	var stat unix.Stat_t
+	if unix.Fstat(fd, &stat) == nil && stat.Mode&unix.S_IFMT == unix.S_IFIFO {
+		if access == unix.O_WRONLY {
+			if mask&waiter.WritableEvents != 0 && pipeWriteSpaceAtEOF(fd, &stat, event) < darwinPIPEBUF {
+				mask &^= waiter.WritableEvents
+			}
+			return mask | waiter.EventErr
+		}
+		if event.filter == unix.EVFILT_READ && event.data == 0 {
+			mask &^= waiter.ReadableEvents
+		}
+	}
+	mask |= waiter.EventHUp
+	if event.fflags != 0 {
+		mask |= waiter.EventErr
+	}
+	return mask
 }
 
 // Public FD helpers acquire the shared notifier's mu themselves. Callbacks

@@ -1028,7 +1028,13 @@ func (f *fileDescription) Write(ctx context.Context, src usermem.IOSequence, opt
 	if !i.seekable {
 		n, err := f.writeToHostFD(ctx, src, -1, opts.Flags)
 		if isBlockError(err) {
-			err = linuxerr.ErrWouldBlock
+			return n, linuxerr.ErrWouldBlock
+		}
+		// Darwin can report a capacity-limited pipe write as a successful
+		// short write. The blocking syscall needs ErrWouldBlock to wait
+		// and retry the unwritten suffix.
+		if err == nil && i.retryShortPipeWrite() && n > 0 && n < src.NumBytes() && f.vfsfd.StatusFlags()&linux.O_NONBLOCK == 0 {
+			return n, linuxerr.ErrWouldBlock
 		}
 		return n, err
 	}

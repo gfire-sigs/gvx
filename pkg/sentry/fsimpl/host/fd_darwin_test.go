@@ -224,7 +224,7 @@ func TestDarwinImportedPipeWriteWakeAfterDrain(t *testing.T) {
 	for {
 		n, err := writer.Write(ctx, usermem.BytesIOSequence(b[:]), vfs.WriteOptions{})
 		filled += n
-		if n == 0 && err == linuxerr.ErrWouldBlock {
+		if err == linuxerr.ErrWouldBlock {
 			break
 		}
 		if err != nil || n == 0 || filled > 2<<20 {
@@ -249,6 +249,81 @@ func TestDarwinImportedPipeWriteWakeAfterDrain(t *testing.T) {
 	waitForImportEvent(t, ch)
 	if n, err := writer.Write(ctx, usermem.BytesIOSequence(b[:1]), vfs.WriteOptions{}); n != 1 || err != nil {
 		t.Fatalf("write after wake = %d, %v", n, err)
+	}
+}
+
+func TestDarwinImportedPipePartialWrite(t *testing.T) {
+	ctx, mnt := hostMountForImport(t)
+	for _, tc := range []struct {
+		name  string
+		flags uint32
+	}{
+		{"blocking", linux.O_WRONLY},
+		{"nonblocking", linux.O_WRONLY | linux.O_NONBLOCK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fds := newImportPipe(t)
+			reader, _ := importNotifiableFD(t, ctx, mnt, &fds[0], NewFDOptions{})
+			writer, _ := importNotifiableFD(t, ctx, mnt, &fds[1], NewFDOptions{HaveFlags: true, Flags: tc.flags})
+			data := make([]byte, 256<<10)
+			for i := range data {
+				data[i] = byte(i ^ (i >> 8) ^ (i >> 16))
+			}
+			src := usermem.BytesIOSequence(data)
+			var total int64
+			var registered bool
+			entry, ch := waiter.NewChannelEntry(waiter.WritableEvents | waiter.EventHUp | waiter.EventErr)
+			defer func() {
+				if registered {
+					writer.EventUnregister(&entry)
+				}
+			}()
+			var buf [4096]byte
+			for total < src.NumBytes() {
+				left := src.DropFirst64(total)
+				n, err := writer.Write(ctx, left, vfs.WriteOptions{})
+				if n <= 0 || n > left.NumBytes() || (total == 0 && n == left.NumBytes()) {
+					t.Fatalf("write at %d = %d, %v; initial write must be partial and retries must make progress", total, n, err)
+				}
+				block := tc.flags&linux.O_NONBLOCK == 0 && n < left.NumBytes()
+				if block {
+					if err != linuxerr.ErrWouldBlock {
+						t.Fatalf("blocking short write returned %d, %v, want ErrWouldBlock to retry the suffix", n, err)
+					}
+					if !registered {
+						if err := writer.EventRegister(&entry); err != nil {
+							t.Fatal(err)
+						}
+						registered = true
+						// The blocking syscall retries once after registering
+						// to close the race with the first readiness change.
+						if retry, err := writer.Write(ctx, left.DropFirst64(n), vfs.WriteOptions{}); retry != 0 || err != linuxerr.ErrWouldBlock {
+							t.Fatalf("immediate retry on the full pipe = %d, %v, want ErrWouldBlock", retry, err)
+						}
+					}
+				} else if err != nil {
+					t.Fatalf("write returned %d, %v, want successful write", n, err)
+				}
+
+				// Consume exactly the bytes from this attempt and verify that
+				// retries pass the unwritten suffix, as the syscall does.
+				end := total + n
+				for total < end {
+					chunk := buf[:min(int64(len(buf)), end-total)]
+					read, err := reader.Read(ctx, usermem.BytesIOSequence(chunk), vfs.ReadOptions{})
+					if err != nil || read <= 0 || !bytes.Equal(chunk[:read], data[total:total+read]) {
+						t.Fatalf("read at %d returned %d, %v or incorrect data", total, read, err)
+					}
+					total += read
+				}
+				if tc.flags&linux.O_NONBLOCK != 0 {
+					return
+				}
+				if block {
+					waitForImportEvent(t, ch)
+				}
+			}
+		})
 	}
 }
 
