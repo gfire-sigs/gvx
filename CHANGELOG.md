@@ -4,6 +4,7 @@ This file records the observable changes of each `gvx` release. The release work
 
 ## [Unreleased]
 
+- Programs that read mapped files of a volume in order take fewer page faults. In one test, mapped reads of 256 MiB took 0.30 s instead of 0.43 s.
 - After a guest truncates a file on a volume or a host share, a private mapping no longer returns old data for pages beyond the new end. The access raises `SIGBUS`, as it does on Linux. Collapsing or inserting a range of a file on a volume also removes the private copies of the pages that move.
 
 ## [v0.46.10022026122900] - 2027-01-01

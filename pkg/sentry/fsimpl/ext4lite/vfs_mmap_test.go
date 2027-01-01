@@ -731,6 +731,70 @@ func TestFileChangesRemovePrivateCopies(t *testing.T) {
 	}
 }
 
+// TestWideTranslationsReadAndWriteTheRightBytes translates from the middle of a
+// chunk, with an optional range that also starts inside a chunk. It checks the
+// bytes of the whole result, and stores through a neighbor chunk that the last
+// write fault mapped as well.
+func TestWideTranslationsReadAndWriteTheRightBytes(t *testing.T) {
+	forEachChunkMode(t, func(t *testing.T, e *env) {
+		const blocks = 4 * chunkSize / blockSize
+		content := blocksPattern(1, blocks)
+		fd := e.fileWith("f", content)
+		mp := e.mapFile(fd, uint64(len(content)), true)
+		defer mp.remove()
+		optional := memmap.MappableRange{Start: 3 * blockSize, End: uint64(len(content)) - blockSize}
+		page := func(off uint64, at hostarch.AccessType) (memmap.MappableRange, []byte) {
+			t.Helper()
+			required := memmap.MappableRange{Start: off, End: off + blockSize}
+			ts, err := mp.m.Translate(e.ctx, required, optional, at)
+			if cerr := memmap.CheckTranslateResult(required, optional, at, ts, err); cerr != nil || err != nil {
+				t.Fatalf("Translate(%v) = (%v, %v)", required, err, cerr)
+			}
+			bs, err := ts[0].File.MapInternal(ts[0].FileRange(), at)
+			if err != nil {
+				t.Fatal(err)
+			}
+			buf := make([]byte, 0, ts[0].Source.Length())
+			for ; !bs.IsEmpty(); bs = bs.Tail() {
+				buf = append(buf, bs.Head().ToSlice()...)
+			}
+			return ts[0].Source, buf
+		}
+
+		page(4*blockSize, hostarch.Read)
+		src, got := page(chunkSize+5*blockSize, hostarch.Read)
+		if src != optional {
+			t.Fatalf("the second fault mapped %v, want %v", src, optional)
+		}
+		wantBytes(t, "mapped bytes", got, content[src.Start:src.End])
+
+		page(chunkSize, hostarch.ReadWrite)
+		src, _ = page(2*chunkSize, hostarch.ReadWrite)
+		if want := (memmap.MappableRange{Start: chunkSize, End: 3 * chunkSize}); src != want {
+			t.Fatalf("the write fault mapped %v, want the two dirty chunks %v", src, want)
+		}
+		if err := fd.Sync(e.ctx); err != nil {
+			t.Fatal(err)
+		}
+		// The guest can still store through the neighbor, without a new fault.
+		off := uint64(chunkSize + 7*blockSize)
+		data := &fd.Impl().(*regularFD).dentry.inode.data
+		data.DataMu.Lock()
+		copy(data.Chunks[off>>chunkShift].Buf[off&(chunkSize-1):], "stored")
+		data.DataMu.Unlock()
+		copy(content[off:], "stored")
+		if err := fd.Sync(e.ctx); err != nil {
+			t.Fatal(err)
+		}
+		// Read the volume and not the cache: a later flush must not hide a loss.
+		onVolume := make([]byte, len(content))
+		if _, err := data.ino.n.readAt(onVolume, 0); err != nil {
+			t.Fatal(err)
+		}
+		wantBytes(t, "content on the volume after the sync", onVolume, content)
+	})
+}
+
 func TestChunkMemoryTranslationsSpanChunks(t *testing.T) {
 	mem := newTestChunkMemory(t)
 	e := newEnv(t)
@@ -743,6 +807,13 @@ func TestChunkMemoryTranslationsSpanChunks(t *testing.T) {
 	fd := e.mustOpen("big", linux.O_RDONLY)
 	defer fd.DecRef(e.ctx)
 	mp := e.mapFile(fd, uint64(len(content)), false)
+	// Load the chunks out of order, so that they are not adjacent in memory.
+	for _, start := range []uint64{chunkSize, 0} {
+		mr := memmap.MappableRange{Start: start, End: start + chunkSize}
+		if _, err := mp.m.Translate(e.ctx, mr, mr, hostarch.Read); err != nil {
+			t.Fatalf("Translate(%v): %v", mr, err)
+		}
+	}
 	ts, err := mp.m.Translate(e.ctx,
 		memmap.MappableRange{Start: chunkSize - 4096, End: chunkSize + 4096},
 		memmap.MappableRange{Start: 0, End: 3 * chunkSize}, hostarch.Read)
@@ -750,7 +821,7 @@ func TestChunkMemoryTranslationsSpanChunks(t *testing.T) {
 		t.Fatalf("Translate: %v", err)
 	}
 	if len(ts) < 2 {
-		t.Fatalf("Translate over a chunk boundary returned %d translations, want one per chunk", len(ts))
+		t.Fatalf("Translate over two scattered chunks returned %d translations, want one per chunk", len(ts))
 	}
 	for _, tr := range ts {
 		if tr.File != memmap.File(mem) {

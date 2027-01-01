@@ -59,6 +59,7 @@ type fileData struct {
 func (c *fileData) init(ino *inode) {
 	c.ino = ino
 	c.Init(c)
+	c.WideFaults = true
 }
 
 func (c *fileData) saveMappings() memmap.MappingSet {
@@ -96,6 +97,7 @@ func (c *fileData) loadWbErrErrno(_ context.Context, errno int32) {
 
 func (c *fileData) afterLoad(context.Context) {
 	c.Init(c)
+	c.WideFaults = true
 	c.MapsMu.Lock()
 	c.DataMu.Lock()
 	c.RecountWritableLocked()
