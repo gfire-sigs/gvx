@@ -107,6 +107,16 @@ func TestGuestCannotMountHostResources(t *testing.T) {
 	}
 }
 
+func expectMountDenied(operation string, err error) error {
+	if err == nil {
+		return fmt.Errorf("%s succeeded, want EPERM", operation)
+	}
+	if !linuxerr.Equals(linuxerr.EPERM, err) {
+		return fmt.Errorf("%s: got %w, want EPERM", operation, err)
+	}
+	return nil
+}
+
 func TestGuestMountRequiresBackingNamespaceCapability(t *testing.T) {
 	h := bootCkptIOUringKernel(t, "mount-namespace-capability")
 	v := h.k.VFS()
@@ -148,13 +158,12 @@ func TestGuestMountRequiresBackingNamespaceCapability(t *testing.T) {
 		if wantOK && err != nil {
 			return fmt.Errorf("mount %s (%q) with backing namespace capability: %w", fs, data, err)
 		}
-		if !wantOK && !linuxerr.Equals(linuxerr.EPERM, err) {
-			return fmt.Errorf("mount %s (%q) without backing namespace access: got %v, want EPERM", fs, data, err)
+		if !wantOK {
+			return expectMountDenied(fmt.Sprintf("mount %s (%q)", fs, data), err)
 		}
 		return nil
 	}
 
-	var child *ckptTaskHarness
 	h.run(t, func(task *kernel.Task) error {
 		root := task.FSContext().RootDirectory()
 		defer root.DecRef(task)
@@ -178,6 +187,11 @@ func TestGuestMountRequiresBackingNamespaceCapability(t *testing.T) {
 				return fmt.Errorf("seed %s mount: %w", m.fs, err)
 			}
 		}
+		return nil
+	})
+
+	var child *ckptTaskHarness
+	h.run(t, func(task *kernel.Task) error {
 		if err := task.Unshare(linux.CLONE_NEWUSER | linux.CLONE_NEWNS); err != nil {
 			return fmt.Errorf("unshare user and mount namespaces: %w", err)
 		}
@@ -282,8 +296,8 @@ func TestGuestFSConfigRequiresCapturedAndCurrentMountCapability(t *testing.T) {
 			return fmt.Errorf("install peer's fsopen descriptor: %w", err)
 		}
 		defer func() { task.FDTable().Remove(task, peerFD).DecRef(task) }()
-		if err := create(task, peerFD); !linuxerr.Equals(linuxerr.EPERM, err) {
-			return fmt.Errorf("create with an unprivileged opener: got %v, want EPERM", err)
+		if err := expectMountDenied("create with an unprivileged opener", create(task, peerFD)); err != nil {
+			return err
 		}
 
 		dropFD, err := open(task, h)
@@ -295,9 +309,6 @@ func TestGuestFSConfigRequiresCapturedAndCurrentMountCapability(t *testing.T) {
 		if err := task.SetCapabilitySets(creds.PermittedCaps, creds.InheritableCaps, creds.EffectiveCaps&^auth.CapabilitySetOf(linux.CAP_SYS_ADMIN)); err != nil {
 			return fmt.Errorf("drop effective CAP_SYS_ADMIN: %w", err)
 		}
-		if err := create(task, dropFD); !linuxerr.Equals(linuxerr.EPERM, err) {
-			return fmt.Errorf("create after caller dropped CAP_SYS_ADMIN: got %v, want EPERM", err)
-		}
-		return nil
+		return expectMountDenied("create after caller dropped CAP_SYS_ADMIN", create(task, dropFD))
 	})
 }

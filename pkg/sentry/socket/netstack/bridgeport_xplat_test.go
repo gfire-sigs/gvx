@@ -315,11 +315,11 @@ func TestSetInterfaceBridgePortIsolationMasterAndAtomicity(t *testing.T) {
 	}
 }
 
-func buildVethPeerNewLinkMsg(name, peerName string, buildPeer func(peer *nlmsg.NestedAttr)) *nlmsg.Message {
+func buildVethPeerNewLinkMsg(buildPeer func(peer *nlmsg.NestedAttr)) *nlmsg.Message {
 	return buildSetLinkMsg(linux.RTM_NEWLINK, linux.NLM_F_REQUEST|linux.NLM_F_CREATE|linux.NLM_F_EXCL, linux.AF_UNSPEC, 0, func(m *nlmsg.Message) {
-		m.PutAttrString(linux.IFLA_IFNAME, name)
+		m.PutAttrString(linux.IFLA_IFNAME, "new0")
 		peer := make(nlmsg.NestedAttr, (*linux.InterfaceInfoMessage)(nil).SizeBytes())
-		peer.PutAttrString(linux.IFLA_IFNAME, peerName)
+		peer.PutAttrString(linux.IFLA_IFNAME, "new1")
 		buildPeer(&peer)
 		var data nlmsg.NestedAttr
 		data.PutAttr(linux.VETH_INFO_PEER|linux.NLA_F_NESTED, primitive.AsByteSlice(peer))
@@ -357,7 +357,7 @@ func TestNewVethPeerBridgePortAttrs(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, brID, _, _ := newTestNetstackForBridge(t)
-			msg := buildVethPeerNewLinkMsg("new0", "new1", func(peer *nlmsg.NestedAttr) {
+			msg := buildVethPeerNewLinkMsg(func(peer *nlmsg.NestedAttr) {
 				peer.PutAttr(linux.IFLA_MASTER, primitive.AllocateUint32(uint32(brID)))
 				var prot nlmsg.NestedAttr
 				prot.PutAttr(linux.IFLA_BRPORT_ISOLATED, primitive.AllocateUint8(1))
@@ -418,7 +418,7 @@ func TestNewVethPeerBridgePortInNamespace(t *testing.T) {
 		peerNS.IncRef()
 		return peerNS, nil
 	})
-	msg := buildVethPeerNewLinkMsg("new0", "new1", func(peer *nlmsg.NestedAttr) {
+	msg := buildVethPeerNewLinkMsg(func(peer *nlmsg.NestedAttr) {
 		peer.PutAttr(linux.IFLA_NET_NS_FD, primitive.AllocateUint32(fd))
 		peer.PutAttr(linux.IFLA_MASTER, primitive.AllocateUint32(uint32(brID)))
 		var prot nlmsg.NestedAttr
@@ -437,7 +437,7 @@ func TestNewVethPeerBridgePortInNamespace(t *testing.T) {
 
 func TestNewVethPeerQueueGSOAndGroupAttrs(t *testing.T) {
 	s, _, _, _ := newTestNetstackForBridge(t)
-	msg := buildVethPeerNewLinkMsg("new0", "new1", func(peer *nlmsg.NestedAttr) {
+	msg := buildVethPeerNewLinkMsg(func(peer *nlmsg.NestedAttr) {
 		peer.PutAttr(linux.IFLA_NUM_TX_QUEUES, primitive.AllocateUint32(1))
 		peer.PutAttr(linux.IFLA_NUM_RX_QUEUES, primitive.AllocateUint32(1))
 		peer.PutAttr(linux.IFLA_GSO_MAX_SEGS, primitive.AllocateUint32(64))
@@ -490,7 +490,7 @@ func TestNewVethPeerRejectsUnknownAttrsAtomically(t *testing.T) {
 			s, _, _, _ := newTestNetstackForBridge(t)
 			events := &vethPeerLinkEvents{}
 			s.AddInterfaceEventSubscriber(events)
-			msg := buildVethPeerNewLinkMsg("new0", "new1", tc.putAttrs)
+			msg := buildVethPeerNewLinkMsg(tc.putAttrs)
 			if err := s.SetInterface(context.Background(), msg); err != syserr.ErrNotSupported {
 				t.Fatalf("RTM_NEWLINK = %v, want EOPNOTSUPP", err)
 			}
