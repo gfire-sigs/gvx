@@ -141,7 +141,7 @@ func buildSetLinkMsg(typ, flags uint16, family uint8, idx int32, build func(m *n
 func newTestNetstackForBridge(t *testing.T) (*Stack, int32, int32, int32) {
 	t.Helper()
 	inner := stack.New(stack.Options{NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol}})
-	t.Cleanup(inner.Close)
+	t.Cleanup(inner.Destroy)
 	s := NewStack(inner, 1)
 
 	brID := inner.NextNICID()
