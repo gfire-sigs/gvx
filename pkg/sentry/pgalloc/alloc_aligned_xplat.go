@@ -17,7 +17,6 @@ package pgalloc
 import (
 	"fmt"
 
-	"z.gfire.dev/gvx/internal/xsys/unix"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/sentry/memmap"
 )
@@ -33,18 +32,18 @@ func findUnfreeAllocGap(unfree *unfreeSet, alloc *allocState, out *memmap.FileRa
 		ufgap = unfree.LastLargeEnoughGap(alloc.length)
 	}
 	if ufgap.Ok() && !alloc.huge {
-		if alignedFR, ok := alignSmallAllocRange(ufgap.Range(), alloc.length, alloc.opts.Dir); ok {
+		if alignedFR, ok := alignSmallAllocRange(ufgap.Range(), alloc.length, alloc.opts.Dir, alloc.alignment); ok {
 			*out = alignedFR
 			return ufgap
 		}
-		need := alloc.length + uint64(unix.Getpagesize()) - uint64(hostarch.PageSize)
+		need := alloc.length + alloc.alignment - uint64(hostarch.PageSize)
 		if alloc.opts.Dir == BottomUp {
 			ufgap = unfree.FirstLargeEnoughGap(need)
 		} else {
 			ufgap = unfree.LastLargeEnoughGap(need)
 		}
 		if ufgap.Ok() {
-			*out, _ = alignSmallAllocRange(ufgap.Range(), alloc.length, alloc.opts.Dir)
+			*out, _ = alignSmallAllocRange(ufgap.Range(), alloc.length, alloc.opts.Dir, alloc.alignment)
 		}
 	}
 	if !ufgap.Ok() {

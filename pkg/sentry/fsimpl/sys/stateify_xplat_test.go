@@ -127,7 +127,7 @@ func TestSysfsAndBPFFSTier2NodesSaveLoadRoundTrip(t *testing.T) {
 	vfsObj.MustRegisterFilesystemType(sys.Name, sys.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true})
 	vfsObj.MustRegisterFilesystemType(sys.BPFName, sys.BPFFilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true})
 
-	sysFS, sysRootD, err := (sys.FilesystemType{}).GetFilesystem(ctx, vfsObj, creds, "", vfs.GetFilesystemOptions{})
+	sysFS, sysRootD, err := (sys.FilesystemType{}).GetFilesystem(ctx, vfsObj, creds, "", vfs.GetFilesystemOptions{InternalMount: true})
 	if err != nil {
 		t.Fatalf("sys.FilesystemType.GetFilesystem: %v", err)
 	}

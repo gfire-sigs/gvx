@@ -62,7 +62,7 @@ func topoRenderNode(t *testing.T, node string, minor uint32, slot string) sys.To
 // mount. A nil data gives a mount without InternalData, as the mount of init.
 func (e *ndEnv) mountedCopy(data *sys.InternalData) *ndEnv {
 	e.t.Helper()
-	opts := &vfs.MountOptions{}
+	opts := &vfs.MountOptions{GetFilesystemOptions: vfs.GetFilesystemOptions{InternalMount: true}}
 	if data != nil {
 		opts.GetFilesystemOptions.InternalData = data
 	}

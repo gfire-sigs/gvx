@@ -286,8 +286,7 @@ func (fs *filesystem) newComm(ctx context.Context, task *kernel.Task, ino uint64
 func (i *commInode) CheckPermissions(ctx context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error {
 	// This file can always be read or written by members of the same thread
 	// group. See fs/proc/base.c:proc_tid_comm_permission.
-	t := kernel.TaskFromContext(ctx)
-	if t != nil && t.ThreadGroup() == i.task.ThreadGroup() && !ats.MayExec() {
+	if kernel.ThreadIdentityFromContext(ctx).InThreadGroupOf(i.task) && !ats.MayExec() {
 		return nil
 	}
 
@@ -330,11 +329,9 @@ func (d *commData) Write(ctx context.Context, _ *vfs.FileDescription, src userme
 	//
 	// Note that this check exists in addition to the same-thread-group
 	// check in CheckPermissions.
-	t := kernel.TaskFromContext(ctx)
-	if t == nil || t.ThreadGroup() != d.task.ThreadGroup() {
+	if !kernel.ThreadIdentityFromContext(ctx).SetNameOf(d.task, string(name)) {
 		return 0, linuxerr.EINVAL
 	}
-	d.task.SetName(string(name))
 	return int64(srclen), nil
 }
 
@@ -1141,11 +1138,13 @@ var _ dynamicInode = (*ioData)(nil)
 
 // Generate implements vfs.DynamicBytesSource.Generate.
 func (i *ioData) Generate(ctx context.Context, buf *bytes.Buffer) error {
+	// Read the counters before the access check, which an execve in between
+	// fails.
+	io := usage.IO{}
+	io.Accumulate(i.IOUsage())
 	if err := kernel.CheckLandlockTaskAccess(ctx, i.task); err != nil {
 		return err
 	}
-	io := usage.IO{}
-	io.Accumulate(i.IOUsage())
 
 	fmt.Fprintf(buf, "rchar: %d\n", io.CharsRead.RacyLoad())
 	fmt.Fprintf(buf, "wchar: %d\n", io.CharsWritten.RacyLoad())
@@ -1259,6 +1258,8 @@ func (s *exeSymlink) Readlink(ctx context.Context, _ *vfs.Mount) (string, error)
 //
 // +checklocksexclude:s.task.mu
 func (s *exeSymlink) Getlink(ctx context.Context, _ *vfs.Mount) (vfs.VirtualDentry, string, error) {
+	// Read the mm before the access check, which an execve in between fails.
+	mm := getMM(s.task)
 	if !kernel.ContextCanTrace(ctx, s.task, false) {
 		return vfs.VirtualDentry{}, "", linuxerr.EACCES
 	}
@@ -1266,7 +1267,6 @@ func (s *exeSymlink) Getlink(ctx context.Context, _ *vfs.Mount) (vfs.VirtualDent
 		return vfs.VirtualDentry{}, "", err
 	}
 
-	mm := getMM(s.task)
 	if mm == nil {
 		return vfs.VirtualDentry{}, "", linuxerr.EACCES
 	}
@@ -1348,6 +1348,11 @@ func (s *cwdSymlink) Getlink(ctx context.Context, _ *vfs.Mount) (vfs.VirtualDent
 		// It could have raced with process deletion.
 		return vfs.VirtualDentry{}, "", linuxerr.ESRCH
 	}
+	// The task may have called execve since the first check.
+	if !kernel.ContextCanTrace(ctx, s.task, false) {
+		s.fs.SafeDecRef(ctx, cwd)
+		return vfs.VirtualDentry{}, "", linuxerr.EACCES
+	}
 	// The reference is transferred to the caller.
 	return cwd, "", nil
 }
@@ -1414,6 +1419,11 @@ func (s *rootSymlink) Getlink(ctx context.Context, _ *vfs.Mount) (vfs.VirtualDen
 	if !root.Ok() {
 		// It could have raced with process deletion.
 		return vfs.VirtualDentry{}, "", linuxerr.ESRCH
+	}
+	// The task may have called execve since the first check.
+	if !kernel.ContextCanTrace(ctx, s.task, false) {
+		s.fs.SafeDecRef(ctx, root)
+		return vfs.VirtualDentry{}, "", linuxerr.EACCES
 	}
 	// The reference is transferred to the caller.
 	return root, "", nil
@@ -1599,9 +1609,12 @@ func (s *namespaceSymlink) Readlink(ctx context.Context, mnt *vfs.Mount) (string
 		if inode == nil {
 			return "", linuxerr.ENOENT
 		}
-		target := inode.Name()
-		inode.DecRef(ctx)
-		return target, nil
+		defer inode.DecRef(ctx)
+		// An execve during the read ends the access.
+		if err := kernel.CheckLandlockTaskAccess(ctx, s.task); err != nil {
+			return "", err
+		}
+		return inode.Name(), nil
 	}
 	return s.StaticSymlink.Readlink(ctx, mnt)
 }
@@ -1621,6 +1634,10 @@ func (s *namespaceSymlink) Getlink(ctx context.Context, mnt *vfs.Mount) (vfs.Vir
 			return vfs.VirtualDentry{}, "", linuxerr.ENOENT
 		}
 		defer inode.DecRef(ctx)
+		// An execve during the read ends the access.
+		if err := kernel.CheckLandlockTaskAccess(ctx, s.task); err != nil {
+			return vfs.VirtualDentry{}, "", err
+		}
 		return inode.VirtualDentry(), "", nil
 	}
 	// Create a synthetic inode to represent the namespace.

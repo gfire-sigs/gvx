@@ -152,6 +152,7 @@ type Sandbox struct {
 	liveMemoryBytes      atomic.Int64
 	liveMemoryLimit      atomic.Uint64
 	liveMemoryIntNS      atomic.Int64
+	liveMemoryRefreshNS  atomic.Int64
 	liveMemoryWake       chan struct{}
 	rpcMountsMu          sync.Mutex
 	rpcMounts            map[string]*rpcMountEntry

@@ -305,9 +305,11 @@ Each major subsystem has a dedicated specification under [`components/`](compone
 | `pkg/memutil` & `pgalloc` | `memfd_create`, `mmap`, `MADV_DONTNEED`, `FALLOC_FL_PUNCH_HOLE`, `mincore` | `VirtualAlloc` (`whpx`); `CreateFileMappingW`, `MEM_RESET`, `DiscardVirtualMemory`, `K32QueryWorkingSetEx` (`systrap`) | `mmap(MAP_ANON)`, `mach_vm_remap`, `MADV_ZERO` + `MADV_FREE_REUSABLE` (default) or 16 KiB `F_PUNCHHOLE` (`DiskBackedFile`), 4 KiB `darwinMincore` |
 | `pkg/sentry/time` & `hostcpu` | `CLOCK_MONOTONIC`, `getcpu` | `QueryPerformanceCounter`, `GetCurrentProcessorNumberEx` | `mach_continuous_time`, `pthread_cpu_number_np` |
 | `pkg/fd` | Raw FD, `dup3`, `SCM_RIGHTS` | `HostHandle` wrapping `syscall.Handle` | `HostHandle` wrapping FD (`F_DUPFD_CLOEXEC`) |
-| `pkg/fdnotifier` | Edge-triggered `epoll` | Passive table (`fdnotifier_portable_xplat.go`) | Passive table with non-blocking `SYS_POLL` |
+| `pkg/fdnotifier` | Edge-triggered `epoll` | Passive descriptor table | `kqueue` notifications for imported pipes and terminals, with non-blocking `poll` for immediate readiness |
 | `internal/xsys/unix` | Linux syscalls and structs | Translates `SYS_MMAP`/`PREAD64` to Win32 | Bridges 48-byte `darwinMsghdr`, `Stat_t`, `Dirent`, `Fallocate` |
 | `pkg/sentry/iouring` | Pure-Go Sentry engine (opt-in `-io-uring`; default `-ENOSYS`) | Pure-Go Sentry engine (opt-in `-io-uring`; default `-ENOSYS`) | Pure-Go Sentry engine (opt-in `-io-uring`; default `-ENOSYS`) |
+
+On Darwin, an imported anonymous pipe reports `EPOLLERR` without `EPOLLOUT` when its last reader closes. Darwin discards the buffer on disconnect, so gvx cannot tell whether it had space for another write. Linux can report both flags in that case.
 
 On 16 KiB hosts (macOS, Android 16, Debian `arm64-16k`), `pgalloc` aligns allocations `>= 16 KiB` to 16 KiB boundaries. It punches whole 16 KiB host holes, zeroes reclaimed 4 KiB sub-pages, and expands `mincore(2)` four-to-one (`mincoreExpandHostPages`). Each `MemoryFile` owns a per-sandbox `usage.Memory` ledger (`MemoryFileOpts.Accounting`) and notifies registered write observers (`ObserveHostWrites`).
 

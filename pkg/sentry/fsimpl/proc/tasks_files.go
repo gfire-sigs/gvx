@@ -55,12 +55,12 @@ func (i *tasksInode) newSelfSymlink(ctx context.Context, creds *auth.Credentials
 }
 
 func (s *selfSymlink) Readlink(ctx context.Context, _ *vfs.Mount) (string, error) {
-	t := kernel.TaskFromContext(ctx)
-	if t == nil {
+	reader := kernel.ThreadIdentityFromContext(ctx)
+	if !reader.Ok() {
 		// Who is reading this link?
 		return "", linuxerr.EINVAL
 	}
-	tgid := s.pidns.IDOfThreadGroup(t.ThreadGroup())
+	tgid, _ := reader.IDsIn(s.pidns)
 	if tgid == 0 {
 		return "", linuxerr.ENOENT
 	}
@@ -99,13 +99,12 @@ func (i *tasksInode) newThreadSelfSymlink(ctx context.Context, creds *auth.Crede
 }
 
 func (s *threadSelfSymlink) Readlink(ctx context.Context, _ *vfs.Mount) (string, error) {
-	t := kernel.TaskFromContext(ctx)
-	if t == nil {
+	reader := kernel.ThreadIdentityFromContext(ctx)
+	if !reader.Ok() {
 		// Who is reading this link?
 		return "", linuxerr.EINVAL
 	}
-	tgid := s.pidns.IDOfThreadGroup(t.ThreadGroup())
-	tid := s.pidns.IDOfTask(t)
+	tgid, tid := reader.IDsIn(s.pidns)
 	if tid == 0 || tgid == 0 {
 		return "", linuxerr.ENOENT
 	}

@@ -173,6 +173,21 @@ func (mm *MemoryManager) releaseHostBlocksActiveLocked(ar hostarch.AddrRange) {
 	}
 }
 
+// invalidationBlocks expands a platform unmap, not the PMA removal. Leaving
+// a partially mapped host block would make systrap fault the missing pages
+// back in before the next switch, undoing a hole punch without guest access.
+// Adjacent PMAs remain valid and can be mapped again on a real guest fault.
+func (mm *MemoryManager) invalidationBlocks(ar hostarch.AddrRange) hostarch.AddrRange {
+	if hbp, ok := mm.p.(platform.HostBlockPlatform); ok {
+		if size := hbp.HostBlockSize(); size != 0 {
+			mask := hostarch.Addr(size - 1)
+			ar.Start &^= mask
+			ar.End = (ar.End + mask) &^ mask
+		}
+	}
+	return ar
+}
+
 // alignStackToHostBlock moves the end of the stack down to a host block. It
 // grows the size of the stack to a whole number of host blocks. The top of the
 // stack is then in a block that holds no other mapping. The platform therefore

@@ -68,6 +68,7 @@ import (
 	_ "z.gfire.dev/gvx/pkg/sentry/platform/platforms" // register all platforms.
 	"z.gfire.dev/gvx/pkg/sentry/seccheck"
 	pb "z.gfire.dev/gvx/pkg/sentry/seccheck/points/points_go_proto"
+	"z.gfire.dev/gvx/pkg/sentry/selfmaps"
 	"z.gfire.dev/gvx/pkg/sentry/socket/hostinet" // Top-level inet provider.
 	"z.gfire.dev/gvx/pkg/sentry/socket/netfilter"
 	_ "z.gfire.dev/gvx/pkg/sentry/socket/netlink" // Register supported socket providers.
@@ -238,6 +239,9 @@ type Loader struct {
 
 	// procSelfFD is initialized from Args.ProcSelfFD, or -1 once closed.
 	procSelfFD int
+
+	// selfMaps is initialized from Args.SelfMaps, or nil once closed.
+	selfMaps *selfmaps.File
 
 	// restoreDone is used to wait for restore to complete. Note that this may be
 	// much after the sandbox has started because under some configurations, the
@@ -508,6 +512,10 @@ type Args struct {
 	// Device is an optional argument that is passed to the platform. The Loader
 	// takes ownership of this file and may close it at any time.
 	Device *fd.FD
+	// SelfMaps is how the platform reads `/proc/self/maps`. May be nil. The
+	// Loader takes ownership of it, and closes it before it installs seccomp
+	// filters.
+	SelfMaps *selfmaps.File
 	// GoferFDs is an array of FDs used to connect with the Gofer. The Loader
 	// takes ownership of these FDs and may close them at any time.
 	GoferFDs []int
@@ -842,7 +850,8 @@ func New(args Args) (*Loader, error) {
 	}
 
 	// Create kernel and platform.
-	p, err := createPlatform(args.Conf, args.NumCPU, args.Device, args.ID, args.StartupTimer, l.parkedFDs.add, 0 /* tscOffset */)
+	l.selfMaps = args.SelfMaps
+	p, err := createPlatform(args.Conf, args.NumCPU, args.Device, l.selfMaps, args.ID, args.StartupTimer, l.parkedFDs.add, 0 /* tscOffset */)
 	if err != nil {
 		return nil, fmt.Errorf("creating platform: %w", err)
 	}
@@ -1248,13 +1257,14 @@ func (l *Loader) Destroy() {
 	if l.root.devGoferFD != nil {
 		_ = l.root.devGoferFD.Close()
 	}
+	_ = l.selfMaps.Close()
 
 	l.stopProfiling()
 	// Check all references.
 	refs.OnExit()
 }
 
-func createPlatform(conf *config.Config, numCPU int, deviceFile *fd.FD, sandboxID string, startupTimer *timing.Timer, parkFD func(hostFD int), tscOffset uint64) (platform.Platform, error) {
+func createPlatform(conf *config.Config, numCPU int, deviceFile *fd.FD, selfMaps *selfmaps.File, sandboxID string, startupTimer *timing.Timer, parkFD func(hostFD int), tscOffset uint64) (platform.Platform, error) {
 	platformName := conf.Platform
 	p, err := platform.Lookup(conf.Platform)
 	if err != nil {
@@ -1264,6 +1274,7 @@ func createPlatform(conf *config.Config, numCPU int, deviceFile *fd.FD, sandboxI
 	log.Infof("Platform: %s", platformName)
 	plat, err := p.New(platform.Options{
 		DeviceFile:             deviceFile,
+		SelfMaps:               selfMaps,
 		DisableSyscallPatching: platformName == "systrap" && conf.SystrapDisableSyscallPatching,
 		DisableFastPath:        platformName == "systrap" && conf.SystrapDisableFastPath,
 		ApplicationCores:       numCPU,
@@ -1518,6 +1529,10 @@ func (l *Loader) prepareSeccompFilters(hostFS filter.HostFSAccess) error {
 	if !l.root.conf.DisableSeccomp && hostFS != filter.HostFSNone && l.procSelfFD < 0 {
 		return fmt.Errorf("host filesystem access level %v requires procSelfFD", hostFS)
 	}
+	if err := l.selfMaps.Close(); err != nil {
+		return fmt.Errorf("cannot close selfMaps: %w", err)
+	}
+	l.selfMaps = nil
 	if l.PreSeccompCallback != nil {
 		l.PreSeccompCallback()
 		l.startupTimer.Reached("pre-seccomp callback done")

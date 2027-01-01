@@ -949,6 +949,13 @@ func (s *Sandbox) unpauseForShutdown(k *kernel.Kernel) {
 	k.Unpause()
 }
 
+// storeMemoryIntervals publishes the poll interval of the memory guard and the
+// interval at which it refreshes the accounting of a guest below its limit.
+func (s *Sandbox) storeMemoryIntervals(interval time.Duration, t tuning.Values) {
+	s.liveMemoryIntNS.Store(int64(interval))
+	s.liveMemoryRefreshNS.Store(int64(t.Duration(tuning.MemoryGuardHostPollInterval)))
+}
+
 func (s *Sandbox) startKernelMemoryGuard(ctx context.Context, k *kernel.Kernel, tg *kernel.ThreadGroup, dog *watchdog.Watchdog, mf *pgalloc.MemoryFile, hostRAM uint64, memoryExceeded *atomic.Bool) func() {
 	s.mu.Lock()
 	memBytes := s.cfg.Resources.MemoryBytes
@@ -958,7 +965,7 @@ func (s *Sandbox) startKernelMemoryGuard(ctx context.Context, k *kernel.Kernel, 
 	limit, interval := effectiveMemoryLimit(memBytes, hostRAM, curTune)
 	s.liveMemoryBytes.Store(memBytes)
 	s.liveMemoryLimit.Store(limit)
-	s.liveMemoryIntNS.Store(int64(interval))
+	s.storeMemoryIntervals(interval, curTune)
 	if limit == 0 && !hasCtrl {
 		return func() {}
 	}
@@ -974,6 +981,16 @@ func (s *Sandbox) startKernelMemoryGuard(ctx context.Context, k *kernel.Kernel, 
 		used: func() uint64 {
 			_ = mf.UpdateUsage(nil)
 			return mf.Accounting().Total()
+		},
+		maxUsed: mf.MaxUsage,
+		refresh: func() (uint64, bool) {
+			if !mf.TryCommitScan() {
+				return 0, false
+			}
+			return mf.Accounting().Total(), true
+		},
+		refreshInterval: func() time.Duration {
+			return time.Duration(s.liveMemoryRefreshNS.Load())
 		},
 		flushScan:    mf.FlushCommitScan,
 		flushDelay:   mf.CommitScanDelay,

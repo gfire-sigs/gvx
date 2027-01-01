@@ -15,6 +15,7 @@
 package bcore
 
 import (
+	"encoding/binary"
 	"testing"
 	"time"
 
@@ -440,6 +441,45 @@ func TestThreadExitWaiting(t *testing.T) {
 			t.Errorf("the exited thread got work")
 		}
 	})
+}
+
+func TestThreadExitPassesSharedWorkWake(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		endWait bool
+	}{
+		{name: "while_waiting"},
+		{name: "after_end_wait", endWait: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := NewDomain()
+			p := d.OpenProc(ProcOptions{})
+			first, second, third := p.Thread(1), p.Thread(2), p.Thread(3)
+			firstWake, secondWake, thirdWake := first.PrepareWait(), second.PrepareWait(), third.PrepareWait()
+			if firstWake == nil || secondWake == nil || thirdWake == nil {
+				t.Fatal("all readers should be waiting before enqueue")
+			}
+
+			d.lock()
+			p.enqueue(work{kind: workComplete, code: 42})
+			d.unlock()
+			if !tokenWaiting(firstWake) || len(secondWake) != 0 || len(thirdWake) != 0 {
+				t.Fatal("shared work must wake only the oldest waiter")
+			}
+			if tc.endWait {
+				first.EndWait()
+			}
+			p.ExitThread(1)
+
+			if !tokenWaiting(secondWake) || len(thirdWake) != 0 {
+				t.Fatal("exiting the selected reader must wake only the next waiter")
+			}
+			second.EndWait()
+			if it := second.Next(MaxItem); it == nil || len(it.Bytes) != 4 || binary.LittleEndian.Uint32(it.Bytes) != 42 {
+				t.Fatalf("next reader got %v, want the original work", it)
+			}
+		})
+	}
 }
 
 // TestThreadExitUnknown checks that an unknown tid creates nothing, and that a

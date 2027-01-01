@@ -169,8 +169,8 @@ func (n *node) readAtLocked(p []byte, off int64) (int, error) {
 				clear(p[done : done+span])
 			} else {
 				phys := int64(e.pbn(lblk))*blockSize + int64(within)
-				if _, err := n.v.hf.ReadAt(p[done:done+span], phys); err != nil {
-					return done, hostError(err)
+				if nr, err := n.v.hf.ReadAt(p[done:done+span], phys); err != nil {
+					return done + nr, hostError(err)
 				}
 			}
 		} else {
@@ -260,6 +260,20 @@ func (n *node) writeOnce(p []byte, off int64, back bool, policy allocPolicy) (in
 	if n.flags&flagExtents == 0 || n.isDir() {
 		return 0, linuxerr.EINVAL
 	}
+	if back {
+		// Commit a hole or unwritten extent before overwriting a later
+		// extent. A failed tree update cannot roll back an in-place write.
+		lb := uint32(off / blockSize)
+		if i := n.extentIndex(lb); i < len(n.exts) {
+			e := n.exts[i]
+			bound := e.lblk
+			if bound <= lb {
+				bound = e.end()
+			}
+			end = min(end, uint64(bound)*blockSize)
+			p = p[:end-uint64(off)]
+		}
+	}
 	return n.writeExtentsLocked(p, uint64(off), end, policy)
 }
 
@@ -284,10 +298,24 @@ func (n *node) writeExtentsLocked(p []byte, off, end uint64, policy allocPolicy)
 	if cause != nil {
 		keep, reported = cutAfterFailure(plan.fresh, off, done)
 		final = spliceMapping(n.exts, plan.list, keep)
+		// A short write can leave the only free metadata block reserved
+		// for data that never reached disk. Return that suffix first.
+		if err := n.v.freeRunsFrom(plan.fresh, keep); err != nil {
+			return 0, errors.Join(cause, err, n.v.freeRunsFrom(prefixRuns(plan.fresh, keep), 0))
+		}
+		plan.fresh = prefixRuns(plan.fresh, keep)
 	}
 	changed := !sameExtents(final, n.exts)
 	if err := n.installMappingPolicyLocked(final, plan.fresh, keep, policy); err != nil {
 		if cause == nil {
+			return 0, err
+		}
+		// The data allocation and its extent tree can both run out of
+		// space. Preserve a plain allocation error only if rollback worked.
+		if allocationFull(cause) && allocationFull(err) {
+			if cause == errSpaceHeld {
+				return 0, cause
+			}
 			return 0, err
 		}
 		return 0, errors.Join(cause, err)
@@ -306,8 +334,8 @@ func (n *node) writeExtentsLocked(p []byte, off, end uint64, policy allocPolicy)
 // the number of bytes that it reports. A fresh block counts as filled only when
 // the write reached its last byte. A fresh block that the failure cut short is
 // dropped, so no block stays mapped beyond the size of the file. A block that
-// was uninitialized needs no such rule: writeListLocked counts whole runs, so
-// wrote ends at a block boundary there.
+// was uninitialized needs no such rule: writeListLocked counts a failed run up
+// to its last full block, so wrote ends at a block boundary there.
 func cutAfterFailure(fresh []extent, off, wrote uint64) (keep, reported uint64) {
 	good := off + wrote
 	if good%blockSize != 0 && isFreshBlock(fresh, good/blockSize) {
@@ -325,6 +353,20 @@ func isFreshBlock(fresh []extent, lb uint64) bool {
 		}
 	}
 	return false
+}
+
+// prefixRuns trims a private allocation plan in place at file block keep.
+func prefixRuns(runs []extent, keep uint64) []extent {
+	for i, e := range runs {
+		if uint64(e.lblk) >= keep {
+			return runs[:i]
+		}
+		if uint64(e.end()) > keep {
+			runs[i].n = uint32(keep) - e.lblk
+			return runs[:i+1]
+		}
+	}
+	return runs
 }
 
 // keptBlocks returns the number of blocks of the runs that lie below keep.
@@ -479,15 +521,25 @@ func (n *node) goalLocked(fresh []extent, cur uint32) uint64 {
 	return 0
 }
 
+func allocationFull(err error) bool {
+	return err == linuxerr.ENOSPC || err == errSpaceHeld
+}
+
 // zeroEdges clears the first and the last block of a new extent when the write
 // range [start, end) covers that block only in part. The blocks in the
 // middle of the write get all their bytes from the write.
 func (n *node) zeroEdges(e extent, start, end uint64) error {
-	zero := make([]byte, blockSize)
-	for _, l := range []uint32{e.lblk, e.end() - 1} {
+	var zero []byte
+	for i, l := range [2]uint32{e.lblk, e.end() - 1} {
+		if i == 1 && l == e.lblk {
+			break
+		}
 		bs, be := uint64(l)*blockSize, uint64(l+1)*blockSize
 		if start <= bs && end >= be {
 			continue
+		}
+		if zero == nil {
+			zero = make([]byte, blockSize)
 		}
 		if _, err := n.v.hf.WriteAt(zero, int64(e.pbn(l))*blockSize); err != nil {
 			return hostError(err)
@@ -535,7 +587,12 @@ func (n *node) writeListLocked(list []extent, p []byte, off uint64) (int, error)
 			return done, corrupt("inode %d block %d lost its mapping", n.ino, lblk)
 		}
 		span := min(len(p)-done, int(uint64(e.end()-lblk)*blockSize)-within)
-		if _, err := n.v.hf.WriteAt(p[done:done+span], int64(e.pbn(lblk))*blockSize+int64(within)); err != nil {
+		if w, err := n.v.hf.WriteAt(p[done:done+span], int64(e.pbn(lblk))*blockSize+int64(within)); err != nil {
+			// Count the blocks that the host took in full. The rest of the span
+			// counts as not written, as if the extent ended there.
+			if end := (within + w) / blockSize * blockSize; end > within {
+				done += end - within
+			}
 			return done, hostError(err)
 		}
 		done += span

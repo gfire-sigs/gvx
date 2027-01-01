@@ -15,6 +15,9 @@
 package ext4lite
 
 import (
+	"bytes"
+	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -22,12 +25,14 @@ import (
 	"testing"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/memutil"
 	"z.gfire.dev/gvx/pkg/sentry/memmap"
 	"z.gfire.dev/gvx/pkg/sentry/pgalloc"
 	"z.gfire.dev/gvx/pkg/sentry/usage"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
+	"z.gfire.dev/gvx/pkg/usermem"
 )
 
 // recordingSpace is a memmap.MappingSpace that records invalidations.
@@ -249,6 +254,375 @@ func TestReleaseFlushesDirtyChunks(t *testing.T) {
 		}
 		mp.remove()
 	})
+}
+
+// TestMappedWriteBackJoinsAdjacentPages fills a sparse file through a mapping,
+// as a linker does. The write-back must run in file order and join adjacent
+// pages, or the file breaks into extents that each later write rebuilds.
+func TestMappedWriteBackJoinsAdjacentPages(t *testing.T) {
+	forEachChunkMode(t, func(t *testing.T, e *env) {
+		const chunks = 64
+		size := uint64(chunks*chunkSize) - 100 // The last page is partial.
+		fd := e.mustOpen("out", linux.O_CREAT|linux.O_RDWR)
+		defer fd.DecRef(e.ctx)
+		if err := fd.SetStat(e.ctx, vfs.SetStatOptions{Stat: linux.Statx{Mask: linux.STATX_SIZE, Size: size}}); err != nil {
+			t.Fatal(err)
+		}
+		want := make([]byte, size)
+		for i := range want {
+			want[i] = byte(i/blockSize+i) | 1
+		}
+		hole := uint64(5*chunkSize + 3*blockSize)
+		clear(want[hole : hole+2*blockSize])
+
+		mp := e.mapFile(fd, uint64(chunks*chunkSize), true)
+		mp.store(0, want)
+		n := e.nodeOf("out")
+		writes := 0
+		n.v.hf = &writeCounter{hostFile: n.v.hf, writes: &writes}
+		mp.remove()
+		n.v.hf = n.v.hf.(*writeCounter).hostFile
+
+		wantBytes(t, "content after unmap", e.readFile("out"), want)
+		// The hole splits one chunk. The partial last page is zeroed and
+		// written separately so it cannot preempt the preceding pages.
+		if most := chunks + 3; writes > most {
+			t.Errorf("the write-back made %d host writes, want at most %d", writes, most)
+		}
+		if got := len(n.exts); got != 2 {
+			t.Errorf("the file has %d extents, want 2", got)
+		}
+	})
+}
+
+func TestMappedWriteBackPartialEOFOnFullDisk(t *testing.T) {
+	for _, kind := range []string{"hole", "unwritten"} {
+		t.Run(kind, func(t *testing.T) {
+			forEachChunkMode(t, func(t *testing.T, e *env) {
+				const size = blockSize + 100
+				fd := e.mustOpen("tail", linux.O_CREAT|linux.O_RDWR)
+				defer fd.DecRef(e.ctx)
+				if kind == "hole" {
+					if err := fd.SetStat(e.ctx, vfs.SetStatOptions{Stat: linux.Statx{Mask: linux.STATX_SIZE, Size: size}}); err != nil {
+						t.Fatal(err)
+					}
+				} else if err := fd.Allocate(e.ctx, 0, 0, size); err != nil {
+					t.Fatal(err)
+				}
+				mp := e.mapFile(fd, 2*blockSize, true)
+				want := bytes.Repeat([]byte{0x71}, size)
+				mp.store(0, want)
+				n := e.nodeOf("tail")
+				host := n.v.hf
+				n.v.hf = &fullDisk{hostFile: host, room: blockSize}
+				mp.remove()
+				n.v.hf = host
+				if err := fd.Sync(e.ctx); !errors.Is(err, linuxerr.ENOSPC) {
+					t.Fatalf("sync = %v, want ENOSPC", err)
+				}
+				clear(want[blockSize:])
+				wantBytes(t, "prefix before partial EOF", e.readFile("tail"), want)
+			})
+		})
+	}
+}
+
+type failedComparison struct{ hostFile }
+
+func (f failedComparison) ReadAt(p []byte, off int64) (int, error) {
+	if len(p) <= blockSize {
+		return f.hostFile.ReadAt(p, off)
+	}
+	n, err := f.hostFile.ReadAt(p[:blockSize+15], off)
+	if err != nil {
+		return n, err
+	}
+	return n, linuxerr.EIO
+}
+
+func TestMappedWriteBackComparisonError(t *testing.T) {
+	forEachChunkMode(t, func(t *testing.T, e *env) {
+		const size = 2 * blockSize
+		e.writeFile("compare", make([]byte, size))
+		fd := e.mustOpen("compare", linux.O_RDWR)
+		defer fd.DecRef(e.ctx)
+		mp := e.mapFile(fd, size, true)
+		want := bytes.Repeat([]byte{0x39}, size)
+		mp.store(0, want)
+		n := e.nodeOf("compare")
+		host := n.v.hf
+		n.v.hf = failedComparison{host}
+		mp.remove()
+		n.v.hf = host
+		if err := fd.Sync(e.ctx); !errors.Is(err, linuxerr.EIO) {
+			t.Fatalf("sync = %v, want EIO", err)
+		}
+		clear(want[blockSize:])
+		wantBytes(t, "complete prefix before EIO", e.readFile("compare"), want)
+	})
+}
+
+// TestMappedWriteBackKeepsBlocksThatFit fills the host disk in the middle of a
+// joined write-back. The blocks that fit must stay, the rest of a hole must
+// read as zeros, the times must change, and the error must reach the caller.
+func TestMappedWriteBackKeepsBlocksThatFit(t *testing.T) {
+	for _, kind := range []string{"hole", "unwritten", "written"} {
+		for _, room := range []int{blockSize, blockSize + 100} {
+			for _, live := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/room=%d/live=%t", kind, room, live), func(t *testing.T) {
+					forEachChunkMode(t, func(t *testing.T, e *env) {
+						testWriteBackOnFullDisk(t, e, kind, room, live)
+					})
+				})
+			}
+		}
+	}
+}
+
+// testWriteBackOnFullDisk stores four pages through a mapping of a file of the
+// given kind and writes them back to a disk with room for room bytes. With
+// live, the mapping stays, and a second write-back must complete the file.
+func testWriteBackOnFullDisk(t *testing.T, e *env, kind string, room int, live bool) {
+	const size = 4 * blockSize
+	want := bytes.Repeat([]byte{7}, size)
+	fd := e.mustOpen("f", linux.O_CREAT|linux.O_RDWR)
+	defer fd.DecRef(e.ctx)
+	var err error
+	switch kind {
+	case "hole":
+		err = fd.SetStat(e.ctx, vfs.SetStatOptions{Stat: linux.Statx{Mask: linux.STATX_SIZE, Size: size}})
+	case "unwritten":
+		err = fd.Allocate(e.ctx, 0, 0, size)
+	case "written":
+		e.writeFile("f", make([]byte, size))
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	mp := e.mapFile(fd, size, true)
+	mp.store(0, want)
+	setOldMtime(t, e, fd)
+
+	n := e.nodeOf("f")
+	host := n.v.hf
+	n.v.hf = &fullDisk{hostFile: host, room: room}
+	if live {
+		err = fd.Impl().(*regularFD).dentry.inode.data.SyncData()
+	} else {
+		mp.remove()
+	}
+	n.v.hf = host
+	if !live {
+		err = fd.Sync(e.ctx)
+	}
+	if !errors.Is(err, linuxerr.ENOSPC) {
+		t.Errorf("the write-back on a full disk reports %v, want ENOSPC", err)
+	}
+
+	got := make([]byte, size)
+	if _, err := n.readAt(got, 0); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got[:blockSize], want[:blockSize]) {
+		t.Error("the block that fits was lost")
+	}
+	rest := got[blockSize:]
+	if kind == "written" {
+		rest = got[room:]
+	}
+	if !isZero(rest) {
+		t.Error("bytes that did not reach the disk in a full block show in the file")
+	}
+	wantNewMtime(t, e, fd)
+	if live {
+		mp.remove()
+		wantBytes(t, "content after space returns", e.readFile("f"), want)
+	}
+}
+
+// oldMtime is a modification time in seconds that no write sets.
+const oldMtime = 1000
+
+func setOldMtime(t *testing.T, e *env, fd *vfs.FileDescription) {
+	t.Helper()
+	if err := fd.SetStat(e.ctx, vfs.SetStatOptions{Stat: linux.Statx{
+		Mask:  linux.STATX_MTIME,
+		Mtime: linux.StatxTimestamp{Sec: oldMtime},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func wantNewMtime(t *testing.T, e *env, fd *vfs.FileDescription) {
+	t.Helper()
+	st, err := fd.Stat(e.ctx, vfs.StatOptions{Mask: linux.STATX_MTIME})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mtime.Sec == oldMtime {
+		t.Error("the modification time did not change")
+	}
+}
+
+// TestMappedWriteBackLeavesRoomForExtents writes back adjacent pages to a
+// volume with two free blocks. The first page overwrites a block. The second
+// needs both free blocks: one for its data and one for the first extent leaf of
+// the file. Data of the third page must not take the block of that leaf.
+func TestMappedWriteBackLeavesRoomForExtents(t *testing.T) {
+	for _, pages := range []int{3, 4} {
+		t.Run(fmt.Sprintf("pages=%d", pages), func(t *testing.T) {
+			testWriteBackExtentSpace(t, pages)
+		})
+	}
+}
+
+func testWriteBackExtentSpace(t *testing.T, pages int) {
+	const size = 10 * blockSize
+	d := newAuDrvCapped(t, tierNative, MinVolumeBytes)
+	e := d.e
+	fd := e.mustOpen("/out", linux.O_CREAT|linux.O_RDWR)
+	defer fd.DecRef(e.ctx)
+	if err := fd.SetStat(e.ctx, vfs.SetStatOptions{Stat: linux.Statx{Mask: linux.STATX_SIZE, Size: size}}); err != nil {
+		t.Fatal(err)
+	}
+	page := bytes.Repeat([]byte{1}, blockSize)
+	for _, lb := range []int64{0, 2, 4, 6} {
+		if _, err := fd.PWrite(e.ctx, usermem.BytesIOSequence(page), lb*blockSize, vfs.WriteOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n := e.nodeOf("/out")
+	free := func() uint64 {
+		n.v.mu.Lock()
+		defer n.v.mu.Unlock()
+		return n.v.freeBlocksTotal - n.v.heldBlocksTotal
+	}
+	fill := e.mustOpen("/fill", linux.O_CREAT|linux.O_RDWR)
+	defer fill.DecRef(e.ctx)
+	if err := fill.Allocate(e.ctx, 0, 0, (free()-2)*blockSize); err != nil {
+		t.Fatal(err)
+	}
+	if got := free(); got != 2 {
+		t.Fatalf("the volume has %d free blocks, want 2", got)
+	}
+
+	mp := e.mapFile(fd, size, true)
+	mp.store(6*blockSize, bytes.Repeat([]byte{7}, pages*blockSize))
+	setOldMtime(t, e, fd)
+	mp.remove()
+
+	got := make([]byte, size)
+	if _, err := n.readAt(got, 0); err != nil {
+		t.Fatal(err)
+	}
+	if a, b, c := got[6*blockSize], got[7*blockSize], got[8*blockSize]; a != 7 || b != 7 || c != 0 {
+		t.Errorf("the pages start with %d, %d, %d, want 7, 7, 0", a, b, c)
+	}
+	wantNewMtime(t, e, fd)
+	if err := fd.Sync(e.ctx); !errors.Is(err, linuxerr.ENOSPC) {
+		t.Errorf("fsync = %v, want ENOSPC", err)
+	}
+}
+
+func TestMappedWriteBackExtentSpaceAndHostFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		free  uint64
+		start int
+	}{
+		{"short write needs a leaf", 2, 7},
+		{"hole before existing data", 1, 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const size = 10 * blockSize
+			e := newAuDrvCapped(t, tierNative, MinVolumeBytes).e
+			fd := e.mustOpen("/out", linux.O_CREAT|linux.O_RDWR)
+			defer fd.DecRef(e.ctx)
+			if err := fd.SetStat(e.ctx, vfs.SetStatOptions{Stat: linux.Statx{Mask: linux.STATX_SIZE, Size: size}}); err != nil {
+				t.Fatal(err)
+			}
+			want := make([]byte, size)
+			for _, lb := range []int{0, 2, 4, 6} {
+				page := want[lb*blockSize : (lb+1)*blockSize]
+				page[0] = 1
+				e.pwrite(fd, page, int64(lb*blockSize))
+			}
+			n := e.nodeOf("/out")
+			fill := e.mustOpen("/fill", linux.O_CREAT|linux.O_RDWR)
+			defer fill.DecRef(e.ctx)
+			n.v.mu.Lock()
+			free := n.v.freeBlocksTotal - n.v.heldBlocksTotal
+			n.v.mu.Unlock()
+			if err := fill.Allocate(e.ctx, 0, 0, (free-tc.free)*blockSize); err != nil {
+				t.Fatal(err)
+			}
+			mp := e.mapFile(fd, size, true)
+			data := bytes.Repeat([]byte{7}, 2*blockSize)
+			mp.store(uint64(tc.start*blockSize), data)
+			host := n.v.hf
+			if tc.free == 2 {
+				n.v.hf = &fullDisk{hostFile: host, room: blockSize}
+				copy(want[7*blockSize:], data[:blockSize])
+			}
+			mp.remove()
+			n.v.hf = host
+			if err := fd.Sync(e.ctx); !errors.Is(err, linuxerr.ENOSPC) {
+				t.Fatalf("sync = %v, want ENOSPC", err)
+			}
+			wantBytes(t, "data after extent exhaustion", e.readFile("/out"), want)
+		})
+	}
+}
+
+// TestWriteKeepsBlocksThatFit fills the host disk in the middle of a write
+// call that starts inside a block. The call reports the bytes up to the last
+// full block.
+func TestWriteKeepsBlocksThatFit(t *testing.T) {
+	e := newEnv(t)
+	e.writeFile("f", make([]byte, 4*blockSize))
+	fd := e.mustOpen("f", linux.O_RDWR)
+	defer fd.DecRef(e.ctx)
+	for _, tc := range []struct{ room, want int64 }{
+		{50, 0},
+		{blockSize - 100, blockSize - 100},
+		{2 * blockSize, 2*blockSize - 100},
+	} {
+		n := e.nodeOf("f")
+		host := n.v.hf
+		n.v.hf = &fullDisk{hostFile: host, room: int(tc.room)}
+		got, err := fd.PWrite(e.ctx, usermem.BytesIOSequence(bytes.Repeat([]byte{7}, 3*blockSize)), 100, vfs.WriteOptions{})
+		n.v.hf = host
+		if got != tc.want || !errors.Is(err, linuxerr.ENOSPC) {
+			t.Errorf("a write with room for %d bytes = (%d, %v), want (%d, ENOSPC)", tc.room, got, err, tc.want)
+		}
+	}
+}
+
+// fullDisk is a host file that takes room more bytes and then refuses writes.
+type fullDisk struct {
+	hostFile
+	room int
+}
+
+func (d *fullDisk) WriteAt(p []byte, off int64) (int, error) {
+	fit := min(len(p), d.room)
+	d.room -= fit
+	n, err := d.hostFile.WriteAt(p[:fit], off)
+	if err == nil && fit < len(p) {
+		err = errHostDiskFull
+	}
+	return n, err
+}
+
+// writeCounter counts the writes to a host file.
+type writeCounter struct {
+	hostFile
+	writes *int
+}
+
+func (w *writeCounter) WriteAt(p []byte, off int64) (int, error) {
+	*w.writes++
+	return w.hostFile.WriteAt(p, off)
 }
 
 func TestMappedHolesStayHoles(t *testing.T) {

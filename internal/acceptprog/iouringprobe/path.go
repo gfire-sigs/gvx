@@ -66,6 +66,7 @@ var pathSubtests = []subtest{
 	{"linkat", testPathLinkat},
 	{"xattr", testPathXattr},
 	{"path-personality", testPathPersonality},
+	{"path-proc-self", testPathProcSelf},
 	{"path-sharer-cwd-root", testPathSharerCwdRoot},
 	{"path-cancel-close-sqpoll", testPathCancelCloseSQPoll},
 	{"openat-pty", testPathOpenatPTY},

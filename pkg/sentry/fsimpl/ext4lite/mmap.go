@@ -19,6 +19,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"slices"
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
 	gverrors "z.gfire.dev/gvx/pkg/errors"
@@ -45,7 +46,7 @@ type cacheChunk = chunkcache.Chunk
 // DataMu held, so it never takes wmu. The callers that write back take wmu
 // before they call into the cache. A memory-manager call that drops a mapping
 // takes MapsMu and DataMu without wmu, so the write-back checks the size under
-// n.mu for every page it writes.
+// n.mu for every run of pages it writes.
 // +stateify savable
 type fileData struct {
 	chunkcache.Cache `state:"nosave"`
@@ -203,14 +204,23 @@ func (c *fileData) FlushLocked(start, end uint64) error {
 	if len(c.Chunks) == 0 {
 		return nil
 	}
+	var dirty []uint64
+	for idx, ch := range c.Chunks {
+		if base := idx << chunkShift; ch.Dirty && base < end && base+chunkSize > start {
+			dirty = append(dirty, idx)
+		}
+	}
+	if len(dirty) == 0 {
+		return nil
+	}
+	// In file order, the blocks that a hole receives join one extent.
+	slices.Sort(dirty)
 	var errs []error
 	wrote := false
-	for idx, ch := range c.Chunks {
-		base := idx << chunkShift
-		if !ch.Dirty || base >= end || base+chunkSize <= start {
-			continue
-		}
-		if err := c.writeChunkLocked(ch, base, &wrote); err != nil {
+	cur := make([]byte, chunkSize)
+	for _, idx := range dirty {
+		ch := c.Chunks[idx]
+		if err := c.writeChunkLocked(ch, idx<<chunkShift, cur, &wrote); err != nil {
 			errs = append(errs, err)
 			continue
 		}
@@ -224,29 +234,56 @@ func (c *fileData) FlushLocked(start, end uint64) error {
 
 // writeChunkLocked writes the pages of ch whose bytes differ from the file. Its
 // base is the file offset of the chunk. A page that matches the file costs no
-// write, and the times of the file stay as they are for it.
-func (c *fileData) writeChunkLocked(ch *cacheChunk, base uint64, wrote *bool) error {
+// write, and the times of the file stay as they are for it. One write covers
+// adjacent pages that differ, because each write updates the extents of the
+// file. The caller supplies cur, a buffer of chunkSize bytes.
+func (c *fileData) writeChunkLocked(ch *cacheChunk, base uint64, cur []byte, wrote *bool) error {
 	n := c.ino.n
-	var cur [blockSize]byte
-	for off := uint64(0); off < chunkSize; off += blockSize {
-		pos := base + off
-		page := ch.Buf[off : off+blockSize]
-		k, err := n.readAt(cur[:], int64(pos))
-		if err != nil && !errors.Is(err, io.EOF) {
-			return err
-		}
-		if k == 0 || bytes.Equal(cur[:k], page[:k]) {
+	k, readErr := n.readAt(cur[:chunkSize], int64(base))
+	if readErr == io.EOF {
+		return nil
+	}
+	if readErr != nil {
+		// Compare only complete pages before a failed read.
+		k -= k % blockSize
+	}
+	differs := func(off int) bool {
+		end := min(off+blockSize, k)
+		return !bytes.Equal(cur[off:end], ch.Buf[off:end])
+	}
+	most := chunkSize
+	for off := 0; off < k; {
+		if !differs(off) {
+			off += blockSize
 			continue
 		}
-		w, err := n.writeBackAt(page[:k], int64(pos))
-		if err != nil {
-			return err
+		start := off
+		// A partial EOF block may need zeroing before the data write. Do
+		// that only after the preceding full pages have reached the disk.
+		for off += blockSize; off+blockSize <= k && off-start < most && differs(off); off += blockSize {
 		}
-		if w > 0 {
-			*wrote = true
+		for end := min(off, k); start < end; {
+			w, err := n.writeBackAt(ch.Buf[start:end], int64(base)+int64(start))
+			if w > 0 {
+				*wrote = true
+			}
+			if err != nil {
+				// After allocation rollback, let each page claim its own
+				// metadata first. Never retry host or cleanup errors.
+				if w == 0 && end-start > blockSize && allocationFull(err) {
+					most = blockSize
+					off = start
+					break
+				}
+				return errors.Join(err, readErr)
+			}
+			if w == 0 {
+				return readErr // Truncated past the remaining pages.
+			}
+			start += w
 		}
 	}
-	return nil
+	return readErr
 }
 
 // writeThrough copies bytes that a system call wrote to the engine into the

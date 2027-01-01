@@ -508,7 +508,7 @@ func (s *Sandbox) applyResourceUpdate(k *kernel.Kernel, req control.ResourceUpda
 		s.liveMemoryBytes.Store(m)
 		limit, interval := effectiveMemoryLimit(m, hostRAM, curTune)
 		s.liveMemoryLimit.Store(limit)
-		s.liveMemoryIntNS.Store(int64(interval))
+		s.storeMemoryIntervals(interval, curTune)
 		if m > 0 {
 			k.SetReportedMemory(reportedMemory(m, hostRAM))
 		} else {
@@ -602,7 +602,7 @@ func (s *Sandbox) applyResourceUpdate(k *kernel.Kernel, req control.ResourceUpda
 		}
 		hostRAM, _ := hostMemory()
 		_, interval := effectiveMemoryLimit(s.liveMemoryBytes.Load(), hostRAM, parsedTuning)
-		s.liveMemoryIntNS.Store(int64(interval))
+		s.storeMemoryIntervals(interval, parsedTuning)
 		select {
 		case s.liveMemoryWake <- struct{}{}:
 		default:

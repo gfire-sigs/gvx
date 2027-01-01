@@ -23,23 +23,12 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
 
-// fallocateModeServer marks a file description that serves fallocate modes
-// beyond mode 0, such as FALLOC_FL_PUNCH_HOLE. A file description without this
-// method treats every call as mode 0, so the system call must not forward a
-// mode to it. The implementation validates the mode as vfs_fallocate does and
-// returns EOPNOTSUPP for a mode that its file system cannot serve.
-type fallocateModeServer interface {
-	ServesFallocateModes()
-}
-
-// checkFallocateMode returns the error of a fallocate call whose mode file
-// cannot serve. Mode 0 always passes. The other modes need a file description
-// that implements fallocateModeServer, and a range that vfs_fallocate accepts.
+// checkFallocateMode rejects nonzero modes on files that ignore the mode.
 func checkFallocateMode(file *vfs.FileDescription, mode uint64, offset, length int64) error {
 	if mode == 0 {
 		return nil
 	}
-	if _, ok := file.Impl().(fallocateModeServer); !ok {
+	if !file.SupportsFallocateModes() {
 		return linuxerr.ENOTSUP
 	}
 	if offset < 0 || length <= 0 {
@@ -48,8 +37,7 @@ func checkFallocateMode(file *vfs.FileDescription, mode uint64, offset, length i
 	return nil
 }
 
-// fallocateXplat implements fallocate(2) and forwards non-zero modes to file
-// descriptions that implement fallocateModeServer.
+// fallocateXplat implements fallocate(2).
 func fallocateXplat(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *kernel.SyscallControl, error) {
 	fd := args[0].Int()
 	mode := args[1].Uint64()

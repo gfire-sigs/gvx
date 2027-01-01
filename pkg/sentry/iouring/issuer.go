@@ -44,6 +44,7 @@ import (
 type capturedIdentity struct {
 	k        *kernel.Kernel
 	tg       *kernel.ThreadGroup
+	thread   kernel.ThreadIdentity
 	pidns    *kernel.PIDNamespace
 	utsns    *kernel.UTSNamespace
 	ipcns    *kernel.IPCNamespace
@@ -120,6 +121,7 @@ func captureIdentityWithCreds(ctx context.Context, t *kernel.Task, credsOverride
 		id := capturedIdentity{
 			k:      kernel.KernelFromContext(ctx),
 			tg:     kernel.CallerThreadGroup(ctx),
+			thread: kernel.ThreadIdentityFromContext(ctx),
 			pidns:  kernel.PIDNamespaceFromContext(ctx),
 			creds:  creds,
 			limits: limits.FromContext(ctx),
@@ -154,6 +156,7 @@ func captureIdentityWithCreds(ctx context.Context, t *kernel.Task, credsOverride
 	id := capturedIdentity{
 		k:        t.Kernel(),
 		tg:       t.ThreadGroup(),
+		thread:   t.ThreadIdentity(),
 		pidns:    t.PIDNamespace(),
 		creds:    creds,
 		limits:   t.Limits(),
@@ -379,6 +382,11 @@ func (w *workerContext) Err() error {
 	return nil
 }
 
+// inThreadGroupOf implements kernel.CtxCanTrace.
+func (w *workerContext) inThreadGroupOf(target *kernel.Task, _ bool) bool {
+	return w.id != nil && w.id.thread.InThreadGroupOf(target)
+}
+
 // Value implements context.Context.Value.
 //
 // Fail-closed identity rule (BL-1):
@@ -468,7 +476,15 @@ func (w *workerContext) Value(key any) any {
 		}
 		return nil
 	case kernel.CtxCanTrace:
-		return func(*kernel.Task, bool) bool { return false }
+		// A Linux worker is a thread of the submitter's group, which may
+		// always access the group (ptrace(2)). The answer is false once the
+		// group has called execve.
+		return w.inThreadGroupOf
+	case kernel.CtxThreadIdentity:
+		if w.id != nil {
+			return w.id.thread
+		}
+		return nil
 	case kernel.CtxTask:
 		return nil
 	case linux.CtxSignalNoInfoFunc:

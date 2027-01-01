@@ -239,6 +239,7 @@ func (rf *regularFile) StateFields() []string {
 		"mappings",
 		"writableMappingPages",
 		"data",
+		"unwritten",
 		"seals",
 		"initiallyUnlinked",
 		"memfd",
@@ -258,12 +259,13 @@ func (rf *regularFile) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(2, &rf.mappings)
 	stateSinkObject.SaveUint64(3, &rf.writableMappingPages)
 	stateSinkObject.Save(4, &rf.data)
-	stateSinkObject.SaveUint32(5, &rf.seals)
-	stateSinkObject.SaveBool(6, &rf.initiallyUnlinked)
-	stateSinkObject.SaveBool(7, &rf.memfd)
-	stateSinkObject.SaveBool(8, &rf.huge)
-	stateSinkObject.Save(9, &rf.size)
-	stateSinkObject.Save(10, &rf.pages)
+	stateSinkObject.Save(5, &rf.unwritten)
+	stateSinkObject.SaveUint32(6, &rf.seals)
+	stateSinkObject.SaveBool(7, &rf.initiallyUnlinked)
+	stateSinkObject.SaveBool(8, &rf.memfd)
+	stateSinkObject.SaveBool(9, &rf.huge)
+	stateSinkObject.Save(10, &rf.size)
+	stateSinkObject.Save(11, &rf.pages)
 }
 
 func (rf *regularFile) afterLoad(context.Context) {}
@@ -275,12 +277,13 @@ func (rf *regularFile) StateLoad(ctx context.Context, stateSourceObject state.So
 	stateSourceObject.Load(2, &rf.mappings)
 	stateSourceObject.LoadUint64(3, &rf.writableMappingPages)
 	stateSourceObject.Load(4, &rf.data)
-	stateSourceObject.LoadUint32(5, &rf.seals)
-	stateSourceObject.LoadBool(6, &rf.initiallyUnlinked)
-	stateSourceObject.LoadBool(7, &rf.memfd)
-	stateSourceObject.LoadBool(8, &rf.huge)
-	stateSourceObject.Load(9, &rf.size)
-	stateSourceObject.Load(10, &rf.pages)
+	stateSourceObject.Load(5, &rf.unwritten)
+	stateSourceObject.LoadUint32(6, &rf.seals)
+	stateSourceObject.LoadBool(7, &rf.initiallyUnlinked)
+	stateSourceObject.LoadBool(8, &rf.memfd)
+	stateSourceObject.LoadBool(9, &rf.huge)
+	stateSourceObject.Load(10, &rf.size)
+	stateSourceObject.Load(11, &rf.pages)
 }
 
 func (fd *regularFileFD) StateTypeName() string {

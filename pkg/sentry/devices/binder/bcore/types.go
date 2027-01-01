@@ -131,6 +131,7 @@ type Thread struct {
 	extErr      ExtendedError
 	wake        chan struct{} // capacity 1
 	blocked     bool
+	procWake    bool   // selected to read shared work; survives EndWait until the read ends or waits again
 	spawnReq    bool   // the last FinishRead requested a spawn that CancelSpawn can undo
 	spawnMark   uint32 // requestedStarted when that spawn was requested
 }

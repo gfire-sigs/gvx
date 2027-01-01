@@ -28,6 +28,7 @@ import (
 	"z.gfire.dev/gvx/pkg/memutil"
 	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
 	"z.gfire.dev/gvx/pkg/sentry/ktime"
+	"z.gfire.dev/gvx/pkg/sentry/limits"
 	"z.gfire.dev/gvx/pkg/sentry/pgalloc"
 	"z.gfire.dev/gvx/pkg/sentry/uniqueid"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
@@ -42,8 +43,8 @@ func (p *selinuxIDProvider) UniqueID() uint64 {
 	return p.next
 }
 
-// selinuxTmpfs is a disconnected tmpfs mount for the security.selinux tests.
-type selinuxTmpfs struct {
+// tmpfsTestMount is a disconnected tmpfs mount for tests.
+type tmpfsTestMount struct {
 	t     *testing.T
 	ctx   gvcontext.Context
 	vfs   *vfs.VirtualFilesystem
@@ -51,25 +52,46 @@ type selinuxTmpfs struct {
 	creds *auth.Credentials
 }
 
-func newSELinuxTmpfs(t *testing.T) *selinuxTmpfs {
+func newSELinuxTmpfs(t *testing.T) *tmpfsTestMount {
 	t.Helper()
-	const name = "tmpfs-selinux-test"
+	return newTmpfsTestMount(t, vfs.GetFilesystemOptions{})
+}
+
+func newTmpfsTestMemoryFile(t *testing.T, opts pgalloc.MemoryFileOpts) *pgalloc.MemoryFile {
+	t.Helper()
+	const name = "tmpfs-test"
 	memFD, err := memutil.CreateMemFD(name, 0)
 	if err != nil {
 		t.Fatalf("CreateMemFD: %v", err)
 	}
-	mf, err := pgalloc.NewMemoryFile(os.NewFile(uintptr(memFD), name), pgalloc.MemoryFileOpts{})
+	// This fixture has no kernel memory accountant.
+	opts.DisableMemoryAccounting = true
+	mf, err := pgalloc.NewMemoryFile(os.NewFile(uintptr(memFD), name), opts)
 	if err != nil {
 		t.Fatalf("NewMemoryFile: %v", err)
 	}
 	t.Cleanup(mf.Destroy)
+	return mf
+}
 
+func newTmpfsTestMount(t *testing.T, opts vfs.GetFilesystemOptions) *tmpfsTestMount {
+	t.Helper()
+	tmpfsOpts, _ := opts.InternalData.(FilesystemOpts)
+	mf := tmpfsOpts.MemoryFile
+	if mf == nil {
+		mf = newTmpfsTestMemoryFile(t, pgalloc.MemoryFileOpts{})
+	}
+	ls, err := limits.NewLinuxLimitSet()
+	if err != nil {
+		t.Fatalf("NewLinuxLimitSet: %v", err)
+	}
 	clock := &ktime.SyntheticClock{}
 	clock.Store(ktime.FromNanoseconds(1_700_000_000_000_000_000))
 	creds := auth.NewRootCredentials(auth.NewRootUserNamespace())
 	ctx := gvcontext.WithValues(gvcontext.Background(), map[any]any{
 		pgalloc.CtxMemoryFile:              mf,
 		ktime.CtxRealtimeClock:             clock,
+		limits.CtxLimits:                   ls,
 		auth.CtxCredentials:                creds,
 		uniqueid.CtxGlobalUniqueID:         uint64(1),
 		uniqueid.CtxGlobalUniqueIDProvider: &selinuxIDProvider{},
@@ -81,7 +103,7 @@ func newSELinuxTmpfs(t *testing.T) *selinuxTmpfs {
 	}
 	t.Cleanup(func() { vfsObj.Release(ctx) })
 	vfsObj.MustRegisterFilesystemType(Name, FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
-	mnt, err := vfsObj.MountDisconnected(ctx, creds, "", Name, &vfs.MountOptions{})
+	mnt, err := vfsObj.MountDisconnected(ctx, creds, "", Name, &vfs.MountOptions{GetFilesystemOptions: opts})
 	if err != nil {
 		t.Fatalf("MountDisconnected(tmpfs): %v", err)
 	}
@@ -89,10 +111,10 @@ func newSELinuxTmpfs(t *testing.T) *selinuxTmpfs {
 	root := vfs.MakeVirtualDentry(mnt, mnt.Root())
 	root.IncRef()
 	t.Cleanup(func() { root.DecRef(ctx) })
-	return &selinuxTmpfs{t: t, ctx: ctx, vfs: vfsObj, root: root, creds: creds}
+	return &tmpfsTestMount{t: t, ctx: ctx, vfs: vfsObj, root: root, creds: creds}
 }
 
-func (f *selinuxTmpfs) pop(p string) *vfs.PathOperation {
+func (f *tmpfsTestMount) pop(p string) *vfs.PathOperation {
 	return &vfs.PathOperation{Root: f.root, Start: f.root, Path: fspath.Parse(p)}
 }
 
@@ -100,7 +122,7 @@ func (f *selinuxTmpfs) pop(p string) *vfs.PathOperation {
 const selinuxOwnerUID = auth.KUID(1000)
 
 // create makes a regular file owned by selinuxOwnerUID with the given permission bits.
-func (f *selinuxTmpfs) create(p string, perm uint16) {
+func (f *tmpfsTestMount) create(p string, perm uint16) {
 	f.t.Helper()
 	fd, err := f.vfs.OpenAt(f.ctx, f.creds, f.pop(p), &vfs.OpenOptions{Flags: linux.O_CREAT | linux.O_WRONLY, Mode: 0o600})
 	if err != nil {
@@ -113,22 +135,22 @@ func (f *selinuxTmpfs) create(p string, perm uint16) {
 	}
 }
 
-func (f *selinuxTmpfs) setAs(creds *auth.Credentials, p, name, value string) error {
+func (f *tmpfsTestMount) setAs(creds *auth.Credentials, p, name, value string) error {
 	return f.vfs.SetXattrAt(f.ctx, creds, f.pop(p), &vfs.SetXattrOptions{Name: name, Value: value})
 }
 
 // getLabelAs returns the security.selinux attribute of p as creds.
-func (f *selinuxTmpfs) getLabelAs(creds *auth.Credentials, p string) (string, error) {
+func (f *tmpfsTestMount) getLabelAs(creds *auth.Credentials, p string) (string, error) {
 	return f.vfs.GetXattrAt(f.ctx, creds, f.pop(p), &vfs.GetXattrOptions{Name: "security.selinux", Size: 1 << 16})
 }
 
-func (f *selinuxTmpfs) listAs(creds *auth.Credentials, p string) ([]string, error) {
+func (f *tmpfsTestMount) listAs(creds *auth.Credentials, p string) ([]string, error) {
 	names, err := f.vfs.ListXattrAt(f.ctx, creds, f.pop(p), 1<<16)
 	slices.Sort(names)
 	return names, err
 }
 
-func (f *selinuxTmpfs) removeAs(creds *auth.Credentials, p, name string) error {
+func (f *tmpfsTestMount) removeAs(creds *auth.Credentials, p, name string) error {
 	return f.vfs.RemoveXattrAt(f.ctx, creds, f.pop(p), name)
 }
 

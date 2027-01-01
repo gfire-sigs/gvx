@@ -119,6 +119,21 @@ func CheckMountAccess(rp *ResolvingPath, ats AccessTypes, mode linux.FileMode) e
 	return nil
 }
 
+// CheckMountCapability returns EPERM if creds or the caller's credentials in
+// ctx lack CAP_SYS_ADMIN in owner. Both credential sets are checked because
+// fsconfig(FSCONFIG_CMD_CREATE) passes credentials captured at fsopen(2) as
+// creds, while Linux also checks the caller at CREATE time
+// (fs/fsopen.c:vfs_cmd_create()).
+func CheckMountCapability(ctx context.Context, creds *auth.Credentials, owner *auth.UserNamespace) error {
+	if !creds.HasCapabilityIn(linux.CAP_SYS_ADMIN, owner) {
+		return linuxerr.EPERM
+	}
+	if callerCreds := auth.CredentialsOrNilFromContext(ctx); callerCreds != nil && callerCreds != creds && !callerCreds.HasCapabilityIn(linux.CAP_SYS_ADMIN, owner) {
+		return linuxerr.EPERM
+	}
+	return nil
+}
+
 // MayLink determines whether creating a hard link to a file with the given
 // mode, kuid, and kgid is permitted.
 //
