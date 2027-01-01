@@ -372,7 +372,7 @@ An install into the fixed file table (`file_index`) also obtains its file first 
 
 An SQPOLL inline issue never joins `Ring.inflight`, so the poller runs `sqPollInlineRevoked` after classification instead. Once SQPOLL admission is closed, it refuses a request that would borrow the batch's creator memory manager or descriptor table. It also refuses one that holds a transient pin, such as the fixed-buffer memory manager (`bufMM`) that `Prep` takes.
 
-`execGen`, `submitExecGen`, and `sqPollAdmissionClosed` are `nosave` fields. `PrepareAfterRestore` sets `sqPollAdmissionClosed` again for a ring whose poller stopped or died before the save. Section 15.4 lists the cases that revocation does not cover yet.
+Checkpoints save both `taskCtx.execGen` and `Request.submitExecGen`. A request that predates an `execve` still fails the generation check after restore. `PrepareAfterRestore` sets `sqPollAdmissionClosed` again for a ring whose poller stopped or died before the save.
 
 ### 3.7 Lifecycle Pool and Execution Capabilities
 
@@ -1854,7 +1854,7 @@ The table compares the lifecycle design with the code in this tree. The code col
 | :--- | :--- |
 | LC-1 and LC-2 name `Ring.claim`, `parkPartnerLocked`, `publishLocked`, and `publishMoreLocked` as the only claim and publication sites. | Several helpers win `reqCompleting` by compare-and-swap (`request.go`, `poll.go`, `partner.claim`). `postCQELocked` has callers in `cq.go`, `link.go`, and `msgring.go`. Invariant I5 still holds. |
 | LC-3 deletes `Ring.inflightWG` and the SQPOLL stop join. | `Shutdown` still calls `Ring.inflightWG.Wait` and the joining `stopSQPoll` without a `blocker`. No other caller waits on either. |
-| LC-10 validates `Request.submitMM` in `AcquireInstallFDTable`. | `Request.submitMM` does not exist. `Request.InstallFDTable` checks `revokedLocked` after it reads the table, and a pre-exec hook publishes `execGen` first (Section 3.6). The checkpoint case stays open (Section 15.4). |
+| LC-10 validates `Request.submitMM` in `AcquireInstallFDTable`. | `Request.submitMM` does not exist. `Request.InstallFDTable` checks `revokedLocked` after it reads the table, and a pre-exec hook publishes `execGen` first (Section 3.6). |
 | LC-11 adds `Sandbox.streamAbort` and bounded `Sandbox.Close` joins (PR 1). | The SDK close commits implement it with a single-flight `Sandbox.Close`. Section 11.7 records the stalled `CheckpointStream` writer. The `ShutdownControl` drain gap stays open (Section 15.4). |
 
 ### 15.3 Commit Message Corrections
@@ -1871,8 +1871,7 @@ Each residual names its source and planned follow-up. Severity uses the review s
 
 | Source | Residual | Status and Planned Fix |
 | :--- | :--- | :--- |
-| SQPOLL identity (P1) | A queued `OPENAT` bound before an `execve` can survive a checkpoint because `execGen` is `nosave`. After the restore it can install a descriptor or a fixed file. | Invariant LC-10 covers the live cases. Follow-up must revoke exec-stale requests in `QuiesceForSave`. |
-| SQPOLL identity (P2) | A valid off-task SQPOLL `OPENAT` after creator `unshare(CLONE_FILES)` into a shared table fails with `EBADF`. | Fix in follow-up alongside the checkpoint case. |
+| SQPOLL identity (P2) | A valid off-task SQPOLL `OPENAT` after creator `unshare(CLONE_FILES)` into a shared table fails with `EBADF`. | Track the destination table across `unshare`. |
 | SDK close (P2) | After an extension `Close` timeout detaches the control server, `ShutdownControl` returns nil while the retained drain is still open. | Fix in a separate PR. |
 | SDK close (P3) | `TestControlNetDialPolicyGatesLoopbackFallback` can return `BUSY` when startup still holds `opMu`. | Add a readiness check for startup `opMu` release. |
 | Engine | `dispatchChain` revoked-head branch for a drained chain has no dedicated test. | Add a test closing the ring between identity capture and drain check. |
