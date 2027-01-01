@@ -1736,10 +1736,11 @@ func (d *taskCgroupData) Generate(ctx context.Context, buf *bytes.Buffer) error 
 	if v2Mounted {
 		// The cgroup path is shown relative to the cgroup namespace of the
 		// task reading this file, per Linux's proc_cgroup_show().
-		var readerNS *kernel.CgroupNamespace
-		if reader := kernel.TaskFromContext(ctx); reader != nil {
-			readerNS = reader.CgroupNamespace()
+		readerNS := kernel.CallerCgroupNamespace(ctx)
+		if readerNS == nil {
+			return linuxerr.ESRCH
 		}
+		defer readerNS.DecRef(ctx)
 		if cg2Entry := d.task.GetCgroup2Entry(readerNS); cg2Entry != nil {
 			fmt.Fprintf(buf, "0::%s\n", cg2Entry.Path)
 		}

@@ -23,6 +23,7 @@ import (
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
 	"z.gfire.dev/gvx/pkg/abi/linux"
+	pkgcontext "z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/cpuid"
 	"z.gfire.dev/gvx/pkg/gomaxprocs"
 	"z.gfire.dev/gvx/pkg/hostarch"
@@ -393,11 +394,11 @@ func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo)
 	if !checkUserRegs(switchOpts.Registers, info) {
 		return hostarch.NoAccess, platform.ErrContextSignal
 	}
-	return c.switchToUser(switchOpts, info)
+	return c.switchToUser(pkgcontext.Background(), switchOpts, info)
 }
 
 // switchToUser switches to user mode. User registers must pass checkUserRegs.
-func (c *vCPU) switchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo) (hostarch.AccessType, error) {
+func (c *vCPU) switchToUser(_ pkgcontext.Context, switchOpts ring0.SwitchOpts, info *linux.SignalInfo) (hostarch.AccessType, error) {
 	// Assign PCIDs.
 	if c.PCIDs != nil {
 		var requireFlushPCID bool // Force a flush?

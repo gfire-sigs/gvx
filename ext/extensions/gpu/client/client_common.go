@@ -12,16 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build darwin || windows
+//go:build ((darwin || linux) && !android) || windows
 
 package gpurender
 
-// This file holds the code that the darwin client and the Windows client
-// share. The Windows client has no descriptors. It never sets call.expectFD,
+// This file holds the code that the POSIX clients (darwin and Linux) and the
+// Windows client share. The Windows client has no descriptors. It never sets call.expectFD,
 // call.blob, or result.shm, and it passes a nil descriptor to dispatchReply.
 // It sets call.res and call.resLayout for RES_CREATE, call.helloGrant for
-// HELLO, and call.expectData for a TRANSFER from the host. The darwin client
-// sets none of the four, so its replies obey the rules that it always had.
+// HELLO, and call.expectData for a TRANSFER from the host. The POSIX clients
+// set none of the four, so their replies obey the rules that they always had.
 
 import (
 	"bytes"

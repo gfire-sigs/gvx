@@ -29,6 +29,7 @@ import (
 	"math"
 	"math/bits"
 	"os"
+	"runtime"
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
 	"z.gfire.dev/gvx/pkg/abi/linux"
@@ -291,7 +292,15 @@ func OpenImage(src *os.File) (*Image, error) {
 	if err != nil {
 		return nil, err
 	}
-	i.bytes, err = unix.Mmap(int(i.src.Fd()), 0, int(stat.Size()), unix.PROT_READ, unix.MAP_SHARED)
+	flags := unix.MAP_SHARED
+	if runtime.GOOS == "darwin" {
+		// Hypervisor.framework refuses a MAP_SHARED mapping of a read-only
+		// descriptor, and hvf would then copy each guest page of the image. It
+		// accepts MAP_PRIVATE. Nothing writes to the mapping, so its pages stay
+		// clean pages of the host file cache.
+		flags = unix.MAP_PRIVATE
+	}
+	i.bytes, err = unix.Mmap(int(i.src.Fd()), 0, int(stat.Size()), unix.PROT_READ, flags)
 	if err != nil {
 		return nil, err
 	}

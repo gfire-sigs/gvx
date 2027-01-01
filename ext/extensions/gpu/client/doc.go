@@ -15,10 +15,13 @@
 // Package gpurender starts the GPU renderer process (gvx-gpu-renderer) of one
 // sandbox and runs the protocol of package gpuproto with it.
 //
-// Start must run before the host lockdown. On darwin it creates a socketpair
-// and starts a process. The renderer inherits its end of the socketpair as
-// descriptor 3, confines itself, and answers HELLO. Blob replies carry a POSIX
-// shared-memory descriptor in an SCM_RIGHTS message.
+// Start must run before the host lockdown. On darwin and Linux it creates a
+// socketpair and starts a process. The renderer inherits its end of the
+// socketpair as descriptor 3, confines itself, and answers HELLO. Blob replies
+// carry a POSIX shared-memory descriptor in an SCM_RIGHTS message. The Linux
+// worker opens the host render node named by GVX_GPU_RENDER_NODE (default
+// /dev/dri/renderD128); the renderer executable itself is selected by the
+// existing Locate path, -gpu-renderer, or GVX_GPU_RENDERER.
 //
 // On Windows, Start creates three anonymous pipes: one for requests, one for
 // replies, and one for stderr. It starts the renderer through
@@ -55,6 +58,6 @@
 // On Windows, the kill ends the Job Object, so it also ends every process that
 // the renderer started.
 //
-// Start works on darwin and on Windows. On every other OS, Start returns
-// ErrUnsupported.
+// Start works on darwin, Linux amd64/arm64, and Windows. On every other OS,
+// including Android, Start returns ErrUnsupported.
 package gpurender

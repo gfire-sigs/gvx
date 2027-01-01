@@ -20,8 +20,14 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+
+int confine_fstat(int fd, struct stat *st)
+{
+	return fstat(fd, st);
+}
 
 /* Private macOS Seatbelt entry points in libSystem. */
 int sandbox_init_with_parameters(const char *profile,

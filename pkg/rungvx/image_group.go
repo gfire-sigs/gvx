@@ -28,8 +28,8 @@ import (
 func init() {
 	register(command{
 		name:    "image",
-		summary: "Manage cached OCI images (ls, pull, push, rm, inspect, tag, save, load, prune).",
-		usage:   []string{"rungvx image <ls|pull|push|rm|inspect|tag|save|load|prune> [flags] [args...]"},
+		summary: "Manage cached OCI images (ls, pull, push, rm, inspect, tag, append, save, load, prune).",
+		usage:   []string{"rungvx image <ls|pull|push|rm|inspect|tag|append|save|load|prune> [flags] [args...]"},
 		run:     imageGroupSubcommand,
 	})
 }
@@ -57,6 +57,8 @@ func imageGroupSubcommand(ctx context.Context, args []string, streams cliIO) int
 		return runInspectCommand(ctx, "image inspect", rest, streams.stdout, streams.stderr)
 	case "tag":
 		return tagSubcommand(ctx, rest, streams.stderr)
+	case "append":
+		return appendSubcommand(ctx, rest, streams.stdout, streams.stderr)
 	case "save":
 		return saveSubcommand(ctx, rest, streams.stdout, streams.stderr)
 	case "load":
@@ -80,6 +82,7 @@ func printImageGroupUsage(w io.Writer) {
 	_, _ = fmt.Fprintln(w, "  rm, rmi     Remove one or more cached images")
 	_, _ = fmt.Fprintln(w, "  inspect     Print detailed metadata for one or more images")
 	_, _ = fmt.Fprintln(w, "  tag         Create a tag TARGET that refers to SOURCE")
+	_, _ = fmt.Fprintln(w, "  append      Create an image from a cached image and one more layer")
 	_, _ = fmt.Fprintln(w, "  save        Write one or more images to a tar archive")
 	_, _ = fmt.Fprintln(w, "  load        Load images from a tar archive")
 	_, _ = fmt.Fprintln(w, "  prune       Remove dangling or unused images from the layer cache")

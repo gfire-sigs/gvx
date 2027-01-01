@@ -119,7 +119,7 @@ func compileIsolatedSentryFilter(t *testing.T) bpf.Program {
 	if cgoBuild {
 		rules.Remove(unix.SYS_CLONE3)
 	}
-	prog := buildSyscallFilterProgram(rules, denyRules, seccomp.RuleSet{}, config.SeccompOptions(opt))
+	prog := buildSyscallFilterProgram(rules, denyRules, seccomp.RuleSet{}, config.SeccompOptions(opt), nil)
 	insns, _, err := prog.Build()
 	if err != nil {
 		t.Fatalf("seccomp Program.Build: %v", err)

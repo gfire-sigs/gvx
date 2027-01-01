@@ -36,11 +36,11 @@ type countingBackend struct {
 	maps, unmaps int
 }
 
-func (c *countingBackend) mapHost(host uintptr, ipa uint64, size uintptr) error {
+func (c *countingBackend) mapHost(host uintptr, ipa uint64, size uintptr, writable bool) error {
 	c.mu.Lock()
 	c.maps++
 	c.mu.Unlock()
-	return c.stage2Backend.mapHost(host, ipa, size)
+	return c.stage2Backend.mapHost(host, ipa, size, writable)
 }
 
 func (c *countingBackend) unmapIPA(ipa uint64, size uintptr) error {

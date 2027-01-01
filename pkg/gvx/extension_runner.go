@@ -318,6 +318,15 @@ func (s *Sandbox) openExtensions(ctx context.Context) error {
 	if len(exts) == 0 {
 		return nil
 	}
+	for _, ext := range exts {
+		if !extensionNeedsHelperSpawn(ext) {
+			continue
+		}
+		if err := s.reserveProcessLockdownOwnership(); err != nil {
+			return fmt.Errorf("gvx: open extension %q: %w", strings.TrimSpace(ext.Name()), err)
+		}
+		break
+	}
 	hostRAM, _ := hostMemory()
 	align := hostMappingAlignForPlatform(s.platName)
 	s.shmImporter = shm.NewImporter(shm.Options{
@@ -343,7 +352,7 @@ func (s *Sandbox) openExtensions(ctx context.Context) error {
 				if spec.Name == "" {
 					spec.Name = extName
 				}
-				hp, err := spawnHelperProcess(hctx, spec)
+				hp, err := spawnHelperProcessOwned(hctx, s, spec)
 				if err != nil {
 					return nil, err
 				}
@@ -900,8 +909,8 @@ func (s *Sandbox) closeWithExtensions(attempt *closeAttempt, stopTimeout time.Du
 			platErr := plat.Close()
 			if platErr != nil {
 				// Outcome 3: Platform.Close failed. Flush dirty hostfs metadata,
-				// call Close(false) in reverse open order, retain backing memory
-				// and mounts, and return joined errors.
+				// close extensions and join helpers, but retain memory and mounts
+				// that the platform may still reference.
 				s.mu.Lock()
 				wss := slices.Clone(s.workspaces)
 				s.mu.Unlock()
@@ -913,10 +922,12 @@ func (s *Sandbox) closeWithExtensions(attempt *closeAttempt, stopTimeout time.Du
 					}
 				}
 				extErr := s.closeBoundExtensions(false)
+				helperErr := s.closeExtensionHelpers()
 				s.mu.Lock()
+				s.releaseProcessLockdownOwnership()
 				s.closed = true
 				s.closing = false
-				s.closeErr = errors.Join(append(errs, platErr, extErr)...)
+				s.closeErr = errors.Join(append(errs, platErr, extErr, helperErr)...)
 				err := s.closeErr
 				s.mu.Unlock()
 				attempt.err = err
@@ -973,6 +984,9 @@ func (s *Sandbox) closeWithExtensions(attempt *closeAttempt, stopTimeout time.Du
 		s.detachDebugLog()
 		s.detachDebugLog = nil
 	}
+	// Extensions and helper processes were closed and joined above. Release
+	// only after those teardown steps finished, even when they returned errors.
+	s.releaseProcessLockdownOwnership()
 	s.closed = true
 	s.closing = false
 	s.closeErr = errors.Join(errs...)

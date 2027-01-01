@@ -4,7 +4,7 @@ set -euo pipefail
 
 all='linux android windows darwin'
 full() {
-    echo "targets=$all renderer"
+    echo "targets=$all renderer-macos renderer-gbm"
     exit 0
 }
 
@@ -42,8 +42,11 @@ while IFS= read -r -d '' path; do
         .github/workflows/android.yml|android/*|scripts/android/*) hosts=android ;;
         tools/androidprobe/*) hosts='linux android' ;;
         .github/workflows/linux16k.yml|scripts/linux16k/*) hosts=linux ;;
-        scripts/codesign-exec.sh|entitlements.plist|pkg/sentry/platform/hvf/*) hosts='darwin renderer' ;;
+        scripts/codesign-exec.sh|entitlements.plist|pkg/sentry/platform/hvf/*|scripts/gpu/*) hosts='darwin renderer-macos' ;;
         pkg/sentry/platform/whpx/*) hosts=windows ;;
+        ext/workers/gpu-renderer/*_linux.c|ext/workers/gpu-renderer/*_linux_test.c) hosts=renderer-gbm ;;
+        ext/workers/gpu-renderer/*_darwin.c|ext/workers/gpu-renderer/patches/*) hosts='darwin renderer-macos' ;;
+        ext/workers/gpu-renderer/*) hosts='darwin renderer-macos renderer-gbm' ;;
         *)
             # Only Go's exact GOOS suffixes narrow the host set. In particular,
             # pkg/abi/linux and syscalls/linux describe the guest on every host.
@@ -52,14 +55,11 @@ while IFS= read -r -d '' path; do
                 # Android also includes files selected by the linux build tag.
                 if [[ $hosts == linux ]]; then hosts='linux android'; fi
             else
-                case "$path" in
-                    ext/workers/gpu-renderer/*|scripts/gpu/*) hosts=darwin ;;
-                    *) hosts=$shared ;;
-                esac
+                hosts=$shared
             fi
             case "$path" in
-                ext/workers/gpu-renderer/*|ext/extensions/gpu/*|scripts/gpu/*)
-                    if [[ $hosts == *darwin* ]]; then hosts+=' renderer'; fi
+                ext/extensions/gpu/*)
+                    if [[ $hosts == *darwin* ]]; then hosts+=' renderer-macos'; fi
                     ;;
             esac
             ;;

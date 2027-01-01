@@ -27,12 +27,12 @@ The lifecycle has three phases: open every host handle, execute the guest, and r
 
 `New` in `pkg/gvx/sandbox.go` performs these steps in order. From step 2 onward, any failure invokes `Sandbox.Close` through a shared `cleanup` helper.
 
-1. `Config.normalize` validates the configuration, and `applyHostMemoryDefaults` reads the host RAM (`pkg/gvx/config.go`, `pkg/gvx/hostmem.go`).
+1. `Config.normalize` validates the configuration. When an extension implements `gvx.HelperSpawnExtension` and reports `NeedsHelperSpawn`, `New` reserves exclusive process lockdown ownership before any other host setup (`pkg/gvx/lockdown_ownership.go`). A competing sandbox's `applyHostLockdown` gets `ErrLockdownActive` immediately instead of waiting. Helper reservations and helper spawns also reject with `ErrLockdownActive` while an apply or another reservation is in progress. The owner keeps the reservation until its apply succeeds or `Close` completes extension and helper teardown. `applyHostMemoryDefaults` then reads the host RAM (`pkg/gvx/config.go`, `pkg/gvx/hostmem.go`).
 2. `captureHostIdentity` reads the host user and groups when `Config.HostIdentity` or a `perms=host` mount requires them (`pkg/gvx/identity.go`).
 3. `hostcerts.Collect` collects the host certificates when `Config.HostCACerts` is set (`pkg/gvx/sandbox.go`, `pkg/gvx/hostcerts`).
 4. `openPlatform` opens the execution backend (`pkg/gvx/sandbox.go`).
 5. `guestFeatureSet` reads platform CPU features, `restrictToCPUProfile` limits them to `Config.CPUProfile`, and `newBootClocks` primes guest clocks (`pkg/gvx/kernel_runner.go`, `pkg/gvx/cpu_profile.go`).
-6. `openExtensions` validates and binds each entry in `Config.Extensions` (`pkg/gvx/extension_runner.go`).
+6. `openExtensions` validates and binds each entry in `Config.Extensions` (`pkg/gvx/extension_runner.go`). Under active lockdown or another owner reservation, a helper-dependent extension is rejected with `ErrLockdownActive` before `OpenPreLockdown` runs.
 7. `initOCILayers` compiles the image layers and opens one read-only handle per layer (`pkg/gvx/image.go`).
 8. `openMounts` opens each mount's `hostfs` workspace or `ext4lite` image (`pkg/gvx/mounts.go`).
 9. `initNetstack` builds the Netstack and binds every host socket (`pkg/gvx/netstack.go`, `pkg/gvx/boot_net.go`).
@@ -65,11 +65,11 @@ A page that comes back costs a `whpx` guest a page fault of about 14 us. After t
 1. The checkpoint files, the control server, the `rpcfs` mounts, the Unix forwards, and the control listeners.
 2. The NAT policy, the bandwidth shaper, the port forwarder, any extra packet-link NICs, and the NAT forwarder.
 3. The WireGuard endpoint, the packet link, and the Netstack.
-4. The execution platform. If closing the platform fails, `Close` flushes dirty `hostfs` metadata, retains memory and mounts, and returns the error.
+4. The execution platform. If closing the platform fails, `Close` flushes dirty `hostfs` metadata and joins extension helpers. It releases any process lockdown reservation, retains memory and mounts, and returns the error.
 5. The shared-memory importer, the extension helpers, the workspaces, the volumes, and the EROFS layer handles.
 6. The image, the kernel memory files, and the debug log sink.
 
-A sandbox with bound extensions uses `closeWithExtensions` in `pkg/gvx/extension_runner.go` instead. [`extensions-plan.md`](../extensions-plan.md#41-seam-1-lifecycle-process-wide-lockdown-and-deterministic-teardown) specifies its three teardown outcomes.
+A sandbox with bound extensions uses `closeWithExtensions` in `pkg/gvx/extension_runner.go` instead. [`extensions-plan.md`](../extensions-plan.md#41-seam-1-lifecycle-process-wide-lockdown-and-deterministic-teardown) specifies its three teardown outcomes. A helper-dependent owner releases its lockdown reservation only after the full extension and helper teardown completes and its joined resources are inert; a retryable outcome that retains resources keeps the reservation for the retry. Failed extension startup can leave helpers without bound extensions and take the legacy `Close` path. That path still joins those helpers and releases the reservation when platform teardown fails.
 
 ### 2.4 Duties of the Embedder
 
@@ -105,7 +105,7 @@ Three helpers turn a startup failure into a remedy. `platformFailureHint` and `l
 
 Consult [`../compatibility.md`](../compatibility.md) for host-wide limits; the invariants below apply specifically to `pkg/gvx`:
 
-- **Irreversible lockdown**: `hostlockdown.Apply` runs once per process. A later `New` or `Restore` in the same process fails when it needs a resource that the active lockdown denies.
+- **Irreversible lockdown**: `hostlockdown.Apply` runs once per process. A later `New` or `Restore` in the same process fails when it needs a resource that the active lockdown denies. While a sandbox has a helper-dependent extension, it reserves process lockdown ownership and a competing sandbox applying lockdown fails immediately with `ErrLockdownActive`. Raw `hostlockdown.Apply` calls outside `pkg/gvx` bypass this reservation and are outside the supported boundary.
 - **One-shot execution**: A `Sandbox` runs one guest. Start a new `Sandbox` to run the image again.
 - **Save barriers**: Host terminal input and stdin reads park during a checkpoint save. `QuiesceForSave` and `ResumeAfterSave` in `pkg/gvx/boot_stdio.go` and `pkg/gvx/stdin_pump.go` pause host input reads until the save completes.
 - **Guest TCP drain**: A checkpoint closes the guest end of every open `net.dial` tunnel and published TCP connection before the save. `GuestTCPDialer.Drain` in `pkg/netbackend/guest_tcp_dialer.go` then waits until no relay of these connections has a call in flight on the guest Netstack. The state encoder cannot save the channel waiter of such a call. When a Go caller's context ends first, such as at a deadline, `Checkpoint` fails with `ErrCheckpointNATTunnelActive` and restores the guest's prior pause state. A control checkpoint request carries no timeout, so only a client cancel or a control server stop ends its drain early.
@@ -161,6 +161,7 @@ This table maps each file in `pkg/gvx` to its role.
 | `control_server.go`, `control_ops.go` | `ServeControl`, `ShutdownControl`, capability list, event hub, and the ping, inspect, stats, process, event, and log handlers. |
 | `control_exec.go`, `control_fs.go`, `control_lifecycle.go`, `control_mount.go`, `control_net.go` | Control RPC handlers by group: `exec`, filesystem, lifecycle, mounts, and networking. |
 | `extension.go`, `extension_runner.go` | Extension SPI types, validation, `openExtensions`, `attachKernelExtensions`, and `closeWithExtensions`. |
+| `lockdown_ownership.go` | Process lockdown ownership reservation for helper-dependent extensions, immediate `ErrLockdownActive` admission, and helper-spawn admission. |
 | `helper_proc_unix.go`, `helper_proc_windows.go` | `HelperProcess` for pre-lockdown extension host workers. |
 | `checkpoint.go`, `checkpoint_bundle_file.go`, `chunkfile.go` | `CheckpointOptions`, `CheckpointManifest` (versions 1 to 3), bundle file handles, chunked in-memory stream buffers, `Checkpoint`, and `CheckpointStream`. |
 | `restore.go` | `Restore`, manifest reading and validation, and restore platform selection. |

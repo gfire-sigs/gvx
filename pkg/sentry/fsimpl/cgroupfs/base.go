@@ -87,11 +87,6 @@ func (c *controllerCommon) Enabled() bool {
 	return true
 }
 
-// EffectiveRootCgroup implements kernel.CgroupController.EffectiveRootCgroup.
-func (c *controllerCommon) EffectiveRootCgroup() kernel.Cgroup {
-	return c.fs.effectiveRootCgroup()
-}
-
 // controller is an interface for common functionality related to all cgroups.
 // It is an extension of the public cgroup interface, containing cgroup
 // functionality private to cgroupfs.
@@ -411,8 +406,10 @@ type cgroupProcsData struct {
 
 // Generate implements vfs.DynamicBytesSource.Generate.
 func (d *cgroupProcsData) Generate(ctx context.Context, buf *bytes.Buffer) error {
-	t := kernel.TaskFromContext(ctx)
-	currPidns := t.ThreadGroup().PIDNamespace()
+	currPidns := kernel.PIDNamespaceFromContext(ctx)
+	if currPidns == nil {
+		return linuxerr.EINVAL
+	}
 
 	pgids := make(map[kernel.ThreadID]struct{})
 
@@ -447,13 +444,11 @@ func (d *cgroupProcsData) Write(ctx context.Context, fd *vfs.FileDescription, sr
 		return 0, linuxerr.EINVAL
 	}
 
-	t := kernel.TaskFromContext(ctx)
-	currPidns := t.ThreadGroup().PIDNamespace()
 	var targetTG *kernel.ThreadGroup
-	if tgid != 0 {
+	if tgid == 0 {
+		targetTG = kernel.CallerThreadGroup(ctx)
+	} else if currPidns := kernel.PIDNamespaceFromContext(ctx); currPidns != nil {
 		targetTG = currPidns.ThreadGroupWithID(kernel.ThreadID(tgid))
-	} else {
-		targetTG = t.ThreadGroup()
 	}
 
 	if targetTG == nil {
@@ -469,8 +464,10 @@ type tasksData struct {
 
 // Generate implements vfs.DynamicBytesSource.Generate.
 func (d *tasksData) Generate(ctx context.Context, buf *bytes.Buffer) error {
-	t := kernel.TaskFromContext(ctx)
-	currPidns := t.ThreadGroup().PIDNamespace()
+	currPidns := kernel.PIDNamespaceFromContext(ctx)
+	if currPidns == nil {
+		return linuxerr.EINVAL
+	}
 
 	var pids []kernel.ThreadID
 
@@ -498,13 +495,14 @@ func (d *tasksData) Write(ctx context.Context, fd *vfs.FileDescription, src user
 		return 0, linuxerr.EINVAL
 	}
 
-	t := kernel.TaskFromContext(ctx)
-	currPidns := t.ThreadGroup().PIDNamespace()
-	var targetTask *kernel.Task
+	// A tid of 0 names the calling thread. A context without a task, such as an
+	// io_uring worker, has none, and the write fails.
+	targetTask := kernel.TaskFromContext(ctx)
 	if tid != 0 {
-		targetTask = currPidns.TaskWithID(kernel.ThreadID(tid))
-	} else {
-		targetTask = t
+		targetTask = nil
+		if currPidns := kernel.PIDNamespaceFromContext(ctx); currPidns != nil {
+			targetTask = currPidns.TaskWithID(kernel.ThreadID(tid))
+		}
 	}
 	if targetTask == nil {
 		return 0, linuxerr.EINVAL

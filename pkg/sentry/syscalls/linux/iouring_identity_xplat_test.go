@@ -45,6 +45,12 @@ func getUserCQEByMask(task *kernel.Task, ringsAddr hostarch.Addr, params linux.I
 
 func spawnPeerTaskWithCreds(t *testing.T, h *ioUringTaskHarness, creds *auth.Credentials) *ioUringTaskHarness {
 	t.Helper()
+	return spawnPeerTaskInPIDNS(t, h, creds, h.k.RootPIDNamespace())
+}
+
+// spawnPeerTaskInPIDNS is spawnPeerTaskWithCreds for a process in pidns.
+func spawnPeerTaskInPIDNS(t *testing.T, h *ioUringTaskHarness, creds *auth.Credentials, pidns *kernel.PIDNamespace) *ioUringTaskHarness {
+	t.Helper()
 	k := h.k
 	sctx := k.SupervisorContext()
 	plat := k.Platform.(*ioUringTestPlatform)
@@ -70,7 +76,7 @@ func spawnPeerTaskWithCreds(t *testing.T, h *ioUringTaskHarness, creds *auth.Cre
 		MaxSymlinkTraversals: linux.MaxSymlinkTraversals,
 		UTSNamespace:         k.RootUTSNamespace(),
 		IPCNamespace:         k.RootIPCNamespace(),
-		PIDNamespace:         k.RootPIDNamespace(),
+		PIDNamespace:         pidns,
 		Origin:               kernel.OriginExec,
 	})
 	if err != nil {

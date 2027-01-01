@@ -22,13 +22,13 @@ import (
 
 // joinNewSessionKeyringLocked creates a new session keyring with the given
 // description, and joins it immediately.
-// Preconditions: t.mu is held.
+// Preconditions: t.mu and TaskSet.mu are held (TaskSet.mu may be read-locked).
 //
 // +checklocks:t.mu
 func (t *Task) joinNewSessionKeyringLocked(newKeyDesc string, newKeyPerms auth.KeyPermissions) (*auth.Key, error) {
 	creds := t.Credentials()
 	maxKeys := int(t.Kernel().MaxKeySetSize.Load())
-	sessionKeyring, err := t.UserNamespace().Keys.Add(newKeyDesc, creds, newKeyPerms, maxKeys)
+	sessionKeyring, err := creds.UserNamespace.Keys.Add(newKeyDesc, creds, newKeyPerms, maxKeys)
 	if err != nil {
 		return nil, err
 	}
@@ -41,15 +41,27 @@ func (t *Task) joinNewSessionKeyringLocked(newKeyDesc string, newKeyPerms auth.K
 // key description (not ID).
 // If `keyDesc` is nil, then the task joins a newly-instantiated session
 // keyring instead.
+//
+// Preconditions: The caller must be running on the task goroutine.
 func (t *Task) JoinSessionKeyring(keyDesc *string) (*auth.Key, error) {
+	var key *auth.Key
+	err := t.withSessionKeyringReclaim(func() error {
+		var err error
+		key, err = t.joinSessionKeyring(keyDesc)
+		return err
+	})
+	return key, err
+}
+
+func (t *Task) joinSessionKeyring(keyDesc *string) (*auth.Key, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	creds := t.Credentials()
-	possessed := creds.PossessedKeys(t.sessionKeyring, nil, nil)
 	var sessionKeyring *auth.Key
 	newKeyPerms := auth.DefaultUnnamedSessionKeyringPermissions
 	newKeyDesc := auth.DefaultSessionKeyringName
 	if keyDesc != nil {
+		possessed := creds.PossessedKeys(t.sessionKeyring, nil, nil)
 		creds.UserNamespace.Keys.ForEach(func(k *auth.Key) bool {
 			if k.Description == *keyDesc && creds.HasKeyPermission(k, possessed, auth.KeySearch) {
 				sessionKeyring = k
@@ -72,7 +84,8 @@ func (t *Task) JoinSessionKeyring(keyDesc *string) (*auth.Key, error) {
 // must check the permissions required by its operation. If the session keyring
 // is requested but unset, it is implicitly initialized.
 //
-// Preconditions: t.mu is held.
+// Preconditions: t.mu is held. For KEY_SPEC_SESSION_KEYRING, TaskSet.mu
+// must also be held (it may be read-locked).
 //
 // +checklocks:t.mu
 func (t *Task) lookupKeyLocked(keyID auth.KeySerial) (*auth.Key, error) {
@@ -91,7 +104,22 @@ func (t *Task) lookupKeyLocked(keyID auth.KeySerial) (*auth.Key, error) {
 
 // LookupKey looks up a key by ID and checks search permission using this task's
 // credentials. keyID may be KEY_SPEC_SESSION_KEYRING.
+//
+// Preconditions: The caller must be running on the task goroutine.
 func (t *Task) LookupKey(keyID auth.KeySerial) (*auth.Key, error) {
+	if keyID != linux.KEY_SPEC_SESSION_KEYRING {
+		return t.lookupKey(keyID)
+	}
+	var key *auth.Key
+	err := t.withSessionKeyringReclaim(func() error {
+		var err error
+		key, err = t.lookupKey(keyID)
+		return err
+	})
+	return key, err
+}
+
+func (t *Task) lookupKey(keyID auth.KeySerial) (*auth.Key, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	key, err := t.lookupKeyLocked(keyID)
@@ -107,7 +135,18 @@ func (t *Task) LookupKey(keyID auth.KeySerial) (*auth.Key, error) {
 
 // SetPermsOnKey sets the permission bits on the given key using the task's
 // credentials. keyID may be KEY_SPEC_SESSION_KEYRING.
+//
+// Preconditions: The caller must be running on the task goroutine.
 func (t *Task) SetPermsOnKey(keyID auth.KeySerial, perms auth.KeyPermissions) error {
+	if keyID != linux.KEY_SPEC_SESSION_KEYRING {
+		return t.setPermsOnKey(keyID, perms)
+	}
+	return t.withSessionKeyringReclaim(func() error {
+		return t.setPermsOnKey(keyID, perms)
+	})
+}
+
+func (t *Task) setPermsOnKey(keyID auth.KeySerial, perms auth.KeyPermissions) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	key, err := t.lookupKeyLocked(keyID)

@@ -1014,6 +1014,9 @@ func DumpAckMessage(hdr linux.NetlinkMessageHeader, ms *nlmsg.MessageSet) {
 // ProcessMessages handles each message in buf, passing it to the protocol
 // handler for final handling.
 func (s *Socket) ProcessMessages(ctx context.Context, buf []byte) *syserr.Error {
+	// Another sender must not consume a dump between ProcessMessage and startDump.
+	s.dump.requestMu.Lock()
+	defer s.dump.requestMu.Unlock()
 	for len(buf) > 0 {
 		msg, rest, ok := nlmsg.ParseMessage(buf)
 		if !ok {
