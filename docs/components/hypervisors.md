@@ -62,7 +62,7 @@ One copy never passes the end of a part of memory with its own backing range. Sm
 
 - **`whpx` (`amd64`)**: Ring-3 `SYSCALL` enters `MSR_LSTAR`, spills syscall GPRs to `CommPage`, and halts (`HLT`). The host writes `CR3` only when the recorded address space changes; kicks and releases invalidate it. Fast paths leave `YMM0..15` and AVX-512 inside the vCPU; cold paths convert XSAVE via `fp.go`.
 - **`whpx` (`arm64`)**: Configures GICv3 with one redistributor per vCPU and clears startup suspension. EL0 `SVC #0` spills registers to `CommPage` and reads unbacked GPA zero because WHP consumes `HVC #0`. Each stop advances PC past that load before resuming.
-- **`hvf` (`arm64`)**: Dedicated `vcpuWorker` threads (`runtime.LockOSThread`) own each `hv_vcpu_t` because XNU binds vCPUs to creating threads. EL0 `SVC #0` enters `VBAR_EL1`, spills `X0..X8`, `SP_EL0`, `ELR_EL1`, and `PSTATE`, and executes `HVC #0`. On `HV_EXIT_REASON_UNKNOWN`, workers retry up to 4,096 times; `hvf` syncs GPR and FP state on every `Switch`.
+- **`hvf` (`arm64`)**: XNU binds each `hv_vcpu_t` to the thread that creates it. A thread that calls `Switch` creates its own vCPU, keeps it, and enters the guest without a hand-off. A pool of `vcpuWorker` threads (`runtime.LockOSThread`) serves threads without a vCPU. A preempted thread lends its vCPU to a waiting guest. A guest that waits for a full time slice preempts a running one, also of another sandbox in the process. Threads keep their vCPUs after the last `Close`, and the next `Platform` uses the emptied VM again. EL0 `SVC #0` enters `VBAR_EL1`, spills `X0..X8`, `SP_EL0`, `ELR_EL1`, and `PSTATE`, and executes `HVC #0`. On `HV_EXIT_REASON_UNKNOWN`, workers retry up to 4,096 times; `hvf` syncs GPR and FP state on every `Switch`.
 
 ### 2.3 CPU Feature Exposure and `membarrier`
 
@@ -107,5 +107,5 @@ Consult [`../compatibility.md`](../compatibility.md) for host-wide limits; the i
 | :--- | :--- |
 | `pkg/sentry/platform/hvcommon/` (`a64.go`, `x86.go`, `pagetables.go`, `regions.go`) | Shared Stage-2 `RegionTable`, Stage-1 `PageTablePool`, 304-byte `CommHeader`, encoders, `DefaultIDRegisters`, TSS/IDT. |
 | `pkg/sentry/platform/whpx/` (`whpx.go`, `backend_windows.go`, `gpa.go`, `vcpu_*.go`, `stubgen_*.go`, `vector.go`, `fp.go`) | WHP partition lifecycle, GPA mapper, x86-64/ARM64 vCPU loops, stub generators, XSAVE conversion. |
-| `pkg/sentry/platform/hvf/` (`hvf.go`, `vm_darwin.go`, `worker_darwin.go`, `stage1*.go`, `bluepill_arm64.go`, `vcpu_darwin_arm64.go`, `entitlement_darwin.go`) | Shared VM lifecycle, thread-locked vCPU workers, 4 KiB Stage-1 tables, EL1 stub, entitlement check. |
+| `pkg/sentry/platform/hvf/` (`hvf.go`, `vm_darwin.go`, `direct_darwin.go`, `worker_darwin.go`, `stage1*.go`, `bluepill_arm64.go`, `vcpu_darwin_arm64.go`, `entitlement_darwin.go`) | Shared VM lifecycle, vCPUs of task threads, pool of vCPU workers, 4 KiB Stage-1 tables, EL1 stub, entitlement check. |
 | Tests | `pkg/sentry/platform/whpx/*_test.go`, `pkg/sentry/platform/hvf/*_test.go`, `pkg/sentry/platform/hvcommon/*_test.go`, `e2e/gate_m2_test.go`. |

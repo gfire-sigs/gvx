@@ -187,6 +187,7 @@ func TestCodeReplacementInvalidatesICacheAcrossContextsOnARealVM(t *testing.T) {
 
 func TestAddressSpaceSwitchSkipsICacheFlushAndPreservesWorkerAffinityOnARealVM(t *testing.T) {
 	plat := newTestPlatform(t)
+	limitWorkers(t, plat, 4)
 
 	g1 := newGuest(t, plat, movz(0, 1), insnSVC0)
 	g2 := newGuest(t, plat, movz(0, 2), insnSVC0)

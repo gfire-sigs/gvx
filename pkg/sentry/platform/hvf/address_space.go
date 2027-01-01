@@ -43,6 +43,10 @@ type AddressSpace struct {
 
 	vm *vmState
 	pt *stage1Tables
+	// memory and epoch belong to the use of the VM that created this address
+	// space. See vmState.epoch.
+	memory *regionMap
+	epoch  uint64
 
 	mu sync.Mutex
 	// regions are the Stage-2 regions that this address space uses. Unmap drops
@@ -52,8 +56,9 @@ type AddressSpace struct {
 	released bool
 }
 
-func newAddressSpace(vm *vmState) (*AddressSpace, error) {
-	if err := vm.retain(); err != nil {
+func newAddressSpace(vm *vmState, epoch uint64) (*AddressSpace, error) {
+	memory, err := vm.retain(epoch)
+	if err != nil {
 		return nil, err
 	}
 	pt, err := newStage1Tables(vm, vm.kernelTables(), vm.icGenPtr())
@@ -61,7 +66,7 @@ func newAddressSpace(vm *vmState) (*AddressSpace, error) {
 		vm.release()
 		return nil, err
 	}
-	return &AddressSpace{vm: vm, pt: pt}, nil
+	return &AddressSpace{vm: vm, pt: pt, memory: memory, epoch: epoch}, nil
 }
 
 // settle stops every vCPU that can hold a stale translation of this address
@@ -94,7 +99,7 @@ func (as *AddressSpace) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.Fil
 	if as.released {
 		return platform.SegmentationFault{Addr: addr}
 	}
-	segs, err := as.vm.resolveMemoryPinned(&as.regions, f, bs, at.Write)
+	segs, err := as.memory.resolvePinned(&as.regions, f, bs, at.Write)
 	if err != nil {
 		return err
 	}
@@ -108,7 +113,7 @@ func (as *AddressSpace) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.Fil
 		if invalidated {
 			as.settle()
 		}
-		as.vm.finishPin(segs, acquired, dropped)
+		as.memory.finishPin(segs, acquired, dropped)
 	}()
 	va := uint64(addr)
 	for _, s := range segs {
@@ -148,7 +153,7 @@ func (as *AddressSpace) Unmap(addr hostarch.Addr, length uint64) {
 	// No vCPU translates the range now, so a region that only this range
 	// named can leave Stage-2. A region of a memory file stays, because the
 	// file outlives its mappings.
-	as.vm.releaseRegions(as.regions.ClearRange(start, end))
+	as.memory.releaseRegions(as.regions.ClearRange(start, end))
 }
 
 // Release implements platform.AddressSpace.Release. It frees the page tables
@@ -163,7 +168,7 @@ func (as *AddressSpace) Release() {
 	as.mu.Unlock()
 
 	as.vm.retire(as.pt)
-	as.vm.releaseMemory(&as.regions)
+	as.memory.release(&as.regions)
 	as.vm.release()
 }
 

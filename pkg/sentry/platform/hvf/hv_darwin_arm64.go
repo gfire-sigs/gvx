@@ -95,6 +95,13 @@ type hvArchSymbols struct {
 	// osRelease frees the configuration object. The framework handle resolves
 	// it through libSystem, which the framework links.
 	osRelease uintptr
+
+	pthreadSetspecific uintptr
+	// vcpuSlotKey is the pthread key of the slot in direct_darwin.go.
+	// vcpuSlotOffset is its offset from the thread pointer. Zero means that
+	// Switch always uses the worker pool.
+	vcpuSlotKey    uintptr
+	vcpuSlotOffset uintptr
 }
 
 func (s *hvSymbols) resolveArch(resolve func(string) (uintptr, error)) error {
@@ -127,15 +134,39 @@ func (s *hvSymbols) resolveArch(resolve func(string) (uintptr, error)) error {
 	s.vmConfigGetDefaultIPASize, _ = resolve("hv_vm_config_get_default_ipa_size")
 	s.vcpuGetVTimerOffset, _ = resolve("hv_vcpu_get_vtimer_offset")
 	s.vcpuSetVTimerOffset, _ = resolve("hv_vcpu_set_vtimer_offset")
+	s.resolveThreadSlot(resolve)
 	return nil
+}
+
+// resolveThreadSlot creates the pthread key for the vCPU of a thread. libpthread
+// keeps the slots in an array of pointers at the thread pointer. setThreadSlot
+// verifies that for each thread.
+func (s *hvSymbols) resolveThreadSlot(resolve func(string) (uintptr, error)) {
+	create, err := resolve("pthread_key_create")
+	if err != nil {
+		return
+	}
+	if s.pthreadSetspecific, err = resolve("pthread_setspecific"); err != nil {
+		return
+	}
+	var key uintptr
+	r1, _, _ := darwinSyscall6(create, uintptr(unsafe.Pointer(&key)), addrOfVCPUDestructor(), 0, 0, 0, 0)
+	if uint32(r1) != 0 {
+		return
+	}
+	s.vcpuSlotKey, s.vcpuSlotOffset = key, key*unsafe.Sizeof(key)
 }
 
 // hvVCPUCreate creates a vCPU owned by the calling OS thread. The caller must
 // hold runtime.LockOSThread for the life of the vCPU. The returned exit
-// pointer stays valid until hvVCPUDestroy.
+// pointer stays valid until hvVCPUDestroy. A thread can own only one vCPU, so
+// hvVCPUCreate first destroys the direct vCPU of the thread.
 func hvVCPUCreate() (uint64, *hvVCPUExit, error) {
 	s, err := loadSymbols()
 	if err != nil {
+		return 0, nil, err
+	}
+	if err := releaseThreadVCPU(); err != nil {
 		return 0, nil, err
 	}
 	var id uint64

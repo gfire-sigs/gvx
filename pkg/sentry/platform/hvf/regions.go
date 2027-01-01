@@ -145,6 +145,11 @@ func (m *regionMap) markClosed() {
 	m.inner.MarkClosed()
 }
 
+// close unmaps every Stage-2 region of a VM that stays alive.
+func (m *regionMap) close() error {
+	return m.inner.Close()
+}
+
 func (m *regionMap) freeAfterDestroy() {
 	m.inner.FreeAfterDestroy()
 }

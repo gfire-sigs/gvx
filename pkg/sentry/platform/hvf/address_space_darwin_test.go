@@ -43,7 +43,7 @@ func newFakeVM(t testing.TB) (*vmState, *fakeStage2) {
 
 func newFakeAddressSpace(t testing.TB, vm *vmState) *AddressSpace {
 	t.Helper()
-	as, err := newAddressSpace(vm)
+	as, err := newAddressSpace(vm, vm.epoch.Load())
 	if err != nil {
 		t.Fatalf("newAddressSpace: %v", err)
 	}
@@ -173,7 +173,7 @@ func TestRemapOfTheSameRangeMakesNoStage2Call(t *testing.T) {
 // vCPUs first.
 func TestReplacementReleasesTheOldRegion(t *testing.T) {
 	vm, be := newFakeVM(t)
-	as, err := newAddressSpace(vm)
+	as, err := newAddressSpace(vm, vm.epoch.Load())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -209,7 +209,7 @@ func TestReplacementReleasesTheOldRegion(t *testing.T) {
 func TestReleaseLeavesNoGuestMapping(t *testing.T) {
 	vm, be := newFakeVM(t)
 	before := vm.slabStats()
-	as, err := newAddressSpace(vm)
+	as, err := newAddressSpace(vm, vm.epoch.Load())
 	if err != nil {
 		t.Fatal(err)
 	}

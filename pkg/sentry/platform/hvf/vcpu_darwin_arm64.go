@@ -98,6 +98,8 @@ type archWorker struct {
 	// resume records how the next iteration of runLoop should re-enter hvVCPURun.
 	resume runResumeKind
 	ids    hvcommon.IDRegisters
+	// epoch is the use of the VM that the vCPU last served. See vmState.epoch.
+	epoch uint64
 	// unknownExits counts consecutive hvExitReasonUnknown exits.
 	unknownExits int
 	// icFlushCount tracks completed IC IALLUIS flushes issued by this worker.
@@ -252,10 +254,26 @@ func (w *vcpuWorker) runSwitch(r *switchReq) (*linux.SignalInfo, hostarch.Access
 	pt := as.pt
 	comm := w.comm.view
 
+	// preemptNext reads runner after it sees curPT.
+	if w.runner.Load() != c {
+		w.runner.Store(c)
+	}
 	// Publish the table before any test of its state. retire and quiesce scan
 	// curPT after they mark the table dead or bump its generation.
 	w.curPT.Store(pt)
 	defer w.curPT.Store(nil)
+	epoch := w.vm.epoch.Load()
+	if as.vm != w.vm || as.epoch != epoch {
+		return nil, hostarch.NoAccess, errPlatformClosed
+	}
+	if w.epoch != epoch {
+		// The thread kept this vCPU from an earlier use of the VM. cancel logged
+		// its error, which does not belong to the guest of this call.
+		w.invalidateState()
+		w.unknownExits = 0
+		w.cancelErr.Store(nil)
+		w.epoch = epoch
+	}
 
 	if err := w.loadContext(comm, ac); err != nil {
 		return nil, hostarch.NoAccess, err
@@ -279,6 +297,11 @@ func (w *vcpuWorker) runLoop(c *Context, pt *stage1Tables, ac *arch.Context64) (
 	w.resume = resumeFromReload
 	for {
 		if w.quit.Load() && w.resume != resumeFinishSpill {
+			if w.resume == resumeMidFlight {
+				// The registers of this guest are still in the vCPU, and a
+				// direct vCPU can serve the next Platform.
+				w.invalidateState()
+			}
 			return nil, hostarch.NoAccess, errPlatformClosed
 		}
 		switch w.resume {

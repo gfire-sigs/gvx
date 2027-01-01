@@ -48,7 +48,11 @@ type Platform struct {
 	platform.NoCPUPreemptionDetection
 	platform.NoCPUNumbers
 
-	vm        *vmState
+	vm *vmState
+	// epoch is the use of the VM that this Platform belongs to, and closed is
+	// set when Close starts. The VM can outlive this Platform.
+	epoch     uint64
+	closed    atomic.Bool
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -79,14 +83,20 @@ func New() (*Platform, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Platform{vm: vm}, nil
+	return &Platform{vm: vm, epoch: vm.currentEpoch()}, nil
 }
 
-// Close stops the vCPU threads of this Platform and destroys the VM when no
-// other Platform uses it. Close is idempotent and returns the first result on
+// Close stops the vCPU threads of this Platform when no other Platform uses the
+// VM. It then destroys the VM. While a thread still owns a vCPU, Close instead
+// unmaps the guest memory and keeps the VM, its page table memory and these vCPUs
+// for the next Platform. That can last until the process ends. Another user of
+// Hypervisor.framework in the process can then create no VM. Later Switch calls on
+// Contexts of this Platform fail, and Close does not stop the running ones while
+// another Platform uses the VM. Close is idempotent and returns the first result on
 // later calls.
 func (p *Platform) Close() error {
 	p.closeOnce.Do(func() {
+		p.closed.Store(true)
 		p.closeErr = releaseVM(p.vm)
 	})
 	return p.closeErr
@@ -141,7 +151,10 @@ func (*Platform) MaxUserAddress() hostarch.Addr {
 
 // NewAddressSpace implements platform.Platform.NewAddressSpace.
 func (p *Platform) NewAddressSpace(_ platform.AddressSpaceOptions) (platform.AddressSpace, error) {
-	as, err := newAddressSpace(p.vm)
+	if p.closed.Load() {
+		return nil, errPlatformClosed
+	}
+	as, err := newAddressSpace(p.vm, p.epoch)
 	if err != nil {
 		return nil, err
 	}
@@ -154,8 +167,9 @@ func (p *Platform) NewContext(_ context.Context) platform.Context {
 }
 
 // ConcurrencyCount implements platform.Platform.ConcurrencyCount. It is the
-// vCPU limit of the VM. The kernel preempts running tasks when more tasks run
-// than vCPUs exist, so every task makes progress.
+// number of vCPUs in the worker pool. The kernel preempts running tasks when more
+// tasks run. The workers then serve the tasks whose threads own no vCPU. Kernels
+// that share the VM do not count the tasks of each other, see preemptNext.
 func (p *Platform) ConcurrencyCount() int {
 	if n := p.vm.concurrency(); n > 0 {
 		return n
@@ -204,8 +218,8 @@ func (p *Platform) CheckCounterDrift() {
 
 // Context implements platform.Context for macOS Hypervisor.framework.
 //
-// A Context owns no vCPU. Each Switch borrows a vCPU thread from the pool for
-// the duration of one guest run. The Sentry-side state in arch.Context64 is
+// A Context owns no vCPU. Each Switch uses the vCPU of its thread, or borrows a
+// vCPU thread from the pool, for the duration of one guest run. The Sentry-side state in arch.Context64 is
 // always complete: every exit copies all registers and the V registers back.
 type Context struct {
 	platform.NoCPUNumbers
@@ -213,7 +227,11 @@ type Context struct {
 	platform *Platform
 	// interrupted is the pending Interrupt flag. Switch consumes it.
 	interrupted atomic.Bool
-	hw          contextHW
+	// preempted reports that Preempt ran, and signaled that Interrupt ran. Both
+	// can belong to the same pending interrupt.
+	preempted atomic.Bool
+	signaled  atomic.Bool
+	hw        contextHW
 }
 
 func newContext(p *Platform) *Context {
@@ -222,11 +240,14 @@ func newContext(p *Platform) *Context {
 	return c
 }
 
-// Switch implements platform.Context.Switch. The vCPU thread locks its OS
-// thread for its whole life, which satisfies the thread-affinity rule of
-// hv_vcpu_run, so Switch itself does not lock the caller's thread.
+// Switch implements platform.Context.Switch. It locks its OS thread while the
+// guest runs on the vCPU of that thread. See direct_darwin.go.
 func (c *Context) Switch(ctx context.Context, mm platform.MemoryManager, ac *arch.Context64, _ int32) (*linux.SignalInfo, hostarch.AccessType, error) {
+	if c.platform.closed.Load() {
+		return nil, hostarch.NoAccess, errPlatformClosed
+	}
 	if c.interrupted.CompareAndSwap(true, false) {
+		c.takeInterruptKind()
 		return nil, hostarch.NoAccess, platform.ErrContextInterrupt
 	}
 	var as *AddressSpace
@@ -244,8 +265,8 @@ func (c *Context) Switch(ctx context.Context, mm platform.MemoryManager, ac *arc
 // into ac.
 //
 // WHY: SPEC 3.4 item 1 keeps V0..V31 in the vCPU between exits. This backend
-// deliberately differs. A vCPU thread serves many Contexts and a Context moves
-// between vCPU threads, so register contents cannot stay in one vCPU. The EL1
+// deliberately differs. A vCPU serves many Contexts and a Context moves
+// between vCPUs, so register contents cannot stay in one vCPU. The EL1
 // stub spills and reloads the 32 Q registers with 16 store pairs and 16 load
 // pairs per exit, which costs well under 100ns.
 func (*Context) PullFullState(platform.AddressSpace, *arch.Context64) error {
@@ -260,13 +281,28 @@ func (*Context) FullStateChanged() {}
 // vCPU cancellation so the vCPU thread, which tests the flag after the
 // Context becomes visible to Interrupt, never misses it.
 func (c *Context) Interrupt() {
+	c.signaled.Store(true)
+	c.interrupt()
+}
+
+// takeInterruptKind clears the marks of Preempt and Interrupt. It reports whether
+// only Preempt ran. A signal that arrives beside a preemption must reach its task
+// at once, so the task must not lend its vCPU first.
+func (c *Context) takeInterruptKind() (onlyPreempted bool) {
+	signaled := c.signaled.Load() && c.signaled.Swap(false)
+	preempted := c.preempted.Load() && c.preempted.Swap(false)
+	return preempted && !signaled
+}
+
+func (c *Context) interrupt() {
 	c.interrupted.Store(true)
 	c.hw.cancel()
 }
 
 // Preempt implements platform.Context.Preempt.
 func (c *Context) Preempt() {
-	c.Interrupt()
+	c.preempted.Store(true)
+	c.interrupt()
 }
 
 // Release implements platform.Context.Release.

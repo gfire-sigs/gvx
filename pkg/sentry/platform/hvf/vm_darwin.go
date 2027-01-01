@@ -25,8 +25,6 @@ import (
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
 	"z.gfire.dev/gvx/pkg/ring0/pagetables"
-	"z.gfire.dev/gvx/pkg/safemem"
-	"z.gfire.dev/gvx/pkg/sentry/memmap"
 	"z.gfire.dev/gvx/pkg/sentry/platform/hvcommon"
 )
 
@@ -71,6 +69,10 @@ type vmState struct {
 	// Stage-2 regions of Sentry memory and private copies.
 	stage2  stage2Backend
 	regions *regionMap
+	// epoch counts the uses of the VM. acquireVM starts a new one when it uses
+	// an idle VM again. An address space runs only in its own epoch, because
+	// its page tables name the guest physical memory of that epoch.
+	epoch atomic.Uint64
 
 	kernel kernelMap // Process-wide TTBR1 tables and vector page.
 	pool   workerPool
@@ -105,9 +107,12 @@ type vmState struct {
 
 var vmGlobal struct {
 	sync.Mutex
-	vm       *vmState
-	refs     int
-	deathErr error // Set when a previous hv_vm_destroy failed.
+	vm   *vmState
+	refs int
+	// deathErr is set when a previous VM could not be destroyed or emptied.
+	deathErr error
+	// idle is a VM without a Platform. A thread owns one of its vCPUs, so releaseVM could not destroy it. acquireVM uses it again.
+	idle *vmState
 }
 
 // acquireVM returns the shared VM, creating it on first use.
@@ -116,6 +121,10 @@ func acquireVM() (*vmState, error) {
 	defer vmGlobal.Unlock()
 	if vmGlobal.deathErr != nil {
 		return nil, fmt.Errorf("hvf: previous VM could not be destroyed: %w", vmGlobal.deathErr)
+	}
+	if v := vmGlobal.idle; v != nil {
+		v.reopen()
+		vmGlobal.vm, vmGlobal.idle = v, nil
 	}
 	if vmGlobal.vm == nil {
 		if err := createVMWithEntitlement(); err != nil {
@@ -143,7 +152,15 @@ func releaseVM(v *vmState) error {
 		return nil
 	}
 	vmGlobal.vm = nil
-	if err := v.shutdown(); err != nil {
+	err := v.shutdown()
+	if errors.Is(err, errThreadsKeepVCPUs) {
+		// After close, the caller can release its memory, as after
+		// hv_vm_destroy. A VM that still maps memory must not run again.
+		if err = v.regions.close(); err == nil {
+			vmGlobal.idle = v
+		}
+	}
+	if err != nil {
 		vmGlobal.deathErr = err
 		return err
 	}
@@ -199,16 +216,18 @@ func newVMStateOn(be stage2Backend, bits uint, maxVCPUs int) (*vmState, error) {
 // shutdown stops every vCPU thread and destroys the VM. hv_vm_destroy removes
 // every Stage-2 mapping, so no per-region unmap is needed. Address spaces that
 // outlive the Platform keep their slab memory until they release it.
+//
+// shutdown returns errThreadsKeepVCPUs when a thread owns a vCPU. No vCPU then
+// enters the guest before reopen.
 func (v *vmState) shutdown() error {
 	v.mu.Lock()
 	v.closed = true
 	v.mu.Unlock()
-	v.regions.markClosed()
 
-	err := v.pool.stop()
-	if err != nil {
+	if err := v.pool.stop(); err != nil {
 		return err
 	}
+	v.regions.markClosed()
 	if err := hvVMDestroy(); err != nil {
 		return err
 	}
@@ -222,21 +241,40 @@ func (v *vmState) shutdown() error {
 	return nil
 }
 
+// reopen makes a VM usable again after shutdown returned errThreadsKeepVCPUs.
+func (v *vmState) reopen() {
+	v.mu.Lock()
+	v.epoch.Add(1)
+	v.regions = newRegionMap(v.stage2, hostPageSize, hostBaseIPA, v.maxIPA)
+	v.mu.Unlock()
+	// A Switch call that saw the old epoch published its table before. Its vCPU
+	// still has the quit flag and returns soon.
+	v.pool.awaitIdle()
+
+	v.pool.restart()
+	v.mu.Lock()
+	v.closed = false
+	v.mu.Unlock()
+}
+
+func (v *vmState) currentEpoch() uint64 { return v.epoch.Load() }
+
 // kernelTables returns the read-only tree of the shared kernel mappings. Every
 // user tree shares it.
 func (v *vmState) kernelTables() *pagetables.PageTables {
 	return v.kernel.pt
 }
 
-// retain registers an address space that uses slab memory.
-func (v *vmState) retain() error {
+// retain registers an address space of a Platform that uses slab memory. It
+// fails when epoch, the use of the VM by that Platform, has ended.
+func (v *vmState) retain(epoch uint64) (*regionMap, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if v.closed {
-		return errPlatformClosed
+	if v.closed || epoch != v.epoch.Load() {
+		return nil, errPlatformClosed
 	}
 	v.users++
-	return nil
+	return v.regions, nil
 }
 
 // release unregisters an address space and frees the slab memory when the VM
@@ -352,34 +390,6 @@ func (v *vmState) noteICFlushed(gen uint64) {
 			return
 		}
 	}
-}
-
-// resolveMemory returns the guest physical runs of the host blocks of bs and
-// records the regions in u. See regionMap.resolve.
-func (v *vmState) resolveMemory(u *regionUser, f memmap.File, bs safemem.BlockSeq, write bool) ([]segment, error) {
-	return v.regions.resolve(u, f, bs, write)
-}
-
-// resolveMemoryPinned is resolveMemory for an address space that releases the
-// regions of unmapped ranges. See regionMap.resolvePinned.
-func (v *vmState) resolveMemoryPinned(u *regionUser, f memmap.File, bs safemem.BlockSeq, write bool) ([]segment, error) {
-	return v.regions.resolvePinned(u, f, bs, write)
-}
-
-// finishPin completes resolveMemoryPinned. See regionMap.finishPin.
-func (v *vmState) finishPin(runs []segment, acquired, dropped []*hvcommon.Region) {
-	v.regions.finishPin(runs, acquired, dropped)
-}
-
-// releaseRegions drops the references of regions that left an address space.
-func (v *vmState) releaseRegions(dropped []*hvcommon.Region) {
-	v.regions.releaseRegions(dropped)
-}
-
-// releaseMemory drops the region references of an address space after no vCPU
-// can run its page tables.
-func (v *vmState) releaseMemory(u *regionUser) {
-	v.regions.release(u)
 }
 
 // hvBackend is the stage2Backend of a real VM.

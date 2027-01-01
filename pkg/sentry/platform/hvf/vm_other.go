@@ -24,11 +24,8 @@ import (
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/ring0/pagetables"
-	"z.gfire.dev/gvx/pkg/safemem"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
-	"z.gfire.dev/gvx/pkg/sentry/memmap"
 	"z.gfire.dev/gvx/pkg/sentry/platform"
-	"z.gfire.dev/gvx/pkg/sentry/platform/hvcommon"
 )
 
 // Hypervisor.framework exists only on macOS. Every entry point of this file
@@ -50,29 +47,17 @@ func releaseVM(*vmState) error { return errUnsupportedOS }
 
 func (*vmState) concurrency() int { return 0 }
 
+func (*vmState) currentEpoch() uint64 { return 0 }
+
 func (*vmState) kernelTables() *pagetables.PageTables { return nil }
 
-func (*vmState) retain() error { return errUnsupportedOS }
+func (*vmState) retain(uint64) (*regionMap, error) { return nil, errUnsupportedOS }
 
 func (*vmState) release() {}
 
 func (*vmState) AllocPage() ([]byte, uint64, error) { return nil, 0, errUnsupportedOS }
 
 func (*vmState) FreePage([]byte, uint64) {}
-
-func (*vmState) resolveMemory(*regionUser, memmap.File, safemem.BlockSeq, bool) ([]segment, error) {
-	return nil, errUnsupportedOS
-}
-
-func (*vmState) resolveMemoryPinned(*regionUser, memmap.File, safemem.BlockSeq, bool) ([]segment, error) {
-	return nil, errUnsupportedOS
-}
-
-func (*vmState) finishPin([]segment, []*hvcommon.Region, []*hvcommon.Region) {}
-
-func (*vmState) releaseRegions([]*hvcommon.Region) {}
-
-func (*vmState) releaseMemory(*regionUser) {}
 
 func (*vmState) quiesce(*stage1Tables) {}
 
