@@ -123,9 +123,11 @@ func TestV2HandshakeAuthAndPolicy(t *testing.T) {
 	}
 
 	// Connect with automatic token discovery from the token file.
-	client, err := Dial(context.Background(), DialOptions{
+	dialCtx, cancelDial := context.WithCancel(context.Background())
+	client, err := Dial(dialCtx, DialOptions{
 		Endpoint: ep.Address,
 	})
+	cancelDial()
 	if err != nil {
 		t.Fatalf("Dial with auto token: %v", err)
 	}

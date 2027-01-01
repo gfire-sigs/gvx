@@ -128,6 +128,10 @@ In `HELLO`, the `net_qos` feature advertises support for optional unsigned integ
 
 The `eth0_link` feature advertises support for the optional integer fields `eth0_tx_bps`, `eth0_rx_bps`, and `eth0_delay_usec` on `resource.update`. They also require `resource.network`. They simulate a slow link at `eth0`, and published ports keep their speed. The rates are in bits per second, and `0` removes a limit. The delay is between `0` and `10000000` microseconds, and it adds to each round trip. An omitted field stays unchanged.
 
+When `HELLO` advertises `rpcfs_root_attrs`, a `mount.serve` request can include `root_attrs` on both attach and reconnect. The object contains `uid`, `gid` and `mode`. The mode includes the Linux file type, which must match `single_file`. The server uses these attributes for the first permission check on the mount root. Older clients can omit the object. `rungvx mount serve` refuses nondefault ownership or an explicit `-umask` if the server lacks this feature.
+
+While a restored mount is waiting for its reconnect response, checkpoint requests return `EBUSY`. Retry after the reconnect completes. If the response fails, the mount keeps its previous permissions.
+
 An `rpcfs.req` `create` request carries only the Linux `O_EXCL` (`0o200`) and `O_TRUNC` (`0o1000`) bits in `flags`. The sandbox always sends `O_EXCL` for `create` and retries lookup on `EEXIST` when the guest open omits `O_EXCL`. Racing host or guest creations therefore undergo symlink and guest VFS permission checks and stay compatible with older `rungvx mount serve` peers. When a wire `create` request omits `O_EXCL`, `rungvx mount serve` rejects symlinks and non-regular files before opening or truncating an existing regular file.
 
 The params of `input.touch` hold `contacts`, the full list of fingers in the new frame. Each finger has `id`, `x`, and `y`. The value `id` is an unsigned 32-bit integer that names one finger across frames. A frame that has the `id` of a finger on the screen moves that finger. A finger whose `id` is missing from the frame lifts. A new `id` puts a new finger down.

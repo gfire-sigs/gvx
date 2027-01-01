@@ -17,7 +17,9 @@ package control
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"slices"
 	"time"
@@ -94,6 +96,20 @@ func DialConn(ctx context.Context, nc net.Conn, opts DialOptions) (*Client, erro
 }
 
 func dialEstablishedConn(ctx context.Context, nc net.Conn, network, address string, opts DialOptions) (*Client, error) {
+	stop := context.AfterFunc(ctx, func() { _ = nc.Close() })
+	defer stop()
+	connected := false
+	defer func() {
+		if !connected {
+			_ = nc.Close()
+		}
+	}()
+	ioError := func(err error) error {
+		if ctxErr := ctx.Err(); ctxErr != nil && (errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe)) {
+			return ctxErr
+		}
+		return err
+	}
 	timeout := opts.HandshakeTimeout
 	if timeout <= 0 {
 		timeout = 10 * time.Second
@@ -105,18 +121,16 @@ func dialEstablishedConn(ctx context.Context, nc net.Conn, network, address stri
 	_ = nc.SetDeadline(deadline)
 
 	if _, err := nc.Write([]byte(Preface)); err != nil {
-		_ = nc.Close()
-		return nil, fmt.Errorf("write control preface: %w", err)
+		return nil, fmt.Errorf("write control preface: %w", ioError(err))
 	}
 	helloReq := HelloRequest{
 		Version:  ProtocolVersion,
 		Token:    opts.Token,
 		Client:   opts.ClientName,
-		Features: []string{"zstd", "scm_rights", FeatureNetQoS, FeatureEth0Link},
+		Features: []string{"zstd", "scm_rights", FeatureNetQoS, FeatureEth0Link, FeatureRPCFSRootAttrs},
 	}
 	reqBytes, err := json.Marshal(helloReq)
 	if err != nil {
-		_ = nc.Close()
 		return nil, err
 	}
 	if err := WriteFrame(nc, Frame{
@@ -124,33 +138,32 @@ func dialEstablishedConn(ctx context.Context, nc net.Conn, network, address stri
 		StreamID: 0,
 		Payload:  reqBytes,
 	}, HandshakeMaxFrameBytes); err != nil {
-		_ = nc.Close()
-		return nil, fmt.Errorf("write control hello: %w", err)
+		return nil, fmt.Errorf("write control hello: %w", ioError(err))
 	}
 
 	respFrame, err := ReadFrame(nc, HandshakeMaxFrameBytes)
 	if err != nil {
-		_ = nc.Close()
-		return nil, fmt.Errorf("read control hello response: %w", err)
+		return nil, fmt.Errorf("read control hello response: %w", ioError(err))
 	}
 	if respFrame.Type != FrameHello || respFrame.StreamID != 0 {
-		_ = nc.Close()
 		return nil, fmt.Errorf("unexpected control hello frame type 0x%02x", byte(respFrame.Type))
 	}
 	var helloResp HelloResponse
 	if err := json.Unmarshal(respFrame.Payload, &helloResp); err != nil {
-		_ = nc.Close()
 		return nil, fmt.Errorf("decode control hello response: %w", err)
 	}
 	if !helloResp.OK {
-		_ = nc.Close()
 		if helloResp.Error != nil {
 			return nil, helloResp.Error
 		}
 		return nil, NewError(CodeUnauthorized, "control handshake rejected")
 	}
 
+	if !stop() || ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	_ = nc.SetDeadline(time.Time{})
+	connected = true
 	maxFrame := helloResp.MaxFrameBytes
 	if maxFrame <= 0 || maxFrame > AbsoluteMaxFrameBytes {
 		maxFrame = DefaultMaxFrameBytes
