@@ -143,7 +143,7 @@ func (i Image) Referenced() bool {
 // blobSource returns the repository that holds the original layer blobs.
 func (i Image) blobSource() (baseURL, repository string, err error) {
 	if i.FromArchive() {
-		return "", "", fmt.Errorf("%w: it came from an archive", ErrNoRegistrySource)
+		return "", "", fmt.Errorf("%w: it came from an archive or from image append", ErrNoRegistrySource)
 	}
 	if i.record.OriginRepository != "" {
 		return i.record.OriginBaseURL, i.record.OriginRepository, nil

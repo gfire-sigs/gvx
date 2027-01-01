@@ -78,6 +78,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/fsimpl/cgroup2fs/io_xplat.go` | ioCtrl implements the cgroup v2 "io" block I/O accounting controller. |
 | `pkg/sentry/fsimpl/cgroup2fs/memory_oom_log_xplat.go` | The OOM killer of Linux writes a report to the kernel log for each kill. |
 | `pkg/sentry/fsimpl/cgroup2fs/memory_xplat.go` | This file adds two parts of the memory controller that runc, containerd, and docker read: the file memory.stat, and the enforcement of memory.max. |
+| `pkg/sentry/fsimpl/cgroup2fs/migration_xplat.go` | migrationTarget returns a task of the process that a write of pid to cgroup.procs moves, or nil if there is none. |
 | `pkg/sentry/fsimpl/cgroup2fs/pids_xplat.go` | SetRootPidsMax sets the tamper-proof sandbox-wide PID limit on the root cgroup2 pids controller of k. |
 | `pkg/sentry/fsimpl/devpts/vmin_xplat.go` | vtimeUnit is the 0.1-second step of termios c_cc\[VTIME\]. |
 | `pkg/sentry/fsimpl/erofs/blockstats_xplat.go` | The image file of an EROFS file system is a disk of the sandbox when the mount passes InternalFilesystemOptions.BlockStats. |
@@ -85,6 +86,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/fsimpl/erofs/immutable_xplat.go` | ImmutableReadOnly reports that an EROFS image mapping is read-only and immutable for the lifetime of the filesystem instance. |
 | `pkg/sentry/fsimpl/erofs/xattr_xplat.go` | listXattr returns the extended attribute names visible to creds. |
 | `pkg/sentry/fsimpl/eventfd/eventfd_xplat.go` | IsHostBacked reports whether efd is backed by a host eventfd descriptor. |
+| `pkg/sentry/fsimpl/kernfs/fd_xattr_xplat.go` | Directory descriptors and path lookups share the same xattr permission checks. |
 | `pkg/sentry/fsimpl/overlay/dentry_cache_xplat.go` | defaultMaxUnusedDentries is the default number of unreferenced dentries that a filesystem keeps for later lookups. |
 | `pkg/sentry/fsimpl/overlay/dir_rwmutex_xplat.go` | dirRWMutex is a read-write lock replacing dirMutex so concurrent cached path-component lookups share d.dirMu while mutations take an exclusive write lock. |
 | `pkg/sentry/fsimpl/overlay/dirdev_xplat.go` | dirDevice returns the device numbers of the directories of an overlay. |
@@ -132,7 +134,10 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/inet/context_xplat.go` | CtxNamespace is a Context.Value key for a referenced \*Namespace carried by off-task contexts (such as io_uring workerContext). |
 | `pkg/sentry/inet/namespace_restore_xplat.go` | StackCreatorProvider is an optional interface implemented by Stack values that supply a NetworkStackCreator during namespace creation or restore. |
 | `pkg/sentry/kernel/addrhole_xplat.go` | UserAddressHoles implements platform.AddressHolePlatform. |
+| `pkg/sentry/kernel/aio_xplat.go` | aioContext wraps Task.AsyncContext with references captured at QueueAIO time. |
 | `pkg/sentry/kernel/android_xplat.go` | androidGuests holds the kernels that run an Android guest. |
+| `pkg/sentry/kernel/auth/keyset_xplat.go` | RemoveKeyrings drops each keyring in unused if the set still contains that exact key. |
+| `pkg/sentry/kernel/caller_context_xplat.go` | callerContextID is the type of the Context.Value keys in this file. |
 | `pkg/sentry/kernel/copyunit_xplat.go` | CopyUnit implements platform.CopyUnitPlatform. |
 | `pkg/sentry/kernel/cpu_bandwidth_xplat.go` | This file holds the budget of the CPU bandwidth control of cgroup v2 (cpu.max). |
 | `pkg/sentry/kernel/cpu_meter_xplat.go` | cpuMeter measures the wall time in which a task goroutine runs, in the state RunningApp or RunningSys. |
@@ -151,12 +156,14 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/kernel/seccomp_vsyscall_other_xplat.go` | emulateVsyscall emulates the vsyscall sysno at addr. |
 | `pkg/sentry/kernel/seccomp_vsyscall_xplat.go` | emulateVsyscall emulates the vsyscall sysno at addr, and it replaces doVsyscall. |
 | `pkg/sentry/kernel/shm/rmid_xplat.go` | RmidForced returns kernel.shm_rmid_forced of the registry. |
+| `pkg/sentry/kernel/signal_order_xplat.go` | dequeueSignalForDeliveryLocked gives task-local, synchronous signals priority at delivery, as Linux's dequeue_synchronous_signal does. |
 | `pkg/sentry/kernel/syslog_xplat.go` | This file implements the kernel log ring of the guest that printk populates in Linux. |
 | `pkg/sentry/kernel/task_activity_xplat.go` | IdleTaskActivityChan reports whether no task is running and returns the channel that closes when the next task becomes runnable. |
 | `pkg/sentry/kernel/task_cpu_bandwidth_xplat.go` | CPUBandwidthProvider is the optional interface of a Cgroup2 node that has a CPU budget. |
 | `pkg/sentry/kernel/task_exit_hook_xplat.go` | TaskHook runs on the goroutine of the task t that it is called for. |
 | `pkg/sentry/kernel/task_exit_xplat.go` | ignoreParentNoticeLocked acknowledges the parent notice of t, whose tracer detached, when the parent ignores SIGCHLD. |
 | `pkg/sentry/kernel/task_interrupt_xplat.go` | ClearSpuriousInterrupt clears a pending interrupt on t when no signal, stop, freeze, kill, exit, or CPU-bandwidth throttle requires t to leave a blocking wait. |
+| `pkg/sentry/kernel/task_key_xplat.go` | withSessionKeyringReclaim runs op, which may assign t.sessionKeyring and takes t.mu itself. |
 | `pkg/sentry/kernel/task_pull_state_xplat.go` | PullFullStateChecked captures full platform register and floating-point state for all tasks and returns any platform errors. |
 | `pkg/sentry/kernel/thread_group_events_xplat.go` | SupervisorInfraValue returns the value for sandbox-global non-identity infrastructure keys from k.SupervisorContext(), and nil for every task-identity key (credentials, filesystem root/cwd, ... |
 | `pkg/sentry/kernel/timekeeper_s2idle_xplat.go` | Timekeeper refreshes VDSO parameters after clock resets detected during GetTime so post-suspend reads do not wait for the next updater tick. |
@@ -298,6 +305,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/socket/netfilter/zz_extensions_xplat.go` | revisionMatchMaker stamps the match revision byte into the marshalled XTEntryMatch header when the underlying matchMaker leaves it at zero. |
 | `pkg/sentry/socket/netlink/ack_xplat.go` | Bitmask flags stored in Socket.nlFlags for SOL_NETLINK boolean options. |
 | `pkg/sentry/socket/netlink/android_xplat.go` | androidRouteGroupMax is the highest multicast group of NETLINK_ROUTE in Linux 6.12, the kernel of Android 16 (RTNLGRP_STATS). |
+| `pkg/sentry/socket/netlink/batch_xplat.go` | SendBatchAcks sends each acknowledgement or error in ms in its own datagram, as Linux netlink_ack does for netfilter batches. |
 | `pkg/sentry/socket/netlink/dump_xplat.go` | This file implements the resumable dump of a netlink socket. |
 | `pkg/sentry/socket/netlink/groups_xplat.go` | silentGroups holds the rtnetlink groups that a socket may join although the sentry sends them no message. |
 | `pkg/sentry/socket/netlink/kernel_datagram_xplat.go` | SendKernelDatagram queues payload for the reader of s as one datagram from the kernel. |
@@ -306,6 +314,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/socket/netlink/netfilter/ulog_xplat.go` | This file implements the subsystem NFNL_SUBSYS_ULOG of NETLINK_NETFILTER for an Android guest. |
 | `pkg/sentry/socket/netlink/netlink_xplat_state_autogen.go` | automatically generated by stateify. |
 | `pkg/sentry/socket/netlink/progress_xplat.go` | This file records how far the reader of a uevent socket has read, so that a kernel sender can wait for the reader. |
+| `pkg/sentry/socket/netlink/route/dump_chunks_xplat.go` | processRouteDump splits link, address and route listings at message boundaries. |
 | `pkg/sentry/socket/netlink/route/link_stats_xplat.go` | rtnlLinkStats64Fields is the number of 64-bit counters in struct rtnl_link_stats64 of Linux 6.8, which ends with rx_otherhost_dropped. |
 | `pkg/sentry/socket/netlink/route/neigh_dump_xplat.go` | neighDump is the dump of a neighbor table or an FDB. |
 | `pkg/sentry/socket/netlink/route/neigh_xplat.go` | Neighbor attributes and constants of include/uapi/linux/neighbour.h. |

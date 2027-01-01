@@ -23,8 +23,6 @@ import (
 	"os/exec"
 	"sync"
 	"syscall"
-
-	"z.gfire.dev/gvx/pkg/hostlockdown"
 )
 
 // HelperProcess owns one host worker process launched before host lockdown.
@@ -41,6 +39,13 @@ type HelperProcess struct {
 }
 
 func spawnHelperProcess(ctx context.Context, spec HelperSpec) (*HelperProcess, error) {
+	return spawnHelperProcessOwned(ctx, nil, spec)
+}
+
+// spawnHelperProcessOwned launches one helper process for s. A nil s is a
+// direct package-level call. The admission check runs under procLockdownMu so
+// a reservation or host lockdown cannot start between the check and exec.
+func spawnHelperProcessOwned(ctx context.Context, s *Sandbox, spec HelperSpec) (*HelperProcess, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -48,11 +53,11 @@ func spawnHelperProcess(ctx context.Context, spec HelperSpec) (*HelperProcess, e
 		return nil, fmt.Errorf("%w: helper spec path is empty", ErrInvalidConfig)
 	}
 
-	procLockdownMu.RLock()
-	defer procLockdownMu.RUnlock()
-	if hostlockdown.IsLockedDown() {
-		return nil, ErrLockdownActive
+	releaseLock, err := enterProcessHelperSpawn(s)
+	if err != nil {
+		return nil, err
 	}
+	defer releaseLock()
 
 	cmd := exec.Command(spec.Path, spec.Args...)
 	cmd.Dir = spec.Dir

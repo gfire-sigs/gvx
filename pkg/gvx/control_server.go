@@ -219,7 +219,7 @@ func (s *Sandbox) ServeControl(ctx context.Context) error {
 		return fmt.Errorf("%w: Config.ControlListener is nil", ErrInvalidConfig)
 	}
 	caps := s.ControlCapabilities()
-	var features []string
+	features := []string{control.FeatureRPCFSRootAttrs}
 	if hasBandwidth {
 		features = append(features, control.FeatureNetQoS)
 	}

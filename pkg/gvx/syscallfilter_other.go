@@ -30,9 +30,15 @@ func (s *Sandbox) applyHostLockdownWith(
 ) (hostlockdown.Status, error) {
 	recvMsgFDs := s.snapshotExtRecvMsgFDs()
 	devices := s.snapshotExtDevices()
+	if err := beginProcessLockdownApply(s); err != nil {
+		return hostlockdown.Status{}, err
+	}
 	st, installedBySelf, err := func() (hostlockdown.Status, bool, error) {
 		procLockdownMu.Lock()
-		defer procLockdownMu.Unlock()
+		defer func() {
+			endProcessLockdownApply()
+			procLockdownMu.Unlock()
+		}()
 
 		opts := s.lockdownOptions()
 		installed := false
@@ -54,6 +60,9 @@ func (s *Sandbox) applyHostLockdownWith(
 			return hostlockdown.Status{}, err
 		}
 	}
+	// The owner's apply succeeded and its grants are recorded. Release the
+	// reservation so later sandboxes observe the active process lockdown.
+	s.releaseProcessLockdownOwnership()
 	return st, nil
 }
 

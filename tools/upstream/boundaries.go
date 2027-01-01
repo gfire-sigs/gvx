@@ -929,6 +929,13 @@ var boundaryRules = []importRule{
 		forbiddenProd: []string{"pkg/sentry/platform/*"},
 	},
 	{
+		pkg:           "pkg/sentry/fsimpl/kernfs",
+		tier:          Tier2Sibling,
+		allowed:       []string{"pkg/context", "pkg/errors/linuxerr", "pkg/sentry/kernel/auth", "pkg/sentry/vfs"},
+		forbidden:     append([]string{xSysWindows}, append(slices.Clone(platformSiblings), tier2UpperBans...)...),
+		forbiddenProd: []string{"pkg/sentry/platform/*"},
+	},
+	{
 		pkg:           "pkg/sentry/fsimpl/devpts",
 		tier:          Tier2Sibling,
 		allowed:       []string{"pkg/abi/linux", "pkg/context", "pkg/errors/linuxerr", "pkg/sentry/fsimpl/fsutilx", "pkg/sentry/kernel", "pkg/sentry/vfs", "pkg/usermem", "pkg/waiter"},
@@ -989,6 +996,11 @@ var boundaryRules = []importRule{
 		tier:      Tier2Sibling,
 		subtree:   true,
 		allowed:   []string{"internal/weakmap", "pkg/abi/linux", "pkg/atomicbitops", "pkg/context", "pkg/sentry/platform", "pkg/sentry/vfs", "pkg/state", "pkg/sync"},
+		forbidden: append([]string{xSysWindows}, tier2UpperBans...),
+	},
+	{
+		pkg:       "pkg/sentry/kernel/auth",
+		tier:      Tier2Sibling,
 		forbidden: append([]string{xSysWindows}, tier2UpperBans...),
 	},
 	{
@@ -1256,6 +1268,7 @@ var boundaryExceptions = []importException{
 	{[]string{"pkg/sentry/kernel"}, "pkg/errors/linuxerr", "kmsg_xplat.go returns EINVAL for /dev/kmsg writes above 1024 bytes"},
 	{[]string{"pkg/sentry/kernel"}, "pkg/waiter", "kmsg_xplat.go wakes /dev/kmsg and syslog readers via waiter.Queue"},
 	{[]string{"pkg/sentry/kernel"}, "pkg/metric", "seccomp_vsyscall_xplat.go counts each vsyscall in the weirdness metric"},
+	{[]string{"pkg/sentry/kernel"}, "pkg/sentry/inet", "aio_xplat.go pins the task network namespace across asynchronous I/O"},
 	{[]string{"pkg/cpuid"}, "pkg/log", "arm64 feature discovery logs unrecognized CPU register fields"},
 	{[]string{"pkg/cpuid"}, "pkg/sentry/platform/hvcommon", "windows arm64 reads guest MIDR_EL1 and ID register definitions from hvcommon"},
 
@@ -1307,6 +1320,12 @@ var boundaryExceptions = []importException{
 
 // boundaryTestExceptions apply to _test.go files only.
 var boundaryTestExceptions = []importException{
+	{[]string{"pkg/sentry/platform/kvm"}, "pkg/abi/linux", "arm64 trap tests check SIGILL metadata"},
+	{[]string{"pkg/sentry/platform/kvm"}, "pkg/context", "arm64 trap tests supply the task CPU profile"},
+	{[]string{"pkg/sentry/platform/kvm"}, "pkg/sentry/arch", "arm64 trap tests check guest register updates"},
+	{[]string{"pkg/sentry/platform/kvm"}, "pkg/sentry/platform", "arm64 trap tests distinguish resume and signal exits from syscalls"},
+	{[]string{"pkg/sentry/kernel"}, "pkg/abi", "keyring restore tests set the guest syscall ABI"},
+	{[]string{"pkg/sentry/kernel/auth"}, "pkg/errors/linuxerr", "keyring reclamation tests check the missing-key error"},
 	{[]string{"pkg/sentry/kernel"}, "pkg/bpf", "seccomp order tests build a syscall filter"},
 	{[]string{"pkg/sentry/kernel"}, "pkg/cpuid", "seccomp order tests initialize the CPU features of the arch context"},
 	{[]string{"pkg/sentry/kernel"}, "pkg/sentry/arch", "seccomp order tests build the registers of a task"},
@@ -1355,6 +1374,7 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/kernel", "pkg/sentry/syscalls/linux"}, "pkg/sentry/time", "unit tests initialize kernel Timekeeper clocks"},
 	{[]string{"pkg/sentry/fsimpl/hostfs"}, "pkg/errors", "unit tests compare errors.Error values returned by VFS"},
 	{[]string{"pkg/sentry/platform/hvf", "pkg/sentry/platform/systrap", "pkg/sentry/arch", "pkg/sentry/loader", "pkg/sentry/fsimpl/cgroup2fs", "pkg/sentry/fsimpl/devpts", "pkg/sentry/syscalls/linux"}, "pkg/cpuid", "unit tests initialize CPUID feature sets before constructing contexts"},
+	{[]string{"pkg/sentry/platform/hvf"}, "pkg/erofs", "the guest mapping test reads a real image opened by erofs.OpenImage"},
 	{[]string{"pkg/sentry/platform/systrap", "pkg/sentry/platform/hvf", "pkg/sentry/platform/whpx"}, "pkg/sentry/pgalloc", "unit tests allocate pgalloc.MemoryFile for guest pages"},
 	{[]string{"pkg/sentry/platform/systrap", "pkg/sentry/platform/hvf", "pkg/sentry/platform/whpx"}, "pkg/sentry/usage", "pgalloc.AllocOpts requires usage.MemoryKind"},
 	{[]string{"pkg/hostlockdown"}, "pkg/seccomp", "Linux lockdown tests install a seccomp filter via Options.InstallSyscallFilter"},
@@ -1387,6 +1407,9 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/socket/netfilter", "pkg/sentry/socket/netstack", "pkg/sentry/socket/netstack/packetmmap", "pkg/tcpip/network/arp", "pkg/tcpip/network/ipv4", "pkg/tcpip/network/ipv6", "pkg/tcpip/stack"}, "pkg/buffer", "packet unit tests construct payloads with pkg/buffer"},
 	{[]string{"pkg/sentry/socket/netstack", "pkg/tcpip/network/ipv4", "pkg/tcpip/network/ipv6", "pkg/tcpip/stack"}, "pkg/waiter", "socket and stack tests register readiness waiters"},
 	{[]string{"pkg/sentry/socket/netlink"}, "pkg/abi/linux/errno", "netlink unit tests assert Linux errno constants"},
+	{[]string{"pkg/sentry/socket/netlink"}, "pkg/sentry/socket/netstack", "batch tests attach a real network stack to the socket namespace"},
+	{[]string{"pkg/sentry/socket/netlink"}, "pkg/tcpip/nftables", "batch tests check transaction commit and rollback"},
+	{[]string{"pkg/sentry/socket/netlink"}, "pkg/tcpip/stack", "batch tests create a stack for the netfilter protocol"},
 	{[]string{"pkg/sentry/socket/netlink"}, "pkg/errors/linuxerr", "netlink unit tests compare linuxerr return values"},
 	{[]string{"pkg/sentry/socket/netlink"}, "pkg/sentry/inet", "netlink unit tests exercise NetlinkMcastTable group memberships on a test namespace"},
 	{[]string{"pkg/sentry/socket/netlink"}, "pkg/sentry/socket/unix", "netlink unit tests pair endpoints with unix sockets"},
@@ -1471,6 +1494,10 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/socket/unix", "the AF_UNIX peer credential test registers the AF_UNIX socket providers"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/inet", "io_uring socket tests boot a kernel with a root network namespace"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/socket/netstack", "io_uring socket tests open TCP sockets on a loopback netstack"},
+	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/fsimpl/sys", "io_uring identity tests open links of /sys/class/net"},
+	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/fsimpl/cgroupfs", "io_uring identity tests write the membership files of cgroup v1"},
+	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/tcpip/link/loopback", "io_uring identity tests add a named link to a netstack"},
+	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/tcpip/stack", "io_uring identity tests add a named link to a netstack"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/fsimpl/sockfs", "io_uring send tests wrap a mock socket in a sockfs dentry"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/socket/netlink", "io_uring release tests register AF_NETLINK sockets"},
 	{[]string{"pkg/sentry/syscalls/linux"}, "pkg/sentry/socket/netlink/route", "io_uring release tests open NETLINK_ROUTE sockets"},

@@ -37,6 +37,7 @@ static void report_result(const char *name, bool pass, const char *detail, bool 
 	printf("FAIL %s: %s\n", name, detail);
 }
 
+#if defined(__APPLE__)
 static bool check_virgl_context(char *detail, size_t detail_len)
 {
 	const uint32_t ctx_id = 1;
@@ -89,7 +90,7 @@ static bool check_virgl_context(char *detail, size_t detail_len)
 	}
 
 	struct stat st;
-	if (fstat(blob_fd, &st) != 0) {
+	if (confine_fstat(blob_fd, &st) != 0) {
 		snprintf(detail, detail_len, "fstat: %s", strerror(errno));
 		goto cleanup;
 	}
@@ -136,6 +137,7 @@ cleanup:
 	}
 	return ok;
 }
+#endif /* __APPLE__ */
 
 static bool check_watchdog_sample(char *detail, size_t detail_len)
 {
@@ -315,7 +317,7 @@ static bool check_virgl_resource(struct virgl_selftest_state *st,
 	}
 
 	struct stat fst;
-	if (fstat(res_fd, &fst) != 0) {
+	if (confine_fstat(res_fd, &fst) != 0) {
 		(void)close(res_fd);
 		snprintf(detail, detail_len, "fstat: %s", strerror(errno));
 		return false;
@@ -497,6 +499,10 @@ static void cleanup_virgl_selftest(struct virgl_selftest_state *st)
 
 int selftest_run(const struct bundle *b, uint32_t mode)
 {
+#if !defined(__APPLE__)
+	/* The VirGL-only Linux build has no Venus self-test that consumes b. */
+	(void)b;
+#endif
 	bool all_ok = true;
 	char detail[256];
 
@@ -524,7 +530,9 @@ int selftest_run(const struct bundle *b, uint32_t mode)
 		              check_virgl_fence(&vst, detail, sizeof(detail)), detail, &all_ok);
 
 		cleanup_virgl_selftest(&vst);
-	} else {
+	}
+#if defined(__APPLE__)
+	else {
 		int stages[VK_STAGE_COUNT];
 		uint64_t compile_ms = 0;
 		char err[256];
@@ -570,6 +578,7 @@ int selftest_run(const struct bundle *b, uint32_t mode)
 		detail[0] = '\0';
 		report_result("virgl-context", check_virgl_context(detail, sizeof(detail)), detail, &all_ok);
 	}
+#endif /* __APPLE__ */
 
 	detail[0] = '\0';
 	report_result("deny-fork",

@@ -52,9 +52,15 @@ func (s *Sandbox) applyHostLockdownWith(
 ) (hostlockdown.Status, error) {
 	recvMsgFDs := s.snapshotExtRecvMsgFDs()
 	devices := s.snapshotExtDevices()
+	if err := beginProcessLockdownApply(s); err != nil {
+		return hostlockdown.Status{}, err
+	}
 	st, installedBySelf, err := func() (hostlockdown.Status, bool, error) {
 		procLockdownMu.Lock()
-		defer procLockdownMu.Unlock()
+		defer func() {
+			endProcessLockdownApply()
+			procLockdownMu.Unlock()
+		}()
 
 		opts := s.lockdownOptions()
 		mapsFD := -1
@@ -111,16 +117,22 @@ func (s *Sandbox) applyHostLockdownWith(
 		return hostlockdown.Status{}, fmt.Errorf("gvx: extension host devices: %w", err)
 	}
 	warnDeviceLandlockV4(s.cfg.Warnings, weak, st.LandlockABI)
+	// The owner's apply succeeded and its grants are recorded. Release the
+	// reservation so later sandboxes observe the active process lockdown.
+	s.releaseProcessLockdownOwnership()
 	return st, nil
 }
 
 // buildSyscallFilterProgram assembles the single Linux seccomp program for a
 // Sandbox. When trapRule is non-empty, it sits between denyRules and Allow.
 // Non-exec mmap calls trap to SIGSYS, while MAP_DENYWRITE re-executions pass.
-func buildSyscallFilterProgram(rules, denyRules seccomp.SyscallRules, trapRule seccomp.RuleSet, seccompOpts seccomp.ProgramOptions) *seccomp.Program {
-	sets := []seccomp.RuleSet{
-		{Rules: denyRules},
+func buildSyscallFilterProgram(rules, denyRules seccomp.SyscallRules, trapRule seccomp.RuleSet, seccompOpts seccomp.ProgramOptions, recvMsgFDs []int) *seccomp.Program {
+	var sets []seccomp.RuleSet
+	if allow, protect := extensionSocketRules(recvMsgFDs); allow.Has(unix.SYS_RECVMSG) {
+		rules = rules.Copy().Merge(allow)
+		sets = append(sets, seccomp.RuleSet{Rules: protect, Action: seccomp.ReturnError.Code(uint16(unix.EPERM))})
 	}
+	sets = append(sets, seccomp.RuleSet{Rules: denyRules})
 	if trapRule.Rules.Size() > 0 {
 		sets = append(sets, trapRule)
 	}
@@ -192,9 +204,7 @@ func (s *Sandbox) syscallFilterWithMapsFD(mapsFD int) func() error {
 		rules.Merge(raceRuntimeRules())
 		rules.Merge(deviceRules)
 		rules.Merge(embedderRules(s.cfg, hostDirs, len(s.volumes) > 0 || s.rootVolume != nil))
-		if extFDs := s.snapshotExtRecvMsgFDs(); len(extFDs) > 0 {
-			rules.Merge(extensionSeccompRules(extFDs))
-		}
+		extFDs := s.snapshotExtRecvMsgFDs()
 		if helperPIDs := s.allLiveHelperPIDs(); len(helperPIDs) > 0 {
 			rules.Merge(helperChildSeccompRules(helperPIDs))
 		}
@@ -206,7 +216,7 @@ func (s *Sandbox) syscallFilterWithMapsFD(mapsFD int) func() error {
 			rules.Remove(unix.SYS_CLONE3)
 		}
 		install := func(trapRule seccomp.RuleSet) error {
-			return buildSyscallFilterProgram(rules, denyRules, trapRule, config.SeccompOptions(opt)).Install(nil)
+			return buildSyscallFilterProgram(rules, denyRules, trapRule, config.SeccompOptions(opt), extFDs).Install(nil)
 		}
 		if sealer, ok := s.plat.(deferredMmapSealer); ok {
 			if err := sealer.SealError(); err != nil {
@@ -602,20 +612,33 @@ func helperChildSeccompRules(helperPIDs []int) seccomp.SyscallRules {
 	return rules
 }
 
-// extensionSeccompRules allows SYS_RECVMSG pinned to each pre-opened extension
-// socketpair descriptor via seccomp.EqualTo. It never adds SYS_SENDMSG, because
-// seccomp cannot inspect SCM_RIGHTS payloads and must prevent descriptor leaks.
-func extensionSeccompRules(recvMsgFDs []int) seccomp.SyscallRules {
-	rules := seccomp.MakeSyscallRules(nil)
+// extensionSocketRules grants recvmsg and keeps the pre-opened socket in its
+// reserved slot for the life of the grant. The base rules deny dup2 and
+// close_range. Do not extend sendmsg: seccomp cannot inspect SCM_RIGHTS.
+func extensionSocketRules(recvMsgFDs []int) (allow, protect seccomp.SyscallRules) {
+	allow = seccomp.MakeSyscallRules(nil)
+	protect = seccomp.MakeSyscallRules(nil)
 	for _, fd := range recvMsgFDs {
 		if fd < 0 {
 			continue
 		}
-		rules.Add(unix.SYS_RECVMSG, seccomp.PerArg{
-			seccomp.EqualTo(uintptr(fd)),
+		allow.Add(unix.SYS_RECVMSG, seccomp.PerArg{seccomp.EqualTo(uintptr(fd))})
+
+		// Linux consumes only the low 32 bits of close and dup3 descriptors.
+		match := seccomp.MaskedEqual(math.MaxUint32, uintptr(fd))
+		protect.Add(unix.SYS_CLOSE, seccomp.PerArg{match})
+		protect.Add(unix.SYS_DUP3, seccomp.PerArg{seccomp.AnyValue{}, match})
+	}
+	if allow.Has(unix.SYS_RECVMSG) {
+		// The shared-memory importer queries seals on received memfds. The
+		// kernel assigns those descriptors independently of the socket slots.
+		allow.Add(unix.SYS_FCNTL, seccomp.PerArg{
+			seccomp.NonNegativeFD{},
+			seccomp.EqualTo(unix.F_GET_SEALS),
+			seccomp.EqualTo(0),
 		})
 	}
-	return rules
+	return allow, protect
 }
 
 // statxSupported reports whether the host kernel implements statx(2).

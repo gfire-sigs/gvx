@@ -44,5 +44,5 @@ func timespecToStatxTimestamp(ts unix.Timespec) linux.StatxTimestamp {
 // isBlockError checks if an error is EAGAIN or EWOULDBLOCK.
 // If so, they can be transformed into linuxerr.ErrWouldBlock.
 func isBlockError(err error) bool {
-	return linuxerr.Equals(linuxerr.EAGAIN, err) || linuxerr.Equals(linuxerr.EWOULDBLOCK, err)
+	return err == unix.EAGAIN || err == unix.EWOULDBLOCK || err == linuxerr.EAGAIN
 }

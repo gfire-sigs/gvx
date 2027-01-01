@@ -234,7 +234,9 @@ const wireCancel = 7
 // an import.
 type dropServer struct {
 	t         *testing.T
+	following chan struct{} // closed after the client closes its first dumpsys connection
 	importing chan struct{} // closed after the first data of an import
+	ready     sync.Once
 
 	mu       sync.Mutex
 	requests []string  // the requests of a drop
@@ -254,7 +256,8 @@ func (s *dropServer) serve(c wireConn) {
 	defer c.Close()
 	c.SetDeadline(time.Now().Add(20 * time.Second))
 	expectBytes(s.t, c, []byte("GVX2"))
-	if _, _, err := c.next(); err != nil {
+	if h, _, err := c.next(); err != nil || h.Type != wireHello {
+		s.t.Errorf("the first frame has the type %d, error %v; want HELLO", h.Type, err)
 		return
 	}
 	c.send(wireHello, 0, 0, `{"ok":true,"version":2,"capabilities":["exec","fs.import","input.touch"]}`)
@@ -272,6 +275,15 @@ func (s *dropServer) serve(c wireConn) {
 			return
 		}
 		c.send(wireResponse, 0, h.Stream, `{"ok":true}`)
+		if strings.Contains(p, "dumpsys") {
+			c.exit("    mRotation=0 a\n")
+			if h, p, err := c.next(); err != io.EOF {
+				s.t.Errorf("after the rotation answer came the frame %+v with %q, error %v; want the end of the connection", h, p, err)
+				return
+			}
+			s.ready.Do(func() { close(s.following) })
+			return
+		}
 		s.answer(c, p)
 	}
 }
@@ -282,8 +294,6 @@ func (s *dropServer) answer(c wireConn, p string) {
 	case strings.Contains(p, "input.touch"):
 	case strings.Contains(p, "getprop"):
 		c.exit("1\n")
-	case strings.Contains(p, "dumpsys"):
-		c.exit("    mRotation=0 a\n")
 	case strings.Contains(p, "logcat"):
 		c.next() // the end of the input
 		c.exit("")
@@ -333,7 +343,7 @@ func TestCloseDuringDrop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &dropServer{t: t, importing: make(chan struct{})}
+	s := &dropServer{t: t, following: make(chan struct{}), importing: make(chan struct{})}
 	var served sync.WaitGroup
 	served.Go(func() {
 		for {
@@ -348,14 +358,23 @@ func TestCloseDuringDrop(t *testing.T) {
 	d := &fakeDesktop{g: &fakeGuest{}, panel: (&panelStarts{}).start}
 	var closed time.Time
 	d.run = func(d *fakeDesktop, _ ggwd.Handler) {
+		defer func() { closed = time.Now() }()
+		// The follower asks for the rotation only after logcat starts. Wait for
+		// that exchange to finish so closing cannot interrupt either handshake.
+		select {
+		case <-s.following:
+		case <-time.After(10 * time.Second):
+			t.Error("the follower did not finish its first rotation query in 10 s")
+			return
+		}
 		d.events <- ggwd.DropEvent{Files: droppedFiles{"a.txt", "b.txt"}}
 		select {
 		case <-s.importing:
 		case <-time.After(10 * time.Second):
 			t.Error("no import in 10 s")
+			return
 		}
 		d.events <- ggwd.DropEvent{Files: droppedFiles{"c.txt"}}
-		closed = time.Now()
 	}
 	v := d.viewer(t)
 	v.control = newViewer().control
@@ -373,8 +392,10 @@ func TestCloseDuringDrop(t *testing.T) {
 	if took > 15*time.Second {
 		t.Errorf("the viewer ended %v after the close, want at most 15s", took)
 	}
-	if s.canceled.Before(closed) {
-		t.Errorf("the client ended the import at %v, want a time after the close at %v", s.canceled, closed)
+	if s.canceled.IsZero() {
+		t.Error("the client did not send CANCEL for the import")
+	} else if s.canceled.Before(closed) {
+		t.Errorf("the client sent CANCEL at %v, want a time after the close at %v", s.canceled, closed)
 	}
 	clean := android.CleanImportsCommands()
 	want := []string{

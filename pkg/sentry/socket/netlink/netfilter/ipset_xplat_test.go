@@ -330,6 +330,9 @@ func TestIPSetCreateAddTestListDelete(t *testing.T) {
 	}
 	e := elems[0]
 	ipAttrs, _ := parseIPSetAttrs(e[ipsetAttrIP].value, 0, ipsetAttrIPAddrMax, nil)
+	if e[ipsetAttrIP].flags != nlaFNested || ipAttrs[ipsetAttrIPAddrV4].flags != 0 {
+		t.Errorf("IPv4 address flags: outer %#x, inner %#x", e[ipsetAttrIP].flags, ipAttrs[ipsetAttrIPAddrV4].flags)
+	}
 	if got := ipAttrs[ipsetAttrIPAddrV4].value; fmt.Sprint(got) != "[10 0 0 1]" {
 		t.Errorf("element address = %v", got)
 	}
@@ -551,6 +554,9 @@ func TestIPSetElementEncodings(t *testing.T) {
 	out = c.send(c.listReq("v6", 0))
 	e = nestedElements(t, out[0].attrs[ipsetAttrADT])[0]
 	ipAttrs, _ := parseIPSetAttrs(e[ipsetAttrIP].value, 0, ipsetAttrIPAddrMax, nil)
+	if e[ipsetAttrIP].flags != nlaFNested || ipAttrs[ipsetAttrIPAddrV6].flags != 0 {
+		t.Errorf("IPv6 address flags: outer %#x, inner %#x", e[ipsetAttrIP].flags, ipAttrs[ipsetAttrIPAddrV6].flags)
+	}
 	if got := ipAttrs[ipsetAttrIPAddrV6].value; fmt.Sprint(got) != fmt.Sprint(addr) {
 		t.Errorf("IPv6 element = %v", got)
 	}
@@ -567,6 +573,35 @@ func TestIPSetElementEncodings(t *testing.T) {
 		a.u8(ipsetAttrProto, 6)
 	})); errno != ipset.ErrProtocol {
 		t.Errorf("port without net byte order errno = %d, want the protocol error", errno)
+	}
+}
+
+func TestIPSetReplyAddressTypes(t *testing.T) {
+	c := newIPSetClient(t)
+	// The first four bytes alone cannot distinguish this IPv6 mask from IPv4.
+	mask := []byte{0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}
+	c.createSet("masked", "hash:ip", linux.AF_INET6, func(a *attrBuilder) {
+		a.nest(ipsetAttrBitmask, func() { a.put(ipsetAttrIPAddrV6|nlaFNetByteorder, mask) })
+	})
+	out := c.send(c.listReq("masked", ipset.FlagListHeader))
+	head, _ := parseIPSetAttrs(out[0].attrs[ipsetAttrData].value, 0, ipsetAttrCreateMax, nil)
+	inner, _ := parseIPSetAttrs(head[ipsetAttrBitmask].value, 0, ipsetAttrIPAddrMax, nil)
+	if got := inner[ipsetAttrIPAddrV6]; got.flags != 0 || fmt.Sprint(got.value) != fmt.Sprint(mask) {
+		t.Errorf("IPv6 bitmask = %+v, want plain IPv6 attribute with %v", got, mask)
+	}
+
+	c.createSet("pairs", "hash:ip,port,ip", linux.AF_INET, nil)
+	c.ok(c.elemReq(ipsetCmdAdd, addFlags(), "pairs", func(a *attrBuilder) {
+		putIP(a, ipsetAttrIP, addrV4(10, 0, 0, 1))
+		a.net16(ipsetAttrPort, 80)
+		a.u8(ipsetAttrProto, 6)
+		putIP(a, ipsetAttrIP2, addrV4(10, 0, 0, 2))
+	}))
+	out = c.send(c.listReq("pairs", 0))
+	e := nestedElements(t, out[0].attrs[ipsetAttrADT])[0]
+	inner, _ = parseIPSetAttrs(e[ipsetAttrIP2].value, 0, ipsetAttrIPAddrMax, nil)
+	if got := inner[ipsetAttrIPAddrV4]; got.flags != 0 || fmt.Sprint(got.value) != "[10 0 0 2]" {
+		t.Errorf("second address = %+v, want plain IPv4 attribute for 10.0.0.2", got)
 	}
 }
 

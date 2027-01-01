@@ -75,7 +75,7 @@ func applyHelperChildTestLockdown(cfg Config, helperPIDs []int) error {
 			if cgoBuild {
 				rules.Remove(unix.SYS_CLONE3)
 			}
-			return buildSyscallFilterProgram(rules, denyRules, seccomp.RuleSet{}, config.SeccompOptions(opt)).Install(nil)
+			return buildSyscallFilterProgram(rules, denyRules, seccomp.RuleSet{}, config.SeccompOptions(opt), nil).Install(nil)
 		},
 	})
 	return err

@@ -20,10 +20,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"z.gfire.dev/gvx/pkg/gvx"
 )
 
 const (
@@ -94,12 +97,72 @@ func parseEGLInfo(text string) map[string]string {
 	return out
 }
 
+// g3IsSaneVirglRendererName reports whether the guest GL_RENDERER value
+// matches the expected Mesa virgl renderer-name pattern on goos. This is a
+// renderer-name sanity check, not proof of hardware acceleration. Mesa virgl
+// reports "virgl (<host renderer>)"; that prefix is required on every host,
+// and the shared softwareRendererRE rejects known software Mesa/ANGLE renderer
+// names (llvmpipe, softpipe, lavapipe, or SwiftShader), including a software
+// virgl host whose name appears inside the parentheses. On darwin the host
+// renderer name must contain "Apple"; on linux the virgl prefix and rejection
+// of known software renderer names are the check. A software renderer with an
+// unlisted name passes. Other hosts run no G3 gate and report false.
+func g3IsSaneVirglRendererName(goos, renderer string) bool {
+	if !strings.HasPrefix(renderer, g3VirglRendererPrefix) {
+		return false
+	}
+	if softwareRendererRE.MatchString(renderer) {
+		return false
+	}
+	switch goos {
+	case "darwin":
+		return strings.Contains(renderer, "Apple")
+	case "linux":
+		return true
+	default:
+		return false
+	}
+}
+
+// g3RunOutput returns the guest standard output and the tail of the Sentry log
+// for failure diagnostics.
+func g3RunOutput(res gpuRunResult) string {
+	logTail := ""
+	if data, err := os.ReadFile(res.log); err != nil {
+		logTail = fmt.Sprintf("read log: %v", err)
+	} else {
+		logTail = tail(string(data), 40)
+	}
+	return fmt.Sprintf("stdout:\n%s\nlog %s tail:\n%s", res.stdout, res.log, logTail)
+}
+
+// g3GuestExitError returns the failure message when a G3 guest run did not
+// exit 0. Both the control and virgl guest runs require a zero exit even when
+// every PASS marker is present. The message keeps the guest stdout and Sentry
+// log tail for failure diagnostics.
+func g3GuestExitError(name string, res gpuRunResult) string {
+	if res.code == 0 {
+		return ""
+	}
+	return fmt.Sprintf("%s guest exited %d, want 0; %s", name, res.code, g3RunOutput(res))
+}
+
+// g3Backend returns the explicit rungv backend of a G3 run. Linux G3 selects
+// kvm; darwin keeps the default auto resolution to hvf.
+func g3Backend() string {
+	if runtime.GOOS == "linux" {
+		return string(gvx.PlatformKVM)
+	}
+	return ""
+}
+
 // runG3 runs g3.sh once and returns its GVX-G3 and GVX-GL values.
 func runG3(t *testing.T, art, name, mode, expect string) (g3, gl map[string]string, outDir string, res gpuRunResult) {
 	t.Helper()
 	runDir, out := newGPURunDir(t, art, name)
 	res = runGPUGuest(t, runDir, gpuRun{
 		mode:      mode,
+		backend:   g3Backend(),
 		image:     g1Image,
 		net:       "nat",
 		workspace: g1Workspace(t),
@@ -117,16 +180,38 @@ func runG3(t *testing.T, art, name, mode, expect string) (g3, gl map[string]stri
 	return g3, gl, out, res
 }
 
+// requireG3Gate skips TestE2EGateGPUOpenGL unless the user opted in and the
+// host can run the G3 virgl GL gate. G3 is the one hardware GPU gate that also
+// runs on Linux: darwin/arm64 with hvf (as before) and linux/amd64 or
+// linux/arm64 with the explicit kvm backend, /dev/kvm access, and a host DRM
+// render node. The Venus and macOS-only gates keep requireGPUGate. The rungvx
+// run keeps the host and Sentry lockdown at its default (see runGPUGuest and
+// rungvArgs); this gate adds no lockdown-disabling flag.
+func requireG3Gate(t *testing.T) {
+	t.Helper()
+	requireGPUOptIn(t)
+	if !gpuModeEnabled("virgl") {
+		t.Skipf("virgl not in %s", gpuModesEnv)
+	}
+	switch {
+	case runtime.GOOS == "darwin" && runtime.GOARCH == "arm64":
+		requireAutoPlatform(t) // hvf
+	case runtime.GOOS == "linux" && (runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64"):
+		requireBackend(t, gateBackend{"kvm", gvx.PlatformKVM})
+	default:
+		t.Skipf("G3 needs darwin/arm64 or linux/{amd64,arm64}, not %s/%s", runtime.GOOS, runtime.GOARCH)
+	}
+	requireGPURendererPath(t)
+	requireRegistry(t)
+}
+
 // TestE2EGateGPUOpenGL is gate G3: unmodified Mesa virgl in a Debian trixie
 // guest finds the virtual render node, reports the host GPU through eglinfo
 // and GL_RENDERER, and passes surfaceless GLES 3.0 framebuffer, shader,
 // scissor, texture, and readback checks. The control run uses llvmpipe with
 // -gpu=off so a failure of the virgl run isolates the GPU path.
 func TestE2EGateGPUOpenGL(t *testing.T) {
-	requireGPUGate(t)
-	if !gpuModeEnabled("virgl") {
-		t.Skipf("virgl not in %s", gpuModesEnv)
-	}
+	requireG3Gate(t)
 	art := gpuArtifactDir(t, "g3")
 	start := time.Now()
 	rec := g3Record{
@@ -168,6 +253,9 @@ func TestE2EGateGPUOpenGL(t *testing.T) {
 		rec.Control = g3
 		control = g3
 		rec.KD1["control"] = scanGPULog(t, res.log).KD1
+		if msg := g3GuestExitError("control", res); msg != "" {
+			fail(t, "%s", msg)
+		}
 		if !strings.Contains(res.stdout, "GVX-G3 step=apt") {
 			fail(t, "control guest did not start (rungv exit %d): %s", res.code, rungvError(res.log))
 			t.FailNow()
@@ -204,12 +292,15 @@ func TestE2EGateGPUOpenGL(t *testing.T) {
 		for _, r := range scan.Refused {
 			t.Logf("refused ioctl: %s nr %s cmd %s: %s (files %d)", r.Name, r.Nr, r.Cmd, r.Error, r.Files)
 		}
+		if msg := g3GuestExitError("virgl", res); msg != "" {
+			fail(t, "%s", msg)
+		}
 		if !strings.Contains(res.stdout, "GVX-G3 step=apt") {
 			fail(t, "virgl guest did not start (rungv exit %d): %s", res.code, rungvError(res.log))
 			t.FailNow()
 		}
 		if !strings.Contains(res.stdout, "GVX-G3 done") {
-			fail(t, "g3.sh did not finish (rungv exit %d); stdout:\n%s", res.code, res.stdout)
+			fail(t, "g3.sh did not finish (rungv exit %d); %s", res.code, g3RunOutput(res))
 		}
 		virgl, virglGL, virglOut = g3, gl, out
 	})
@@ -233,10 +324,12 @@ func TestE2EGateGPUOpenGL(t *testing.T) {
 			}
 		}
 		renderer := virglGL["gl_renderer"]
-		lower := strings.ToLower(renderer)
-		if !strings.HasPrefix(renderer, g3VirglRendererPrefix) || !strings.Contains(renderer, "Apple") ||
-			strings.Contains(lower, "llvmpipe") || strings.Contains(lower, "softpipe") {
-			fail(t, "gl_renderer = %q, want prefix %q containing Apple without llvmpipe or softpipe", renderer, g3VirglRendererPrefix)
+		if !g3IsSaneVirglRendererName(runtime.GOOS, renderer) {
+			if runtime.GOOS == "darwin" {
+				fail(t, "gl_renderer = %q, want renderer name with prefix %q containing Apple and no known software renderer", renderer, g3VirglRendererPrefix)
+			} else {
+				fail(t, "gl_renderer = %q, want renderer name with prefix %q and no known software renderer (sanity check, not a hardware guarantee)", renderer, g3VirglRendererPrefix)
+			}
 		}
 		if !strings.HasPrefix(virglGL["gl_version"], "OpenGL ES 3.") {
 			fail(t, "gl_version = %q, want prefix %q", virglGL["gl_version"], "OpenGL ES 3.")
@@ -296,6 +389,28 @@ Device #0:
 OpenGL ES profile renderer: device-should-not-appear
 `
 
+func TestG3GuestExitErrorRejectsPassMarkerWithNonzeroExit(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "sentry.log")
+	log := "outside tail\n" + strings.Repeat("earlier line\n", 40) + "sentry log tail\n"
+	if err := os.WriteFile(logPath, []byte(log), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res := gpuRunResult{code: 1, stdout: "GVX-GL result=PASS\nGVX-G3 done\n", log: logPath}
+	msg := g3GuestExitError("virgl", res)
+	for _, want := range []string{"virgl guest exited 1, want 0", res.stdout, logPath, "sentry log tail"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("failure diagnostic = %q, want substring %q", msg, want)
+		}
+	}
+	if strings.Contains(msg, "outside tail") {
+		t.Errorf("failure diagnostic included log lines outside the tail: %q", msg)
+	}
+	res.code = 0
+	if msg := g3GuestExitError("virgl", res); msg != "" {
+		t.Errorf("diagnostic for successful guest exit = %q, want empty", msg)
+	}
+}
+
 // TestParseEGLInfoSurfaceless verifies that parseEGLInfo extracts only keys
 // from the Surfaceless platform section and ignores GBM and Device sections.
 func TestParseEGLInfoSurfaceless(t *testing.T) {
@@ -327,5 +442,41 @@ func TestParseEGLInfoMissingSection(t *testing.T) {
 	got := parseEGLInfo("GBM platform:\nEGL API version: 1.5\n")
 	if len(got) != 0 {
 		t.Fatalf("parseEGLInfo(missing section) = %v, want empty map", got)
+	}
+}
+
+// TestG3IsSaneVirglRendererName covers the platform-specific renderer-name
+// sanity check of gate G3: Apple is required on darwin only, while linux
+// accepts a virgl renderer name and rejects known software renderer names
+// such as llvmpipe and softpipe.
+func TestG3IsSaneVirglRendererName(t *testing.T) {
+	tests := []struct {
+		name     string
+		goos     string
+		renderer string
+		want     bool
+	}{
+		{"darwin apple m1", "darwin", "virgl (Apple M1 Ultra)", true},
+		{"darwin apple m3", "darwin", "virgl (Apple M3 Max)", true},
+		{"darwin non-apple host", "darwin", "virgl (AMD Radeon Pro)", false},
+		{"darwin llvmpipe host", "darwin", "virgl (llvmpipe (LLVM 19.1.7))", false},
+		{"darwin softpipe host", "darwin", "virgl (softpipe)", false},
+		{"darwin bare llvmpipe", "darwin", "llvmpipe (LLVM 19.1.7, 256 bits)", false},
+		{"darwin empty", "darwin", "", false},
+		{"linux amd host", "linux", "virgl (AMD Radeon RX 7900 XTX (radeonsi, navi31, LLVM 19.1.7))", true},
+		{"linux intel host", "linux", "virgl (Intel(R) UHD Graphics 770 (ADL-S GT1))", true},
+		{"linux llvmpipe host", "linux", "virgl (llvmpipe (LLVM 19.1.7, 256 bits))", false},
+		{"linux softpipe host", "linux", "virgl (softpipe)", false},
+		{"linux bare llvmpipe", "linux", "llvmpipe (LLVM 19.1.7, 256 bits)", false},
+		{"linux no virgl prefix", "linux", "AMD Radeon RX 7900 XTX (radeonsi)", false},
+		{"linux empty", "linux", "", false},
+		{"windows virgl host", "windows", "virgl (some host GPU)", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := g3IsSaneVirglRendererName(tc.goos, tc.renderer); got != tc.want {
+				t.Errorf("g3IsSaneVirglRendererName(%q, %q) = %v, want %v", tc.goos, tc.renderer, got, tc.want)
+			}
+		})
 	}
 }

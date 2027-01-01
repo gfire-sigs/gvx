@@ -248,7 +248,7 @@ func (t *Task) enterCgroupLocked(c Cgroup) {
 
 // +checklocks:t.mu
 func (t *Task) enterCgroupIfNotYetLocked(c Cgroup) {
-	if _, ok := t.cgroups[c]; ok {
+	if _, found := t.findCgroupWithMatchingHierarchyLocked(c); found {
 		return
 	}
 	t.enterCgroupLocked(c)

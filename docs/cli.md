@@ -118,7 +118,7 @@ Use these subcommands to pull, push, inspect, tag, archive, and remove local OCI
 | `rmi` | Remove an image tag or delete an unreferenced image. |
 | `save` | Export cached images to an OCI and `docker save` tar archive. |
 | `load` | Import images from a tar archive (`-keep-blobs` retains original compressed blobs). |
-| `image` | Group command for `ls`, `pull`, `push`, `rm`, `inspect`, `tag`, `save`, `load`, and `prune`. |
+| `image` | Group command for `ls`, `pull`, `push`, `rm`, `inspect`, `tag`, `append`, `save`, `load`, and `prune`. |
 | `login` | Authenticate and store registry credentials in Docker config. |
 | `logout` | Remove stored registry credentials. |
 
@@ -212,7 +212,7 @@ These flags configure execution backends, volumes, host lockdown, networking lim
 | `-platform BACKEND` | Legacy alias for `--backend` without a slash; values with a slash select image platform. |
 | `-allow-unconfined-systrap` | Allow Windows `--backend=auto` fallback to `systrap` when `whpx` is unavailable (trusted workloads only). |
 | `-io-uring` | Enable the experimental in-Sentry `io_uring` engine (default off). |
-| `-gpu MODE` | Enable optional virtio-gpu (`off`, `venus`, or `virgl`; requires a `-tags ext_gpu` build on macOS 26+ `arm64`, or `virgl` on Windows with `whpx`, Section 4.15). |
+| `-gpu MODE` | Enable optional virtio-gpu (`off`, `venus`, or `virgl`; requires a `-tags ext_gpu` build). macOS 26+ `arm64` with `hvf` supports `venus` and `virgl`. Windows (`amd64`/`arm64`) with `whpx` and Linux (`amd64`/`arm64`) with explicit `kvm` support `virgl` only. Section 4.15. |
 | `-gpu-renderer PATH` | Select the `gvx-gpu-renderer` binary for `-gpu=venus` or `-gpu=virgl` (overrides `GVX_GPU_RENDERER`). |
 | `-gpu-memory-limit SIZE` | Cap imported GPU shared memory per sandbox (for example `512m` or `2g`; requires `-gpu`). |
 | `--gpus all` | Pass the host NVIDIA GPUs to the guest through nvproxy (requires a Linux build with `-tags ext_nvproxy,nvproxy` or `-tags ext_all,nvproxy`, Section 4.17). |
@@ -378,7 +378,7 @@ Control commands accept `-S`/`--control-socket SPEC` (`GVX_CONTROL_SOCKET`), `-n
 | `net-policy` | `rungvx net-policy get` and `rungvx net-policy replace --file FILE`. |
 | `port` / `port-forward` | `rungvx port <ls\|add\|rm>` (needs `--dynamic-ports` or `--auto-publish`) and `rungvx port-forward` (`pf`, tunnels over `net.dial`). |
 | `unix-forward` | `rungvx unix-forward [--replace] GUEST_PATH=HOST_SOCKET[,uid=N,gid=N,mode=0600]` (`uf`). |
-| `mount` | `rungvx mount <ls\|add\|remount\|rm\|serve>`. `mount serve HOST:GUEST` serves a pinned path via `rpcfs` with `inotify`. |
+| `mount` | `rungvx mount <ls\|add\|remount\|rm\|serve>`. `mount serve HOST:GUEST` serves a pinned path via `rpcfs` with `inotify`. Its flags `-uid N`, `-gid N`, and `-umask OCTAL` set the owner and the permission bits that the guest sees. They change no host file, but a `chmod` in the guest does. With `--exit-on-stdin-close`, the server stops serving this mount when standard input closes. Give `HOST` and `GUEST` as two arguments when a path has a colon. |
 | `status`, `stats`, `top`, `dmesg`, `events`, `kill`, `stop`, `ping`, `debug` | Inspect state, stream counters or logs, send signals, stop PID 1, or set verbosity. |
 
 ### 4.13 NAT Bandwidth Limits
@@ -409,7 +409,7 @@ Rules evaluate first-match, unreadable fields fail closed, and `-net=nat,isolate
 
 ### 4.15 GPU Extension (`-tags ext_gpu`)
 
-Download the prebuilt `rungvx-<VERSION>-darwin-arm64-ext.tar.gz` archive (alongside `gvx-gpu-renderer-<VERSION>-darwin-arm64.tar.gz`) from GitHub Releases, or build `ext/cmd/rungvx` with `-tags ext_gpu` (or `-tags ext_all`), to include `-gpu=venus` and `-gpu=virgl`. On macOS, both active modes require Apple Silicon (`darwin/arm64`), macOS 26 or later, the `hvf` backend, and `gvx-gpu-renderer`. On Windows (`windows/amd64` and `windows/arm64`), only `-gpu=virgl` runs, on the `whpx` backend, and it needs `gvx-gpu-renderer` too. On Windows, `-gpu=venus` and the `systrap` backend fail with a platform error. `--backend=auto` works when it resolves to `whpx`. Confirm support with `rungvx version -V`, which prints `extension gpu: modes=venus,virgl`. That line lists the modes of the build, not the modes that the host accepts.
+Download the prebuilt `rungvx-<VERSION>-darwin-arm64-ext.tar.gz` archive (alongside `gvx-gpu-renderer-<VERSION>-darwin-arm64.tar.gz`) from GitHub Releases, or build `ext/cmd/rungvx` with `-tags ext_gpu` (or `-tags ext_all`), to include `-gpu=venus` and `-gpu=virgl`. On macOS, both active modes require Apple Silicon (`darwin/arm64`), macOS 26 or later, the `hvf` backend, and `gvx-gpu-renderer`. On Windows (`windows/amd64` and `windows/arm64`), only `-gpu=virgl` runs, on the `whpx` backend, and it needs `gvx-gpu-renderer` too. On Windows, `-gpu=venus` and the `systrap` backend fail with a platform error. `--backend=auto` works when it resolves to `whpx`. On Linux (`linux/amd64` and `linux/arm64`), only `-gpu=virgl` runs, on `kvm` with usable `/dev/kvm`. Pass `--backend=kvm` explicitly; `--backend=auto` resolves to `systrap` on Linux and is rejected for GPU, and `-gpu=venus` or any other backend fails with a platform error. The separate `gvx-gpu-renderer` worker is located by `-gpu-renderer` or `GVX_GPU_RENDERER`, and it is the only process that opens the host render node (`/dev/dri/renderD128` by default; see `GVX_GPU_RENDER_NODE`). The Sentry receives no host render-node or device grant. Confirm support with `rungvx version -V`, which prints `extension gpu: modes=venus,virgl`. That line lists the modes of the build, not the modes that the host accepts.
 
 | Rule | Behavior |
 | :--- | :--- |
@@ -425,6 +425,9 @@ Download the prebuilt `rungvx-<VERSION>-darwin-arm64-ext.tar.gz` archive (alongs
 | **Windows compiler limits** | The nested job holds one process with 1 GiB of committed memory. One compile try gets 5 s with a 15 s cumulative budget per `SUBMIT`. Timed-out compiles are not retried; unexpected compiler crashes retry once in a new process, and then the device records the failure. |
 | **Windows device loss** | The worker ends with exit code 8 when the host removes or resets the GPU device, and the error names `device lost`. The worker never opens a second device. |
 | **Windows memory cap** | Enforced by the Windows Job Object (`JOB_OBJECT_LIMIT_JOB_MEMORY`), Go's soft memory limit (`debug.SetMemoryLimit`), and render-node resource accounting. |
+| **Linux render node** | The worker opens one host DRM render node, `/dev/dri/renderD128` unless `GVX_GPU_RENDER_NODE` selects another. The client passes that variable through the scrubbed environment and otherwise inherits no host variable. The worker requires a real render node and rejects card nodes. See [component limits](components/gpu-extension.md#3-component-limits) for EGL/GBM admission. The Sentry never opens the node; its Linux grants allow renderer-socket descriptor receive and read-only memfd seal queries. |
+| **Linux confinement** | The worker disables core dumps and restricts DRM ioctls to descriptors for the selected render node. It exits if it cannot apply confinement before reading guest requests. See [GPU extension limits](components/gpu-extension.md#3-component-limits). |
+| **Linux worker build** | Build the C EGL/GBM VirGL worker with Meson and Ninja on `linux/amd64` or `linux/arm64`. See [`ext/workers/gpu-renderer/README.md`](../ext/workers/gpu-renderer/README.md) for dependencies, the pinned `virglrenderer` fetch, `meson test` verification, and `-gpu-renderer` wiring. |
 
 [GPU Path on Windows](android-guest.md#gpu-path-on-windows) gives the procedure for an Android guest, the limits of the Windows worker, and the measured runs.
 
@@ -532,9 +535,20 @@ The layer cache lives under `%LOCALAPPDATA%\gvx\cache\layers` (Windows), `~/Libr
 | `rungvx image inspect` (`inspect`) | Print JSON metadata array or evaluate `-f`/`--format`. |
 | `rungvx image rm` (`rmi`) | Untag or delete unreferenced layers and kept blobs (`-f` for multi-tagged IDs). |
 | `rungvx image tag` (`tag`) | Add a second reference to a cached image. |
+| `rungvx image append IMAGE LAYER NEW_IMAGE` | Create an image from a cached image and one more layer. `LAYER` is a tar archive or a folder (`-keep-blobs` supported). |
 | `rungvx image save` (`save`) | Write an OCI and `docker save` tar archive (offline when `-keep-blobs` retained all layers). |
 | `rungvx image load` (`load`) | Import images for the target architecture from a tar archive (`-keep-blobs` supported). |
 | `rungvx image prune [-a] [-f]` | Remove dangling (or all `-a`) images and orphan layers; report reclaimed bytes. |
+
+For `rungvx image append`, pass a regular tar file (plain, gzip or zstd) or a folder as `LAYER`. Keep the folder and the layer cache separate. Neither may contain the other, even through a path alias. The command stores symlinks inside the folder as links.
+
+| `LAYER` | Owner and mode in the new image |
+| :--- | :--- |
+| Folder: new files and new folders | Root owns them. Each one keeps its permission bits and its sticky bit, but not its setuid and setgid bits. On Windows, the mode is `0755`. |
+| Folder: folders that `IMAGE` also has | Each one keeps the owner, the mode, and the time from `IMAGE`. The command refuses a folder in place of a link or a file of `IMAGE`. |
+| Tar archive: each entry | It has the owner and the mode of the archive. A folder without an own entry belongs to root with the mode `0755`, also when `IMAGE` has that folder. |
+
+`rungvx save` and `rungvx push` need the original blobs of all layers of the new image. Use `-keep-blobs` for the pull of `IMAGE` and for `rungvx image append`.
 
 ### 6.2 Named Volumes (`rungvx volume`)
 
@@ -624,6 +638,10 @@ rungvx system df -v
 # Export and re-import an image archive
 rungvx save -o alpine.tar alpine:3.20
 rungvx load -i alpine.tar
+
+# Put the files of a folder above an image, without a Dockerfile
+rungvx image append alpine:3.20 ./rootfs my/alpine:tools
+rungvx run my/alpine:tools sh
 ```
 
 ---

@@ -338,6 +338,9 @@ type ioUringBootOptions struct {
 	// rootNetworkNamespace, when set, returns the root network namespace that
 	// Kernel.Init installs. The default kernel has no network stack.
 	rootNetworkNamespace func(userNS *auth.UserNamespace) *inet.Namespace
+
+	// Native Linux AIO must work independently of the optional ring engine.
+	disableIOUring bool
 }
 
 // ioUringBootOption sets one field of ioUringBootOptions.
@@ -372,7 +375,7 @@ func bootIOUringTestTask(t testing.TB, name string, opts ...ioUringBootOption) *
 
 	plat := &ioUringTestPlatform{}
 	k := &kernel.Kernel{Platform: plat}
-	k.IOUringEnabled = true
+	k.IOUringEnabled = !bootOpts.disableIOUring
 	k.SetMemoryFile(mf)
 
 	vdso, err := loader.PrepareVDSO(mf)

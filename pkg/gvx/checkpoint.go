@@ -895,6 +895,10 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 		return ctx.Err()
 	}
 
+	// RPCs waiting for a reconnect response can hold opMu for reading.
+	if err := s.checkRPCFSReconnectForSave(); err != nil {
+		return err
+	}
 	s.opMu.Lock()
 	opLocked := true
 	defer func() {
@@ -935,6 +939,10 @@ func (s *Sandbox) Checkpoint(ctx context.Context, opts CheckpointOptions) (retEr
 	}
 	if k == nil {
 		return errors.New("gvx: sandbox is not running")
+	}
+	// opMu excludes a reconnect starting after this check.
+	if err := s.checkRPCFSReconnectForSave(); err != nil {
+		return err
 	}
 	rpcQuiescers := s.rpcSaveQuiescers()
 	if s.activeExecCount() > 0 {
@@ -1279,6 +1287,10 @@ func (s *Sandbox) checkpointStreamRun(
 		return ctx.Err()
 	}
 
+	// RPCs waiting for a reconnect response can hold opMu for reading.
+	if err := s.checkRPCFSReconnectForSave(); err != nil {
+		return err
+	}
 	s.opMu.Lock()
 	opLocked := true
 	defer func() {
@@ -1315,6 +1327,10 @@ func (s *Sandbox) checkpointStreamRun(
 	}
 	if k == nil {
 		return errors.New("gvx: sandbox is not running")
+	}
+	// opMu excludes a reconnect starting after this check.
+	if err := s.checkRPCFSReconnectForSave(); err != nil {
+		return err
 	}
 	rpcQuiescers := s.rpcSaveQuiescers()
 	if s.activeExecCount() > 0 {

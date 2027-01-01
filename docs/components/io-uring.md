@@ -311,10 +311,14 @@ Each request captures an identity at submit time, which also satisfies `IORING_F
 | Memory manager | `Task.MemoryManager()` | `IncUsers` for worker and wait requests | At completion (`DecUsers`). |
 | File table | `Task.FDTable()` | `IncRef` for worker and SQPOLL requests | At completion. |
 | Root, working directory, mount namespace | `Task.FSContext()` | `IncRef` for path opcodes | At completion. |
+| Cgroup namespace | `Task.GetCgroupNamespace()` | Reference | At completion. |
+| Thread group | `Task.ThreadGroup()` | Pointer | With the request. |
 | Resource limits | `Task.ThreadGroup().Limits()` | Pointer | With the request. |
 | Futex manager | `Task.Futex()` | Pointer | With the request. |
 
-The worker context implements `context.Context` and `context.Blocker`. `Value` returns the captured credentials, root, working directory, mount namespace, PID, UTS, IPC, and network namespaces, and limits, and delegates kernel-wide keys to `Kernel.SupervisorContext()`. `CtxCanTrace` returns `false` off-task, so `/proc/[pid]` files that require a ptrace decision fail on SQPOLL and `IOSQE_ASYNC` paths. It never reads the owner task, so a worker survives owner exit. `Block`, `BlockOn`, and `BlockWithTimeout` return `linuxerr.ErrInterrupted` when the request is cancelled, so a FIFO open or a blocked `rpcfs` call stops on cancellation. They also return it after a checkpoint quiesce interrupts the worker softly (Section 9.2).
+The worker context implements `context.Context` and `context.Blocker`. `Value` returns the captured credentials, root, working directory, mount namespace, PID, UTS, IPC, network, and cgroup namespaces, thread group, and limits, and delegates kernel-wide keys to `Kernel.SupervisorContext()`. `CtxCanTrace` returns `false` off-task, so `/proc/[pid]` files that require a ptrace decision fail on SQPOLL and `IOSQE_ASYNC` paths. It never reads the owner task, so a worker survives owner exit. `Block`, `BlockOn`, and `BlockWithTimeout` return `linuxerr.ErrInterrupted` when the request is cancelled, so a FIFO open or a blocked `rpcfs` call stops on cancellation. They also return it after a checkpoint quiesce interrupts the worker softly (Section 9.2).
+
+Code that restricts a caller must not take a missing task for an unrestricted caller. A worker or poller context has no task, but it acts for a guest process. Such code reads the credentials and namespaces from the context, and the thread group from `kernel.CallerThreadGroup`. It refuses the operation when the context lacks the identity that the check needs. Only the supervisor context, which names no thread group, acts for the sandbox itself.
 
 A held memory manager keeps the address space alive after the owner exits or calls `execve`. Task work compares the request's memory manager with `Task.MemoryManager()` and completes a mismatched request with `ECANCELED`. The exec hooks in Section 3.6 also revoke requests before the descriptor table changes.
 

@@ -302,7 +302,7 @@ func (v *vmState) newSlabLocked() error {
 		return fmt.Errorf("hvf: allocate slab block: %w", err)
 	}
 	ipa := v.nextSlabIPA
-	if err := v.stage2.mapHost(uintptr(unsafe.Pointer(unsafe.SliceData(mem))), ipa, hostPageSize); err != nil {
+	if err := v.stage2.mapHost(uintptr(unsafe.Pointer(unsafe.SliceData(mem))), ipa, hostPageSize, true); err != nil {
 		return errors.Join(err, unix.Munmap(mem))
 	}
 	v.nextSlabIPA += hostPageSize
@@ -385,8 +385,12 @@ func (v *vmState) releaseMemory(u *regionUser) {
 // hvBackend is the stage2Backend of a real VM.
 type hvBackend struct{}
 
-func (hvBackend) mapHost(host uintptr, ipa uint64, size uintptr) error {
-	return hvVMMap(host, ipa, size, hvMemoryRead|hvMemoryWrite|hvMemoryExec)
+func (hvBackend) mapHost(host uintptr, ipa uint64, size uintptr, writable bool) error {
+	flags := uint64(hvMemoryRead | hvMemoryExec)
+	if writable {
+		flags |= hvMemoryWrite
+	}
+	return hvVMMap(host, ipa, size, flags)
 }
 
 func (hvBackend) unmapIPA(ipa uint64, size uintptr) error {
@@ -394,13 +398,11 @@ func (hvBackend) unmapIPA(ipa uint64, size uintptr) error {
 }
 
 // refusedMemory reports the code that Hypervisor.framework returns for every
-// memory region whose backing file was opened read-only. hv_vm_map returns
-// HV_ERROR for RWX, RX and R requests alike (probe on macOS 26: anonymous,
-// shared and private mappings of a read-write descriptor map, and a MAP_SHARED
-// PROT_READ mapping of an O_RDONLY descriptor does not). The EROFS layer
-// images take this path: the Sentry maps each image through a read-only
-// descriptor, and every guest file page (ELF text, libraries, read-only data)
-// arrives here. A missing entitlement returns the same code.
+// MAP_SHARED mapping of a descriptor that was opened read-only. hv_vm_map
+// returns HV_ERROR for RWX, RX and R requests alike (probe on macOS 26 and 27:
+// anonymous memory, both kinds of mapping of a read-write descriptor, and a
+// MAP_PRIVATE mapping of an O_RDONLY descriptor map). The EROFS layer images
+// use MAP_PRIVATE for this reason. A missing entitlement returns the same code.
 func (hvBackend) refusedMemory(err error) bool {
 	code, ok := hvCode(err)
 	return ok && code == hvErrGeneral

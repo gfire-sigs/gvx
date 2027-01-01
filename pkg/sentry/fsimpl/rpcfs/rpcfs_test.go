@@ -355,6 +355,70 @@ func setupRPCFSMount(t *testing.T, readOnly bool) (string, *localRootClient, *vf
 	return dir, client, &vfsObj, rootVD, ctx, creds
 }
 
+func TestRPCFSFirstRootAccess(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		attrs    *RootAttributes
+		readOnly bool
+		existing bool
+		wantErr  error
+	}{
+		{name: "projected group", attrs: &RootAttributes{Mode: linux.S_IFDIR | 0o770, UID: 1000, GID: 1023}},
+		{name: "no directory permissions", attrs: &RootAttributes{Mode: linux.S_IFDIR, UID: 1000, GID: 1023}, existing: true, wantErr: linuxerr.EACCES},
+		{name: "read-only mount", attrs: &RootAttributes{Mode: linux.S_IFDIR | 0o770, UID: 1000, GID: 1023}, readOnly: true, wantErr: linuxerr.EROFS},
+		{name: "legacy root", wantErr: linuxerr.EACCES},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			root, err := os.OpenRoot(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := newWatchTestClient(root)
+			defer client.Close()
+			client.rootAttrs = tc.attrs
+			ctx := gvcontext.Background()
+			var vfsObj vfs.VirtualFilesystem
+			if err := vfsObj.Init(ctx); err != nil {
+				t.Fatal(err)
+			}
+			defer vfsObj.Release(ctx)
+			fs, rootD, err := NewFilesystemWithOptions(ctx, &vfsObj, client, Options{ReadOnly: tc.readOnly})
+			if err != nil {
+				t.Fatal(err)
+			}
+			mnt := vfsObj.NewDisconnectedMount(fs, rootD, &vfs.MountOptions{ReadOnly: tc.readOnly})
+			fs.DecRef(ctx)
+			rootVD := vfs.MakeVirtualDentry(mnt, rootD)
+			defer rootVD.DecRef(ctx)
+
+			groupCreds := auth.NewUserCredentials(2000, 1023, nil, nil, auth.NewRootUserNamespace())
+			flags := uint32(linux.O_WRONLY | linux.O_CREAT | linux.O_EXCL)
+			hostFile := filepath.Join(dir, "file.txt")
+			if tc.existing {
+				if err := os.WriteFile(hostFile, nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
+				flags = linux.O_RDONLY
+			}
+			fd, err := vfsObj.OpenAt(ctx, groupCreds, &vfs.PathOperation{
+				Root: rootVD, Start: rootVD, Path: fspath.Parse("/file.txt"),
+			}, &vfs.OpenOptions{Flags: flags, Mode: 0o600})
+			if fd != nil {
+				fd.DecRef(ctx)
+			}
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("first OpenAt in mount root = %v, want %v", err, tc.wantErr)
+			}
+			_, err = os.Stat(hostFile)
+			wantFile := tc.existing || tc.wantErr == nil
+			if (wantFile && err != nil) || (!wantFile && !errors.Is(err, os.ErrNotExist)) {
+				t.Fatalf("stat host file = %v after OpenAt returned %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestRPCFSReadWriteAndDisconnectEIO(t *testing.T) {
 	_, client, vfsObj, rootVD, ctx, creds := setupRPCFSMount(t, false)
 	pop := func(p string) *vfs.PathOperation {
@@ -1429,6 +1493,24 @@ func (e *checkReadableEnv) assertGetDentryReadable(creds *auth.Credentials, path
 	}
 	if err != nil {
 		e.t.Fatalf("GetDentryAt(%q, CheckReadable=%t) = %v, want nil", path, checkReadable, err)
+	}
+}
+
+func TestRPCFSChmodKeepsProjectedRootPermissions(t *testing.T) {
+	env := setupMountedRPCFSForCheckReadable(t)
+	env.client.setMode(".", 0o700)
+	if err := env.vfsObj.SetStatAt(env.ctx, env.creds, &vfs.PathOperation{
+		Root: env.rootVD, Start: env.rootVD, Path: fspath.Parse("/mnt"),
+	}, &vfs.SetStatOptions{Stat: linux.Statx{Mask: linux.STATX_MODE, Mode: 0o777}}); err != nil {
+		t.Fatalf("chmod mount root: %v", err)
+	}
+
+	// A root Stat here would hide a stale permission cache.
+	unpriv := auth.NewUserCredentials(1000, 1000, nil, nil, env.creds.UserNamespace)
+	if err := env.vfsObj.MkdirAt(env.ctx, unpriv, &vfs.PathOperation{
+		Root: env.rootVD, Start: env.rootVD, Path: fspath.Parse("/mnt/denied"),
+	}, &vfs.MkdirOptions{Mode: 0o700}); !errors.Is(err, linuxerr.EACCES) {
+		t.Fatalf("mkdir under projected 0700 root after chmod 0777 = %v, want EACCES", err)
 	}
 }
 
