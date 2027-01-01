@@ -1067,6 +1067,12 @@ var boundaryRules = []importRule{
 		forbidden: append([]string{"pkg/sentry/kernel/*", "pkg/sentry/vfs/*", "pkg/sentry/platform/*"}, tier2UpperBans...),
 	},
 	{
+		pkg:       "pkg/sentry/selfmaps",
+		tier:      Tier2Sibling,
+		allowed:   []string{"pkg/gohacks"},
+		forbidden: append([]string{xSysWindows, "pkg/sentry/kernel/*", "pkg/sentry/platform/*"}, tier2UpperBans...),
+	},
+	{
 		pkg:       "pkg/sentry/platform",
 		tier:      Tier2Sibling,
 		allowed:   []string{xSysUnix, "pkg/context", "pkg/hostarch", "pkg/sentry/memmap"},
@@ -1081,7 +1087,7 @@ var boundaryRules = []importRule{
 	{
 		pkg:       "pkg/sentry/platform/kvm",
 		tier:      Tier2Sibling,
-		allowed:   []string{xSysUnix, "pkg/cpuid", "pkg/fd", "pkg/hostarch", "pkg/ring0", "pkg/ring0/pagetables", "pkg/seccomp", "pkg/sighandling"},
+		allowed:   []string{xSysUnix, "pkg/cpuid", "pkg/fd", "pkg/hostarch", "pkg/ring0", "pkg/ring0/pagetables", "pkg/seccomp", "pkg/sentry/selfmaps", "pkg/sighandling"},
 		forbidden: append([]string{"pkg/sentry/kernel/*", "pkg/sentry/vfs/*", "pkg/sentry/platform/whpx", "pkg/sentry/platform/hvf", "pkg/sentry/platform/systrap"}, tier2UpperBans...),
 	},
 	{
@@ -1344,6 +1350,7 @@ var boundaryExceptions = []importException{
 
 // boundaryTestExceptions apply to _test.go files only.
 var boundaryTestExceptions = []importException{
+	{[]string{"pkg/sentry/platform/systrap"}, "pkg/sentry/selfmaps", "stub placement tests use a borrowed process maps file"},
 	{[]string{"pkg/sentry/platform/kvm"}, "pkg/abi/linux", "arm64 trap tests check SIGILL metadata"},
 	{[]string{"pkg/sentry/platform/kvm"}, "pkg/context", "arm64 trap tests supply the task CPU profile"},
 	{[]string{"pkg/sentry/platform/kvm"}, "pkg/sentry/arch", "arm64 trap tests check guest register updates"},
@@ -1464,6 +1471,8 @@ var boundaryTestExceptions = []importException{
 	{[]string{"pkg/sentry/socket/netlink"}, "pkg/hostarch", "netlink kernel fixture maps scratch memory and encodes socket option values"},
 	{[]string{"pkg/sentry/socket/netlink"}, "pkg/sentry/arch", "netlink kernel fixture sets the host architecture for guest registers"},
 	{[]string{"pkg/sentry/socket/netstack"}, "pkg/sentry/arch", "interface address ioctl tests build the registers of a task"},
+	{[]string{"pkg/sentry/socket/netstack"}, "pkg/sentry/ktime", "the veth peer namespace inode needs a realtime clock"},
+	{[]string{"pkg/sentry/socket/netstack"}, "pkg/sentry/vfs", "cross-namespace veth tests pass a network namespace file descriptor"},
 	{[]string{"pkg/sentry/socket/netlink"}, "pkg/sentry/limits", "netlink kernel fixture sets process resource limits"},
 	{[]string{"pkg/sentry/socket/netlink"}, "pkg/sentry/usage", "netlink kernel fixture passes memory accounting to pgalloc.MemoryFile"},
 	{[]string{"pkg/sentry/socket/netlink"}, "pkg/sentry/vfs", "netlink kernel fixture mounts the root file system through the VFS"},

@@ -28,6 +28,7 @@ import (
 	"z.gfire.dev/gvx/pkg/ring0"
 	"z.gfire.dev/gvx/pkg/ring0/pagetables"
 	"z.gfire.dev/gvx/pkg/sentry/platform"
+	"z.gfire.dev/gvx/pkg/sentry/selfmaps"
 )
 
 type vCPUArchState struct {
@@ -56,7 +57,7 @@ const (
 	poolPCIDs = 128
 )
 
-func (m *machine) mapUpperHalf(pageTable *pagetables.PageTables) {
+func (m *machine) mapUpperHalf(_ *selfmaps.File, pageTable *pagetables.PageTables) {
 	// Stop one page short so the end address (addr + length) of the last
 	// upper-half page (0xfffffffffffff000) does not overflow a 64-bit uint.
 	// Leaving the top page unmapped here is fine: it only ever holds the
@@ -110,9 +111,9 @@ func (m *machine) mapUpperHalf(pageTable *pagetables.PageTables) {
 
 // archPhysicalRegions fills readOnlyGuestRegions and allocates separate
 // physical regions form them.
-func archPhysicalRegions(physicalRegions []physicalRegion) []physicalRegion {
+func archPhysicalRegions(maps *selfmaps.File, physicalRegions []physicalRegion) []physicalRegion {
 	rdRegions := []virtualRegion{}
-	if err := applyVirtualRegions(func(vr virtualRegion) bool {
+	if err := applyVirtualRegions(maps, func(vr virtualRegion) bool {
 		if excludeVirtualRegion(vr) {
 			return false // skip region.
 		}

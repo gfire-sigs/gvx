@@ -25,6 +25,7 @@ import (
 	"z.gfire.dev/gvx/pkg/hostsyscall"
 	"z.gfire.dev/gvx/pkg/log"
 	"z.gfire.dev/gvx/pkg/ring0"
+	"z.gfire.dev/gvx/pkg/sentry/selfmaps"
 )
 
 type region struct {
@@ -57,7 +58,7 @@ var physicalRegions []physicalRegion
 // physical mapping.
 //
 // Excluded and MMIO regions are returned.
-func fillAddressSpace() (specialRegions []specialVirtualRegion) {
+func fillAddressSpace(maps *selfmaps.File) (specialRegions []specialVirtualRegion) {
 	// We can cut vSize in half, because the kernel will be using the top
 	// half and we ignore it while constructing mappings. It's as if we've
 	// already excluded half the possible addresses.
@@ -70,7 +71,7 @@ func fillAddressSpace() (specialRegions []specialVirtualRegion) {
 	pSize -= reservedMemory
 
 	// Add specifically excluded regions; see excludeVirtualRegion.
-	if err := applyVirtualRegions(func(vr virtualRegion) bool {
+	if err := applyVirtualRegions(maps, func(vr virtualRegion) bool {
 		if excludeVirtualRegion(vr) {
 			specialRegions = append(specialRegions, specialVirtualRegion{
 				region:   vr.region,
@@ -188,7 +189,7 @@ func fillAddressSpace() (specialRegions []specialVirtualRegion) {
 	}
 	if current == 0 {
 		log.Warningf("Filling address space failed (VirtualAddressBits=%d PhysicalAddressBits=%d vSize=%#x pSize=%#x faultBlockSize=%#x required=%#x filled=%#x); last mmap errno: %v; VMAs:", ring0.VirtualAddressBits, ring0.PhysicalAddressBits, vSize, pSize, faultBlockSize, required, filled, lastMmapErrno)
-		err := applyVirtualRegions(func(vr virtualRegion) bool {
+		err := applyVirtualRegions(maps, func(vr virtualRegion) bool {
 			ps := "p"
 			if vr.shared {
 				ps = "s"
@@ -211,7 +212,7 @@ func fillAddressSpace() (specialRegions []specialVirtualRegion) {
 }
 
 // computePhysicalRegions computes physical regions.
-func computePhysicalRegions(specialRegions []specialVirtualRegion) (physicalRegions []physicalRegion) {
+func computePhysicalRegions(maps *selfmaps.File, specialRegions []specialVirtualRegion) (physicalRegions []physicalRegion) {
 	physical := uintptr(reservedMemory)
 	addValidRegion := func(virtual, length uintptr, mmio bool) {
 		if length == 0 {
@@ -257,7 +258,7 @@ func computePhysicalRegions(specialRegions []specialVirtualRegion) (physicalRegi
 	addValidRegion(lastSpecialEnd, ring0.MaximumUserAddress-lastSpecialEnd, false /* mmio */)
 
 	// Do arch-specific actions on physical regions.
-	physicalRegions = archPhysicalRegions(physicalRegions)
+	physicalRegions = archPhysicalRegions(maps, physicalRegions)
 
 	// Dump our all physical regions.
 	for _, r := range physicalRegions {
@@ -268,8 +269,8 @@ func computePhysicalRegions(specialRegions []specialVirtualRegion) (physicalRegi
 }
 
 // physicalInit initializes physical address mappings.
-func physicalInit() {
-	physicalRegions = computePhysicalRegions(fillAddressSpace())
+func physicalInit(maps *selfmaps.File) {
+	physicalRegions = computePhysicalRegions(maps, fillAddressSpace(maps))
 }
 
 // applyPhysicalRegions applies the given function on physical regions.

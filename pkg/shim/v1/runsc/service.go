@@ -1083,8 +1083,13 @@ func (g *GvisorTaskServer) Version(ctx context.Context, req *pb.VersionRequest) 
 	}
 	cmd := exec.CommandContext(ctx, command, "-version")
 	cmd.WaitDelay = 5 * time.Second
-	out, err := cmd.CombinedOutput()
+	// The shim's reaper reaps all of its children, so cmd must be waited for
+	// through the monitor.
+	out, err := runsccmd.CombinedOutput(cmd)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			err = fmt.Errorf("%w: %v", ctxErr, err)
+		}
 		return nil, fmt.Errorf("failed to get runsc version: %w, output: %s", err, string(out))
 	}
 	versionStr := strings.TrimSpace(string(out))

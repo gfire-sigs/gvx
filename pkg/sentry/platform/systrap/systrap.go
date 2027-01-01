@@ -348,7 +348,7 @@ func New(opts platform.Options) (*Systrap, error) {
 		initSleepTimeouts()
 
 		// Initialize the stub.
-		stubInit()
+		stubInit(opts.SelfMaps)
 		opts.StartupTimer.Reached("systrap stub initialized")
 
 		// Create the source process for the global pool. This must be

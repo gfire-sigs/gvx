@@ -101,6 +101,22 @@ func (FilesystemType) Release(ctx context.Context) {}
 
 // GetFilesystem implements vfs.FilesystemType.GetFilesystem.
 func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, source string, opts vfs.GetFilesystemOptions) (*vfs.Filesystem, *vfs.Dentry, error) {
+	k := kernel.KernelFromContext(ctx)
+	// Mounting sysfs requires CAP_SYS_ADMIN in the user namespace that owns
+	// the mounting task's network namespace. Sentry-internal mounts are exempt.
+	if !opts.InternalMount {
+		owner := k.RootNetworkNamespace().UserNamespace()
+		if t := kernel.TaskFromContext(ctx); t != nil {
+			if netns := t.GetNetworkNamespace(); netns != nil {
+				owner = netns.UserNamespace()
+				netns.DecRef(ctx)
+			}
+		}
+		if err := vfs.CheckMountCapability(ctx, creds, owner); err != nil {
+			return nil, nil, err
+		}
+	}
+
 	devMinor, err := vfsObj.GetAnonBlockDevMinor()
 	if err != nil {
 		return nil, nil, err
@@ -123,7 +139,6 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	fs.MaxCachedDentries = maxCachedDentries
 	fs.VFSFilesystem().Init(vfsObj, &fsType, fs)
 
-	k := kernel.KernelFromContext(ctx)
 	fsDirChildren := make(map[string]kernfs.Inode)
 	// Create an empty directory to serve as the mount point for cgroupfs when
 	// cgroups are available. This emulates Linux behaviour, see

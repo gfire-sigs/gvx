@@ -89,7 +89,7 @@ func New(deviceFile *fd.FD, config Config) (*KVM, error) {
 	// Ensure global initialization is done.
 	initIoeventfdMMIO()
 	globalOnce.Do(func() {
-		globalErr = updateGlobalOnce(int(fd))
+		globalErr = updateGlobalOnce(int(fd), config.SelfMaps)
 	})
 	if globalErr != nil {
 		return nil, globalErr
@@ -245,6 +245,7 @@ func (*constructor) New(opts platform.Options) (platform.Platform, error) {
 		StartupTimer:     opts.StartupTimer,
 		ParkFD:           opts.ParkFD,
 		TSCOffset:        opts.TSCOffset,
+		SelfMaps:         opts.SelfMaps,
 	})
 }
 

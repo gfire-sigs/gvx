@@ -17,12 +17,10 @@
 package kvm
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
 	"runtime"
-	"strconv"
 	gosync "sync"
 	"weak"
 
@@ -33,6 +31,7 @@ import (
 	"z.gfire.dev/gvx/pkg/ring0/pagetables"
 	"z.gfire.dev/gvx/pkg/seccomp"
 	"z.gfire.dev/gvx/pkg/sentry/platform/kvm/mmapfilter"
+	"z.gfire.dev/gvx/pkg/sentry/selfmaps"
 	"z.gfire.dev/gvx/pkg/sighandling"
 )
 
@@ -269,55 +268,14 @@ func physicalIntersections(vr region, regions []physicalRegion) []physicalSpan {
 	return out
 }
 
-func parseVirtualRegions(data []byte) ([]virtualRegion, error) {
-	var regions []virtualRegion
-	for len(data) > 0 {
-		var line []byte
-		if idx := bytes.IndexByte(data, '\n'); idx >= 0 {
-			line = data[:idx+1]
-			data = data[idx+1:]
-		} else {
-			line = data
-			data = nil
-		}
-		if len(line) == 0 {
-			continue
-		}
-		m := mapsLine.FindSubmatch(line)
-		if m == nil {
-			return nil, fmt.Errorf("badly formed /proc/self/maps line: %q", string(line))
-		}
-		start, err := strconv.ParseUint(string(m[1]), 16, 64)
-		if err != nil {
-			return nil, fmt.Errorf("bad start address in %q: %w", string(line), err)
-		}
-		end, err := strconv.ParseUint(string(m[2]), 16, 64)
-		if err != nil {
-			return nil, fmt.Errorf("bad end address in %q: %w", string(line), err)
-		}
-		if end < start {
-			return nil, fmt.Errorf("inverted range in %q", string(line))
-		}
-		offset, err := strconv.ParseUint(string(m[4]), 16, 64)
-		if err != nil {
-			return nil, fmt.Errorf("bad offset in %q: %w", string(line), err)
-		}
-		regions = append(regions, virtualRegion{
-			region: region{
-				virtual: uintptr(start),
-				length:  uintptr(end - start),
-			},
-			accessType: hostarch.AccessType{
-				Read:    m[3][0] == 'r',
-				Write:   m[3][1] == 'w',
-				Execute: m[3][2] == 'x',
-			},
-			shared:   m[3][3] == 's',
-			offset:   uintptr(offset),
-			filename: string(m[5]),
-		})
+func deferredRegion(m selfmaps.Mapping) virtualRegion {
+	return virtualRegion{
+		region:     region{virtual: m.Start, length: m.End - m.Start},
+		accessType: m.AccessType,
+		shared:     m.Shared,
+		offset:     m.Offset,
+		filename:   m.Name,
 	}
-	return regions, nil
 }
 
 func readAllFromProcMapsFD(mapsFD int) ([]byte, error) {
@@ -348,13 +306,14 @@ func (m *machine) readAndValidateMappedRegions(mapsFD int) ([]validatedRegion, e
 	if err != nil {
 		return nil, err
 	}
-	vregions, err := parseVirtualRegions(raw)
+	vregions, err := selfmaps.ParseSnapshot(raw)
 	if err != nil {
 		return nil, err
 	}
 
 	out := make([]validatedRegion, 0, len(vregions))
-	for _, vr := range vregions {
+	for _, mapping := range vregions {
+		vr := deferredRegion(mapping)
 		if excludeVirtualRegion(vr) || vr.filename == "[vsyscall]" {
 			continue
 		}

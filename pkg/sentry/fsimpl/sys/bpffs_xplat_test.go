@@ -67,7 +67,9 @@ func newSysfsEnv(t *testing.T) *sysfsEnv {
 	}
 	v.MustRegisterFilesystemType(sys.Name, sys.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true})
 	v.MustRegisterFilesystemType(sys.BPFName, sys.BPFFilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true})
-	mntns, err := v.NewMountNamespace(ctx, creds, "", sys.Name, &vfs.MountOptions{}, nil)
+	mntns, err := v.NewMountNamespace(ctx, creds, "", sys.Name, &vfs.MountOptions{
+		GetFilesystemOptions: vfs.GetFilesystemOptions{InternalMount: true},
+	}, nil)
 	if err != nil {
 		t.Fatalf("NewMountNamespace(sysfs): %v", err)
 	}
