@@ -169,8 +169,8 @@ func (n *node) readAtLocked(p []byte, off int64) (int, error) {
 				clear(p[done : done+span])
 			} else {
 				phys := int64(e.pbn(lblk))*blockSize + int64(within)
-				if _, err := n.v.hf.ReadAt(p[done:done+span], phys); err != nil {
-					return done, hostError(err)
+				if nr, err := n.v.hf.ReadAt(p[done:done+span], phys); err != nil {
+					return done + nr, hostError(err)
 				}
 			}
 		} else {
@@ -220,15 +220,6 @@ func (v *volume) hasHeld() bool {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return v.heldBlocksTotal > 0 || v.heldInodesTotal > 0 || v.punchingTotal > 0
-}
-
-// hasRoomFor reports whether the volume has free blocks for the given number
-// of data blocks and for the extent tree to grow by one block at each level. It
-// counts neither blocks that wait for a flush nor growth of the volume.
-func (v *volume) hasRoomFor(blocks uint64) bool {
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	return v.freeBlocksTotal >= v.heldBlocksTotal+v.punchingTotal+blocks+maxExtentDepth
 }
 
 // writeOnce writes as much of p at off as one mapping step allows. A back write
@@ -297,6 +288,14 @@ func (n *node) writeExtentsLocked(p []byte, off, end uint64, policy allocPolicy)
 	changed := !sameExtents(final, n.exts)
 	if err := n.installMappingPolicyLocked(final, plan.fresh, keep, policy); err != nil {
 		if cause == nil {
+			return 0, err
+		}
+		// The data allocation and its extent tree can both run out of
+		// space. Preserve a plain allocation error only if rollback worked.
+		if allocationFull(cause) && allocationFull(err) {
+			if cause == errSpaceHeld {
+				return 0, cause
+			}
 			return 0, err
 		}
 		return 0, errors.Join(cause, err)
@@ -488,15 +487,25 @@ func (n *node) goalLocked(fresh []extent, cur uint32) uint64 {
 	return 0
 }
 
+func allocationFull(err error) bool {
+	return err == linuxerr.ENOSPC || err == errSpaceHeld
+}
+
 // zeroEdges clears the first and the last block of a new extent when the write
 // range [start, end) covers that block only in part. The blocks in the
 // middle of the write get all their bytes from the write.
 func (n *node) zeroEdges(e extent, start, end uint64) error {
-	zero := make([]byte, blockSize)
-	for _, l := range []uint32{e.lblk, e.end() - 1} {
+	var zero []byte
+	for i, l := range [2]uint32{e.lblk, e.end() - 1} {
+		if i == 1 && l == e.lblk {
+			break
+		}
 		bs, be := uint64(l)*blockSize, uint64(l+1)*blockSize
 		if start <= bs && end >= be {
 			continue
+		}
+		if zero == nil {
+			zero = make([]byte, blockSize)
 		}
 		if _, err := n.v.hf.WriteAt(zero, int64(e.pbn(l))*blockSize); err != nil {
 			return hostError(err)

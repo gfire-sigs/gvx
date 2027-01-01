@@ -236,40 +236,49 @@ func (c *fileData) FlushLocked(start, end uint64) error {
 // base is the file offset of the chunk. A page that matches the file costs no
 // write, and the times of the file stay as they are for it. One write covers
 // adjacent pages that differ, because each write updates the extents of the
-// file. When space looks tight, it writes one page at a time, so that each page
-// can allocate its extent metadata before the next page uses more space. The
-// caller supplies cur, a buffer of chunkSize bytes.
+// file. The caller supplies cur, a buffer of chunkSize bytes.
 func (c *fileData) writeChunkLocked(ch *cacheChunk, base uint64, cur []byte, wrote *bool) error {
 	n := c.ino.n
-	k, err := n.readAt(cur[:chunkSize], int64(base))
-	if err != nil && !errors.Is(err, io.EOF) {
-		return err
+	k, readErr := n.readAt(cur[:chunkSize], int64(base))
+	if readErr == io.EOF {
+		return nil
+	}
+	if readErr != nil {
+		// Compare only complete pages before a failed read.
+		k -= k % blockSize
 	}
 	differs := func(off int) bool {
 		end := min(off+blockSize, k)
 		return !bytes.Equal(cur[off:end], ch.Buf[off:end])
 	}
 	most := chunkSize
-	if !n.v.hasRoomFor(chunkSize / blockSize) {
-		most = blockSize
-	}
 	for off := 0; off < k; {
 		if !differs(off) {
 			off += blockSize
 			continue
 		}
 		start := off
-		for off += blockSize; off < k && off-start < most && differs(off); off += blockSize {
+		// A partial EOF block may need zeroing before the data write. Do
+		// that only after the preceding full pages have reached the disk.
+		for off += blockSize; off+blockSize <= k && off-start < most && differs(off); off += blockSize {
 		}
 		w, err := n.writeBackAt(ch.Buf[start:min(off, k)], int64(base)+int64(start))
 		if w > 0 {
 			*wrote = true
 		}
 		if err != nil {
-			return err
+			// A joined allocation can leave no room for its extent tree.
+			// After rollback, let each page claim its own metadata first.
+			// Never retry a host I/O error or a failed rollback.
+			if w == 0 && off-start > blockSize && allocationFull(err) {
+				most = blockSize
+				off = start
+				continue
+			}
+			return errors.Join(err, readErr)
 		}
 	}
-	return nil
+	return readErr
 }
 
 // writeThrough copies bytes that a system call wrote to the engine into the

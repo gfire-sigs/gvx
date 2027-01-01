@@ -284,13 +284,81 @@ func TestMappedWriteBackJoinsAdjacentPages(t *testing.T) {
 		n.v.hf = n.v.hf.(*writeCounter).hostFile
 
 		wantBytes(t, "content after unmap", e.readFile("out"), want)
-		// The hole splits one chunk, and the new last block is cleared first.
-		if most := chunks + 2; writes > most {
+		// The hole splits one chunk. The partial last page is zeroed and
+		// written separately so it cannot preempt the preceding pages.
+		if most := chunks + 3; writes > most {
 			t.Errorf("the write-back made %d host writes, want at most %d", writes, most)
 		}
 		if got := len(n.exts); got != 2 {
 			t.Errorf("the file has %d extents, want 2", got)
 		}
+	})
+}
+
+func TestMappedWriteBackPartialEOFOnFullDisk(t *testing.T) {
+	for _, kind := range []string{"hole", "unwritten"} {
+		t.Run(kind, func(t *testing.T) {
+			forEachChunkMode(t, func(t *testing.T, e *env) {
+				const size = blockSize + 100
+				fd := e.mustOpen("tail", linux.O_CREAT|linux.O_RDWR)
+				defer fd.DecRef(e.ctx)
+				if kind == "hole" {
+					if err := fd.SetStat(e.ctx, vfs.SetStatOptions{Stat: linux.Statx{Mask: linux.STATX_SIZE, Size: size}}); err != nil {
+						t.Fatal(err)
+					}
+				} else if err := fd.Allocate(e.ctx, 0, 0, size); err != nil {
+					t.Fatal(err)
+				}
+				mp := e.mapFile(fd, 2*blockSize, true)
+				want := bytes.Repeat([]byte{0x71}, size)
+				mp.store(0, want)
+				n := e.nodeOf("tail")
+				host := n.v.hf
+				n.v.hf = &fullDisk{hostFile: host, room: blockSize}
+				mp.remove()
+				n.v.hf = host
+				if err := fd.Sync(e.ctx); !errors.Is(err, linuxerr.ENOSPC) {
+					t.Fatalf("sync = %v, want ENOSPC", err)
+				}
+				clear(want[blockSize:])
+				wantBytes(t, "prefix before partial EOF", e.readFile("tail"), want)
+			})
+		})
+	}
+}
+
+type failedComparison struct{ hostFile }
+
+func (f failedComparison) ReadAt(p []byte, off int64) (int, error) {
+	if len(p) <= blockSize {
+		return f.hostFile.ReadAt(p, off)
+	}
+	n, err := f.hostFile.ReadAt(p[:blockSize+15], off)
+	if err != nil {
+		return n, err
+	}
+	return n, linuxerr.EIO
+}
+
+func TestMappedWriteBackComparisonError(t *testing.T) {
+	forEachChunkMode(t, func(t *testing.T, e *env) {
+		const size = 2 * blockSize
+		e.writeFile("compare", make([]byte, size))
+		fd := e.mustOpen("compare", linux.O_RDWR)
+		defer fd.DecRef(e.ctx)
+		mp := e.mapFile(fd, size, true)
+		want := bytes.Repeat([]byte{0x39}, size)
+		mp.store(0, want)
+		n := e.nodeOf("compare")
+		host := n.v.hf
+		n.v.hf = failedComparison{host}
+		mp.remove()
+		n.v.hf = host
+		if err := fd.Sync(e.ctx); !errors.Is(err, linuxerr.EIO) {
+			t.Fatalf("sync = %v, want EIO", err)
+		}
+		clear(want[blockSize:])
+		wantBytes(t, "complete prefix before EIO", e.readFile("compare"), want)
 	})
 }
 
@@ -396,11 +464,19 @@ func wantNewMtime(t *testing.T, e *env, fd *vfs.FileDescription) {
 	}
 }
 
-// TestMappedWriteBackLeavesRoomForExtents writes back three adjacent pages to a
+// TestMappedWriteBackLeavesRoomForExtents writes back adjacent pages to a
 // volume with two free blocks. The first page overwrites a block. The second
 // needs both free blocks: one for its data and one for the first extent leaf of
 // the file. Data of the third page must not take the block of that leaf.
 func TestMappedWriteBackLeavesRoomForExtents(t *testing.T) {
+	for _, pages := range []int{3, 4} {
+		t.Run(fmt.Sprintf("pages=%d", pages), func(t *testing.T) {
+			testWriteBackExtentSpace(t, pages)
+		})
+	}
+}
+
+func testWriteBackExtentSpace(t *testing.T, pages int) {
 	const size = 10 * blockSize
 	d := newAuDrvCapped(t, tierNative, MinVolumeBytes)
 	e := d.e
@@ -431,7 +507,7 @@ func TestMappedWriteBackLeavesRoomForExtents(t *testing.T) {
 	}
 
 	mp := e.mapFile(fd, size, true)
-	mp.store(6*blockSize, bytes.Repeat([]byte{7}, 3*blockSize))
+	mp.store(6*blockSize, bytes.Repeat([]byte{7}, pages*blockSize))
 	setOldMtime(t, e, fd)
 	mp.remove()
 

@@ -214,6 +214,7 @@ func (fd *regularFD) pwrite(ctx context.Context, src usermem.IOSequence, offset 
 	}
 	// Try to reuse free space first, flush any held blocks on errSpaceHeld, and
 	// retry once with allocGrowHeld so concurrent churn does not fail with ENOSPC.
+	durable := fd.vfsfd.StatusFlags()&(linux.O_DSYNC|linux.O_SYNC) != 0 || opts.Flags&(linux.RWF_DSYNC|linux.RWF_SYNC) != 0
 	cur, pos := src, offset
 	var total int64
 	var werr error
@@ -234,6 +235,9 @@ func (fd *regularFD) pwrite(ctx context.Context, src usermem.IOSequence, offset 
 				if total > 0 {
 					d.fs.dev.AccountIO(ctx, blockdev.Write, uint64(total), 1)
 				}
+				if durable {
+					return 0, offset, toLinuxErr(serr)
+				}
 				return total, finalOff, toLinuxErr(serr)
 			}
 		}
@@ -243,10 +247,7 @@ func (fd *regularFD) pwrite(ctx context.Context, src usermem.IOSequence, offset 
 	if total > 0 {
 		d.fs.dev.AccountIO(ctx, blockdev.Write, uint64(total), 1)
 	}
-	if werr != nil {
-		return total, finalOff, toLinuxErr(werr)
-	}
-	durable := fd.vfsfd.StatusFlags()&(linux.O_DSYNC|linux.O_SYNC) != 0 || opts.Flags&(linux.RWF_DSYNC|linux.RWF_SYNC) != 0
+	// The syscall reports a successful prefix even when the rest did not fit.
 	if total > 0 && durable {
 		// Without a durable write the call cannot honour the sync flag, so it
 		// reports no progress, as Linux does for a failed generic_write_sync.
@@ -254,7 +255,7 @@ func (fd *regularFD) pwrite(ctx context.Context, src usermem.IOSequence, offset 
 			return 0, offset, err
 		}
 	}
-	return total, finalOff, nil
+	return total, finalOff, toLinuxErr(werr)
 }
 
 // pwriteGated writes in the operation gate. It returns the bytes that it wrote,
