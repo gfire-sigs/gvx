@@ -21,6 +21,7 @@ import (
 	"runtime"
 	"sync"
 	"testing"
+	"time"
 	"unsafe"
 )
 
@@ -71,6 +72,10 @@ type fakeBackend struct {
 	vpErr      func(index uint32) error
 	runErr     error
 	info       partitionInfo
+
+	// onRuntime returns the processor time that a virtual processor used. The
+	// default is 0.
+	onRuntime func(index uint32) (time.Duration, error)
 
 	// flushes counts the calls of flushProcessWriteBuffers.
 	flushes int
@@ -383,6 +388,13 @@ func (fb *fakeBackend) cancel(index uint32) error {
 	vp.cancels++
 	fb.cond.Broadcast()
 	return nil
+}
+
+func (fb *fakeBackend) runtime(index uint32) (time.Duration, error) {
+	if fb.onRuntime == nil {
+		return 0, nil
+	}
+	return fb.onRuntime(index)
 }
 
 func (fb *fakeBackend) flushProcessWriteBuffers() {

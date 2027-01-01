@@ -403,6 +403,7 @@ Components that use this text:
       Copyright 2022 The gVisor Authors.
       Copyright 2025 The gVisor Authors.
       Copyright 2024 The gVisor Authors.
+      Copyright 2027 The gVisor Authors.
       Copyright 2018 The containerd Authors.
       Copyright The containerd Authors.
       Copyright The runc Authors.

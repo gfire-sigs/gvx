@@ -104,6 +104,9 @@ type Platform struct {
 	vpCount int
 	info    partitionInfo
 
+	// busyLimit is the result of busyShare.
+	busyLimit int
+
 	// fsgsbase reports that amd64 guests run with CR4.FSGSBASE enabled so the
 	// stubs save and restore user FS_BASE and GS_BASE without hypervisor calls.
 	fsgsbase bool
@@ -149,18 +152,22 @@ type Platform struct {
 	counterCheckDue atomic.Bool
 
 	// mu guards the fields below and the busy flag of every vcpu. cond wakes
-	// Close when creating or busy clears. waitHead and waitTail form the FIFO
-	// handoff queue of goroutines blocked in acquireForAS, and waiters is its
-	// length.
-	mu       sync.Mutex
-	cond     *sync.Cond
-	vps      []*vcpu
-	freeIdx  []uint32
-	creating bool
-	closed   bool
-	waitHead *acquireWaiter
-	waitTail *acquireWaiter
-	waiters  int
+	// Close when creating or busy clears. Goroutines blocked in acquireForAS
+	// wait in queue for a processor, or in busyQueue for the share of the busy
+	// threads. waiters is the length of both. busyTurn reports that the next
+	// processor goes to busyQueue when both have waiters. busyRunning counts the
+	// processors that busy threads hold.
+	mu          sync.Mutex
+	cond        *sync.Cond
+	vps         []*vcpu
+	freeIdx     []uint32
+	creating    bool
+	closed      bool
+	queue       waitQueue
+	busyQueue   waitQueue
+	busyTurn    bool
+	waiters     int
+	busyRunning int
 
 	// closing mirrors closed for readers that hold no lock.
 	closing atomic.Bool
@@ -243,6 +250,27 @@ func checkHost(arm64 bool, f hostFeatures) error {
 	return nil
 }
 
+// defaultVPs returns the processor count of a partition on a host with cpus
+// processors. The platform creates a processor only when all others run.
+//
+// Each system call and each fault of a thread gives its processor back. With one
+// processor for each host processor, a few busy threads hold them all. Then
+// another thread waits for a clock tick at each of its system calls. So the
+// partition has more processors, and the host divides its time between them.
+//
+// The busy threads get only as many as the host has (acquireForAS). An unmap waits
+// until each processor of the address space leaves the guest. A processor leaves
+// it only while the host runs its thread, so many busy threads make an unmap slow.
+func defaultVPs(cpus int) int {
+	return min(4*max(cpus, 1), maxVPs)
+}
+
+// busyShare returns the number of processors that busy threads can use together.
+// It is not above cpus, the processor count of the host.
+func busyShare(cpus, processors int) int {
+	return min(max(cpus, 1), processors)
+}
+
 // newPlatform builds a platform on a backend. It closes the backend partition
 // on failure.
 func newPlatform(be backend, opts Options) (p *Platform, err error) {
@@ -257,7 +285,7 @@ func newPlatform(be backend, opts Options) (p *Platform, err error) {
 
 	vpCount := opts.processors
 	if vpCount <= 0 {
-		vpCount = min(max(runtime.NumCPU(), 1), maxVPs)
+		vpCount = defaultVPs(runtime.NumCPU())
 	}
 	cpuPABits := hostCPUPABits()
 	cfg := partitionConfig{
@@ -292,6 +320,7 @@ func newPlatform(be backend, opts Options) (p *Platform, err error) {
 		gpaBits:  gpaBits,
 		gpaEnd:   uint64(1) << gpaBits,
 	}
+	p.busyLimit = busyShare(runtime.NumCPU(), p.vpCount)
 	p.icGen.Store(1)
 	p.cond = sync.NewCond(&p.mu)
 	defer func() {
@@ -524,9 +553,10 @@ func (p *Platform) NewContext(_ pkgcontext.Context) platform.Context {
 	return newContext(p)
 }
 
-// ConcurrencyCount implements platform.Platform.ConcurrencyCount. It equals
-// the processor count of the partition.
-func (p *Platform) ConcurrencyCount() int { return p.vpCount }
+// ConcurrencyCount implements platform.Platform.ConcurrencyCount. Busy threads
+// wait for each other above this count, so the kernel preempts them then. Other
+// threads use the rest of the processors.
+func (p *Platform) ConcurrencyCount() int { return p.busyLimit }
 
 // SeccompInfo implements platform.Platform.SeccompInfo.
 func (*Platform) SeccompInfo() platform.SeccompInfo {

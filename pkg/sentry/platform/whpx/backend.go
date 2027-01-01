@@ -17,6 +17,7 @@ package whpx
 import (
 	"encoding/binary"
 	"errors"
+	"time"
 	"unsafe"
 )
 
@@ -65,6 +66,10 @@ type backend interface {
 	// cancel asks a running virtual processor to leave run. A cancel that
 	// arrives while the processor is not running ends the next run.
 	cancel(index uint32) error
+
+	// runtime returns the processor time that a virtual processor used. It also
+	// works while the processor runs.
+	runtime(index uint32) (time.Duration, error)
 
 	// flushProcessWriteBuffers makes every thread of the Sentry process pass a
 	// memory barrier. The threads that run Sentry code need it, because they

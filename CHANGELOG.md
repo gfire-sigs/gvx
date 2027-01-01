@@ -2,6 +2,10 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [Unreleased]
+
+- On Windows, guest threads that use much processor time no longer delay the system calls of other threads. A guest with more busy threads than host processors completes its system calls several times faster.
+
 ## [v0.46.10032026123100] - 2027-01-01
 
 This release tracks gVisor `release-20261231.0`.

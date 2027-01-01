@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -44,6 +45,7 @@ var (
 	procDeleteVirtualProcessor   = modWinHvPlatform.NewProc("WHvDeleteVirtualProcessor")
 	procRunVirtualProcessor      = modWinHvPlatform.NewProc("WHvRunVirtualProcessor")
 	procCancelRunVP              = modWinHvPlatform.NewProc("WHvCancelRunVirtualProcessor")
+	procGetVPCounters            = modWinHvPlatform.NewProc("WHvGetVirtualProcessorCounters")
 	procFlushProcessWriteBuffers = windows.NewLazySystemDLL("kernel32.dll").NewProc("FlushProcessWriteBuffers")
 	procGetVPRegisters           = modWinHvPlatform.NewProc("WHvGetVirtualProcessorRegisters")
 	procSetVPRegisters           = modWinHvPlatform.NewProc("WHvSetVirtualProcessorRegisters")
@@ -351,6 +353,19 @@ func (b *winBackend) run(index uint32, exit []byte) error {
 	}
 	return call(procRunVirtualProcessor, "WHvRunVirtualProcessor",
 		b.partition, uintptr(index), uintptr(unsafe.Pointer(&exit[0])), uintptr(size))
+}
+
+func (b *winBackend) runtime(index uint32) (time.Duration, error) {
+	// WHV_PROCESSOR_RUNTIME_COUNTERS holds the total time and the time in the
+	// hypervisor, in units of 100 ns.
+	var counters [2]uint64
+	var written uint32
+	if err := call(procGetVPCounters, "WHvGetVirtualProcessorCounters",
+		b.partition, uintptr(index), counterSetRuntime, uintptr(unsafe.Pointer(&counters)),
+		unsafe.Sizeof(counters), uintptr(unsafe.Pointer(&written))); err != nil {
+		return 0, err
+	}
+	return time.Duration(counters[0]) * 100, nil
 }
 
 func (b *winBackend) cancel(index uint32) error {

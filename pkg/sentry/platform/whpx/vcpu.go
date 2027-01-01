@@ -16,6 +16,7 @@ package whpx
 
 import (
 	"fmt"
+	"math"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -31,6 +32,11 @@ import (
 // again. A cancel that reaches a processor before it enters the guest ends
 // the next run, so the second kick only covers a lost cancel.
 const rekickInterval = 10 * time.Millisecond
+
+// busyTime is the processor time that a thread uses in the guest without a return
+// to the Sentry until it is busy. The time starts at the first clock tick, and an
+// interrupt does not end it.
+const busyTime = 10 * time.Millisecond
 
 // addrRange is the half-open range [start, end) of guest addresses.
 type addrRange struct{ start, end uint64 }
@@ -61,8 +67,14 @@ type vcpu struct {
 	xsaveLen     int
 	xsaveCurrent bool
 
-	// busy and fpOwner belong to Platform.mu.
+	// busy, holder, byBusy, start and fpOwner belong to Platform.mu. holder is the
+	// thread that acquireForAS gave the processor to. byBusy reports that this is
+	// a busy thread, and Platform.busyRunning counts it. start is the used
+	// processor time at the last call of startLocked.
 	busy    bool
+	holder  *Context
+	byBusy  bool
+	start   time.Duration
 	fpOwner *Context
 
 	// st is the architecture state that only the holder uses.
@@ -213,35 +225,41 @@ func (v *vcpu) kickAndWait() {
 	}
 }
 
-// acquireWaiter links a Context waiting for a virtual processor into Platform's
-// FIFO handoff queue. Queue linkage and queued belong to Platform.mu. Once a
-// wakeup unlinks the waiter (queued: true -> false) under Platform.mu, that
-// goroutine owns v and err exclusively until it signals ready.
+// waitQueue is a FIFO handoff queue. Its fields belong to Platform.mu.
+type waitQueue struct{ head, tail *acquireWaiter }
+
+// acquireWaiter links a Context waiting for a virtual processor into a queue of
+// the Platform. queue is nil outside the queues. Queue linkage and queue belong
+// to Platform.mu. Once a wakeup unlinks the waiter under Platform.mu, that
+// goroutine owns v and err exclusively until it signals ready. noCreate reports
+// that the host refused to create a processor for the Context.
 type acquireWaiter struct {
-	c      *Context
-	prev   *acquireWaiter
-	next   *acquireWaiter
-	queued bool
-	v      *vcpu
-	err    error
-	ready  chan struct{}
+	c     *Context
+	prev  *acquireWaiter
+	next  *acquireWaiter
+	queue *waitQueue
+	v     *vcpu
+	err   error
+	ready chan struct{}
+
+	noCreate bool
 }
 
-func (p *Platform) pushWaiterLocked(w *acquireWaiter) {
+func (p *Platform) pushWaiterLocked(q *waitQueue, w *acquireWaiter) {
 	if w.ready == nil {
 		w.ready = make(chan struct{}, 1)
 	}
 	w.v = nil
 	w.err = nil
-	w.prev = p.waitTail
+	w.prev = q.tail
 	w.next = nil
-	if p.waitTail != nil {
-		p.waitTail.next = w
+	if q.tail != nil {
+		q.tail.next = w
 	} else {
-		p.waitHead = w
+		q.head = w
 	}
-	p.waitTail = w
-	w.queued = true
+	q.tail = w
+	w.queue = q
 	p.waiters++
 }
 
@@ -249,21 +267,21 @@ func (p *Platform) unlinkWaiterLocked(w *acquireWaiter) {
 	if w.prev != nil {
 		w.prev.next = w.next
 	} else {
-		p.waitHead = w.next
+		w.queue.head = w.next
 	}
 	if w.next != nil {
 		w.next.prev = w.prev
 	} else {
-		p.waitTail = w.prev
+		w.queue.tail = w.prev
 	}
 	w.prev = nil
 	w.next = nil
-	w.queued = false
+	w.queue = nil
 	p.waiters--
 }
 
-func (p *Platform) popWaiterLocked() *acquireWaiter {
-	w := p.waitHead
+func (p *Platform) popWaiterLocked(q *waitQueue) *acquireWaiter {
+	w := q.head
 	if w != nil {
 		p.unlinkWaiterLocked(w)
 	}
@@ -271,7 +289,7 @@ func (p *Platform) popWaiterLocked() *acquireWaiter {
 }
 
 func (p *Platform) wakeWaiterLocked(w *acquireWaiter, err error) {
-	if !w.queued {
+	if w.queue == nil {
 		return
 	}
 	p.unlinkWaiterLocked(w)
@@ -281,23 +299,108 @@ func (p *Platform) wakeWaiterLocked(w *acquireWaiter, err error) {
 }
 
 func (p *Platform) wakeCreatorLocked() {
-	if p.closed || p.creating || len(p.freeIdx) == 0 || p.waitHead == nil {
+	if p.closed || p.creating || len(p.freeIdx) == 0 || p.queue.head == nil || p.queue.head.noCreate {
 		return
 	}
-	w := p.popWaiterLocked()
+	w := p.popWaiterLocked(&p.queue)
 	w.v = nil
 	w.err = nil
 	w.ready <- struct{}{}
 }
 
 func (p *Platform) wakeAllWaitersLocked(err error) {
-	for p.waitHead != nil {
-		w := p.popWaiterLocked()
-		w.v = nil
-		w.err = err
-		w.ready <- struct{}{}
+	for _, q := range []*waitQueue{&p.queue, &p.busyQueue} {
+		for q.head != nil {
+			p.wakeWaiterLocked(q.head, err)
+		}
 	}
 }
+
+// nextWaiterLocked removes the waiter that gets the next processor. The queues
+// take turns while the busy threads use less than their share, so each waiter
+// gets a processor after a limited number of calls.
+func (p *Platform) nextWaiterLocked() *acquireWaiter {
+	q := &p.queue
+	if p.busyQueue.head != nil && p.busyRunning < p.busyLimit && (p.busyTurn || q.head == nil) {
+		q = &p.busyQueue
+	}
+	p.busyTurn = q == &p.queue
+	return p.popWaiterLocked(q)
+}
+
+// takeLocked gives v to c.
+func (p *Platform) takeLocked(v *vcpu, c *Context) {
+	v.busy = true
+	v.holder = c
+	switch c.use.Load() {
+	case useCounted:
+		p.startLocked(v)
+	case useBusy:
+		p.markBusyLocked(v)
+	}
+}
+
+// startLocked starts to measure the processor time of v.
+func (p *Platform) startLocked(v *vcpu) {
+	v.start = math.MaxInt64
+	if used, err := p.be.runtime(v.index); err == nil {
+		v.start = used
+	}
+}
+
+// usedLocked returns the processor time of v since startLocked. It is 0 when the
+// host does not know the time.
+func (p *Platform) usedLocked(v *vcpu) time.Duration {
+	used, err := p.be.runtime(v.index)
+	if err != nil {
+		return 0
+	}
+	return max(used-v.start, 0)
+}
+
+// markBusyLocked counts v as the processor of a busy thread.
+func (p *Platform) markBusyLocked(v *vcpu) {
+	if !v.byBusy {
+		v.byBusy = true
+		p.busyRunning++
+	}
+}
+
+// countLocked counts the use of the thread c on v at a clock tick. It counts the
+// processor time, because a thread also stays in the guest while the host runs
+// other programs. Switch can end the use at the same time, so each change depends
+// on the old value.
+func (p *Platform) countLocked(c *Context, v *vcpu) {
+	switch c.use.Load() {
+	case useUnknown:
+		if c.use.CompareAndSwap(useUnknown, useCounted) {
+			c.useTime = 0
+			p.startLocked(v)
+		}
+	case useCounted:
+		if c.useTime+p.usedLocked(v) >= busyTime && c.use.CompareAndSwap(useCounted, useBusy) {
+			p.markBusyLocked(v)
+		}
+	}
+}
+
+// yieldLocked reports whether the processor that c holds must go to another
+// thread at this clock tick. A Context without a processor keeps its place in the
+// queue.
+func (p *Platform) yieldLocked(c *Context) bool {
+	v := c.vp.Load()
+	if v == nil {
+		return false
+	}
+	p.countLocked(c, v)
+	if p.queue.head != nil {
+		return true
+	}
+	return v.byBusy && (p.busyQueue.head != nil || p.busyRunning > p.busyLimit)
+}
+
+// createLog limits the messages about processors that the host does not create.
+var createLog = log.BasicRateLimitedLogger(time.Minute)
 
 // acquire returns a virtual processor that no other Switch uses, without an
 // address-space preference.
@@ -309,23 +412,30 @@ func (p *Platform) acquire(c *Context) (*vcpu, error) {
 // the processor that holds the floating-point state of c, then an idle
 // processor without foreign FP state matching asID, then any idle processor. It
 // creates processors up to the partition limit and joins a FIFO handoff queue
-// when all are busy.
+// when all are busy. A busy thread also waits while the busy threads use their
+// share of the processors.
 func (p *Platform) acquireForAS(c *Context, asID uint64) (*vcpu, error) {
+	w := &c.waiter
 	p.mu.Lock()
+	w.noCreate = false
 	for {
 		if p.closed {
 			p.mu.Unlock()
 			return nil, errClosed
 		}
-		// Invariant: while !p.closed and p.waitHead != nil, every v in p.vps
-		// has v.busy == true because release hands off directly to p.waitHead.
-		if p.waitHead == nil {
+		q := &p.queue
+		if c.busy() && (p.busyQueue.head != nil || p.busyRunning >= p.busyLimit) {
+			q = &p.busyQueue
+		}
+		// Invariant: while !p.closed and p.queue has a waiter, every v in p.vps
+		// has v.busy == true because release hands off directly to that waiter.
+		if q == &p.queue && q.head == nil {
 			v := c.affinityVP()
 			if v == nil || v.busy {
 				v = p.pickIdle(c, asID)
 			}
 			if v != nil {
-				v.busy = true
+				p.takeLocked(v, c)
 				if owner := v.fpOwner; owner != nil && owner != c {
 					v.fpOwner = nil
 					// Acquire owner.fpMu before dropping p.mu (preserving lock
@@ -351,7 +461,7 @@ func (p *Platform) acquireForAS(c *Context, asID uint64) (*vcpu, error) {
 		// when two threads call WHvCreateVirtualProcessor concurrently on one
 		// partition. Serialize creation with p.creating so indices also bring
 		// up in monotonic order and Close waits before deleting the partition.
-		if !p.creating && len(p.freeIdx) > 0 {
+		if q == &p.queue && !w.noCreate && !p.creating && len(p.freeIdx) > 0 {
 			n := len(p.freeIdx)
 			index := p.freeIdx[n-1]
 			p.freeIdx = p.freeIdx[:n-1]
@@ -364,6 +474,13 @@ func (p *Platform) acquireForAS(c *Context, asID uint64) (*vcpu, error) {
 				p.freeIdx = append(p.freeIdx, index)
 				p.wakeCreatorLocked()
 				p.cond.Broadcast()
+				if len(p.vps) > 0 {
+					// The host can have no memory for one more processor. Then the
+					// thread waits for an existing one.
+					createLog.Warningf("whpx: continue with %d virtual processors: %v", len(p.vps), err)
+					w.noCreate = true
+					continue
+				}
 				p.mu.Unlock()
 				return nil, err
 			}
@@ -379,14 +496,17 @@ func (p *Platform) acquireForAS(c *Context, asID uint64) (*vcpu, error) {
 			}
 			p.creating = false
 			p.vps = append(p.vps, v)
-			v.busy = true
+			p.takeLocked(v, c)
 			p.wakeCreatorLocked()
 			p.cond.Broadcast()
 			p.mu.Unlock()
 			return v, nil
 		}
-		w := &c.waiter
-		p.pushWaiterLocked(w)
+		if q == &p.busyQueue {
+			// This goroutine does not create the processor that it was woken for.
+			p.wakeCreatorLocked()
+		}
+		p.pushWaiterLocked(q, w)
 		p.mu.Unlock()
 		<-w.ready
 		v, werr := w.v, w.err
@@ -456,13 +576,30 @@ func (p *Platform) pickIdle(c *Context, asID uint64) *vcpu {
 }
 
 // release returns a virtual processor after a Switch. When waiters are queued,
-// it hands v directly to the oldest waiter while keeping v.busy set, preventing
-// fast-cycling callers from barging ahead of queued waiters and eliminating
-// broadcast thundering herds.
+// it hands a processor directly to the next waiter while keeping its busy flag
+// set, preventing fast-cycling callers from barging ahead of queued waiters and
+// eliminating broadcast thundering herds. This processor is v, or the idle one
+// that holds the floating-point state of the waiter.
 func (p *Platform) release(v *vcpu) {
 	p.mu.Lock()
-	if !p.closed && p.waitHead != nil {
-		w := p.popWaiterLocked()
+	if c := v.holder; c != nil && c.use.Load() == useCounted {
+		c.useTime += p.usedLocked(v)
+	}
+	v.holder = nil
+	if v.byBusy {
+		v.byBusy = false
+		p.busyRunning--
+	}
+	var w *acquireWaiter
+	if !p.closed {
+		w = p.nextWaiterLocked()
+	}
+	if w != nil {
+		if resident := w.c.residentVP(); resident != nil {
+			v.busy = false
+			v = resident
+		}
+		p.takeLocked(v, w.c)
 		if owner := v.fpOwner; owner != nil && owner != w.c {
 			v.fpOwner = nil
 			// Acquire owner.fpMu before dropping p.mu (preserving lock order
