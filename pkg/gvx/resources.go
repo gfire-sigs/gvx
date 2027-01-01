@@ -128,6 +128,17 @@ type memoryGuard struct {
 	limitFn func() uint64
 	// used returns the current use in bytes.
 	used func() uint64
+	// maxUsed optionally returns an upper bound of the value that used returns
+	// after a complete scan. It must be cheap. While the bound does not pass
+	// the limit, the guest cannot be over the limit, and the guard replaces its
+	// scans with a call of refresh every refreshInterval. Both must be set too.
+	maxUsed func() uint64
+	// refresh brings the accounting up to date and reports whether it did. It
+	// can fail for a while, because scans have a rate limit. Readers of the
+	// accounting that do not scan, such as sysinfo(2), depend on it.
+	refresh func() bool
+	// refreshInterval returns the live time between two refreshes.
+	refreshInterval func() time.Duration
 	// flushScan clears the commit-scan rate limit before the final scan that
 	// precedes an idle wait.
 	flushScan func()
@@ -168,12 +179,78 @@ func (g memoryGuard) currentInterval() time.Duration {
 	return 250 * time.Millisecond
 }
 
+// maxUsedPauseRatio limits the CPU share of maxUsed, whose cost grows with the
+// number of allocations. The guard waits this many times the duration of a call
+// before the next one, as the residency scan of pgalloc does, but not longer than
+// maxUsedPauseLimit. A host that stalls during a call then delays the guard only
+// for a short time.
+const (
+	maxUsedPauseRatio = 8
+	maxUsedPauseLimit = 100 * time.Millisecond
+)
+
+// flushAndCheck completes an unthrottled scan and reports whether the use
+// passes the limit.
+func (g memoryGuard) flushAndCheck() bool {
+	lim := g.currentLimit()
+	if lim == 0 {
+		return false
+	}
+	if g.flushScan != nil {
+		g.flushScan()
+	}
+	return g.used() > lim
+}
+
+// boundedPoll handles one poll of a guest that cannot be over the limit. It
+// refreshes the accounting when lastRefresh is older than refreshInterval. It
+// parks while every task is asleep, but without a time limit only after a
+// refresh that started in that state, so the accounting of a parked guest is
+// complete. The caller must read idleCh and idle before maxUsed: a task that
+// allocates later then closes idleCh.
+//
+// It returns the time until the next poll, and woke reports a signal on wakeCh.
+func (g memoryGuard) boundedPoll(ctx context.Context, lastRefresh *time.Time, idleCh <-chan struct{}, idle bool) (next time.Duration, woke bool) {
+	wait := g.refreshInterval() - time.Since(*lastRefresh)
+	refreshed := false
+	if wait <= 0 {
+		if refreshed = g.refresh(); refreshed {
+			*lastRefresh = time.Now()
+		}
+		wait = g.currentInterval()
+	}
+	if !idle {
+		return g.currentInterval(), false
+	}
+	var again <-chan time.Time
+	if !refreshed {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		again = timer.C
+	}
+	select {
+	case <-ctx.Done():
+		return 0, false
+	case <-g.wakeCh:
+		return g.currentInterval(), true
+	case <-idleCh:
+		return g.currentInterval(), false
+	case <-again:
+		return 0, false
+	}
+}
+
 // run reads the use every interval until ctx ends or the use passes the limit.
 // It calls kill and returns true in the second case. When every guest task is
 // asleep, run completes one unthrottled scan and parks until a task wakes.
+// While maxUsed does not pass the limit, boundedPoll replaces these scans.
 func (g memoryGuard) run(ctx context.Context) bool {
 	timer := time.NewTimer(g.currentInterval())
 	defer timer.Stop()
+	var (
+		lastRefresh time.Time
+		boundPause  time.Duration // The shortest time until the next poll.
+	)
 	var flushTimer *time.Timer
 	defer func() {
 		if flushTimer != nil {
@@ -228,13 +305,29 @@ func (g memoryGuard) run(ctx context.Context) bool {
 			)
 			if g.idleActivity != nil {
 				idleCh, wasIdle = g.idleActivity()
-				if wasIdle && g.flushScan != nil {
-					if g.flushDelay != nil {
-						deferFlush = g.flushDelay()
-					}
-					if deferFlush <= 0 {
-						g.flushScan()
-					}
+			}
+			var bounded bool
+			boundPause = 0
+			if g.maxUsed != nil {
+				start := time.Now()
+				bounded = g.maxUsed() <= g.currentLimit()
+				boundPause = min(maxUsedPauseRatio*time.Since(start), maxUsedPauseLimit)
+			}
+			if bounded {
+				next, woke := g.boundedPoll(ctx, &lastRefresh, idleCh, wasIdle)
+				if woke && g.flushAndCheck() {
+					g.kill()
+					return true
+				}
+				timer.Reset(max(next, boundPause))
+				continue
+			}
+			if wasIdle && g.flushScan != nil {
+				if g.flushDelay != nil {
+					deferFlush = g.flushDelay()
+				}
+				if deferFlush <= 0 {
+					g.flushScan()
 				}
 			}
 			if curLim := g.currentLimit(); curLim > 0 && g.used() > curLim {
@@ -263,11 +356,11 @@ func (g memoryGuard) run(ctx context.Context) bool {
 								return true
 							}
 						}
-						timer.Reset(g.currentInterval())
+						timer.Reset(max(g.currentInterval(), boundPause))
 						continue
 					case <-idleCh:
 						flushTimer.Stop()
-						timer.Reset(g.currentInterval())
+						timer.Reset(max(g.currentInterval(), boundPause))
 						continue
 					case <-flushTimer.C:
 						g.flushScan()
@@ -293,7 +386,7 @@ func (g memoryGuard) run(ctx context.Context) bool {
 				case <-idleCh:
 				}
 			}
-			timer.Reset(g.currentInterval())
+			timer.Reset(max(g.currentInterval(), boundPause))
 		}
 	}
 }

@@ -40,7 +40,7 @@ Set tunables through `--tune` flags, a `--tune-file` document, or `gvx.Config.Tu
 | `net.wg.resolve_timeout` | duration | 10s | 100ms to 10m | time | Time that the sandbox waits to resolve the host name of the WireGuard peer endpoint. |
 | `net.link.queue_length` | int | 512 | 16 to 65536 | packets | Number of packets that the eth0 queue holds in the link network mode. |
 | `memory.guard.poll_interval` | duration | 5ms | 1ms to 10s | time | Time between two readings of the guest memory use when the sandbox has a memory limit. |
-| `memory.guard.host_poll_interval` | duration | 500ms | 1ms to 10s | time | Time between two readings of the guest memory use when the limit is the RAM of the host. |
+| `memory.guard.host_poll_interval` | duration | 500ms | 1ms to 10s | time | Time between two readings of the guest memory use when the limit is the host RAM or when all allocated memory fits below the limit. |
 | `memory.cgroup.poll_interval` | duration | 5ms | 1ms to 10s | time | Shortest time between two checks of memory.max while a cgroup uses half of its limit. |
 | `memory.cgroup.idle_poll_interval` | duration | 25ms | 1ms to 10s | time | Time between two checks of memory.max while every limited cgroup uses less than half of its limit. |
 | `memory.cgroup.scan_ratio` | int | 4 | 1 to 1000 | ratio | The checks of memory.max use at most one over this number of a CPU. |

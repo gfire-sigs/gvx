@@ -393,12 +393,21 @@ const memoryTouchProbeSource = `package main
 import (
 	"fmt"
 	"os"
+	"strconv"
 )
 
 var touched []byte
 
 func main() {
-	touched = make([]byte, 1<<20)
+	size := 1 << 20
+	if len(os.Args) > 1 {
+		mib, err := strconv.Atoi(os.Args[1])
+		if err != nil {
+			panic(err)
+		}
+		size = mib << 20
+	}
+	touched = make([]byte, size)
 	for i := 0; i < len(touched); i += 4096 {
 		touched[i] = byte(i/4096 + 1)
 	}
