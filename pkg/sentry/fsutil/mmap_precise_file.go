@@ -183,16 +183,18 @@ func (f *MmapPreciseFile) MapInternal(fr memmap.FileRange, at hostarch.AccessTyp
 			}
 		}
 		if gap.Ok() {
-			block, newSeg, errno := f.mapInternalGap(&fr, gap, prot, at.Write)
+			block, errno := f.mapInternalGap(&fr, gap, prot, at.Write)
 			if errno != 0 {
 				return safemem.BlockSeq{}, errno
 			}
 			blocks = append(blocks, block)
-			seg, gap = newSeg.NextSegment(), mappingGapIterator{}
-
 			if fr.Length() == 0 {
 				break
 			}
+			// Insert may have merged the gap with either neighbor. The block
+			// covers only the gap, so resume at the first unconsumed byte,
+			// even when it now lies inside the merged segment.
+			seg, gap = f.mappings.Find(fr.Start)
 		}
 	}
 	if fr.Length() > 0 {
@@ -230,7 +232,7 @@ func (f *MmapPreciseFile) mapInternalSegment(fr *memmap.FileRange, seg mappingIt
 }
 
 // +checklocks:f.mapsMu
-func (f *MmapPreciseFile) mapInternalGap(fr *memmap.FileRange, gap mappingGapIterator, prot int, write bool) (safemem.Block, mappingIterator, syscall.Errno) {
+func (f *MmapPreciseFile) mapInternalGap(fr *memmap.FileRange, gap mappingGapIterator, prot int, write bool) (safemem.Block, syscall.Errno) {
 	newRange := fr.Intersect(gap.Range())
 	var (
 		addr  uintptr
@@ -263,11 +265,11 @@ func (f *MmapPreciseFile) mapInternalGap(fr *memmap.FileRange, gap mappingGapIte
 			uintptr(newRange.Start))
 	}
 	if errno != 0 {
-		return safemem.Block{}, mappingIterator{}, errno
+		return safemem.Block{}, errno
 	}
 	fr.Start = newRange.End
-	seg := f.mappings.Insert(gap, newRange, mapping{addr: addr, writable: write})
-	return unsafeBlockFromMapping(addr, int(newRange.Length())), seg, 0
+	f.mappings.Insert(gap, newRange, mapping{addr: addr, writable: write})
+	return unsafeBlockFromMapping(addr, int(newRange.Length())), 0
 }
 
 // +checklocks:f.mapsMu

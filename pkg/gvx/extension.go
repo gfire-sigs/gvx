@@ -28,7 +28,9 @@ import (
 )
 
 // SPIVersion increments when an exported Extension SPI contract changes.
-const SPIVersion = 2
+// Additive optional interfaces that existing Extension and BoundExtension
+// implementations do not need keep the same version.
+const SPIVersion = 3
 
 var (
 	// ErrLockdownActive reports that host lockdown is already active in this
@@ -63,7 +65,9 @@ const (
 type ExtensionLockdown struct {
 	// RecvMsgFDs lists pre-opened socketpair file descriptors on which the
 	// extension receives ancillary descriptors via recvmsg(2) on Linux. Core
-	// pins SYS_RECVMSG to each listed FD and never allows SYS_SENDMSG.
+	// pins SYS_RECVMSG to each listed FD. Keep each socket open until the
+	// extension closes. After lockdown, disconnect sockets with shutdown;
+	// seccomp reserves their descriptor numbers until process exit.
 	RecvMsgFDs []int
 
 	// HostDevices lists the host character devices that the extension opens
@@ -148,6 +152,16 @@ type Extension interface {
 	Name() string
 	Validate(env ValidationEnv) error
 	OpenPreLockdown(ctx context.Context, env PreLockdownEnv) (BoundExtension, error)
+}
+
+// HelperSpawnExtension is an optional Extension interface for an extension
+// whose OpenPreLockdown can start helper processes. Core reserves process
+// lockdown ownership before calling OpenPreLockdown on such an extension, so
+// a competing sandbox cannot apply host lockdown first. When host lockdown is
+// already active, or another sandbox owns that reservation, core returns
+// ErrLockdownActive without calling OpenPreLockdown.
+type HelperSpawnExtension interface {
+	NeedsHelperSpawn() bool
 }
 
 // ValidationEnv supplies sandbox configuration to Extension.Validate before

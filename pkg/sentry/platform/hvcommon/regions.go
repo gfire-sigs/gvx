@@ -57,7 +57,9 @@ type ChunkedFile interface {
 }
 
 // ImmutableReadOnlyFile is a memmap.File whose backing bytes never change for
-// the lifetime of the file instance (for example an EROFS image). When
+// the lifetime of the file instance (for example an EROFS image). Without
+// RegionMapConfig.SeparateReadOnly, RegionMap refuses a writable mapping of it
+// and maps it without write access. When
 // RegionMapConfig.MaxIdleCopyBytes is non-zero, Stage-2 private read-only
 // copies for an ImmutableReadOnlyFile remain cached in a bounded LRU pool
 // across AddressSpace unmaps and releases.
@@ -209,13 +211,13 @@ func (l *regionList) remove(r *Region) {
 }
 
 type ownerRegions struct {
-	key           memmap.File
-	rw            regionList
-	ro            regionList
-	persistent    bool
-	cacheReadOnly bool
-	chunkTotal    uint64
-	stored        bool
+	key        memmap.File
+	rw         regionList
+	ro         regionList
+	persistent bool
+	immutable  bool
+	chunkTotal uint64
+	stored     bool
 	// inUse counts active resolveBlocks calls holding a reference to this
 	// owner so evictIdleLocked cannot detach it from m.owners mid-resolve.
 	inUse int
@@ -424,17 +426,19 @@ func (m *RegionMap) SetBackend(be Stage2Backend) {
 }
 
 func (m *RegionMap) ownerLocked(f memmap.File) *ownerRegions {
+	im, isIm := f.(ImmutableReadOnlyFile)
+	immutable := isIm && im.ImmutableReadOnly()
 	if f == nil || !reflect.TypeOf(f).Comparable() {
-		o := &ownerRegions{key: f}
+		o := &ownerRegions{key: f, immutable: immutable}
 		m.unowned = append(m.unowned, o)
 		return o
 	}
-	_, chunked := f.(ChunkedFile)
-	im, isIm := f.(ImmutableReadOnlyFile)
-	cacheRO := isIm && im.ImmutableReadOnly()
 	o, ok := m.owners[f]
 	if !ok {
-		o = &ownerRegions{key: f, persistent: chunked, cacheReadOnly: cacheRO, stored: true}
+		_, chunked := f.(ChunkedFile)
+		// Whole-chunk registration requires writable memory.
+		persistent := chunked && (m.separateReadOnly || !immutable)
+		o = &ownerRegions{key: f, persistent: persistent, immutable: immutable, stored: true}
 		m.owners[f] = o
 	}
 	return o
@@ -605,6 +609,9 @@ func (m *RegionMap) coverLocked(o *ownerRegions, f memmap.File, b HostBlock, wri
 	// gap allocation cannot evict them out from under this resolveBlocks call.
 	m.pinOverlappingLocked(o.rw, start, end, tempPins)
 	if !m.separateReadOnly || write {
+		if !m.separateReadOnly && write && o.immutable {
+			return fmt.Errorf("%s: writable mapping of immutable host range %#x-%#x: %w", m.logPrefix, start, end, m.errRejected)
+		}
 		if o.rw.covers(start, end) {
 			return nil
 		}
@@ -617,7 +624,9 @@ func (m *RegionMap) coverLocked(o *ownerRegions, f memmap.File, b HostBlock, wri
 		}
 		mapWrite := write
 		if !m.separateReadOnly {
-			mapWrite = true
+			// Immutable bytes get no write access in Stage-2, so a private
+			// mapping of a file keeps the clean pages of the host file cache.
+			mapWrite = !o.immutable
 		}
 		for _, gap := range o.rw.gaps(start, end) {
 			r, err := m.addLocked(o, &o.rw, b.Slice, gap[0], gap[1], write, mapWrite)
@@ -718,7 +727,7 @@ func (m *RegionMap) copyLocked(r *Region, block []byte) error {
 	r.copied = mem
 	r.filled = make([]bool, r.size/PageSize4K)
 	r.fill(block)
-	if err := m.be.MapHost(uintptr(unsafe.Pointer(unsafe.SliceData(mem))), r.gpa, r.size, true); err != nil {
+	if err := m.be.MapHost(uintptr(unsafe.Pointer(unsafe.SliceData(mem))), r.gpa, r.size, r.writable); err != nil {
 		r.copied, r.filled = nil, nil
 		return errors.Join(err, m.be.FreeCopy(mem))
 	}
@@ -824,7 +833,7 @@ func (m *RegionMap) canCacheIdleLocked(r *Region) bool {
 	return m.maxIdleCopyBytes > 0 &&
 		r.copied != nil &&
 		r.owner != nil &&
-		r.owner.cacheReadOnly &&
+		r.owner.stored && r.owner.immutable &&
 		uint64(r.size) <= m.maxIdleCopyBytes
 }
 

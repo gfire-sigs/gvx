@@ -1214,7 +1214,9 @@ func (fs *Filesystem) RmdirAt(ctx context.Context, rp *vfs.ResolvingPath) error 
 	defer parent.dirMu.Unlock()
 
 	mntns := vfs.MountNamespaceFromContext(ctx)
-	defer mntns.DecRef(ctx)
+	if mntns != nil {
+		defer mntns.DecRef(ctx)
+	}
 	vfsd := child.VFSDentry()
 	if err := virtfs.PrepareDeleteDentry(mntns, vfsd); err != nil {
 		return err // +checklocksforce: vfsd is not locked.
@@ -1431,6 +1433,9 @@ func (fs *Filesystem) UnlinkAt(ctx context.Context, rp *vfs.ResolvingPath) error
 	parentDentry.dirMu.Lock()
 	defer parentDentry.dirMu.Unlock()
 	mntns := vfs.MountNamespaceFromContext(ctx)
+	if mntns == nil {
+		return linuxerr.EINVAL
+	}
 	defer mntns.DecRef(ctx)
 	vfsd := d.VFSDentry()
 	if err := virtfs.PrepareDeleteDentry(mntns, vfsd); err != nil {
@@ -1477,24 +1482,7 @@ func (fs *Filesystem) ListXattrAt(ctx context.Context, rp *vfs.ResolvingPath, si
 	if err != nil {
 		return nil, err
 	}
-	if xi, ok := d.inode.(InodeWithXattrs); ok {
-		creds := rp.Credentials()
-		mode := d.inode.Mode()
-		kuid := d.inode.UID()
-		names, err := xi.ListXattr(ctx, size)
-		if err != nil {
-			return nil, err
-		}
-		filtered := make([]string, 0, len(names))
-		for _, name := range names {
-			if err := vfs.CheckXattrPermissions(creds, vfs.MayRead, mode, kuid, name); err == nil {
-				filtered = append(filtered, name)
-			}
-		}
-		return filtered, nil
-	}
-	// kernfs currently does not support extended attributes.
-	return nil, linuxerr.ENOTSUP
+	return listInodeXattr(ctx, d.inode, rp.Credentials(), size)
 }
 
 // GetXattrAt implements vfs.FilesystemImpl.GetXattrAt.
@@ -1506,25 +1494,7 @@ func (fs *Filesystem) GetXattrAt(ctx context.Context, rp *vfs.ResolvingPath, opt
 	if err != nil {
 		return "", err
 	}
-	if xi, ok := d.inode.(InodeWithXattrs); ok {
-		creds := rp.Credentials()
-		mode := d.inode.Mode()
-		kuid := d.inode.UID()
-		kgid := d.inode.GID()
-		// Linux only skips the read permission check for reads of security.*,
-		// system.*, and trusted.* xattrs, see fs/xattr.c:xattr_permission().
-		if vfs.XattrReadNeedsFilePermission(opts.Name) {
-			if err := vfs.GenericCheckPermissions(creds, vfs.MayRead, mode, nil, kuid, kgid); err != nil {
-				return "", err
-			}
-		}
-		if err := vfs.CheckXattrPermissions(creds, vfs.MayRead, mode, kuid, opts.Name); err != nil {
-			return "", err
-		}
-		return xi.GetXattr(ctx, opts)
-	}
-	// kernfs currently does not support extended attributes.
-	return "", linuxerr.ENOTSUP
+	return getInodeXattr(ctx, d.inode, rp.Credentials(), opts)
 }
 
 // SetXattrAt implements vfs.FilesystemImpl.SetXattrAt.
@@ -1536,21 +1506,7 @@ func (fs *Filesystem) SetXattrAt(ctx context.Context, rp *vfs.ResolvingPath, opt
 	if err != nil {
 		return err
 	}
-	if xi, ok := d.inode.(InodeWithXattrs); ok {
-		creds := rp.Credentials()
-		mode := d.inode.Mode()
-		kuid := d.inode.UID()
-		kgid := d.inode.GID()
-		if err := vfs.GenericCheckPermissions(creds, vfs.MayWrite, mode, nil, kuid, kgid); err != nil {
-			return err
-		}
-		if err := vfs.CheckXattrPermissions(creds, vfs.MayWrite, mode, kuid, opts.Name); err != nil {
-			return err
-		}
-		return xi.SetXattr(ctx, opts)
-	}
-	// kernfs currently does not support extended attributes.
-	return linuxerr.ENOTSUP
+	return setInodeXattr(ctx, rp.Mount(), d.inode, rp.Credentials(), opts)
 }
 
 // RemoveXattrAt implements vfs.FilesystemImpl.RemoveXattrAt.
@@ -1562,21 +1518,7 @@ func (fs *Filesystem) RemoveXattrAt(ctx context.Context, rp *vfs.ResolvingPath, 
 	if err != nil {
 		return err
 	}
-	if xi, ok := d.inode.(InodeWithXattrs); ok {
-		creds := rp.Credentials()
-		mode := d.inode.Mode()
-		kuid := d.inode.UID()
-		kgid := d.inode.GID()
-		if err := vfs.GenericCheckPermissions(creds, vfs.MayWrite, mode, nil, kuid, kgid); err != nil {
-			return err
-		}
-		if err := vfs.CheckXattrPermissions(creds, vfs.MayWrite, mode, kuid, name); err != nil {
-			return err
-		}
-		return xi.RemoveXattr(ctx, name)
-	}
-	// kernfs currently does not support extended attributes.
-	return linuxerr.ENOTSUP
+	return removeInodeXattr(ctx, rp.Mount(), d.inode, rp.Credentials(), name)
 }
 
 // GetPosixACLAt implements vfs.FilesystemImpl.GetPosixACLAt.

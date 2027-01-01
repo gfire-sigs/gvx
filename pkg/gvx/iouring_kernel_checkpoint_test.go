@@ -373,6 +373,34 @@ func bootCkptIOUringKernel(t *testing.T, name string) *ckptTaskHarness {
 
 func spawnCkptPeerTask(t *testing.T, h *ckptTaskHarness) *ckptTaskHarness {
 	t.Helper()
+	peer := startCkptPeerTask(t, h, nil)
+	peer.run(t, func(task *kernel.Task) error {
+		addr, err := task.MemoryManager().MMap(task, memmap.MMapOpts{
+			Length:   4 * uint64(hostarch.PageSize),
+			Private:  true,
+			Perms:    hostarch.ReadWrite,
+			MaxPerms: hostarch.ReadWrite,
+		})
+		if err != nil {
+			return err
+		}
+		peer.scratch = addr
+		return nil
+	})
+	return peer
+}
+
+func startCkptPeerTask(t *testing.T, h *ckptTaskHarness, initialCgroups map[kernel.Cgroup]struct{}) *ckptTaskHarness {
+	t.Helper()
+	peer, err := tryStartCkptPeerTask(t, h, initialCgroups)
+	if err != nil {
+		t.Fatalf("CreateProcess(peer): %v", err)
+	}
+	return peer
+}
+
+func tryStartCkptPeerTask(t *testing.T, h *ckptTaskHarness, initialCgroups map[kernel.Cgroup]struct{}) (*ckptTaskHarness, error) {
+	t.Helper()
 	k := h.k
 	sctx := k.SupervisorContext()
 	plat := k.Platform.(*ckptTestPlatform)
@@ -399,31 +427,17 @@ func spawnCkptPeerTask(t *testing.T, h *ckptTaskHarness) *ckptTaskHarness {
 		UTSNamespace:         k.RootUTSNamespace(),
 		IPCNamespace:         k.RootIPCNamespace(),
 		PIDNamespace:         k.RootPIDNamespace(),
+		InitialCgroups:       initialCgroups,
 		Origin:               kernel.OriginExec,
 	})
 	if err != nil {
-		t.Fatalf("CreateProcess(peer): %v", err)
+		return nil, err
 	}
 	plat.mu.Lock()
 	pctx := plat.contexts[len(plat.contexts)-1]
 	plat.mu.Unlock()
 	tg.Leader().Start(tid)
-
-	peer := &ckptTaskHarness{k: k, task: tg.Leader(), pctx: pctx}
-	peer.run(t, func(task *kernel.Task) error {
-		addr, err := task.MemoryManager().MMap(task, memmap.MMapOpts{
-			Length:   4 * uint64(hostarch.PageSize),
-			Private:  true,
-			Perms:    hostarch.ReadWrite,
-			MaxPerms: hostarch.ReadWrite,
-		})
-		if err != nil {
-			return err
-		}
-		peer.scratch = addr
-		return nil
-	})
-	return peer
+	return &ckptTaskHarness{k: k, task: tg.Leader(), pctx: pctx}, nil
 }
 
 type ckptBytesReaderAt struct{ *bytes.Reader }
@@ -650,6 +664,7 @@ func ckptMakePipeFDs(task *kernel.Task, addr hostarch.Addr) (int32, int32, *vfs.
 // verifies rings and MM users drop cleanly to zero.
 func TestIOUringCheckpointRestoreReferenceAuditAndExitLeak(t *testing.T) {
 	h := bootCkptIOUringKernel(t, "iouring-ref-audit")
+	h.k.VFS().MustRegisterFilesystemType("cgroup2", cgroup2fs.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
 	exiter := spawnCkptPeerTask(t, h)
 
 	var (
@@ -659,6 +674,18 @@ func TestIOUringCheckpointRestoreReferenceAuditAndExitLeak(t *testing.T) {
 
 	exiter.run(t, func(task *kernel.Task) error {
 		exiterTID = task.ThreadGroup().ID()
+		root := task.FSContext().RootDirectory()
+		defer root.DecRef(task)
+		pop := &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("cg")}
+		if err := h.k.VFS().MkdirAt(task, task.Credentials(), pop, &vfs.MkdirOptions{Mode: 0o755}); err != nil {
+			return err
+		}
+		if _, err := h.k.VFS().MountAt(task, task.Credentials(), "cgroup2", pop, "cgroup2", &vfs.MountOptions{}); err != nil {
+			return err
+		}
+		if err := task.Unshare(linux.CLONE_NEWCGROUP); err != nil {
+			return fmt.Errorf("create a private cgroup namespace: %w", err)
+		}
 		ringFD, params, ringsAddr, sqesAddr, err := ckptSetupRing(task, exiter.scratch, 4, linux.IORING_SETUP_NO_SQARRAY)
 		if err != nil {
 			return err
@@ -769,6 +796,11 @@ func TestIOUringCheckpointRestoreReferenceAuditAndExitLeak(t *testing.T) {
 		t.Fatalf("references after restore = %+v, want %+v", after, before)
 	}
 
+	// Keep one observer reference until the task and its requests have
+	// released theirs. Neither the root namespace nor a replacement counts.
+	privateNS := restoredExiter.GetCgroupNamespace()
+	defer privateNS.DecRef(restored.k.SupervisorContext())
+
 	// Kill the restored exiter process (L-1 survivor chain test after restore).
 	if err := restored.k.SendExternalSignalThreadGroup(restoredExiter.ThreadGroup(), &linux.SignalInfo{Signo: int32(linux.SIGKILL)}); err != nil {
 		t.Fatalf("SIGKILL restored exiter: %v", err)
@@ -780,15 +812,16 @@ func TestIOUringCheckpointRestoreReferenceAuditAndExitLeak(t *testing.T) {
 	}
 	restoredPlat.mu.Unlock()
 
-	waitRingsAndMMReleased(t, restored.k, restoredMM)
+	waitRingsAndMMReleased(t, restored.k, restoredMM, privateNS)
 }
 
 // ckptRefSnapshot holds the reference counts that a save and restore must
 // keep unchanged.
 type ckptRefSnapshot struct {
-	stats   iouring.Stats
-	mmUsers int32
-	fdtRefs int64
+	stats      iouring.Stats
+	mmUsers    int32
+	fdtRefs    int64
+	cgroupRefs int64
 	// pipeRef excludes the reference that the snapshot itself takes.
 	pipeRef int64
 }
@@ -801,6 +834,15 @@ func takeCkptRefSnapshot(k *kernel.Kernel, task *kernel.Task, pipeFD int32) (ckp
 		mmUsers: task.MemoryManager().UsersCount(),
 		fdtRefs: task.FDTable().ReadRefs(),
 	}
+	ns := task.GetCgroupNamespace()
+	if ns == nil {
+		return snap, fmt.Errorf("missing cgroup namespace")
+	}
+	defer ns.DecRef(k.SupervisorContext())
+	snap.cgroupRefs = ns.GetInode().ReadRefs() - 1
+	if ns == k.RootCgroupNamespace() || snap.cgroupRefs < 2 {
+		return snap, fmt.Errorf("in-flight work lost its private cgroup namespace (refs=%d)", snap.cgroupRefs)
+	}
 	pipeFile, _ := task.FDTable().Get(pipeFD)
 	if pipeFile == nil {
 		return snap, fmt.Errorf("pipe fd %d missing", pipeFD)
@@ -811,8 +853,8 @@ func takeCkptRefSnapshot(k *kernel.Kernel, task *kernel.Task, pipeFD int32) (ckp
 }
 
 // waitRingsAndMMReleased waits up to 5 s until k holds no ring, request, or
-// worker and m has no users left.
-func waitRingsAndMMReleased(t *testing.T, k *kernel.Kernel, m *mm.MemoryManager) {
+// worker, m has no users left and only the test holds ns.
+func waitRingsAndMMReleased(t *testing.T, k *kernel.Kernel, m *mm.MemoryManager, ns *kernel.CgroupNamespace) {
 	t.Helper()
 	ctx := k.SupervisorContext()
 	deadline := time.Now().Add(5 * time.Second)
@@ -823,11 +865,12 @@ func waitRingsAndMMReleased(t *testing.T, k *kernel.Kernel, m *mm.MemoryManager)
 			m.DecUsers(ctx)
 			mmDead = false
 		}
-		if st.Rings == 0 && st.Inflight == 0 && st.Workers == 0 && mmDead {
+		nsRefs := ns.GetInode().ReadRefs()
+		if st.Rings == 0 && st.Inflight == 0 && st.Workers == 0 && mmDead && nsRefs == 1 {
 			return
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("restored L-1 survivor leaked after exit: stats=%+v mmDead=%v", st, mmDead)
+			t.Fatalf("restored L-1 survivor leaked after exit: stats=%+v mmDead=%v namespace refs=%d", st, mmDead, nsRefs)
 		}
 		time.Sleep(5 * time.Millisecond)
 	}

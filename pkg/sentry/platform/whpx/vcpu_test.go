@@ -653,95 +653,93 @@ func TestAcquireWaiterNotStarvedByFastBargeIn(t *testing.T) {
 	p := newTestPlatform(t, fb, Options{})
 	limitVPs(p, 2)
 
-	// Pre-create both VPs so all goroutines compete in the steady-state pool.
-	init0, err := p.acquire(newContext(p))
-	if err != nil {
-		t.Fatal(err)
+	type result struct {
+		v   *vcpu
+		err error
 	}
-	init1, err := p.acquire(newContext(p))
-	if err != nil {
-		t.Fatal(err)
+	type contender struct {
+		ctx     *Context
+		held    *vcpu
+		pending <-chan result
 	}
-	p.release(init0)
-	p.release(init1)
-
-	var stop atomic.Bool
-	var callerAcqs atomic.Int64
-	var started sync.WaitGroup
-	var callers sync.WaitGroup
-	for range 2 {
-		started.Add(1)
-		callers.Add(1)
-		c := newContext(p)
-		go func() {
-			defer callers.Done()
-			runtime.LockOSThread()
-			defer runtime.UnlockOSThread()
-			first := true
-			for !stop.Load() {
-				v, err := p.acquireForAS(c, 1)
-				if err != nil {
-					t.Errorf("caller acquire: %v", err)
-					return
-				}
-				c.lastVP = v
-				if first {
-					started.Done()
-					first = false
-				}
-				// Hold the vCPU briefly outside p.mu, matching a fast guest
-				// syscall run (~15us), so p.mu stays uncontended and release
-				// followed immediately by acquire exercises barge-in behavior.
-				until := time.Now().Add(15 * time.Microsecond)
-				for time.Now().Before(until) {
-				}
-				callerAcqs.Add(1)
-				p.release(v)
+	const numCallers = 2
+	var contenders [numCallers + 1]contender
+	for i := range contenders {
+		contenders[i].ctx = newContext(p)
+	}
+	defer func() {
+		for _, c := range contenders {
+			if c.pending != nil {
+				c.ctx.NotifyInterrupt()
 			}
-		}()
-	}
-	started.Wait()
-
-	const wantRounds = 200
-	toggler := newContext(p)
-	var waitedCallerAcqs atomic.Int64
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		runtime.LockOSThread()
-		defer runtime.UnlockOSThread()
-		for range wantRounds {
-			// Measure caller acquisitions strictly while toggler is waiting
-			// inside acquireForAS so host OS preemption outside acquireForAS
-			// cannot skew the fairness check on busy CI runners.
-			before := callerAcqs.Load()
-			v, err := p.acquireForAS(toggler, 1)
-			waitedCallerAcqs.Add(callerAcqs.Load() - before)
-			if err != nil {
-				t.Errorf("toggler acquire: %v", err)
-				return
+		}
+		for _, c := range contenders {
+			if c.pending != nil {
+				c.held = (<-c.pending).v
 			}
-			toggler.lastVP = v
-			p.release(v)
+			if c.held != nil {
+				p.release(c.held)
+			}
 		}
 	}()
 
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		stop.Store(true)
-		callers.Wait()
-		t.Fatalf("toggler starved for 5s (callers completed %d acquisitions)", callerAcqs.Load())
+	callers := contenders[:numCallers]
+	toggler := &contenders[numCallers]
+	for i := range callers {
+		c := &callers[i]
+		v, err := p.acquireForAS(c.ctx, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.held, c.ctx.lastVP = v, v
 	}
-	stop.Store(true)
-	callers.Wait()
 
-	delta := waitedCallerAcqs.Load()
-	// With 2 callers and 1 toggler sharing 2 VPs in FIFO handoff, callers must
-	// not barge ahead by orders of magnitude while the toggler waits.
-	if delta > wantRounds*25 {
-		t.Fatalf("callers completed %d acquisitions while toggler waited across %d rounds (ratio %.1fx > 25x): barge-in starvation",
-			delta, wantRounds, float64(delta)/float64(wantRounds))
+	start := func(c *contender) {
+		ch := make(chan result, 1)
+		ctx, held := c.ctx, c.held
+		c.held, c.pending = nil, ch
+		go func() {
+			if held != nil {
+				p.release(held)
+			}
+			v, err := p.acquireForAS(ctx, 1)
+			ch <- result{v, err}
+		}()
+	}
+	receive := func(c *contender, want *vcpu, round int, name string) {
+		select {
+		case r := <-c.pending:
+			c.held, c.pending = r.v, nil
+			if r.err != nil || r.v != want {
+				t.Fatalf("round %d: %s acquired (%p, %v), want (%p, nil)", round, name, r.v, r.err, want)
+			}
+			c.ctx.lastVP = r.v
+		case <-time.After(5 * time.Second):
+			t.Fatalf("round %d: %s did not acquire the released vCPU", round, name)
+		}
+	}
+
+	// Alternate which caller releases and immediately reacquires. The other
+	// caller stays on its vCPU, so only the released one can change hands.
+	for round := range 200 {
+		caller := &callers[round%numCallers]
+		v := caller.held
+		start(toggler)
+		waitForWaiters(t, p, 1)
+
+		start(caller)
+		receive(toggler, v, round, "queued toggler")
+		waitForWaiters(t, p, 1)
+		select {
+		case r := <-caller.pending:
+			caller.held, caller.pending = r.v, nil
+			t.Fatalf("round %d: caller finished acquiring (%p, %v) while the toggler held the released vCPU", round, r.v, r.err)
+		default:
+		}
+
+		toggler.held = nil
+		p.release(v)
+		receive(caller, v, round, "returning caller")
 	}
 }
 

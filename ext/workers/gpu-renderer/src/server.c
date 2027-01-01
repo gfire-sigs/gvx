@@ -658,7 +658,7 @@ static int handle_blob_create(struct server *s, const struct gvx_gpu_header *h)
 		}
 
 		struct stat st;
-		if (fstat(blob_fd, &st) != 0 ||
+		if (confine_fstat(blob_fd, &st) != 0 ||
 		    st.st_size < 0 ||
 		    (uint64_t)st.st_size < req.size ||
 		    ((uint64_t)st.st_size % GVX_GPU_HOST_BLOB_ALIGN) != 0) {

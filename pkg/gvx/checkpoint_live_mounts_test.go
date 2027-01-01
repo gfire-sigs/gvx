@@ -26,12 +26,17 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
 	"z.gfire.dev/gvx/internal/testelf"
 	"z.gfire.dev/gvx/internal/testimage"
+	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/gvx/control"
+	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
+	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
 
 const fdHoldGuestSource = `package main
@@ -328,6 +333,127 @@ func startRestoredControlSandbox(t *testing.T, cfg Config, dir string) (*running
 	}, closeFn
 }
 
+type stalledMountResponseListener struct {
+	net.Listener
+	entered chan struct{}
+	fail    chan struct{}
+}
+
+func (l stalledMountResponseListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	return stalledMountResponseConn{Conn: conn, listener: l}, nil
+}
+
+type stalledMountResponseConn struct {
+	net.Conn
+	listener stalledMountResponseListener
+}
+
+func (c stalledMountResponseConn) Write(p []byte) (int, error) {
+	if len(p) == control.FrameHeaderSize && control.FrameType(p[0]) == control.FrameResponse {
+		close(c.listener.entered)
+		<-c.listener.fail
+		_ = c.Conn.Close()
+		return 0, net.ErrClosed
+	}
+	return c.Conn.Write(p)
+}
+
+func rejectCheckpointDuringRPCFSReconnect(t *testing.T, ctx context.Context, rs *runningControlSandbox) {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stalled := stalledMountResponseListener{Listener: ln, entered: make(chan struct{}), fail: make(chan struct{})}
+	failResponse := sync.OnceFunc(func() { close(stalled.fail) })
+	srv := control.NewServer(stalled, control.ServerConfig{
+		Token:        "test-reconnect",
+		Capabilities: []string{control.CapMountServe},
+		Handler:      rs.sb,
+	})
+	defer func() {
+		failResponse()
+		select {
+		case <-srv.BeginClose():
+		case <-time.After(5 * time.Second):
+			t.Error("failed reconnect did not finish rolling back")
+		}
+	}()
+	go func() { _ = srv.Serve(ctx) }()
+	client, err := control.Dial(ctx, control.DialOptions{Endpoint: ln.Addr().String(), Token: "test-reconnect"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	st, err := client.OpenStream(ctx, control.MethodMountServe, control.MountServeRequest{
+		Target:    "/mnt/proj",
+		RootAttrs: &control.RPCFSRootAttrs{Mode: control.LinuxSIFDIR | 0o777},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-stalled.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reconnect did not reach its response")
+	}
+
+	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	checkErr := make(chan error, 1)
+	go func() { checkErr <- rs.sb.Checkpoint(checkCtx, CheckpointOptions{LeaveRunning: true}) }()
+	select {
+	case err := <-checkErr:
+		if !errors.Is(err, linuxerr.EBUSY) {
+			t.Fatalf("checkpoint during a pending reconnect = %v, want EBUSY", err)
+		}
+	case <-checkCtx.Done():
+		t.Fatal("checkpoint waited on the pending reconnect response")
+	}
+	if err := rs.client.Call(checkCtx, control.MethodCheckpointStream, control.CheckpointStreamRequest{
+		LeaveRunning: true,
+	}, nil); !control.IsCode(err, control.CodeBusy) {
+		t.Fatalf("checkpoint.stream during a pending reconnect = %v, want BUSY", err)
+	}
+
+	failResponse()
+	if err := st.WaitResponse(ctx, nil); err == nil {
+		t.Fatal("reconnect succeeded despite the failed response")
+	}
+	// The server's deferred drain waits for the failed attachment to roll back.
+}
+
+func assertLegacyRPCFSRootCreateDenied(t *testing.T, ctx context.Context, s *Sandbox) {
+	t.Helper()
+	k, _, err := s.activeKernelChecked(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sctx := k.SupervisorContext()
+	root, mntns, err := s.guestRoot(sctx, k)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.DecRef(sctx)
+	defer mntns.DecRef(sctx)
+	creds := auth.NewUserCredentials(2000, 1023, nil, nil, k.RootUserNamespace())
+	pop := vfs.PathOperation{Root: root, Start: root, Path: makeFPath("/mnt/proj/denied.txt")}
+	fd, err := k.VFS().OpenAt(withGuestVFS(sctx, root, mntns), creds, &pop, &vfs.OpenOptions{
+		Flags: linux.O_WRONLY | linux.O_CREAT | linux.O_EXCL,
+		Mode:  0o600,
+	})
+	if fd != nil {
+		fd.DecRef(sctx)
+	}
+	if !errors.Is(err, linuxerr.EACCES) {
+		t.Fatalf("direct create after restore and legacy reconnect = %v, want EACCES", err)
+	}
+}
+
 func TestCheckpointRestoreWithLiveRPCFSAndDynamicMounts(t *testing.T) {
 	requireCheckpointGuestBackend(t)
 
@@ -515,21 +641,33 @@ func TestCheckpointRestoreWithLiveRPCFSAndDynamicMounts(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(restoreDirB, "data.txt"), []byte("012345WXYZabcdef"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	retryCheckpoint := t.TempDir()
 	rsB, closeB := startRestoredControlSandbox(t, Config{
-		OCICacheDir: cacheDir,
+		OCICacheDir:   cacheDir,
+		CheckpointDir: retryCheckpoint,
 	}, ckptAt6)
 
 	rsB.writeStdin(t, "read\n", 30*time.Second)
 	rsB.waitStdout(t, "ERR:", 30*time.Second)
+	rejectCheckpointDuringRPCFSReconnect(t, ctx, rsB)
+	if err := rsB.sb.Checkpoint(ctx, CheckpointOptions{LeaveRunning: false}); err != nil {
+		t.Fatalf("checkpoint after failed reconnect: %v", err)
+	}
+	closeB()
 
-	// Reconnect /mnt/proj at runtime via mount.serve.
-	_, cancelB, doneB := startTestRPCFSServer(t, ctx, rsB.client, restoreDirB, "/mnt/proj", false, false)
-
-	rsB.writeStdin(t, "read\n", 30*time.Second)
-	rsB.waitStdout(t, "READ:WXYZ\n", 30*time.Second)
+	// Reconnect with a legacy client after restoring the checkpoint made after rollback.
+	rsRetry, closeRetry := startRestoredControlSandbox(t, Config{OCICacheDir: cacheDir}, retryCheckpoint)
+	_, cancelB, doneB := startTestRPCFSServer(t, ctx, rsRetry.client, restoreDirB, "/mnt/proj", false, false)
+	defer func() {
+		cancelB()
+		<-doneB
+	}()
+	assertLegacyRPCFSRootCreateDenied(t, ctx, rsRetry.sb)
+	rsRetry.writeStdin(t, "read\n", 30*time.Second)
+	rsRetry.waitStdout(t, "READ:WXYZ\n", 30*time.Second)
 	cancelB()
 	<-doneB
-	closeB()
+	closeRetry()
 
 	// 5. Negative manifest validation checks on Restore.
 	for _, tc := range []struct {

@@ -58,6 +58,29 @@ func RequireSystrap(t testing.TB) {
 	systraptest.Require(t)
 }
 
+// RequireKVM skips t when the Linux KVM backend is unavailable. When
+// GVX_E2E_REQUIRE_KVM=1, an unavailable /dev/kvm fails the test instead.
+func RequireKVM(t testing.TB) {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skipf("KVM backend needs linux, not %s", runtime.GOOS)
+	}
+	if pages := os.Getpagesize(); pages != 4096 {
+		if os.Getenv("GVX_E2E_REQUIRE_KVM") == "1" {
+			t.Fatalf("KVM backend unavailable although GVX_E2E_REQUIRE_KVM=1: %d-byte host pages, want 4096", pages)
+		}
+		t.Skipf("KVM backend unavailable: %d-byte host pages, want 4096", pages)
+	}
+	f, err := os.OpenFile("/dev/kvm", os.O_RDWR, 0)
+	if err != nil {
+		if os.Getenv("GVX_E2E_REQUIRE_KVM") == "1" {
+			t.Fatalf("KVM backend unavailable although GVX_E2E_REQUIRE_KVM=1: %v", err)
+		}
+		t.Skipf("KVM backend unavailable: open /dev/kvm: %v", err)
+	}
+	_ = f.Close()
+}
+
 // RequireGuestBackend skips t when neither the host hardware hypervisor nor
 // systrap can execute guests in this environment.
 func RequireGuestBackend(t testing.TB) {

@@ -321,14 +321,15 @@ func (a *attrBuilder) nest(typ uint16, fn func()) {
 	binary.NativeEndian.PutUint16(a.b[start:], uint16(len(a.b)-start))
 }
 
-// ipaddr adds an address as the nested attribute typ.
+// ipaddr nests the raw address. Only requests use NLA_F_NET_BYTEORDER
+// on the inner attribute; Linux readers match the exact type in replies.
 func (a *attrBuilder) ipaddr(typ uint16, family uint8, addr ipset.Addr) {
 	a.nest(typ, func() {
 		if family == ipset.FamilyIPv6 {
-			a.put(ipsetAttrIPAddrV6|nlaFNetByteorder, addr[:])
+			a.put(ipsetAttrIPAddrV6, addr[:])
 			return
 		}
-		a.put(ipsetAttrIPAddrV4|nlaFNetByteorder, addr[:4])
+		a.put(ipsetAttrIPAddrV4, addr[:4])
 	})
 }
 
@@ -962,7 +963,7 @@ func (d *ipsetDump) DumpChunk(_ context.Context, chunk *nlmsg.MessageSet, limit 
 		if d.proto > ipset.ProtocolVersionMin {
 			a.net16(ipsetAttrIndex, uint16(info.Index))
 		}
-		putHead(&a, &head)
+		putHead(&a, info.Family, &head)
 		d.started = true
 		if d.flags&ipset.FlagListHeader != 0 {
 			d.active = false
@@ -1007,7 +1008,7 @@ func (d *ipsetDump) emit(chunk *nlmsg.MessageSet, a *attrBuilder) {
 func (d *ipsetDump) DumpDone() { d.dump.Close() }
 
 // putHead adds the nested header of a set.
-func putHead(a *attrBuilder, h *ipset.Head) {
+func putHead(a *attrBuilder, family uint8, h *ipset.Head) {
 	a.nest(ipsetAttrData, func() {
 		if h.HasPort {
 			a.net16(ipsetAttrPort, h.PortFrom)
@@ -1021,13 +1022,7 @@ func putHead(a *attrBuilder, h *ipset.Head) {
 			a.net32(ipsetAttrMaxelem, h.MaxElem)
 		}
 		if h.HasBitmask {
-			a.nest(ipsetAttrBitmask, func() {
-				if h.Bitmask[4]|h.Bitmask[5]|h.Bitmask[6]|h.Bitmask[7]|h.Bitmask[8] == 0 && h.Bitmask[15] == 0 && h.Bitmask[9] == 0 {
-					a.put(ipsetAttrIPAddrV4|nlaFNetByteorder, h.Bitmask[:4])
-					return
-				}
-				a.put(ipsetAttrIPAddrV6|nlaFNetByteorder, h.Bitmask[:])
-			})
+			a.ipaddr(ipsetAttrBitmask, family, h.Bitmask)
 		}
 		if h.Netmask != 0 {
 			a.u8(ipsetAttrNetmask, h.Netmask)

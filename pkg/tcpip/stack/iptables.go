@@ -823,5 +823,12 @@ func (it *IPTables) OriginalDst(epID TransportEndpointID, netProto tcpip.Network
 	if !it.modified {
 		return netip.Addr{}, 0, &tcpip.ErrNoSuchFile{}
 	}
+	// A dual-stack socket retains its IPv6 protocol when it accepts an
+	// IPv4 connection, but conntrack keys the connection by packet family.
+	if local := epID.Local.Addr().Unmap(); local.Is4() {
+		netProto = header.IPv4ProtocolNumber
+		epID.Local = netip.AddrPortFrom(local, epID.Local.Port())
+		epID.Remote = netip.AddrPortFrom(epID.Remote.Addr().Unmap(), epID.Remote.Port())
+	}
 	return it.connections.originalDst(epID, netProto, transProto)
 }

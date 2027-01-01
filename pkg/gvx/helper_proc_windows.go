@@ -32,7 +32,6 @@ import (
 	"golang.org/x/sys/windows"
 
 	"z.gfire.dev/gvx/pkg/gvx/helperhandles"
-	"z.gfire.dev/gvx/pkg/hostlockdown"
 )
 
 const (
@@ -72,12 +71,12 @@ type HelperProcess struct {
 	name string
 	pid  int
 
-	mu      sync.Mutex
-	proc    windows.Handle
-	job     windows.Handle
-	closed  bool
-	doneCh  chan struct{}
-	waitErr error
+	mu        sync.Mutex
+	proc      windows.Handle
+	job       windows.Handle
+	closeOnce sync.Once
+	doneCh    chan struct{}
+	waitErr   error
 	// killed is set before Kill ends the process. A helper that exits with
 	// HelperKillExitCode by itself is not reported as killed.
 	killed atomic.Bool
@@ -134,6 +133,13 @@ func requireOpenFile(f *os.File) error {
 }
 
 func spawnHelperProcess(ctx context.Context, spec HelperSpec) (*HelperProcess, error) {
+	return spawnHelperProcessOwned(ctx, nil, spec)
+}
+
+// spawnHelperProcessOwned launches one helper process for s. A nil s is a
+// direct package-level call. The admission check runs under procLockdownMu so
+// a reservation or host lockdown cannot start between the check and exec.
+func spawnHelperProcessOwned(ctx context.Context, s *Sandbox, spec HelperSpec) (*HelperProcess, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -145,11 +151,11 @@ func spawnHelperProcess(ctx context.Context, spec HelperSpec) (*HelperProcess, e
 		return nil, err
 	}
 
-	procLockdownMu.RLock()
-	defer procLockdownMu.RUnlock()
-	if hostlockdown.IsLockedDown() {
-		return nil, ErrLockdownActive
+	releaseLock, err := enterProcessHelperSpawn(s)
+	if err != nil {
+		return nil, err
 	}
+	defer releaseLock()
 
 	job, err := createHelperJob(spec)
 	if err != nil {
@@ -576,36 +582,30 @@ func (h *HelperProcess) Kill() error {
 	return nil
 }
 
-// Close terminates the helper if still running, waits until exit, and closes
-// its Windows Job Object and process handles.
+// Close terminates the job, waits for the helper to exit, and closes its
+// handles. Concurrent callers wait for job teardown, not just helper exit.
 func (h *HelperProcess) Close() error {
 	if h == nil {
 		return nil
 	}
-	h.mu.Lock()
-	if h.closed {
-		h.mu.Unlock()
+	var killErr error
+	h.closeOnce.Do(func() {
+		killErr = h.Kill()
 		<-h.doneCh
-		return nil
-	}
-	h.closed = true
-	h.mu.Unlock()
 
-	killErr := h.Kill()
-	<-h.doneCh
+		h.mu.Lock()
+		job := h.job
+		proc := h.proc
+		h.job = 0
+		h.proc = 0
+		h.mu.Unlock()
 
-	h.mu.Lock()
-	job := h.job
-	proc := h.proc
-	h.job = 0
-	h.proc = 0
-	h.mu.Unlock()
-
-	if job != 0 {
-		_ = windows.CloseHandle(job)
-	}
-	if proc != 0 {
-		_ = windows.CloseHandle(proc)
-	}
+		if job != 0 {
+			_ = windows.CloseHandle(job)
+		}
+		if proc != 0 {
+			_ = windows.CloseHandle(proc)
+		}
+	})
 	return killErr
 }

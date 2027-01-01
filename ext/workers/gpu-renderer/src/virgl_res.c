@@ -14,6 +14,10 @@
  * limitations under the License.
  */
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #include "renderer.h"
 
 #include <errno.h>
@@ -70,6 +74,39 @@ int32_t virgl_res_create(uint32_t ctx_id,
 	const uint64_t host_size = round_up_align(req->size, GVX_GPU_HOST_BLOB_ALIGN);
 
 	int fd = -1;
+
+#if defined(__linux__)
+	/*
+	 * Anonymous sealed memory file. The Sentry shm importer
+	 * (pkg/gvx/shm) requires F_SEAL_SHRINK and fstat-sized, 16 KiB
+	 * aligned backing memory; memfd has no global namespace name.
+	 * MFD_CLOEXEC sets close-on-exec at creation. The confine_linux.c
+	 * seccomp allowlist permits memfd_create, ftruncate, and the
+	 * F_ADD_SEALS/F_GET_SEALS fcntls.
+	 */
+	fd = memfd_create("gvx-gpu-res", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+	if (fd < 0) {
+		int create_err = errno;
+		fprintf(stderr, "gvx-gpu-renderer: memfd_create: %s\n", strerror(create_err));
+		return (create_err == EACCES || create_err == EPERM)
+		           ? GVX_GPU_STATUS_IO
+		           : GVX_GPU_STATUS_NO_MEMORY;
+	}
+	if (ftruncate(fd, (off_t)host_size) != 0) {
+		int create_err = errno;
+		fprintf(stderr, "gvx-gpu-renderer: ftruncate: %s\n", strerror(create_err));
+		(void)close(fd);
+		return GVX_GPU_STATUS_NO_MEMORY;
+	}
+	if (fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK) != 0) {
+		int seal_err = errno;
+		fprintf(stderr, "gvx-gpu-renderer: F_ADD_SEALS(F_SEAL_SHRINK): %s\n",
+		        strerror(seal_err));
+		(void)close(fd);
+		/* Fail closed: the importer rejects an unsealed backing fd. */
+		return GVX_GPU_STATUS_IO;
+	}
+#else
 	int last_err = 0;
 	char name[32];
 	for (int attempt = 0; attempt < 8; attempt++) {
@@ -101,6 +138,7 @@ int32_t virgl_res_create(uint32_t ctx_id,
 		(void)close(fd);
 		return GVX_GPU_STATUS_NO_MEMORY;
 	}
+#endif
 
 	void *base = mmap(NULL, (size_t)host_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 	if (base == MAP_FAILED) {

@@ -59,6 +59,8 @@ func (*helperSpawnExtension) Name() string {
 	return "exttest-spawn"
 }
 
+func (*helperSpawnExtension) NeedsHelperSpawn() bool { return true }
+
 func (*helperSpawnExtension) Validate(gvx.ValidationEnv) error {
 	return nil
 }
