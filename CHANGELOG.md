@@ -2,7 +2,7 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
-## [Unreleased]
+## [v0.46.10022026122900] - 2027-01-01
 
 **Resume saved containers and finish your work before upgrading.** This release changes the checkpoint format. Older full checkpoints won't load, even if `io_uring` was off.
 
