@@ -601,12 +601,12 @@ func (t *Task) landlockMayTrace(target *Task) bool {
 
 // CheckLandlockTaskAccess returns EACCES if the Landlock domain in the
 // credentials of ctx does not allow it to access target in the ptrace sense,
-// and nil otherwise. Access within the thread group of the caller is always
-// allowed. The credentials of the supervisor context have no domain. procfs
-// checks it for entries that it does not otherwise guard with the ptrace
-// access check, such as /proc/[pid]/ns/*.
+// and nil otherwise. Access within the thread group of the caller is allowed
+// until an execve ends the ThreadIdentity of ctx. The credentials of the
+// supervisor context have no domain. procfs checks it for entries that it does
+// not otherwise guard with the ptrace access check, such as /proc/[pid]/ns/*.
 func CheckLandlockTaskAccess(ctx context.Context, target *Task) error {
-	if CallerThreadGroup(ctx) == target.tg {
+	if ThreadIdentityFromContext(ctx).InThreadGroupOf(target) {
 		return nil
 	}
 	domain := auth.CredentialsFromContext(ctx).LandlockDomain

@@ -113,6 +113,7 @@ type sqPoll struct {
 	// creatorNetNS, and creatorCgroupNS hold real references for the life of
 	// sqPoll (BL-1).
 	creatorTG       *kernel.ThreadGroup
+	creatorThread   kernel.ThreadIdentity
 	creatorPIDNS    *kernel.PIDNamespace
 	creatorUTSNS    *kernel.UTSNamespace
 	creatorIPCNS    *kernel.IPCNamespace
@@ -492,6 +493,7 @@ func validateAndInitSQPoll(ctx context.Context, k *kernel.Kernel, reg *Registry,
 	t := kernel.TaskFromContext(ctx)
 	if t != nil {
 		sp.creatorTG = t.ThreadGroup()
+		sp.creatorThread = t.ThreadIdentity()
 		sp.creatorPIDNS = t.PIDNamespace()
 		sp.creatorUTSNS = t.GetUTSNamespace()
 		sp.creatorIPCNS = t.GetIPCNamespace()
@@ -515,6 +517,7 @@ func validateAndInitSQPoll(ctx context.Context, k *kernel.Kernel, reg *Registry,
 		sp.ownerTask = t
 	} else {
 		sp.creatorTG = kernel.CallerThreadGroup(ctx)
+		sp.creatorThread = kernel.ThreadIdentityFromContext(ctx)
 		sp.creatorTGID, _ = auth.ThreadGroupIDFromContext(ctx)
 		sp.creatorNetNS, _ = inet.NamespaceFromContext(ctx)
 		sp.creatorPIDNS = kernel.PIDNamespaceFromContext(ctx)
@@ -1151,6 +1154,7 @@ func (sp *sqPoll) borrowBatch() (*sqPollBatch, bool) {
 	baseID := capturedIdentity{
 		k:        sp.ring.k,
 		tg:       sp.creatorTG,
+		thread:   sp.creatorThread,
 		pidns:    sp.creatorPIDNS,
 		utsns:    sp.creatorUTSNS,
 		ipcns:    sp.creatorIPCNS,
@@ -1256,6 +1260,7 @@ func (r *Ring) captureSQPollIdentity(sub *sqPollBatch, req *Request, needMM, nee
 	id := capturedIdentity{
 		k:        r.k,
 		tg:       sp.creatorTG,
+		thread:   sp.creatorThread,
 		pidns:    sp.creatorPIDNS,
 		creds:    creds,
 		limits:   sp.creatorLimits,

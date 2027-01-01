@@ -583,9 +583,11 @@ func TestWorkerContextKeySweep(t *testing.T) {
 	cgroupns.SetInode(nsfs.NewInode(nsCtx, mnt, cgroupns))
 	defer cgroupns.DecRef(nsCtx)
 	tg := &kernel.ThreadGroup{}
+	thread := threadIdentityIn(tg)
 	populatedW := newWorkerContext(&capturedIdentity{
 		k:        k,
 		tg:       tg,
+		thread:   thread,
 		pidns:    pidns,
 		netns:    netns,
 		cgroupns: cgroupns,
@@ -605,6 +607,12 @@ func TestWorkerContextKeySweep(t *testing.T) {
 		t.Helper()
 		if v != nil {
 			t.Fatalf("got %v (%T), want nil", v, v)
+		}
+	}
+	wantNoThread := func(t *testing.T, v any) {
+		t.Helper()
+		if id, ok := v.(kernel.ThreadIdentity); !ok || id.Ok() {
+			t.Fatalf("got %v (%T), want an empty ThreadIdentity", v, v)
 		}
 	}
 	cases := []keyCase{
@@ -798,6 +806,16 @@ func TestWorkerContextKeySweep(t *testing.T) {
 			},
 		},
 		{
+			name:      "kernel.CtxThreadIdentity",
+			key:       kernel.CtxThreadIdentity,
+			checkZero: wantNoThread,
+			checkPop: func(t *testing.T, v any) {
+				if v != thread {
+					t.Fatalf("got %v, want the captured ThreadIdentity", v)
+				}
+			},
+		},
+		{
 			name:      "kernel.CtxTask",
 			key:       kernel.CtxTask,
 			checkZero: wantNil,
@@ -862,12 +880,28 @@ func TestWorkerContextKeySweep(t *testing.T) {
 		if id.tg != tg || id.tgid != 1234 || id.netns != netns || id.cgroupns != cgroupns {
 			t.Error("worker did not retain the original caller and namespaces")
 		}
+		if id.thread != thread {
+			t.Error("nested request does not name the original thread")
+		}
 		if netns.GetInode().ReadRefs() != netRefs+1 || cgroupns.GetInode().ReadRefs() != cgRefs+1 {
 			t.Error("nested request does not own its namespace references")
 		}
 		id.release(nsCtx)
 		if netns.GetInode().ReadRefs() != netRefs || cgroupns.GetInode().ReadRefs() != cgRefs {
 			t.Error("nested request did not release its namespace references")
+		}
+	})
+
+	t.Run("recapture/SQPOLL", func(t *testing.T) {
+		reg := newRegistry()
+		sp, err := validateAndInitSQPoll(populatedW, k, reg, &linux.IOUringParams{Flags: linux.IORING_SETUP_SQPOLL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reg.releaseSQPollRing()
+		defer sp.releaseCreatorRefs(nsCtx)
+		if sp.creatorTG != tg || sp.creatorThread != thread {
+			t.Error("nested SQPOLL ring does not name the original thread")
 		}
 	})
 

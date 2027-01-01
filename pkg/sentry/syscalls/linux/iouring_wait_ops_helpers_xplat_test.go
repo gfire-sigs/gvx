@@ -250,7 +250,9 @@ func runExitingSibling(t *testing.T, h *ioUringTaskHarness, fn func(task *kernel
 		pctx.exitSyscall.Store(true)
 		done <- err
 	}))
-	sibling.Interrupt()
+	// Interrupt the platform context only, as run does. A Task.Interrupt that
+	// comes after fn starts would end a wait of fn with EINTR.
+	pctx.Interrupt()
 	awaitTaskWorkResult(t, done, "thread")
 	sibling.Interrupt()
 	awaitSiblingExit(t, sibling, h.task.ThreadGroup())

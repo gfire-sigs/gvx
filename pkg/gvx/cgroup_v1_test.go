@@ -112,7 +112,7 @@ func TestNamedCgroupV1TaskMembership(t *testing.T) {
 		t.Fatalf("walk to %s: %v", memberPath, err)
 	}
 	conflict := map[kernel.Cgroup]struct{}{member: {}, effective: {}}
-	if _, err := tryStartCkptPeerTask(t, h, conflict); !linuxerr.Equals(linuxerr.EINVAL, err) {
+	if _, err := tryStartCkptPeerTask(t, h, h.task.Credentials(), conflict); !linuxerr.Equals(linuxerr.EINVAL, err) {
 		t.Fatalf("initial nodes in the same hierarchy: got %v, want EINVAL", err)
 	}
 	for _, task := range []*kernel.Task{h.task, peer} {

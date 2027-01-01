@@ -918,6 +918,13 @@ func (r *Ring) installNodePair(nodes [2]*rsrcNode, fileIndex uint32) (slots [2]u
 // invariant (B-1 / B2): any replaced file description drops via
 // req.DeferFileDrop rather than synchronously on a worker goroutine.
 //
+// Like InstallFDTable, it fails with ECANCELED once revokedLocked refuses req.
+// The table belongs to the ring, so another process can use the slot after the
+// owner of req calls execve. The caller has obtained file before this check
+// (Invariant LC-10). The check takes req.ring.mu and releases it before
+// r.tableMu, because an IORING_OP_MSG_RING request belongs to another ring
+// (Invariant I8).
+//
 // +checklocksexclude:r.submitMu
 // +checklocksexclude:r.tableMu
 // +checklocksexclude:r.mu
@@ -930,6 +937,9 @@ func (r *Ring) InstallDirectFileForRequest(ctx context.Context, req *Request, fi
 	}
 	if _, isRing := FromFile(file); isRing {
 		return 0, linuxerr.EBADF
+	}
+	if err := req.CheckRevoked(); err != nil {
+		return 0, err
 	}
 
 	if fileIndex == linux.IORING_FILE_INDEX_ALLOC {

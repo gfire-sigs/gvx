@@ -27,17 +27,22 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 )
 
-// mountTestProc mounts proc at /proc.
+// mountTestProc registers proc and mounts it at /proc.
 func mountTestProc(task *kernel.Task) error {
-	if err := makeTaskDir(task, "/proc", 0o755); err != nil {
+	task.Kernel().VFS().MustRegisterFilesystemType("proc", proc.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
+	return mountTestProcAt(task, "/proc")
+}
+
+// mountTestProcAt creates dir and mounts a proc of the PID namespace of task
+// there. It needs a mountTestProc before it.
+func mountTestProcAt(task *kernel.Task, dir string) error {
+	if err := makeTaskDir(task, dir, 0o755); err != nil {
 		return err
 	}
-	vfsObj := task.Kernel().VFS()
-	vfsObj.MustRegisterFilesystemType("proc", proc.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true})
 	root := task.FSContext().RootDirectory()
 	defer root.DecRef(task)
-	pop := &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse("/proc")}
-	if _, err := vfsObj.MountAt(task, task.Credentials(), "proc", pop, "proc", &vfs.MountOptions{}); err != nil {
+	pop := &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse(dir)}
+	if _, err := task.Kernel().VFS().MountAt(task, task.Credentials(), "proc", pop, "proc", &vfs.MountOptions{}); err != nil {
 		return fmt.Errorf("mount proc: %w", err)
 	}
 	return nil
