@@ -183,13 +183,11 @@ func (i *fdDirInode) CheckPermissions(ctx context.Context, creds *auth.Credentia
 		// Access granted, no extra check needed.
 		return nil
 	}
-	if t := kernel.TaskFromContext(ctx); t != nil {
-		// Allow access if the task trying to access it is in the thread group
-		// corresponding to this directory.
-		if i.task.ThreadGroup() == t.ThreadGroup() {
-			// Access granted (overridden).
-			return nil
-		}
+	// Allow access if the thread trying to access it is in the thread group
+	// corresponding to this directory.
+	if kernel.ThreadIdentityFromContext(ctx).InThreadGroupOf(i.task) {
+		// Access granted (overridden).
+		return nil
 	}
 	return err
 }
@@ -230,14 +228,17 @@ func (fs *filesystem) newFDSymlink(ctx context.Context, task *kernel.Task, fd in
 
 // +checklocksexclude:s.task.mu
 func (s *fdSymlink) Readlink(ctx context.Context, _ *vfs.Mount) (string, error) {
+	// Read the file before the access check, which an execve in between fails.
+	file, _ := s.task.GetFileAndFlags(s.fd)
+	if file != nil {
+		defer s.fs.SafeDecRefFD(ctx, file)
+	}
 	if !kernel.ContextCanTrace(ctx, s.task, false) {
 		return "", linuxerr.EACCES
 	}
-	file, _ := s.task.GetFileAndFlags(s.fd)
 	if file == nil {
 		return "", linuxerr.ENOENT
 	}
-	defer s.fs.SafeDecRefFD(ctx, file)
 	root := vfs.RootFromContext(ctx)
 	defer s.fs.SafeDecRef(ctx, root)
 
@@ -247,15 +248,18 @@ func (s *fdSymlink) Readlink(ctx context.Context, _ *vfs.Mount) (string, error) 
 
 // +checklocksexclude:s.task.mu
 func (s *fdSymlink) Getlink(ctx context.Context, mnt *vfs.Mount) (vfs.VirtualDentry, string, error) {
+	// Read the file before the access check, which an execve in between fails.
+	file, _ := s.task.GetFileAndFlags(s.fd)
+	if file != nil {
+		// kernfs calls Getlink with Filesystem.mu locked.
+		defer s.fs.DeferDecRefFD(file)
+	}
 	if !kernel.ContextCanTrace(ctx, s.task, false) {
 		return vfs.VirtualDentry{}, "", linuxerr.EACCES
 	}
-	file, _ := s.task.GetFileAndFlags(s.fd)
 	if file == nil {
 		return vfs.VirtualDentry{}, "", linuxerr.ENOENT
 	}
-	// kernfs calls Getlink with Filesystem.mu locked.
-	defer s.fs.DeferDecRefFD(file)
 	vd := file.VirtualDentry()
 	vd.IncRef()
 	return vd, "", nil

@@ -247,6 +247,7 @@ func (t *Thread) PrepareWait() <-chan struct{} {
 	default:
 	}
 	t.blocked = true
+	t.procWake = false
 	if t.procWork && !slices.Contains(t.p.waiting, t) {
 		t.p.waiting = append(t.p.waiting, t)
 	}
@@ -280,6 +281,7 @@ func (t *Thread) FinishRead(allowSpawn bool) bool {
 	}
 	t.spawnReq = spawn
 	t.spawnMark = p.requestedStarted
+	t.procWake = false
 	if !p.todo.empty() {
 		p.wakeOne()
 	}
@@ -304,15 +306,15 @@ func (t *Thread) CancelSpawn() {
 	}
 }
 
-// AbortRead ends a read that returns EINTR or EAGAIN. Use it only for such a read.
-// selectThread may have removed this thread from p.waiting, so the process work
-// could wait without a reader. AbortRead passes the work to another waiter.
+// AbortRead ends a failed read. If shared process work remains, it wakes
+// another waiter so the work is not left without a reader.
 func (t *Thread) AbortRead() {
 	d := t.p.d
 	d.lock()
 	defer d.unlock()
 	p := t.p
 	t.needReturn = false
+	t.procWake = false
 	if !p.todo.empty() {
 		p.wakeOne()
 	}
@@ -376,6 +378,7 @@ func (p *Proc) enqueue(w work) {
 // the process instead. It expects the lock.
 func (p *Proc) wakeOne() {
 	if t := p.selectThread(); t != nil {
+		t.procWake = true
 		t.signal()
 		return
 	}

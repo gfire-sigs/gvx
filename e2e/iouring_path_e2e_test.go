@@ -74,6 +74,7 @@ func TestE2EIOUringPath(t *testing.T) {
 		"linkat",
 		"xattr",
 		"path-personality",
+		"path-proc-self",
 		"path-sharer-cwd-root",
 		"path-cancel-close-sqpoll",
 		"openat-pty",

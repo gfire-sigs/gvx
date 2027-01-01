@@ -374,6 +374,44 @@ func (k *kernelLogEntry) StateLoad(ctx context.Context, stateSourceObject state.
 	stateSourceObject.Load(1, &k.log)
 }
 
+func (id *ThreadIdentity) StateTypeName() string {
+	return "pkg/sentry/kernel.ThreadIdentity"
+}
+
+func (id *ThreadIdentity) StateFields() []string {
+	return []string{
+		"task",
+		"execGen",
+	}
+}
+
+func (id *ThreadIdentity) beforeSave() {}
+
+// +checklocksignore
+func (id *ThreadIdentity) StateSave(stateSinkObject state.Sink) {
+	id.beforeSave()
+	execGenValue := id.saveExecGen()
+	_ = (bool)(execGenValue)
+	stateSinkObject.Save(0, &id.task)
+	stateSinkObject.SaveValue(1, execGenValue)
+}
+
+func (id *ThreadIdentity) afterLoad(context.Context) {}
+
+// +checklocksignore
+func (id *ThreadIdentity) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+	stateSourceObject.Load(0, &id.task)
+	stateSourceObject.LoadValueTo(1, (*bool)(nil), id)
+}
+
+// +checklocksignore
+func (id *ThreadIdentity) StateLoadValue(ctx context.Context, stateSlot int, stateValue any) {
+	switch stateSlot {
+	case 1:
+		id.loadExecGen(ctx, stateValue.(bool))
+	}
+}
+
 func init() {
 	state.RegisterStruct((*CPUBandwidth)(nil))
 	state.RegisterNoHooks((*CPUBandwidthStats)(nil))
@@ -384,4 +422,5 @@ func init() {
 	state.RegisterNoHooks((*KernelLogRecord)(nil))
 	state.RegisterStruct((*KernelLog)(nil))
 	state.RegisterNoHooks((*kernelLogEntry)(nil))
+	state.RegisterNoHooks((*ThreadIdentity)(nil))
 }

@@ -933,6 +933,9 @@ func issueIOUringPipe(ic *iouring.IssueContext, req *iouring.Request) iouring.Re
 	defer wFile.DecRef(ic.Ctx)
 
 	if args.FileIndex != 0 {
+		if err := req.CheckRevoked(); err != nil {
+			return iouring.Result{Err: err}
+		}
 		return iouring.Result{Err: ic.Ring.InstallDirectPipe(ic.Ctx, req.DataIO(), args.Addr, rFile, wFile, args.FileIndex)}
 	}
 	return iouring.Result{Err: installIOUringPipeFDs(ic, req, args, rFile, wFile)}

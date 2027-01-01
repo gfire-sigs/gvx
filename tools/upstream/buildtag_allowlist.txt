@@ -289,7 +289,13 @@ seam pkg/sentry/vfs/propagation.go
 # /proc/meminfo asks the kernel for the total memory, which a sandbox with a memory
 # limit sets for its own kernel (pkg/sentry/kernel/total_memory_xplat.go).
 # /proc/version and /proc/cmdline read k.LinuxRelease() for Android guests.
+# /proc/self, /proc/thread-self, and the checks for the reader's own thread group also
+# accept a context that names a thread without its task, as an io_uring worker does
+# (pkg/sentry/kernel/thread_identity_xplat.go).
 seam pkg/sentry/fsimpl/proc/tasks_files.go
+seam pkg/sentry/fsimpl/proc/task_fds.go
+# ThreadGroup.execGen ends such an identity when the thread group calls execve.
+seam pkg/sentry/kernel/thread_group.go
 
 # Content seam: the owner may set security.selinux, as on Linux with SELinux and without a policy; all guests (pkg/sentry/vfs/xattr_xplat.go).
 seam pkg/sentry/vfs/permissions.go

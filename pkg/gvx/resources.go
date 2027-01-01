@@ -128,6 +128,17 @@ type memoryGuard struct {
 	limitFn func() uint64
 	// used returns the current use in bytes.
 	used func() uint64
+	// maxUsed optionally returns an upper bound of the value that used returns
+	// after a complete scan. It must be cheap. While the bound does not pass
+	// the limit, the guest cannot be over the limit, and the guard replaces its
+	// scans with a call of refresh every refreshInterval. Both must be set too.
+	maxUsed func() uint64
+	// refresh returns the updated total and whether it completed the scan. It
+	// can fail for a while, because scans have a rate limit. Readers of the
+	// accounting that do not scan, such as sysinfo(2), depend on it.
+	refresh func() (uint64, bool)
+	// refreshInterval returns the live time between two refreshes.
+	refreshInterval func() time.Duration
 	// flushScan clears the commit-scan rate limit before the final scan that
 	// precedes an idle wait.
 	flushScan func()
@@ -168,12 +179,101 @@ func (g memoryGuard) currentInterval() time.Duration {
 	return 250 * time.Millisecond
 }
 
+// nextCheck also covers the first poll and live tuning changes, when the
+// refresh deadline can precede the regular limit check.
+func (g memoryGuard) nextCheck(last time.Time) time.Duration {
+	d := g.currentInterval()
+	if g.maxUsed != nil {
+		until := g.refreshInterval()
+		if !last.IsZero() {
+			until = max(0, until-time.Since(last))
+		}
+		d = min(d, until)
+	}
+	return d
+}
+
+// maxUsedPauseRatio limits the CPU share of maxUsed, whose cost grows with the
+// number of allocations. The guard waits this many times the duration of a call
+// before the next one, as the residency scan of pgalloc does, but not longer than
+// maxUsedPauseLimit. A host that stalls during a call then delays the guard only
+// for a short time.
+const (
+	maxUsedPauseRatio = 8
+	maxUsedPauseLimit = 100 * time.Millisecond
+)
+
+// flushAndCheck completes an unthrottled scan and reports whether the use
+// passes the limit.
+func (g memoryGuard) flushAndCheck() bool {
+	lim := g.currentLimit()
+	if lim == 0 {
+		return false
+	}
+	if g.flushScan != nil {
+		g.flushScan()
+	}
+	return g.used() > lim
+}
+
+// boundedPoll handles one poll of a guest that cannot be over the limit. It
+// refreshes the accounting when lastRefresh is older than refreshInterval. It
+// parks while every task is asleep, but without a time limit only after a
+// refresh that started in that state, so the accounting of a parked guest is
+// complete. The caller must read idleCh and idle before maxUsed: a task that
+// allocates later then closes idleCh.
+//
+// It returns the time until the next poll and whether to kill the guest.
+func (g memoryGuard) boundedPoll(ctx context.Context, lastRefresh *time.Time, idleCh <-chan struct{}, idle bool) (next time.Duration, exceeded bool) {
+	wait := g.refreshInterval() - time.Since(*lastRefresh)
+	refreshed := false
+	if wait <= 0 {
+		var total uint64
+		if total, refreshed = g.refresh(); refreshed {
+			// A worker can allocate after maxUsed even while all guest
+			// tasks sleep. Don't park with a newly observed overrun.
+			if limit := g.currentLimit(); limit != 0 && total > limit {
+				return 0, true
+			}
+			*lastRefresh = time.Now()
+		}
+		// A throttled scan has no future deadline. Retry at the next
+		// polling interval rather than spinning on the expired deadline.
+		wait = g.nextCheck(time.Time{})
+	}
+	if !idle {
+		return min(wait, g.currentInterval()), false
+	}
+	var again <-chan time.Time
+	if !refreshed {
+		timer := time.NewTimer(wait)
+		defer timer.Stop()
+		again = timer.C
+	}
+	select {
+	case <-ctx.Done():
+		return 0, false
+	case <-g.wakeCh:
+		exceeded := g.flushAndCheck()
+		return g.nextCheck(*lastRefresh), exceeded
+	case <-idleCh:
+		return g.nextCheck(*lastRefresh), false
+	case <-again:
+		return 0, false
+	}
+}
+
 // run reads the use every interval until ctx ends or the use passes the limit.
 // It calls kill and returns true in the second case. When every guest task is
 // asleep, run completes one unthrottled scan and parks until a task wakes.
+// While maxUsed does not pass the limit, boundedPoll replaces these scans.
 func (g memoryGuard) run(ctx context.Context) bool {
-	timer := time.NewTimer(g.currentInterval())
+	timer := time.NewTimer(g.nextCheck(time.Time{}))
 	defer timer.Stop()
+	var (
+		lastRefresh time.Time
+		boundPause  time.Duration // The shortest time until the next poll.
+	)
 	var flushTimer *time.Timer
 	defer func() {
 		if flushTimer != nil {
@@ -219,7 +319,7 @@ func (g memoryGuard) run(ctx context.Context) bool {
 					return true
 				}
 			}
-			timer.Reset(g.currentInterval())
+			timer.Reset(g.nextCheck(lastRefresh))
 		case <-timer.C:
 			var (
 				idleCh     <-chan struct{}
@@ -228,13 +328,29 @@ func (g memoryGuard) run(ctx context.Context) bool {
 			)
 			if g.idleActivity != nil {
 				idleCh, wasIdle = g.idleActivity()
-				if wasIdle && g.flushScan != nil {
-					if g.flushDelay != nil {
-						deferFlush = g.flushDelay()
-					}
-					if deferFlush <= 0 {
-						g.flushScan()
-					}
+			}
+			var bounded bool
+			boundPause = 0
+			if g.maxUsed != nil {
+				start := time.Now()
+				bounded = g.maxUsed() <= g.currentLimit()
+				boundPause = min(maxUsedPauseRatio*time.Since(start), maxUsedPauseLimit)
+			}
+			if bounded {
+				next, exceeded := g.boundedPoll(ctx, &lastRefresh, idleCh, wasIdle)
+				if exceeded {
+					g.kill()
+					return true
+				}
+				timer.Reset(max(next, boundPause))
+				continue
+			}
+			if wasIdle && g.flushScan != nil {
+				if g.flushDelay != nil {
+					deferFlush = g.flushDelay()
+				}
+				if deferFlush <= 0 {
+					g.flushScan()
 				}
 			}
 			if curLim := g.currentLimit(); curLim > 0 && g.used() > curLim {
@@ -263,11 +379,11 @@ func (g memoryGuard) run(ctx context.Context) bool {
 								return true
 							}
 						}
-						timer.Reset(g.currentInterval())
+						timer.Reset(max(g.nextCheck(lastRefresh), boundPause))
 						continue
 					case <-idleCh:
 						flushTimer.Stop()
-						timer.Reset(g.currentInterval())
+						timer.Reset(max(g.nextCheck(lastRefresh), boundPause))
 						continue
 					case <-flushTimer.C:
 						g.flushScan()
@@ -292,8 +408,10 @@ func (g memoryGuard) run(ctx context.Context) bool {
 					}
 				case <-idleCh:
 				}
+				timer.Reset(max(g.nextCheck(lastRefresh), boundPause))
+				continue
 			}
-			timer.Reset(g.currentInterval())
+			timer.Reset(max(g.currentInterval(), boundPause))
 		}
 	}
 }

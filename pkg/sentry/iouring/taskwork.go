@@ -83,7 +83,7 @@ type taskCtx struct {
 	// before the exec replaces the file table, and onTaskExec increments it
 	// again before it sweeps rings, so revokedLocked refuses requests bound
 	// before the exec (LC-6, LC-10).
-	execGen atomicbitops.Uint64 `state:"nosave"`
+	execGen atomicbitops.Uint64
 
 	// enterWakeCh wakes an active Ring.Wait, waitSQSpace, or registerSyncCancel
 	// call on task without calling Task.Interrupt.

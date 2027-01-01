@@ -113,6 +113,11 @@ func (n *node) sendDeathsLocked() {
 func (p *Proc) exitThreadLocked(t *Thread) {
 	delete(p.threads, t.tid)
 	p.removeWaiting(t)
+	// A thread selected for shared work can exit without finishing its read.
+	// Pass the wake to the next waiter. Close has already cleared the list.
+	if t.procWake && len(p.waiting) != 0 && !p.todo.empty() {
+		p.wakeOne()
+	}
 	var sendReply *txn
 	if x := t.stack; x != nil && x.toThread == t {
 		sendReply = x

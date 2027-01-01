@@ -15,6 +15,7 @@
 package bcore
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"runtime"
@@ -671,6 +672,39 @@ func TestCancelSpawn(t *testing.T) {
 	third.CancelSpawn()
 	if req, _ := counts(); req != 0 {
 		t.Fatalf("after third.CancelSpawn: requested = %d, want 0", req)
+	}
+}
+
+func TestSharedProcessWorkWakeInvariant(t *testing.T) {
+	d := NewDomain()
+	p := d.OpenProc(ProcOptions{})
+	first, second := p.Thread(1), p.Thread(2)
+	firstWake, secondWake := first.PrepareWait(), second.PrepareWait()
+	if firstWake == nil || secondWake == nil {
+		t.Fatal("both readers should be waiting before enqueue")
+	}
+
+	d.lock()
+	p.enqueue(work{kind: workComplete, code: 42})
+	d.unlock()
+	if errs := wakeupErrors(d, []*Proc{p}); len(errs) != 0 {
+		t.Fatalf("shared work woke the oldest waiter, but the wake check reported %v", errs)
+	}
+	if len(firstWake) != 1 || len(secondWake) != 0 {
+		t.Fatal("shared work must wake only the oldest waiter")
+	}
+
+	// The enqueue happened between preparing the synthetic wait and aborting it.
+	abortStressWait(first)
+	if errs := wakeupErrors(d, []*Proc{p}); len(errs) != 0 {
+		t.Fatalf("wake check after abort reported %v", errs)
+	}
+	if !tokenWaiting(secondWake) {
+		t.Fatal("aborting the selected read did not wake the next waiter")
+	}
+	second.EndWait()
+	if it := second.Next(MaxItem); it == nil || len(it.Bytes) != 4 || binary.LittleEndian.Uint32(it.Bytes) != 42 {
+		t.Fatalf("next reader got %v, want the original work", it)
 	}
 }
 

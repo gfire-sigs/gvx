@@ -269,6 +269,10 @@ type ThreadGroup struct {
 	// execed is protected by the TaskSet mutex.
 	execed bool
 
+	// execGen counts the execve calls of the thread group that are about to
+	// replace its image. A ThreadIdentity compares it (thread_identity_xplat.go).
+	execGen atomicbitops.Uint64 `state:"nosave"`
+
 	// oldRSeqCritical is the thread group's old rseq critical region.
 	oldRSeqCritical atomic.Pointer[OldRSeqCriticalRegion] `state:".(*OldRSeqCriticalRegion)"`
 
