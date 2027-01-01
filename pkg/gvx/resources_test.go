@@ -278,14 +278,14 @@ func newBoundedGuard() *boundedGuard {
 			b.accounted.Store(b.committed.Load())
 			return b.accounted.Load()
 		},
-		refresh: func() bool {
+		refresh: func() (uint64, bool) {
 			b.attempts.Add(1)
 			if b.throttled.Load() {
-				return false
+				return 0, false
 			}
 			b.refreshes.Add(1)
 			b.accounted.Store(b.committed.Load())
-			return true
+			return b.accounted.Load(), true
 		},
 		refreshInterval: func() time.Duration { return time.Duration(b.refreshNS.Load()) },
 		idleActivity: func() (<-chan struct{}, bool) {
@@ -322,6 +322,28 @@ func (b *boundedGuard) start(t *testing.T) <-chan bool {
 func after(d time.Duration) {
 	time.Sleep(d)
 	synctest.Wait()
+}
+
+func TestMemoryGuardChecksRefreshBeforeParking(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBoundedGuard()
+		b.setIdle(true)
+		b.maxUsed = func() uint64 {
+			bound := b.bound.Load()
+			b.committed.Store(101) // A worker allocates without waking a task.
+			return bound
+		}
+		result := b.start(t)
+		after(10 * time.Millisecond)
+		select {
+		case exceeded := <-result:
+			if !exceeded {
+				t.Fatal("guard exited without reporting the overrun")
+			}
+		default:
+			t.Fatal("guard parked after accounting for an overrun")
+		}
+	})
 }
 
 func TestMemoryGuardSkipsScansWhileTheBoundIsBelowTheLimit(t *testing.T) {

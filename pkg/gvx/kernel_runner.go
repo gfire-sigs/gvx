@@ -983,7 +983,12 @@ func (s *Sandbox) startKernelMemoryGuard(ctx context.Context, k *kernel.Kernel, 
 			return mf.Accounting().Total()
 		},
 		maxUsed: mf.MaxUsage,
-		refresh: mf.TryCommitScan,
+		refresh: func() (uint64, bool) {
+			if !mf.TryCommitScan() {
+				return 0, false
+			}
+			return mf.Accounting().Total(), true
+		},
 		refreshInterval: func() time.Duration {
 			return time.Duration(s.liveMemoryRefreshNS.Load())
 		},
