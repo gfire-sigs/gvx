@@ -1774,11 +1774,11 @@ func (w *stressWorker) resume(key stressKey) {
 	case process:
 		w.stats.wakeProcess++
 	}
-	th.EndWait()
 	if w.rnd.IntN(4) == 0 {
-		th.AbortRead()
+		abortStressWait(th)
 		return
 	}
+	th.EndWait()
 	w.drain(key.slot, key.tid, th)
 	th.FinishRead(w.rnd.IntN(2) == 0)
 }
@@ -2229,11 +2229,17 @@ func (w *stressWorker) spawn(slot int) {
 	_ = first.Exec(Command{Code: uint32(linux.BC_ENTER_LOOPER)})
 }
 
-// wait prepares a wait and ends it at once.
+// wait prepares a wait and aborts the read without taking any work.
 func (w *stressWorker) wait(slot int, tid int32) {
 	th := w.sim.thread(slot, tid)
 	th.PrepareWait()
+	abortStressWait(th)
+}
+
+// abortStressWait ends a wait and passes on any shared work offered to the thread.
+func abortStressWait(th *Thread) {
 	th.EndWait()
+	th.AbortRead()
 }
 
 // finishOrAbort ends a read of thread (slot, tid), with FinishRead or AbortRead.
@@ -3172,14 +3178,11 @@ func stressCheckClosed(t *testing.T, d *Domain, files []*stressFile) {
 }
 
 // checkWakeups checks the wait lists of the processes (invariant I14). A thread that
-// left the list has its wake token when it has work. A process with waiting threads
-// has no queued process work. Each waiting thread is blocked, and it takes process
-// work. It expects the lock.
+// left the list has its wake token when it has work. If shared work is queued and
+// some threads are still waiting, at least one eligible waiter was woken to read it.
+// Each listed thread is blocked and takes process work. It expects the lock.
 func (c *stressChecker) checkWakeups(procs []*Proc) {
 	for _, p := range procs {
-		if len(p.waiting) > 0 && !p.todo.empty() {
-			c.fail("I14", "process has waiting threads and queued process work")
-		}
 		for _, th := range p.waiting {
 			if !th.blocked {
 				c.fail("I14", "waiting thread %d is not blocked", th.tid)
@@ -3188,14 +3191,20 @@ func (c *stressChecker) checkWakeups(procs []*Proc) {
 				c.fail("I14", "waiting thread %d does not take process work", th.tid)
 			}
 		}
+		wokeReader := false
 		for _, tid := range slices.Sorted(maps.Keys(p.threads)) {
 			th := p.threads[tid]
 			if !th.blocked || slices.Contains(p.waiting, th) {
 				continue
 			}
-			if th.hasWorkLocked() && len(th.wake) == 0 {
+			if len(th.wake) != 0 {
+				wokeReader = wokeReader || (th.procWork && th.procWake)
+			} else if th.hasWorkLocked() {
 				c.fail("I14", "thread %d left the wait list without a wake token, and it has work", tid)
 			}
+		}
+		if len(p.waiting) != 0 && !p.todo.empty() && !wokeReader {
+			c.fail("I14", "process has waiting threads and queued process work but no eligible woken reader")
 		}
 	}
 }
@@ -4096,6 +4105,20 @@ func TestStressInvariantsCatch(t *testing.T) {
 				e.st.blocked = true
 				e.st.procWork = true
 				e.s.waiting = append(e.s.waiting, e.st)
+				e.s.todo.push(work{kind: workComplete, code: 1})
+			})
+		}},
+		{"direct transaction wake masks stranded shared work", "I14", "no eligible woken reader", func(t *testing.T, e *pair) {
+			second := e.s.Thread(4)
+			if e.st.PrepareWait() == nil || second.PrepareWait() == nil {
+				t.Fatal("both server readers should be waiting before the call")
+			}
+			e.call(0, []byte("direct"))
+			if len(e.st.wake) != 1 || len(second.wake) != 0 {
+				t.Fatal("the direct call should wake only the first server reader")
+			}
+			relLocked(e, func() {
+				// The call wakes e.st for its own transaction, not for this work.
 				e.s.todo.push(work{kind: workComplete, code: 1})
 			})
 		}},
