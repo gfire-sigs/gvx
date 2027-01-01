@@ -48,7 +48,11 @@ type Platform struct {
 	platform.NoCPUPreemptionDetection
 	platform.NoCPUNumbers
 
-	vm        *vmState
+	vm *vmState
+	// epoch is the use of the VM that this Platform belongs to, and closed is
+	// set when Close starts. The VM can outlive this Platform.
+	epoch     uint64
+	closed    atomic.Bool
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -79,14 +83,20 @@ func New() (*Platform, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Platform{vm: vm}, nil
+	return &Platform{vm: vm, epoch: vm.currentEpoch()}, nil
 }
 
-// Close stops the vCPU threads of this Platform and destroys the VM when no
-// other Platform uses it. Close is idempotent and returns the first result on
+// Close stops the vCPU threads of this Platform when no other Platform uses the
+// VM. It then destroys the VM. While a thread still owns a vCPU, Close instead
+// unmaps the guest memory and keeps the VM, its page table memory and these vCPUs
+// for the next Platform. That can last until the process ends. Another user of
+// Hypervisor.framework in the process can then create no VM. Later Switch calls on
+// Contexts of this Platform fail, and Close does not stop the running ones while
+// another Platform uses the VM. Close is idempotent and returns the first result on
 // later calls.
 func (p *Platform) Close() error {
 	p.closeOnce.Do(func() {
+		p.closed.Store(true)
 		p.closeErr = releaseVM(p.vm)
 	})
 	return p.closeErr
@@ -141,7 +151,10 @@ func (*Platform) MaxUserAddress() hostarch.Addr {
 
 // NewAddressSpace implements platform.Platform.NewAddressSpace.
 func (p *Platform) NewAddressSpace(_ platform.AddressSpaceOptions) (platform.AddressSpace, error) {
-	as, err := newAddressSpace(p.vm)
+	if p.closed.Load() {
+		return nil, errPlatformClosed
+	}
+	as, err := newAddressSpace(p.vm, p.epoch)
 	if err != nil {
 		return nil, err
 	}
@@ -155,8 +168,8 @@ func (p *Platform) NewContext(_ context.Context) platform.Context {
 
 // ConcurrencyCount implements platform.Platform.ConcurrencyCount. It is the
 // number of vCPUs in the worker pool. The kernel preempts running tasks when more
-// tasks run. The workers then serve the tasks whose threads own no vCPU, so every
-// task makes progress.
+// tasks run. The workers then serve the tasks whose threads own no vCPU. Kernels
+// that share the VM do not count the tasks of each other, see preemptNext.
 func (p *Platform) ConcurrencyCount() int {
 	if n := p.vm.concurrency(); n > 0 {
 		return n
@@ -214,8 +227,10 @@ type Context struct {
 	platform *Platform
 	// interrupted is the pending Interrupt flag. Switch consumes it.
 	interrupted atomic.Bool
-	// preempted reports that the pending interrupt came from Preempt.
+	// preempted reports that Preempt ran, and signaled that Interrupt ran. Both
+	// can belong to the same pending interrupt.
 	preempted atomic.Bool
+	signaled  atomic.Bool
 	hw        contextHW
 }
 
@@ -228,8 +243,11 @@ func newContext(p *Platform) *Context {
 // Switch implements platform.Context.Switch. It locks its OS thread while the
 // guest runs on the vCPU of that thread. See direct_darwin.go.
 func (c *Context) Switch(ctx context.Context, mm platform.MemoryManager, ac *arch.Context64, _ int32) (*linux.SignalInfo, hostarch.AccessType, error) {
+	if c.platform.closed.Load() {
+		return nil, hostarch.NoAccess, errPlatformClosed
+	}
 	if c.interrupted.CompareAndSwap(true, false) {
-		c.preempted.Store(false)
+		c.takeInterruptKind()
 		return nil, hostarch.NoAccess, platform.ErrContextInterrupt
 	}
 	var as *AddressSpace
@@ -263,6 +281,20 @@ func (*Context) FullStateChanged() {}
 // vCPU cancellation so the vCPU thread, which tests the flag after the
 // Context becomes visible to Interrupt, never misses it.
 func (c *Context) Interrupt() {
+	c.signaled.Store(true)
+	c.interrupt()
+}
+
+// takeInterruptKind clears the marks of Preempt and Interrupt. It reports whether
+// only Preempt ran. A signal that arrives beside a preemption must reach its task
+// at once, so the task must not lend its vCPU first.
+func (c *Context) takeInterruptKind() (onlyPreempted bool) {
+	signaled := c.signaled.Load() && c.signaled.Swap(false)
+	preempted := c.preempted.Load() && c.preempted.Swap(false)
+	return preempted && !signaled
+}
+
+func (c *Context) interrupt() {
 	c.interrupted.Store(true)
 	c.hw.cancel()
 }
@@ -270,7 +302,7 @@ func (c *Context) Interrupt() {
 // Preempt implements platform.Context.Preempt.
 func (c *Context) Preempt() {
 	c.preempted.Store(true)
-	c.Interrupt()
+	c.interrupt()
 }
 
 // Release implements platform.Context.Release.

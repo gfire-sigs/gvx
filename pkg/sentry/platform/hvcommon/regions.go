@@ -376,9 +376,12 @@ type RegionMap struct {
 	errExhausted     error
 	errRejected      error
 
-	mu            sync.Mutex
-	be            Stage2Backend
-	closed        bool
+	mu     sync.Mutex
+	be     Stage2Backend
+	closed bool
+	// stuck holds the regions that dropLocked could not unmap. The guest
+	// physical range and the private copy of each one stay in use.
+	stuck         regionList
 	owners        map[memmap.File]*ownerRegions
 	unowned       []*ownerRegions
 	free          []GPAFreeSpan
@@ -912,6 +915,7 @@ func (m *RegionMap) dropLocked(r *Region) {
 	m.cleanupOwnerLocked(o)
 	if err := m.be.UnmapGPA(r.gpa, r.size); err != nil {
 		log.Warningf("%s: unmap guest physical range %#x: %v", m.logPrefix, r.gpa, err)
+		m.stuck = append(m.stuck, r)
 		return
 	}
 	m.freeGPALocked(r.gpa, uint64(r.size))
@@ -999,6 +1003,8 @@ func (m *RegionMap) FreeAfterDestroy() {
 		freeList(o.rw)
 		freeList(o.ro)
 	}
+	freeList(m.stuck)
+	m.stuck = nil
 	clear(m.owners)
 	m.unowned = nil
 	m.free = nil
@@ -1018,10 +1024,14 @@ func (m *RegionMap) Close() error {
 	}
 	m.closed = true
 	var errs error
+	var failed regionList
 	unmapList := func(list regionList) {
 		for _, r := range list {
 			if err := m.be.UnmapGPA(r.gpa, r.size); err != nil {
+				// The guest can still reach a private copy, so keep it.
 				errs = errors.Join(errs, err)
+				failed = append(failed, r)
+				continue
 			}
 			if r.copied != nil {
 				errs = errors.Join(errs, m.be.FreeCopy(r.copied))
@@ -1037,6 +1047,8 @@ func (m *RegionMap) Close() error {
 		unmapList(o.rw)
 		unmapList(o.ro)
 	}
+	unmapList(m.stuck)
+	m.stuck = failed
 	clear(m.owners)
 	m.unowned = nil
 	m.free = nil

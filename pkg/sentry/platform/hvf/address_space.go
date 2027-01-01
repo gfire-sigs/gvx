@@ -56,8 +56,8 @@ type AddressSpace struct {
 	released bool
 }
 
-func newAddressSpace(vm *vmState) (*AddressSpace, error) {
-	memory, epoch, err := vm.retain()
+func newAddressSpace(vm *vmState, epoch uint64) (*AddressSpace, error) {
+	memory, err := vm.retain(epoch)
 	if err != nil {
 		return nil, err
 	}

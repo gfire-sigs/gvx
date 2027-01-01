@@ -20,9 +20,9 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"runtime/metrics"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 	"unsafe"
@@ -33,18 +33,44 @@ import (
 )
 
 // startPool runs one Switch, which starts the first pool worker. Later Switch
-// calls create direct vCPUs.
+// calls create direct vCPUs. Idle threads give up the vCPUs of earlier tests.
 func startPool(t *testing.T, plat *Platform) {
 	t.Helper()
-	// A busy host can need more than directDrainTimeout to visit each thread, and
-	// Close then keeps the VM.
-	plat.vm.pool.drainTimeout = 10 * time.Second
 	g := newGuest(t, plat, insnSVC0)
 	if sig, _, err := g.switchOnce(); sig != nil || err != nil {
 		t.Fatalf("first Switch = (%v, %v), want a syscall", sig, err)
 	}
+	takeVCPUsFromIdleThreads(plat)
+	// The VM can come from an earlier test that changed these.
+	plat.vm.pool.lendSlice, plat.vm.pool.waitSlice = directLendSlice, directLendSlice
 	if started, direct := plat.vm.pool.startedCount(), plat.vm.pool.directCount(); started != 1 || direct != 0 {
 		t.Fatalf("after the first Switch: %d workers and %d direct vCPUs, want 1 and 0", started, direct)
+	}
+}
+
+// takeVCPUsFromIdleThreads occupies idle threads until no thread of the process
+// owns a vCPU. The scheduler then has to use the other idle threads.
+func takeVCPUsFromIdleThreads(plat *Platform) {
+	leave := make(chan struct{})
+	defer close(leave)
+	for range 200 {
+		if plat.vm.pool.directCount() == 0 {
+			return
+		}
+		var visited sync.WaitGroup
+		for range 16 {
+			visited.Add(1)
+			go func() {
+				runtime.LockOSThread()
+				defer runtime.UnlockOSThread()
+				_ = releaseThreadVCPU()
+				visited.Done()
+				<-leave
+			}()
+		}
+		visited.Wait()
+		// The timer also wakes the thread that waits in the network poller.
+		time.Sleep(time.Millisecond)
 	}
 }
 
@@ -129,9 +155,9 @@ func waitDirectCount(t *testing.T, plat *Platform, want int) {
 	}
 }
 
-// More guests than vCPUs run at the same time. Close must find each thread that
-// owns a vCPU, and the next Platform needs all of them destroyed.
-func TestCloseDestroysTheVCPUsOfAllThreads(t *testing.T) {
+// More guests than vCPUs run at the same time. Their threads keep the vCPUs, and
+// each next Platform must run its guests on them.
+func TestNextPlatformUsesTheVCPUsOfTheThreads(t *testing.T) {
 	requireHypervisor(t)
 	for i := range 5 {
 		plat, err := New()
@@ -142,19 +168,23 @@ func TestCloseDestroysTheVCPUsOfAllThreads(t *testing.T) {
 		var wg sync.WaitGroup
 		guests := make([]*guest, 2*kernelCommPages)
 		for j := range guests {
-			guests[j] = newGuest(t, plat, insnSVC0)
-		}
-		for j := range guests {
+			// The former guests already run while this one is set up.
+			g := newGuest(t, plat, insnSVC0)
+			guests[j] = g
 			wg.Go(func() {
 				for range 200 {
-					if err := syscallOnce(guests[j]); err != nil {
+					err := syscallOnce(g)
+					for errors.Is(err, platform.ErrContextInterrupt) {
+						err = syscallOnce(g) // A waiting guest took a turn.
+					}
+					if err != nil {
 						t.Error(err)
 						return
 					}
 				}
 			})
 		}
-		wg.Wait()
+		waitGuests(t, plat, &wg)
 		if plat.vm.pool.directCount() == 0 {
 			t.Errorf("iteration %d: no thread owns a vCPU", i)
 		}
@@ -164,9 +194,46 @@ func TestCloseDestroysTheVCPUsOfAllThreads(t *testing.T) {
 		if err := plat.Close(); err != nil {
 			t.Fatalf("iteration %d: Close: %v", i, err)
 		}
-		if vmGlobal.idle != nil {
-			t.Fatalf("iteration %d: Close left the VM alive", i)
+		if vmGlobal.idle != plat.vm {
+			t.Fatalf("iteration %d: Close did not keep the VM of the threads", i)
 		}
+	}
+}
+
+// waitGuests waits for guests that each make short system calls. When they do not
+// finish, it stops every vCPU and reports where each guest was.
+func waitGuests(t *testing.T, plat *Platform, wg *sync.WaitGroup) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return
+	case <-time.After(30 * time.Second):
+	}
+	p := &plat.vm.pool
+	for i := range p.slots[:p.max] {
+		w := p.slots[i].Load()
+		if w == nil {
+			continue
+		}
+		c, pt := w.runner.Load(), w.curPT.Load()
+		if c == nil || pt == nil {
+			continue
+		}
+		t.Logf("slot %d: direct=%t vCPU=%d inGuest=%t exits=%d table=%d entered=%d now=%d dead=%t interrupted=%t comm={PC:%#x ESR:%#x FAR:%#x vector:%d}",
+			i, w.direct, w.id, w.inGuest.Load(), w.exits.Load(), pt.id, w.enterTLB.Load(), pt.tlbGen.Load(), pt.dead.Load(),
+			c.interrupted.Load(), w.comm.view.PC, w.comm.view.ESR, w.comm.view.FaultAddr, w.comm.view.Vector)
+		c.Interrupt()
+	}
+	select {
+	case <-done:
+		t.Fatal("guests stopped only after an interrupt")
+	case <-time.After(10 * time.Second):
+		t.Fatal("guests did not stop after an interrupt")
 	}
 }
 
@@ -194,7 +261,7 @@ func TestCloseStopsGuestsOnDirectVCPUs(t *testing.T) {
 }
 
 // A blocked thread keeps its vCPU, so the VM outlives Close. The next Platform
-// uses that VM, and its Close destroys the VM when the thread is free.
+// uses that VM, and its Close destroys the VM when no thread owns a vCPU.
 func TestBlockedThreadKeepsTheVMForTheNextPlatform(t *testing.T) {
 	requireHypervisor(t)
 	first, err := New()
@@ -202,7 +269,6 @@ func TestBlockedThreadKeepsTheVMForTheNextPlatform(t *testing.T) {
 		t.Fatal(err)
 	}
 	startPool(t, first)
-	first.vm.pool.drainTimeout = directDrainTimeout
 	g := newGuest(t, first, insnSVC0)
 	ran, leave, left := make(chan error, 1), make(chan struct{}), make(chan struct{})
 	go func() {
@@ -258,11 +324,12 @@ func TestBlockedThreadKeepsTheVMForTheNextPlatform(t *testing.T) {
 	close(leave)
 	<-left
 	h.as.Release()
+	takeVCPUsFromIdleThreads(next)
 	if err := next.Close(); err != nil {
 		t.Errorf("Close: %v", err)
 	}
 	if vmGlobal.idle != nil {
-		t.Error("Close left the VM alive after the thread was free")
+		t.Error("Close left the VM alive when no thread owned a vCPU")
 	}
 }
 
@@ -311,6 +378,13 @@ func limitDirect(t *testing.T, plat *Platform, n, reserve int) {
 	}
 	p.freeSlots = p.freeSlots[len(p.freeSlots)-n-reserve+1:]
 	p.directReserve = reserve - 1 // One reserved slot already has a worker.
+	p.waitSlice = time.Hour       // The test itself decides who is preempted.
+	t.Cleanup(func() {
+		// A later test can use this VM again.
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.directReserve = min(p.max/2, runtime.GOMAXPROCS(0))
+	})
 }
 
 func TestSlotsOfExitedThreadsServeNewThreads(t *testing.T) {
@@ -598,117 +672,49 @@ func TestInterruptReachesADirectVCPU(t *testing.T) {
 	}
 }
 
-// The scheduler reuses the thread that became idle last, so the owner of the vCPU
-// is the last idle thread that a new goroutine gets.
-func TestCloseReachesTheThreadThatIsIdleLongest(t *testing.T) {
-	plat := newTestPlatform(t)
-	startPool(t, plat)
-	leave := holdDirectVCPUs(t, plat, 1)
-	const others = 400
-	var ready, done sync.WaitGroup
-	ready.Add(others)
-	release := make(chan struct{})
-	for range others {
-		done.Go(func() {
-			runtime.LockOSThread()
-			defer runtime.UnlockOSThread()
-			ready.Done()
-			<-release
-		})
-	}
-	ready.Wait()
-	leave(false)
-	time.Sleep(20 * time.Millisecond) // The owner becomes idle first.
-	close(release)
-	done.Wait()
-	time.Sleep(20 * time.Millisecond)
-	if err := plat.vm.pool.drainDirect(directDrainTimeout); err != nil {
-		t.Errorf("drainDirect = %v, want each idle thread to give up its vCPU", err)
-	}
-}
-
-// One owner stays blocked, so each Close searches all idle threads. The search
-// must not add many threads to a process with many busy ones.
-func TestCloseAddsFewThreadsBesideABlockedOwner(t *testing.T) {
+// The threads of a process keep their vCPUs across Close. Opening and closing
+// more Platforms must not add threads.
+func TestRepeatedCloseAddsNoThreads(t *testing.T) {
 	requireHypervisor(t)
-	const pinned, closes = 300, 8
-	var ready, done sync.WaitGroup
-	ready.Add(pinned)
-	release := make(chan struct{})
-	for range pinned {
-		done.Go(func() {
-			// These threads are in a blocking call, as host I/O is.
-			var p [2]int
-			if err := syscall.Pipe(p[:]); err != nil {
-				t.Error(err)
-				ready.Done()
-				return
-			}
-			go func() {
-				<-release
-				_ = syscall.Close(p[1])
-			}()
-			ready.Done()
-			_, _ = syscall.Read(p[0], make([]byte, 1))
-			_ = syscall.Close(p[0])
-		})
-	}
-	ready.Wait()
-	time.Sleep(20 * time.Millisecond)
-
+	const warmup, closes = 3, 30
 	var leave func(bool)
-	first := uint64(0)
-	var counts []uint64
-	for i := range closes {
+	var first, last uint64
+	for i := range warmup + closes {
 		plat, err := New()
 		if err != nil {
 			t.Fatal(err)
 		}
 		if i == 0 {
 			startPool(t, plat)
-			plat.vm.pool.drainTimeout = directDrainTimeout
-			leave = holdDirectVCPUs(t, plat, 1)
-			first = threadCount()
+			leave = holdDirectVCPUs(t, plat, 4)
 		}
-		start := time.Now()
+		g := newGuest(t, plat, insnSVC0)
+		for range 10 {
+			if err := syscallOnce(g); err != nil {
+				t.Fatal(err)
+			}
+		}
+		g.as.Release()
 		if err := plat.Close(); err != nil {
 			t.Fatal(err)
 		}
-		if d := time.Since(start); d > 4*directDrainTimeout {
-			t.Errorf("Close %d took %v", i, d)
+		if last = threadCount(); i == warmup-1 {
+			first = last
 		}
-		counts = append(counts, threadCount())
 	}
-	if vmGlobal.idle == nil {
-		t.Error("Close destroyed the VM of a blocked owner")
-	}
-	added := int64(threadCount() - first)
-	t.Logf("%d threads at first, then after each Close: %d", first, counts)
-	if most := int64(closes * 3 * 3 * directDrainBatch); added > most {
-		t.Errorf("%d closes added %d threads, want at most %d", closes, added, most)
+	// The Go runtime can start a thread for its own work, but not one per Close.
+	t.Logf("%d threads before, %d after %d closes", first, last, closes)
+	if last > first+closes/10 {
+		t.Errorf("%d closes added %d threads", closes, last-first)
 	}
 	leave(true)
-	close(release)
-	done.Wait()
-	last, err := New()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := last.Close(); err != nil {
-		t.Error(err)
-	}
 }
 
-func TestDrainAfterTheDeadlineStartsNoVisitor(t *testing.T) {
-	plat := newTestPlatform(t)
-	startPool(t, plat)
-	leave := holdDirectVCPUs(t, plat, 1)
-	defer leave(false)
-	before := runtime.NumGoroutine()
-	plat.vm.pool.drainRound(time.Now())
-	if after := runtime.NumGoroutine(); after > before {
-		t.Errorf("drainRound started %d goroutines after its deadline", after-before)
-	}
+// threadCount returns the number of threads of the Go runtime.
+func threadCount() uint64 {
+	threads := []metrics.Sample{{Name: "/sched/threads/total:threads"}}
+	metrics.Read(threads)
+	return threads[0].Value.Uint64()
 }
 
 // failingUnmap reports an error for each Stage-2 region that it unmaps.
@@ -729,7 +735,6 @@ func TestVMThatKeepsMappingsIsNotUsedAgain(t *testing.T) {
 		t.Fatal(err)
 	}
 	startPool(t, first)
-	first.vm.pool.drainTimeout = directDrainTimeout
 	leave := holdDirectVCPUs(t, first, 1)
 	first.vm.regions.setBackend(failingUnmap{})
 	if err := first.Close(); !errors.Is(err, errUnmapForTest) {

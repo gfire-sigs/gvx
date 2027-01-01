@@ -24,7 +24,6 @@ import (
 	"unsafe"
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
-	"z.gfire.dev/gvx/pkg/log"
 	"z.gfire.dev/gvx/pkg/ring0/pagetables"
 	"z.gfire.dev/gvx/pkg/sentry/platform/hvcommon"
 )
@@ -112,8 +111,7 @@ var vmGlobal struct {
 	refs int
 	// deathErr is set when a previous VM could not be destroyed or emptied.
 	deathErr error
-	// idle is a VM without a Platform. A blocked thread owns one of its
-	// vCPUs, so releaseVM could not destroy it. acquireVM uses it again.
+	// idle is a VM without a Platform. A thread owns one of its vCPUs, so releaseVM could not destroy it. acquireVM uses it again.
 	idle *vmState
 }
 
@@ -156,7 +154,6 @@ func releaseVM(v *vmState) error {
 	vmGlobal.vm = nil
 	err := v.shutdown()
 	if errors.Is(err, errThreadsKeepVCPUs) {
-		log.Debugf("hvf: keep the VM for the next platform: %v", err)
 		// After close, the caller can release its memory, as after
 		// hv_vm_destroy. A VM that still maps memory must not run again.
 		if err = v.regions.close(); err == nil {
@@ -220,8 +217,8 @@ func newVMStateOn(be stage2Backend, bits uint, maxVCPUs int) (*vmState, error) {
 // every Stage-2 mapping, so no per-region unmap is needed. Address spaces that
 // outlive the Platform keep their slab memory until they release it.
 //
-// shutdown returns errThreadsKeepVCPUs when a blocked thread owns a vCPU. No vCPU
-// then enters the guest before reopen.
+// shutdown returns errThreadsKeepVCPUs when a thread owns a vCPU. No vCPU then
+// enters the guest before reopen.
 func (v *vmState) shutdown() error {
 	v.mu.Lock()
 	v.closed = true
@@ -260,22 +257,24 @@ func (v *vmState) reopen() {
 	v.mu.Unlock()
 }
 
+func (v *vmState) currentEpoch() uint64 { return v.epoch.Load() }
+
 // kernelTables returns the read-only tree of the shared kernel mappings. Every
 // user tree shares it.
 func (v *vmState) kernelTables() *pagetables.PageTables {
 	return v.kernel.pt
 }
 
-// retain registers an address space that uses slab memory. It returns the
-// region map and the epoch of the address space.
-func (v *vmState) retain() (*regionMap, uint64, error) {
+// retain registers an address space of a Platform that uses slab memory. It
+// fails when epoch, the use of the VM by that Platform, has ended.
+func (v *vmState) retain(epoch uint64) (*regionMap, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	if v.closed {
-		return nil, 0, errPlatformClosed
+	if v.closed || epoch != v.epoch.Load() {
+		return nil, errPlatformClosed
 	}
 	v.users++
-	return v.regions, v.epoch.Load(), nil
+	return v.regions, nil
 }
 
 // release unregisters an address space and frees the slab memory when the VM

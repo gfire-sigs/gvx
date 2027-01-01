@@ -595,6 +595,8 @@ func TestCloseDestroysVCPUsAndTheVM(t *testing.T) {
 			t.Fatalf("iteration %d: Switch = (%v, %v)", i, sig, err)
 		}
 		g.as.Release()
+		// Close keeps the VM while a thread owns a vCPU.
+		takeVCPUsFromIdleThreads(p)
 		if err := p.Close(); err != nil {
 			t.Fatalf("iteration %d: Close: %v", i, err)
 		}

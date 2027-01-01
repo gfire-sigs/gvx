@@ -101,6 +101,7 @@ func newTestPlatform(t testing.TB) *Platform {
 // All its vCPUs belong to pool workers.
 func limitWorkers(t testing.TB, p *Platform, n int) {
 	t.Helper()
+	takeVCPUsFromIdleThreads(p)
 	pool := &p.vm.pool
 	pool.mu.Lock()
 	defer pool.mu.Unlock()
@@ -181,11 +182,16 @@ func newGuest(t testing.TB, plat *Platform, program ...uint32) *guest {
 	return g
 }
 
+// setProgram writes the program to the code page, which is already executable.
+// A vCPU can hold old instructions of that memory in its instruction cache, and
+// another guest can have used up the flush that MapFile asked for. setProgram
+// therefore asks for a new one after the write.
 func (g *guest) setProgram(program ...uint32) {
 	clear(g.code)
 	for i, insn := range program {
 		binary.LittleEndian.PutUint32(g.code[i*4:], insn)
 	}
+	g.plat.vm.icGen.Add(1)
 }
 
 func (g *guest) switchOnce() (*linux.SignalInfo, hostarch.AccessType, error) {

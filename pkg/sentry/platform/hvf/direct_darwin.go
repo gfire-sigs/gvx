@@ -19,7 +19,6 @@ package hvf
 import (
 	"errors"
 	"runtime"
-	"runtime/metrics"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -38,17 +37,13 @@ import (
 //
 // Only the owner may destroy a vCPU, and hv_vm_destroy fails while any vCPU
 // exists. A thread that exits destroys its vCPU in the destructor of the slot.
-// For the other threads, drainDirect sends a goroutine to each one.
+// The other threads keep theirs after Close, and the next Platform uses the VM
+// and these vCPUs again. Go cannot run code on a chosen thread, so Close could
+// reach them only if it occupied every idle thread of the process.
 //
 // The number of threads has no fixed limit, but the number of vCPUs has one. The
 // worker pool keeps directReserve vCPUs and serves each thread without a vCPU.
 // The first Switch call of a VM starts a worker, so the pool can always serve.
-
-// directDrainTimeout bounds the time that stop waits for threads that own a
-// vCPU. A thread in a long host system call runs no goroutine before it returns,
-// and the main thread never does after a goroutine exits while it locks the
-// thread. The next Platform uses the VM of such a thread again.
-const directDrainTimeout = 250 * time.Millisecond
 
 // directRetryInterval is the time between two attempts of threads without a vCPU
 // to create one, after an attempt failed.
@@ -56,19 +51,8 @@ const directRetryInterval = 10 * time.Millisecond
 
 var directRetryTicks = spinTicks(directRetryInterval, readCounterFreq())
 
-// drainRound starts directDrainBatch goroutines at a time and at most
-// directDrainLimit in total.
-const (
-	directDrainBatch = 4
-	directDrainLimit = 1024
-)
-
-// directDrainPause is the time between two rounds. A thread that is busy in one
-// round can be idle in the next one.
-const directDrainPause = 100 * time.Millisecond
-
-// errThreadsKeepVCPUs reports that a blocked thread still owns a vCPU.
-var errThreadsKeepVCPUs = errors.New("hvf: a blocked thread still owns a vCPU")
+// errThreadsKeepVCPUs reports that a thread still owns a vCPU.
+var errThreadsKeepVCPUs = errors.New("hvf: a thread still owns a vCPU")
 
 // directRecord describes the vCPU of one thread. The destructor in
 // direct_darwin_arm64.s reads id and destroy, and sets exited.
@@ -114,7 +98,7 @@ func setThreadSlot(s *hvSymbols, val uintptr) bool {
 // at the first call. It returns nil when the caller must use the pool. The caller
 // holds runtime.LockOSThread.
 func (p *workerPool) directVCPU() *directRecord {
-	if p.startFn != nil {
+	if p.startFn != nil || !p.serving.Load() {
 		return nil
 	}
 	s, err := loadSymbols()
@@ -135,10 +119,6 @@ func (p *workerPool) directVCPU() *directRecord {
 
 func (p *workerPool) startDirect(s *hvSymbols) *directRecord {
 	p.mu.Lock()
-	if p.started == 0 {
-		p.mu.Unlock()
-		return nil
-	}
 	if len(p.freeSlots) <= p.directReserve {
 		p.reapExitedLocked()
 	}
@@ -245,76 +225,6 @@ func (p *workerPool) directCount() int {
 	return p.direct
 }
 
-// drainDirect destroys the direct vCPUs. Go cannot send a goroutine to a given
-// thread. drainDirect therefore starts goroutines that lock their threads and
-// keep them, so the scheduler must use the other idle threads for the next ones.
-func (p *workerPool) drainDirect(timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	for {
-		p.drainRound(deadline)
-		if p.directCount() == 0 {
-			return nil
-		}
-		if time.Until(deadline) <= directDrainPause {
-			return errThreadsKeepVCPUs
-		}
-		time.Sleep(directDrainPause)
-	}
-}
-
-// drainRound visits idle threads until no direct vCPU remains or no idle thread
-// remains. The scheduler reuses the thread that became idle last, so each visitor
-// keeps its thread until the round ends. The scheduler normally
-// starts a new thread only when none is idle, so the round also ends when the
-// number of threads rises. Blocked threads then probably own the other vCPUs.
-func (p *workerPool) drainRound(deadline time.Time) {
-	leave := make(chan struct{})
-	defer close(leave)
-	var (
-		ended   atomic.Bool
-		visited atomic.Int64
-	)
-	defer ended.Store(true)
-	first := threadCount()
-	for started := int64(0); started < directDrainLimit; {
-		if p.directCount() == 0 || threadCount() > first || !time.Now().Before(deadline) {
-			return
-		}
-		for range directDrainBatch {
-			go func() {
-				runtime.LockOSThread()
-				defer runtime.UnlockOSThread()
-				if ended.Load() {
-					return
-				}
-				if err := releaseThreadVCPU(); err != nil {
-					log.Warningf("hvf: destroy the vCPU of a thread: %v", err)
-				}
-				visited.Add(1)
-				<-leave
-			}()
-		}
-		started += directDrainBatch
-		for pause := 20 * time.Microsecond; visited.Load() < started; pause = min(2*pause, time.Millisecond) {
-			if !time.Now().Before(deadline) {
-				return
-			}
-			// The timer also wakes the thread that waits in the network poller.
-			time.Sleep(pause)
-		}
-	}
-}
-
-// threadCount returns the number of threads of the Go runtime.
-func threadCount() uint64 {
-	threads := []metrics.Sample{{Name: "/sched/threads/total:threads"}}
-	metrics.Read(threads)
-	if threads[0].Value.Kind() != metrics.KindUint64 {
-		return 0 // directDrainLimit alone then ends a round.
-	}
-	return threads[0].Value.Uint64()
-}
-
 // switchDirect runs r on the vCPU of the calling thread. It returns false when
 // the thread has none.
 func (v *vmState) switchDirect(c *Context, r *switchReq) bool {
@@ -334,7 +244,7 @@ func (v *vmState) switchDirect(c *Context, r *switchReq) bool {
 	c.hw.worker.Store(nil)
 	// A mark that outlives this run would lend the vCPU at a later interrupt
 	// that is no preemption.
-	preempted := c.preempted.Load() && c.preempted.Swap(false)
+	preempted := c.takeInterruptKind()
 	if preempted && r.err == platform.ErrContextInterrupt && v.pool.waiterCount.Load() > 0 {
 		v.pool.lend(c, w)
 	}

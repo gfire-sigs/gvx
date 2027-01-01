@@ -47,9 +47,11 @@ func releaseVM(*vmState) error { return errUnsupportedOS }
 
 func (*vmState) concurrency() int { return 0 }
 
+func (*vmState) currentEpoch() uint64 { return 0 }
+
 func (*vmState) kernelTables() *pagetables.PageTables { return nil }
 
-func (*vmState) retain() (*regionMap, uint64, error) { return nil, 0, errUnsupportedOS }
+func (*vmState) retain(uint64) (*regionMap, error) { return nil, errUnsupportedOS }
 
 func (*vmState) release() {}
 

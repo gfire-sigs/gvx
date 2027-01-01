@@ -252,7 +252,10 @@ type vcpuWorker struct {
 	exited atomic.Bool
 
 	// State that other goroutines read to stop a vCPU that runs a table.
-	curPT   atomic.Pointer[stage1Tables]
+	curPT atomic.Pointer[stage1Tables]
+	// runner is the last Context that ran on this vCPU. It runs now when curPT
+	// is set. See preemptNext.
+	runner  atomic.Pointer[Context]
 	inGuest atomic.Bool
 	// exits counts the returns of hv_vcpu_run. memoryBarrier waits on it.
 	exits     atomic.Uint64
@@ -616,23 +619,28 @@ type workerPool struct {
 	// directRetry is the counter value at which a thread may again try to
 	// create a direct vCPU. Zero means now.
 	directRetry atomic.Uint64
-	_           [128]byte
+	// serving is set while the pool has a worker. Direct vCPUs run only then, so
+	// a guest without a vCPU always has a worker to wait for.
+	serving atomic.Bool
+	_       [128]byte
 
 	mu        sync.Mutex
 	freeSlots []int
 	// directReserve is the number of slots that only pool workers use, and
 	// direct counts the vCPUs of direct_darwin.go.
 	directReserve int
-	drainTimeout  time.Duration
-	lendSlice     time.Duration
-	direct        int
-	started       int  // Workers that finished startup and run.
-	starting      int  // Workers currently executing start or startFn.
-	clamped       bool // Framework returned hvErrNoRes; limit tracks started.
-	limit         int  // vCPU limit that ConcurrencyCount reports.
-	waiters       []workerWaiter
-	errs          []error
-	wg            sync.WaitGroup
+	// nextVictim is the slot where preemptNext starts its search.
+	nextVictim int
+	lendSlice  time.Duration
+	waitSlice  time.Duration // See preemptNext.
+	direct     int
+	started    int  // Workers that finished startup and run.
+	starting   int  // Workers currently executing start or startFn.
+	clamped    bool // Framework returned hvErrNoRes; limit tracks started.
+	limit      int  // vCPU limit that ConcurrencyCount reports.
+	waiters    []workerWaiter
+	errs       []error
+	wg         sync.WaitGroup
 
 	// startFn overrides worker creation in unit tests; nil in production.
 	startFn func(slot int) (*vcpuWorker, error)
@@ -643,8 +651,8 @@ func (p *workerPool) init(vm *vmState, max int) {
 	p.max = max
 	p.limit = max
 	p.directReserve = min(max/2, runtime.GOMAXPROCS(0))
-	p.drainTimeout = directDrainTimeout
 	p.lendSlice = directLendSlice
+	p.waitSlice = directLendSlice
 	for i := max - 1; i >= 0; i-- {
 		p.freeSlots = append(p.freeSlots, i)
 	}
@@ -795,9 +803,11 @@ func (p *workerPool) acquire(c *Context, ptID uint64) (*vcpuWorker, error) {
 			slot := p.freeSlots[n-1]
 			p.freeSlots = p.freeSlots[:n-1]
 			// Register the worker before the lock ends: stop waits for it, so
-			// the VM cannot disappear under hv_vcpu_create.
+			// the VM cannot disappear under hv_vcpu_create. This call counts too.
+			// A failed worker ends first, and a restart must not free its slot
+			// before this call does.
 			p.starting++
-			p.wg.Add(1)
+			p.wg.Add(2)
 			p.mu.Unlock()
 			var (
 				w   *vcpuWorker
@@ -809,12 +819,15 @@ func (p *workerPool) acquire(c *Context, ptID uint64) (*vcpuWorker, error) {
 				w, err = p.start(slot)
 			}
 			if err == nil {
-				if regErr := p.registerStarted(slot, w); regErr != nil {
+				regErr := p.registerStarted(slot, w)
+				p.wg.Done()
+				if regErr != nil {
 					return nil, regErr
 				}
 				return w, nil
 			}
 			p.mu.Lock()
+			p.wg.Done() // stop cannot pass restart before this lock ends.
 			p.starting--
 			code, isHV := hvCode(err)
 			if isHV && code == hvErrNoRes && (p.started > 0 || p.starting > 0) {
@@ -854,8 +867,21 @@ func (p *workerPool) acquire(c *Context, ptID uint64) (*vcpuWorker, error) {
 		p.drainWaitersLocked()
 		p.mu.Unlock()
 
-		select {
-		case g := <-ch:
+		tick := time.NewTicker(p.waitSlice)
+		var g workerGrant
+		granted, interrupted := false, false
+		for !granted && !interrupted {
+			select {
+			case g = <-ch:
+				granted = true
+			case <-c.hw.waitIntr:
+				interrupted = true
+			case <-tick.C:
+				p.preemptNext(ch)
+			}
+		}
+		tick.Stop()
+		if granted {
 			if g.retry {
 				continue
 			}
@@ -866,29 +892,56 @@ func (p *workerPool) acquire(c *Context, ptID uint64) (*vcpuWorker, error) {
 				return nil, errPlatformClosed
 			}
 			return g.w, nil
-		case <-c.hw.waitIntr:
-			if p.cancelWait(ch) {
-				if c.interrupted.CompareAndSwap(true, false) {
-					return nil, errInterruptedWait
-				}
-				continue // A stale wake token: wait again.
-			}
-			// A grant was delivered before cancellation: honor it.
-			g := <-ch
-			if g.retry {
-				if c.interrupted.CompareAndSwap(true, false) {
-					return nil, errInterruptedWait
-				}
-				continue
-			}
-			if g.err != nil {
-				return nil, g.err
-			}
-			if g.w != nil {
-				return g.w, nil
-			}
-			return nil, errPlatformClosed
 		}
+		if p.cancelWait(ch) {
+			if c.interrupted.CompareAndSwap(true, false) {
+				return nil, errInterruptedWait
+			}
+			continue // A stale wake token: wait again.
+		}
+		// A grant was delivered before cancellation: honor it.
+		g = <-ch
+		if g.retry {
+			if c.interrupted.CompareAndSwap(true, false) {
+				return nil, errInterruptedWait
+			}
+			continue
+		}
+		if g.err != nil {
+			return nil, g.err
+		}
+		if g.w != nil {
+			return g.w, nil
+		}
+		return nil, errPlatformClosed
+	}
+}
+
+// preemptNext preempts one running guest if ch belongs to the oldest waiter. Each
+// waiter calls it after each time slice without a vCPU, and only the head of the
+// queue has an effect. The preempted guest may just have left the vCPU. Its next
+// Switch call then returns early, which the platform interface allows. A kernel
+// preempts only its own tasks, so without this step the guests of one kernel could
+// hold every vCPU while a guest of another kernel waits.
+func (p *workerPool) preemptNext(ch chan workerGrant) {
+	p.mu.Lock()
+	if len(p.waiters) == 0 || p.waiters[0].ch != ch || p.stopping.Load() {
+		p.mu.Unlock()
+		return
+	}
+	var victim *Context
+	for range p.max {
+		w := p.slots[p.nextVictim].Load()
+		p.nextVictim = (p.nextVictim + 1) % p.max
+		if w != nil && w.curPT.Load() != nil {
+			if victim = w.runner.Load(); victim != nil {
+				break
+			}
+		}
+	}
+	p.mu.Unlock()
+	if victim != nil {
+		victim.Preempt()
 	}
 }
 
@@ -933,6 +986,7 @@ func (p *workerPool) registerStarted(slot int, w *vcpuWorker) error {
 	p.mu.Lock()
 	p.starting--
 	p.started++
+	p.serving.Store(true)
 	if p.clamped || p.limit < p.started {
 		p.limit = p.started
 	}
@@ -965,7 +1019,8 @@ func (p *workerPool) start(slot int) (*vcpuWorker, error) {
 	return w, nil
 }
 
-// stop ends every worker and waits until each destroyed its vCPU.
+// stop ends every worker and waits until each destroyed its vCPU. It returns
+// errThreadsKeepVCPUs when threads keep direct vCPUs. None of them runs a guest.
 func (p *workerPool) stop() error {
 	p.mu.Lock()
 	p.stopping.Store(true)
@@ -993,7 +1048,12 @@ func (p *workerPool) stop() error {
 	if err != nil {
 		return err
 	}
-	return p.drainDirect(p.drainTimeout)
+	// The quit flag ends the Switch calls on direct vCPUs.
+	p.awaitIdle()
+	if p.directCount() > 0 {
+		return errThreadsKeepVCPUs
+	}
+	return nil
 }
 
 // awaitIdle returns when no vCPU of a stopped pool runs a Switch call.
@@ -1023,6 +1083,7 @@ func (p *workerPool) restart() {
 		p.freeSlots = append(p.freeSlots, i)
 	}
 	p.started, p.limit, p.clamped = 0, p.max, false
+	p.serving.Store(false)
 	p.directRetry.Store(0)
 	p.stopping.Store(false)
 }
@@ -1117,7 +1178,7 @@ func (v *vmState) switchContext(ctx context.Context, mm platform.MemoryManager, 
 		return r.info, r.at, r.err
 	}
 	// Only a direct vCPU is lent. See switchDirect.
-	defer c.preempted.Store(false)
+	defer c.takeInterruptKind()
 	ptID := as.pt.id
 	w, err := v.pool.acquire(c, ptID)
 	if err != nil {
