@@ -2,6 +2,15 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [Unreleased]
+
+**Resume saved containers and finish your work before upgrading.** This release changes the checkpoint format. Older full checkpoints won't load, even if `io_uring` was off.
+
+- With `-io-uring`, worker requests can open `/proc/self`, `/proc/thread-self` and paths such as `/dev/stdin` on behalf of the submitting process. Restoring a checkpoint no longer lets a queued request install a descriptor after its owner has called `execve`.
+- On named volumes, gvx writes adjacent changes to memory-mapped files together in file order. When space runs out, a synchronous write flushes the complete blocks it reports as written.
+- With `--memory` set, gvx skips frequent residency scans while all allocated memory fits under the limit. The guard checks the refreshed total before it goes idle.
+- If a Binder reader exits after being woken for shared work, the next waiting reader can pick it up.
+
 ## [v0.46.10012026122900] - 2027-01-01
 
 **Save your work and stop running containers before upgrading.** This release records reserved tmpfs pages in checkpoints. It cannot restore checkpoints from previous versions.
