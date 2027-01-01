@@ -50,6 +50,23 @@ func (f *MemoryFile) AllocationStats() AllocationStats {
 	return stats
 }
 
+// MaxUsage returns an upper bound of the total that Accounting reports after a
+// complete scan of f. It adds every allocated byte that f does not know to be
+// committed to the current total, so it needs no residency query of the host.
+// The bound covers the allocations that exist during the call.
+func (f *MemoryFile) MaxUsage() uint64 {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var unknown uint64
+	for seg := f.memAcct.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
+		if !seg.ValuePtr().knownCommitted {
+			unknown += seg.Range().Length()
+		}
+	}
+	// f.mu keeps a scan from moving bytes from unknown to the total here.
+	return f.Accounting().Total() + unknown
+}
+
 // WaitReleaserIdle waits until f has no waste or releasing pages and its
 // releaser goroutine is idle, or until ctx ends.
 func (f *MemoryFile) WaitReleaserIdle(ctx context.Context) error {

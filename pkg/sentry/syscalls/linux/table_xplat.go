@@ -29,6 +29,7 @@ const (
 	amd64Futex           = 202
 	amd64InotifyAddWatch = 254
 	amd64Fallocate       = 285
+	amd64Madvise         = 28
 	amd64Prctl           = 157
 	amd64RecvMMsg        = 299
 
@@ -41,6 +42,7 @@ const (
 
 	arm64InotifyAddWatch = 27
 	arm64Fallocate       = 47
+	arm64Madvise         = 233
 	arm64Futex           = 98
 	arm64Syslog          = 116
 	arm64Uname           = 160
@@ -82,6 +84,8 @@ func init() {
 	replaceSyscallFn(amd64Sysinfo, arm64Sysinfo, sysinfoXplat)
 	replaceSyscallFn(amd64InotifyAddWatch, arm64InotifyAddWatch, inotifyAddWatchXplat)
 	replaceSyscallFn(amd64Fallocate, arm64Fallocate, fallocateXplat)
+	AMD64.Table[amd64Madvise] = syscalls.PartiallySupported("madvise", Madvise, "MADV_REMOVE requires a shared, write-capable file mapping with hole punching support.", nil)
+	ARM64.Table[arm64Madvise] = AMD64.Table[amd64Madvise]
 	replaceSyscallFn(amd64Futex, arm64Futex, futexXplat)
 	replaceSyscallFn(amd64RecvMsg, arm64RecvMsg, recvMsgXplat)
 	replaceSyscallFn(amd64RecvMMsg, arm64RecvMMsg, recvMMsgXplat)

@@ -76,6 +76,46 @@ func TestOSyncWriteIsDurable(t *testing.T) {
 	})
 }
 
+// shortDataWrite fails just the first data write. The journal can still
+// commit the prefix that fit.
+type shortDataWrite struct {
+	hostFile
+	failed bool
+}
+
+func (f *shortDataWrite) WriteAt(p []byte, off int64) (int, error) {
+	if !f.failed && len(p) > blockSize {
+		f.failed = true
+		n, err := f.hostFile.WriteAt(p[:blockSize], off)
+		if err != nil {
+			return n, err
+		}
+		return n, errHostDiskFull
+	}
+	return f.hostFile.WriteAt(p, off)
+}
+
+func TestSyncShortWriteDurablePrefix(t *testing.T) {
+	for _, tc := range []struct{ open, write uint32 }{
+		{linux.O_SYNC, 0}, {linux.O_DSYNC, 0}, {0, linux.RWF_SYNC}, {0, linux.RWF_DSYNC},
+	} {
+		t.Run(fmt.Sprintf("open=%x/write=%x", tc.open, tc.write), func(t *testing.T) {
+			e := newEnv(t)
+			fd := e.mustOpen("prefix", linux.O_CREAT|linux.O_WRONLY|tc.open)
+			defer fd.DecRef(e.ctx)
+			host := e.fs.v.hf
+			e.fs.v.hf = &shortDataWrite{hostFile: host}
+			data := pattern(5, 3*blockSize)
+			n, err := fd.PWrite(e.ctx, usermem.BytesIOSequence(data), 0, vfs.WriteOptions{Flags: tc.write})
+			e.fs.v.hf = host
+			if n != blockSize || !linuxerr.Equals(linuxerr.ENOSPC, err) {
+				t.Fatalf("short write = %d, %v, want one block and ENOSPC", n, err)
+			}
+			wantBytes(t, "durable prefix", crashClone(t, e).readFile("prefix"), data[:blockSize])
+		})
+	}
+}
+
 // TestOSyncRewriteIsDurable covers the write that changes no metadata except
 // the times: the overwrite of a synced block must still reach the host file
 // before the call returns.

@@ -107,7 +107,7 @@ func Mmap(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *
 
 		if shared {
 			// Check for any seal violations.
-			if seals, err := tmpfs.GetSeals(file); err == nil && seals&linux.F_SEAL_WRITE != 0 {
+			if seals, err := tmpfs.GetSeals(file); err == nil && seals&(linux.F_SEAL_WRITE|linux.F_SEAL_FUTURE_WRITE) != 0 {
 				if opts.Perms.Write {
 					// Writable shared mapping on write-sealed file is not allowed.
 					return 0, nil, linuxerr.EPERM
@@ -232,9 +232,7 @@ func Madvise(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr
 		// Do nothing, we totally ignore the suggestions above.
 		return 0, nil, nil
 	case linux.MADV_REMOVE:
-		// These "suggestions" have application-visible side effects, so we
-		// have to indicate that we don't support them.
-		return 0, nil, linuxerr.ENOSYS
+		return 0, nil, t.MemoryManager().MadviseRemove(t, addr, length)
 	case linux.MADV_HWPOISON:
 		// Only privileged processes are allowed to poison pages.
 		return 0, nil, linuxerr.EPERM

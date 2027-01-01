@@ -373,7 +373,16 @@ func bootCkptIOUringKernel(t *testing.T, name string) *ckptTaskHarness {
 
 func spawnCkptPeerTask(t *testing.T, h *ckptTaskHarness) *ckptTaskHarness {
 	t.Helper()
-	peer := startCkptPeerTask(t, h, nil)
+	return spawnCkptPeerTaskWithCreds(t, h, h.task.Credentials())
+}
+
+// spawnCkptPeerTaskWithCreds is spawnCkptPeerTask for a process with creds.
+func spawnCkptPeerTaskWithCreds(t *testing.T, h *ckptTaskHarness, creds *auth.Credentials) *ckptTaskHarness {
+	t.Helper()
+	peer, err := tryStartCkptPeerTask(t, h, creds, nil)
+	if err != nil {
+		t.Fatalf("CreateProcess(peer): %v", err)
+	}
 	peer.run(t, func(task *kernel.Task) error {
 		addr, err := task.MemoryManager().MMap(task, memmap.MMapOpts{
 			Length:   4 * uint64(hostarch.PageSize),
@@ -392,14 +401,14 @@ func spawnCkptPeerTask(t *testing.T, h *ckptTaskHarness) *ckptTaskHarness {
 
 func startCkptPeerTask(t *testing.T, h *ckptTaskHarness, initialCgroups map[kernel.Cgroup]struct{}) *ckptTaskHarness {
 	t.Helper()
-	peer, err := tryStartCkptPeerTask(t, h, initialCgroups)
+	peer, err := tryStartCkptPeerTask(t, h, h.task.Credentials(), initialCgroups)
 	if err != nil {
 		t.Fatalf("CreateProcess(peer): %v", err)
 	}
 	return peer
 }
 
-func tryStartCkptPeerTask(t *testing.T, h *ckptTaskHarness, initialCgroups map[kernel.Cgroup]struct{}) (*ckptTaskHarness, error) {
+func tryStartCkptPeerTask(t *testing.T, h *ckptTaskHarness, creds *auth.Credentials, initialCgroups map[kernel.Cgroup]struct{}) (*ckptTaskHarness, error) {
 	t.Helper()
 	k := h.k
 	sctx := k.SupervisorContext()
@@ -419,7 +428,7 @@ func tryStartCkptPeerTask(t *testing.T, h *ckptTaskHarness, initialCgroups map[k
 		Filename:             "/init",
 		Argv:                 []string{"/init"},
 		WorkingDirectory:     "/",
-		Credentials:          h.task.Credentials(),
+		Credentials:          creds,
 		FDTable:              fdTable,
 		MountNamespace:       mntns,
 		Limits:               ls,

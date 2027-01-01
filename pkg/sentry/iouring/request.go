@@ -87,9 +87,8 @@ type Request struct {
 	ownerTask    *kernel.Task
 	ownerTaskCtx *taskCtx
 	// submitExecGen is ownerTaskCtx.execGen when ownerTaskCtx was bound.
-	// A mismatch means the owner called execve since then (LC-6). It is
-	// zero after restore, as is taskCtx.execGen.
-	submitExecGen  uint64 `state:"nosave"`
+	// Save both generations so restore cannot revive a pre-exec request.
+	submitExecGen  uint64
 	trackInflight  bool
 	dispatchedSite execSite
 
@@ -260,15 +259,28 @@ func (req *Request) InstallFDTable(t *kernel.Task) (*kernel.FDTable, error) {
 	if fdt == nil {
 		return nil, linuxerr.EBADF
 	}
-	if r := req.ring; r != nil {
-		r.mu.Lock()
-		revoked := r.revokedLocked(req)
-		r.mu.Unlock()
-		if revoked {
-			return nil, linuxerr.ECANCELED
-		}
+	if err := req.CheckRevoked(); err != nil {
+		return nil, err
 	}
 	return fdt, nil
+}
+
+// CheckRevoked fails with ECANCELED once revokedLocked refuses req. An opcode
+// calls it after it obtains the file or the table, and before it installs into
+// a table.
+//
+// +checklocksexclude:req.ring.mu
+func (req *Request) CheckRevoked() error {
+	if req == nil || req.ring == nil {
+		return nil
+	}
+	r := req.ring
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.revokedLocked(req) {
+		return linuxerr.ECANCELED
+	}
+	return nil
 }
 
 // File returns the resolved target file description for req, or nil when the
@@ -1363,7 +1375,9 @@ func (req *Request) runOnWorker() *pollReturn {
 		}
 		defer r.vfsfd.DecRef(wctx)
 	}
-	if req.cancelled.Load() != 0 {
+	// A queued request can outlive exec, including across restore. Refuse it
+	// before Issue can modify the file, not only at descriptor installation.
+	if req.cancelled.Load() != 0 || (req.ownerTaskCtx != nil && req.ownerTaskCtx.execGen.Load() != req.submitExecGen) {
 		wctx.Interrupt()
 		// r is nil only for detached requests of package tests, which have
 		// no CQ, no Ring.inflight slot, and no teardown reference to drop.

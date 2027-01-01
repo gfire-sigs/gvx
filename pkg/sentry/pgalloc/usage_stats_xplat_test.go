@@ -106,6 +106,79 @@ func TestAllocationStatsTracksAllocationsAndSubrelease(t *testing.T) {
 	}
 }
 
+func TestMaxUsageBoundsTheAccountingAfterAScan(t *testing.T) {
+	mf := newTestMemoryFile(t, MemoryFileOpts{Accounting: &usage.MemoryLocked{}})
+	const size = uint64(1 << 20)
+	fr, err := mf.Allocate(size, AllocOpts{Kind: usage.Anonymous})
+	if err != nil {
+		t.Fatalf("Allocate(%d): %v", size, err)
+	}
+	t.Cleanup(func() {
+		mf.DecRef(fr)
+		awaitDestroy(t, mf)
+	})
+	base := mf.Accounting().Total()
+	if got := mf.MaxUsage(); got < size {
+		t.Fatalf("MaxUsage before a write = %d, want at least %d", got, size)
+	}
+	before := mf.MaxUsage()
+
+	writePattern(t, mf, memmap.FileRange{Start: fr.Start, End: fr.Start + size/2}, 1)
+	mf.FlushCommitScan()
+	total := mf.Accounting().Total()
+	if total < base+size/2 {
+		t.Fatalf("Total after the scan = %d, want at least %d", total, base+size/2)
+	}
+	if total > before {
+		t.Errorf("Total after the scan = %d, above the earlier bound %d", total, before)
+	}
+	if got := mf.MaxUsage(); got != before {
+		t.Errorf("MaxUsage after the scan = %d, want %d: a scan must only move bytes to the total", got, before)
+	}
+}
+
+func TestTryCommitScanReportsWhetherItScanned(t *testing.T) {
+	mf := newTestMemoryFile(t, MemoryFileOpts{Accounting: &usage.MemoryLocked{}})
+	const size = uint64(1 << 20)
+	fr, err := mf.Allocate(size, AllocOpts{Kind: usage.Anonymous})
+	if err != nil {
+		t.Fatalf("Allocate(%d): %v", size, err)
+	}
+	t.Cleanup(func() {
+		mf.DecRef(fr)
+		awaitDestroy(t, mf)
+	})
+	writePattern(t, mf, fr, 1)
+	block := func(name string, set func(on bool)) {
+		mf.mu.Lock()
+		set(true)
+		mf.mu.Unlock()
+		if mf.TryCommitScan() {
+			t.Errorf("TryCommitScan during %s = true, want false", name)
+		}
+		if got := mf.Accounting().Total(); got != 0 {
+			t.Errorf("Total after a refused scan during %s = %d, want 0", name, got)
+		}
+		mf.mu.Lock()
+		set(false)
+		mf.mu.Unlock()
+	}
+	block("the rate limit", func(on bool) {
+		mf.nextCommitScan = time.Time{}
+		if on {
+			mf.nextCommitScan = time.Now().Add(time.Hour)
+		}
+	})
+	block("a save", func(on bool) { mf.isSaving = on })
+	block("another scan", func(on bool) { mf.ongoingCommitScan.Store(on) })
+	if !mf.TryCommitScan() {
+		t.Fatal("TryCommitScan = false, want true")
+	}
+	if got := mf.Accounting().Total(); got < size {
+		t.Errorf("Total after the scan = %d, want at least %d", got, size)
+	}
+}
+
 func TestWaitReleaserIdleReturnsDestroyedAfterDestroy(t *testing.T) {
 	mf := newTestMemoryFile(t, MemoryFileOpts{DisableMemoryAccounting: true})
 	awaitDestroy(t, mf)

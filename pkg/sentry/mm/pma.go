@@ -734,7 +734,7 @@ func (mm *MemoryManager) invalidateLocked(ar hostarch.AddrRange, invalidatePriva
 				} else {
 					unmapAR.End = mm.layout.MaxAddr
 				}
-				mm.unmapASLocked(unmapAR)
+				mm.unmapASLocked(mm.invalidationBlocks(unmapAR))
 				didUnmapAS = true
 			}
 			mm.removeRSSLocked(pseg.Range())

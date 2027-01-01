@@ -20,7 +20,6 @@ import (
 	"maps"
 	"slices"
 
-	"z.gfire.dev/gvx/internal/xsys/unix"
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/fd"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/host"
@@ -41,6 +40,12 @@ type ImportOptions struct {
 	SupportTTYs bool
 }
 
+type importFlags struct {
+	descriptor kernel.FDFlags
+	status     uint32
+	haveStatus bool
+}
+
 // Import imports a map of FDs into the given FDTable. If console is true,
 // sets up TTY for sentry stdin, stdout, and stderr FDs. Used FDs are either
 // closed or released. It's safe for the caller to close any remaining files
@@ -55,10 +60,10 @@ func Import(ctx context.Context, fdTable *kernel.FDTable, fds map[int]*fd.FD, op
 	// Collect host fds and flags. Do this before importing any fds because
 	// multiple fds may refer to the same file, and importing fds may
 	// change flags.
-	fdFlags := make(map[*fd.FD]kernel.FDFlags)
+	flags := make(map[*fd.FD]importFlags, len(fds))
 	for _, hostFD := range fds {
 		var err error
-		fdFlags[hostFD], err = getFDFlags(hostFD)
+		flags[hostFD], err = getImportFlags(hostFD)
 		if err != nil {
 			return nil, err
 		}
@@ -69,9 +74,12 @@ func Import(ctx context.Context, fdTable *kernel.FDTable, fds map[int]*fd.FD, op
 	var ttyFile *vfs.FileDescription
 	for _, appFD := range slices.Sorted(maps.Keys(fds)) {
 		hostFD := fds[appFD]
+		fromHost := flags[hostFD]
 		fdOpts := host.NewFDOptions{
 			Savable:    true,
 			Restorable: opts.Restorable,
+			HaveFlags:  fromHost.haveStatus,
+			Flags:      fromHost.status,
 		}
 		if opts.UID != auth.NoID || opts.GID != auth.NoID {
 			fdOpts.VirtualOwner = true
@@ -113,7 +121,7 @@ func Import(ctx context.Context, fdTable *kernel.FDTable, fds map[int]*fd.FD, op
 			hostFD.Release() // FD is transferred to host FD.
 		}
 
-		df, err := fdTable.NewFDAt(ctx, int32(appFD), appFile, fdFlags[hostFD])
+		df, err := fdTable.NewFDAt(ctx, int32(appFD), appFile, fromHost.descriptor)
 		if err != nil {
 			return nil, err
 		}
@@ -126,14 +134,4 @@ func Import(ctx context.Context, fdTable *kernel.FDTable, fds map[int]*fd.FD, op
 		return nil, nil
 	}
 	return ttyFile.Impl().(*host.TTYFileDescription), nil
-}
-
-func getFDFlags(f *fd.FD) (kernel.FDFlags, error) {
-	fdflags, _, errno := unix.Syscall(unix.SYS_FCNTL, uintptr(f.FD()), unix.F_GETFD, 0)
-	if errno != 0 {
-		return kernel.FDFlags{}, fmt.Errorf("failed to get fd flags for fd %d (errno=%d)", f, errno)
-	}
-	return kernel.FDFlags{
-		CloseOnExec: fdflags&unix.O_CLOEXEC != 0,
-	}, nil
 }

@@ -42,6 +42,53 @@ import (
 	"z.gfire.dev/gvx/pkg/waiter"
 )
 
+func TestRestorePreservesExecRevocation(t *testing.T) {
+	tc := &taskCtx{}
+	tc.execGen.Store(4)
+	before := &Request{ownerTaskCtx: tc, submitExecGen: 2}
+	current := &Request{ownerTaskCtx: tc, submitExecGen: 4}
+	tc.pending = []*Request{before, current}
+	var buf bytes.Buffer
+	ctx := context.Background()
+	if _, err := state.Save(ctx, &buf, tc); err != nil {
+		t.Fatal(err)
+	}
+	var restored taskCtx
+	if _, err := state.Load(ctx, &buf, &restored); err != nil {
+		t.Fatal(err)
+	}
+	r := &Ring{}
+	for _, req := range restored.pending {
+		req.ring = r
+	}
+	if err := restored.pending[0].CheckRevoked(); !linuxerr.Equals(linuxerr.ECANCELED, err) {
+		t.Fatalf("pre-exec install check = %v, want ECANCELED", err)
+	}
+	if err := restored.pending[1].CheckRevoked(); err != nil {
+		t.Fatalf("current install check: %v", err)
+	}
+	// Dispatch without a ring as in the worker pool tests. An open could
+	// otherwise truncate a file before noticing revocation at installation.
+	issued := 0
+	for _, req := range restored.pending {
+		req.ring = nil
+		req.desc = OpDesc{Class: ClassWorker, Issue: func(*IssueContext, *Request) Result {
+			issued++
+			return Result{}
+		}}
+		req.state.Store(reqQueued)
+		req.runOnWorker()
+		req.ring = r
+	}
+	if issued != 1 || restored.pending[1].state.Load() != reqDone {
+		t.Fatalf("workers issued %d requests, want only the current one", issued)
+	}
+	restored.execGen.Add(1)
+	if err := restored.pending[1].CheckRevoked(); !linuxerr.Equals(linuxerr.ECANCELED, err) {
+		t.Fatalf("install after another exec = %v, want ECANCELED", err)
+	}
+}
+
 func TestQuiesceWaitsForRunningWorkers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, k, _, _ := newTestEnv(t, "iouring-quiesce-wait")

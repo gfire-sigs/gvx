@@ -25,6 +25,7 @@ import (
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/safemem"
+	"z.gfire.dev/gvx/pkg/sentry/fsimpl/fsutilx"
 	"z.gfire.dev/gvx/pkg/sentry/fsmetric"
 	"z.gfire.dev/gvx/pkg/sentry/fsutil"
 	"z.gfire.dev/gvx/pkg/sentry/hostfd"
@@ -74,6 +75,13 @@ type regularFile struct {
 	//
 	// Protected by dataMu.
 	data fsutil.FileRangeSet
+
+	// unwritten marks reserved pages in data not yet populated by a write or
+	// mapping fault. Values are identity offsets so adjacent markers merge.
+	// Neither this set nor its values own backing references.
+	//
+	// Protected by dataMu.
+	unwritten fsutil.FileRangeSet
 
 	// seals represents file seals on this inode.
 	//
@@ -236,10 +244,6 @@ func (rf *regularFile) growLocked(newSize uint64) error {
 // Preconditions: rf.inode.mu must be held.
 func (rf *regularFile) truncateNoTimeUpdateLocked(newSize uint64) error {
 	oldSize := rf.size.RacyLoad()
-	if newSize == oldSize {
-		// Nothing to do.
-		return nil
-	}
 
 	// Need to hold inode.mu and dataMu while modifying size.
 	rf.dataMu.Lock()
@@ -249,13 +253,14 @@ func (rf *regularFile) truncateNoTimeUpdateLocked(newSize uint64) error {
 		return err
 	}
 
-	// We are shrinking the file. First check if this is allowed.
-	if rf.seals&linux.F_SEAL_SHRINK != 0 {
-		rf.dataMu.Unlock()
-		return linuxerr.EPERM
+	if newSize < oldSize {
+		if rf.seals&linux.F_SEAL_SHRINK != 0 {
+			rf.dataMu.Unlock()
+			return linuxerr.EPERM
+		}
+		rf.size.Store(newSize)
 	}
-
-	rf.size.Store(newSize)
+	// Even when the size is unchanged, truncate discards reservations past EOF.
 	rf.dataMu.Unlock()
 
 	// Invalidate past translations of truncated pages.
@@ -275,9 +280,10 @@ func (rf *regularFile) truncateNoTimeUpdateLocked(newSize uint64) error {
 	// and can remove them.
 	rf.dataMu.Lock()
 	decPages := rf.data.Truncate(newSize, rf.inode.fs.mf)
+	rf.unwritten.RemoveRange(memmap.MappableRange{Start: newpgend, End: math.MaxUint64})
 	rf.subPagesLocked(decPages)
-	rf.dataMu.Unlock()
 	rf.inode.fs.unaccountPages(decPages)
+	rf.dataMu.Unlock()
 	return nil
 }
 
@@ -445,6 +451,14 @@ func (rf *regularFile) Translate(ctx context.Context, required, optional memmap.
 	var translatedEnd uint64
 	for seg := rf.data.FindSegment(required.Start); seg.Ok() && seg.Start() < required.End; seg, _ = seg.NextNonEmpty() {
 		segMR := seg.Range().Intersect(translateRange)
+		if !rf.unwritten.IsEmpty() {
+			// A mapped page can subsequently be modified without a fault.
+			// Populate the requested pages and don't fault around into
+			// any still-unwritten reservations.
+			populated := segMR.Intersect(required)
+			rf.unwritten.RemoveRange(populated)
+			segMR = segMR.Intersect(rf.unwritten.FindGap(populated.Start).Range())
+		}
 		ts = append(ts, memmap.Translation{
 			Source: segMR,
 			File:   rf.inode.fs.mf,
@@ -513,16 +527,57 @@ func (fd *regularFileFD) Release(context.Context) {
 
 // Allocate implements vfs.FileDescriptionImpl.Allocate.
 func (fd *regularFileFD) Allocate(ctx context.Context, mode, offset, length uint64) error {
-	f := fd.inode().impl.(*regularFile)
-	memCgID := pgalloc.MemoryCgroupIDFromContext(ctx)
+	op, keepSize, err := fsutilx.ParseFallocateMode(mode, linux.FALLOC_FL_KEEP_SIZE|linux.FALLOC_FL_PUNCH_HOLE)
+	if err != nil {
+		return err
+	}
+	end, err := fsutilx.CheckFallocateRange(offset, length, math.MaxInt64)
+	if err != nil {
+		return err
+	}
+	mnt := fd.vfsfd.Mount()
+	if err := mnt.CheckBeginWrite(); err != nil {
+		return err
+	}
+	defer mnt.EndWrite()
 
-	// To be consistent with Linux, inode.mu must be locked throughout.
+	f := fd.inode().impl.(*regularFile)
 	f.inode.mu.Lock()
 	defer f.inode.mu.Unlock()
-	end := offset + length
-	pgEnd, ok := hostarch.PageRoundUp(end)
-	if !ok {
-		return linuxerr.EFBIG
+	if op == fsutilx.FallocatePunchHole {
+		if err := f.punchHoleLocked(offset, end); err != nil {
+			return err
+		}
+		f.dropWritePrivilegesLocked()
+		f.inode.touchCMtimeLocked()
+		return nil
+	}
+
+	if end > f.size.RacyLoad() {
+		// Linux checks RLIMIT_FSIZE for reservations beyond EOF even if
+		// KEEP_SIZE prevents this operation from changing the file size.
+		if err := fsutilx.CheckFallocateLimit(ctx, offset, length, true); err != nil {
+			return err
+		}
+		f.dataMu.RLock()
+		growSealed := f.seals&linux.F_SEAL_GROW != 0
+		f.dataMu.RUnlock()
+		if growSealed {
+			return linuxerr.EPERM
+		}
+	}
+
+	memCgID := pgalloc.MemoryCgroupIDFromContext(ctx)
+	pgEnd := offsetPageEnd(int64(end))
+	var inline [4]memmap.MappableRange
+	reserved := inline[:0]
+	onReserve := func(mr memmap.MappableRange) {
+		f.unwritten.InsertRange(mr, mr.Start)
+		if i := len(reserved) - 1; i >= 0 && reserved[i].End == mr.Start {
+			reserved[i].End = mr.End
+		} else {
+			reserved = append(reserved, mr)
+		}
 	}
 	// Allocate in chunks for the following reasons:
 	// 1. Size limit may permit really large fallocate, which can take a long
@@ -532,44 +587,54 @@ func (fd *regularFileFD) Allocate(ctx context.Context, mode, offset, length uint
 	//    gVisor, we need to manually check for interrupts between chunks.
 	const chunkSize = 4 << 30 // 4 GiB
 	for curPgStart := hostarch.PageRoundDown(offset); curPgStart < pgEnd; {
-		curPgEnd := pgEnd
-		newSize := end
-		if curPgEnd-curPgStart > chunkSize {
-			curPgEnd = curPgStart + chunkSize
-			newSize = curPgEnd
-		}
+		curPgEnd := min(pgEnd, curPgStart+chunkSize)
 		required := memmap.MappableRange{Start: curPgStart, End: curPgEnd}
-		if err := f.allocateLocked(ctx, mode, newSize, end, required, memCgID); err != nil {
+		if err := f.reserveLocked(ctx, required, memCgID, onReserve); err != nil {
+			f.rollbackReservationLocked(reserved)
 			return err
 		}
 		// This loop can take a long time to process, so periodically check for
 		// interrupts. This also pets the watchdog.
 		if ctx.Interrupted() {
+			f.rollbackReservationLocked(reserved)
 			return linuxerr.EINTR
 		}
 		// Advance curPgStart.
 		curPgStart = curPgEnd
 	}
+	f.dataMu.Lock()
+	// A second fallocate initializes previously reserved pages. Only the
+	// gaps filled by this call can still be unwritten. A concurrent fault
+	// may already have populated some of those pages, so don't reinsert them.
+	start := hostarch.PageRoundDown(offset)
+	for _, mr := range reserved {
+		if start < mr.Start {
+			f.unwritten.RemoveRange(memmap.MappableRange{Start: start, End: mr.Start})
+		}
+		start = mr.End
+	}
+	if start < pgEnd {
+		f.unwritten.RemoveRange(memmap.MappableRange{Start: start, End: pgEnd})
+	}
+	if !keepSize && end > f.size.RacyLoad() {
+		f.size.Store(end)
+	}
+	f.dataMu.Unlock()
+	f.dropWritePrivilegesLocked()
 	f.inode.touchCMtimeLocked()
 	return nil
 }
 
 // Preconditions:
-// - rf.inode.mu is locked.
-// - required must be page-aligned.
-// - required.Start < newSize <= required.End.
-// - newSize <= end.
-func (rf *regularFile) allocateLocked(ctx context.Context, mode, newSize, end uint64, required memmap.MappableRange, memCgID uint32) error {
+//   - rf.inode.mu is locked.
+//   - required must be page-aligned.
+func (rf *regularFile) reserveLocked(ctx context.Context, required memmap.MappableRange, memCgID uint32, allocated func(memmap.MappableRange)) error {
 	rf.dataMu.Lock()
 	defer rf.dataMu.Unlock()
 
-	if end > rf.size.RacyLoad() && rf.seals&linux.F_SEAL_GROW != 0 {
-		return linuxerr.EPERM
-	}
-
 	// We must allocate pages in the range specified by offset and length.
 	// Even if newSize <= oldSize, there might not be actual memory backing this
-	// range, so any gaps must be filled by calling f.data.Fill().
+	// range, so any gaps must be filled.
 	// "After a successful call, subsequent writes into the range
 	// specified by offset and len are guaranteed not to fail because of
 	// lack of disk space."  - fallocate(2)
@@ -589,25 +654,15 @@ func (rf *regularFile) allocateLocked(ctx context.Context, mode, newSize, end ui
 		// faulting page-by-page when these pages are written to in the future.
 		allocMode = pgalloc.AllocateAndWritePopulate
 	}
-	pagesAlloced, err := rf.data.Fill(ctx, required, required, newSize, rf.inode.fs.mf, pgalloc.AllocOpts{
+	pagesAlloced, err := rf.data.Reserve(ctx, required, rf.inode.fs.mf, pgalloc.AllocOpts{
 		Kind:    rf.memoryUsageKind,
 		MemCgID: memCgID,
 		Mode:    allocMode,
 		Huge:    rf.huge && rf.inode.fs.mf.HugepagesEnabled(),
-	}, nil /* r */)
-	// f.data.Fill() may fail mid-way. We still want to account any pages that
-	// were allocated, irrespective of an error.
+	}, allocated)
 	rf.inode.fs.adjustPageAcct(pagesToFill, pagesAlloced)
 	rf.addPagesLocked(pagesAlloced)
-	if err != nil && err != io.EOF {
-		return err
-	}
-
-	oldSize := rf.size.Load()
-	if oldSize >= newSize {
-		return nil
-	}
-	return rf.growLocked(newSize)
+	return err
 }
 
 // PRead implements vfs.FileDescriptionImpl.PRead.
@@ -700,16 +755,21 @@ func (fd *regularFileFD) pwrite(ctx context.Context, src usermem.IOSequence, off
 	n, err := src.CopyInTo(ctx, rw)
 
 	f.inode.touchCMtimeLocked()
+	f.dropWritePrivilegesLocked()
+	putRegularFileReadWriter(rw)
+	return n, n + offset, err
+}
+
+// Preconditions: f.inode.mu is locked.
+func (f *regularFile) dropWritePrivilegesLocked() {
 	for {
 		old := f.inode.mode.Load()
 		new := vfs.ClearSUIDAndSGID(old)
-		if swapped := f.inode.mode.CompareAndSwap(old, new); swapped {
+		if old == new || f.inode.mode.CompareAndSwap(old, new) {
 			break
 		}
 	}
 	f.inode.xattrs.KillPriv()
-	putRegularFileReadWriter(rw)
-	return n, n + offset, err
 }
 
 // Write implements vfs.FileDescriptionImpl.Write.
@@ -766,17 +826,19 @@ func (rf *regularFile) seekData(offset int64) (int64, error) {
 	defer rf.dataMu.RUnlock()
 	size := rf.size.RacyLoad()
 	uoff := uint64(offset)
-	if uoff >= size {
-		return 0, linuxerr.ENXIO
+	for uoff < size {
+		seg := rf.data.LowerBoundSegment(uoff)
+		if !seg.Ok() || seg.Start() >= size {
+			break
+		}
+		uoff = max(uoff, seg.Start())
+		reservation := rf.unwritten.FindSegment(uoff)
+		if !reservation.Ok() {
+			return int64(uoff), nil
+		}
+		uoff = reservation.End()
 	}
-	seg := rf.data.LowerBoundSegment(uoff)
-	if !seg.Ok() || seg.Start() >= size {
-		return 0, linuxerr.ENXIO
-	}
-	if seg.Start() > uoff {
-		return int64(seg.Start()), nil
-	}
-	return offset, nil
+	return 0, linuxerr.ENXIO
 }
 
 func (rf *regularFile) seekHole(offset int64) (int64, error) {
@@ -793,6 +855,12 @@ func (rf *regularFile) seekHole(offset int64) (int64, error) {
 	seg, gap := rf.data.Find(uoff)
 	if gap.Ok() {
 		return offset, nil
+	}
+	if reservation := rf.unwritten.LowerBoundSegment(uoff); reservation.Ok() {
+		if reservation.Start() <= uoff {
+			return offset, nil
+		}
+		size = min(size, reservation.Start())
 	}
 	for seg.Ok() && seg.End() < size {
 		next, nextGap := seg.NextNonEmpty()
@@ -953,7 +1021,7 @@ func (rw *regularFileReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64,
 
 	// Check if seals prevent either file growth or all writes.
 	switch {
-	case rw.file.seals&linux.F_SEAL_WRITE != 0: // Write sealed
+	case rw.file.seals&(linux.F_SEAL_WRITE|linux.F_SEAL_FUTURE_WRITE) != 0: // Write sealed
 		return 0, linuxerr.EPERM
 	case end > rw.file.size.RacyLoad() && rw.file.seals&linux.F_SEAL_GROW != 0: // Grow sealed
 		// When growth is sealed, Linux effectively allows writes which would
@@ -998,6 +1066,12 @@ func (rw *regularFileReadWriter) WriteFromBlocks(srcs safemem.BlockSeq) (uint64,
 		case seg.Ok():
 			fr := seg.FileRangeOf(seg.Range().Intersect(mr))
 			n, err := rw.writeToMF(fr, srcs)
+			if n != 0 && !rw.file.unwritten.IsEmpty() {
+				rw.file.unwritten.RemoveRange(memmap.MappableRange{
+					Start: hostarch.PageRoundDown(rw.off),
+					End:   offsetPageEnd(int64(rw.off + n)),
+				})
+			}
 			done += n
 			rw.off += uint64(n)
 			srcs = srcs.DropFirst64(n)
@@ -1148,6 +1222,9 @@ func AddSeals(fd *vfs.FileDescription, val uint32) error {
 		return linuxerr.EINVAL
 	}
 	rf := f.inode().impl.(*regularFile)
+	// Serialize with inode mutations, including chunked fallocate.
+	rf.inode.mu.Lock()
+	defer rf.inode.mu.Unlock()
 	rf.mapsMu.Lock()
 	defer rf.mapsMu.Unlock()
 	rf.dataMu.Lock()

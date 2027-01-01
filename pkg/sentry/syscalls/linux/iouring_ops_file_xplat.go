@@ -175,8 +175,10 @@ func init() {
 		Issue: issueIOUringFadvise,
 	})
 	iouring.RegisterOp(linux.IORING_OP_MADVISE, iouring.OpDesc{
+		// As in io_madvise_prep, always use a worker. MADV_REMOVE can
+		// block on backing storage, including in a deferred link chain.
 		Name:  "MADVISE",
-		Class: iouring.ClassInline,
+		Class: iouring.ClassWorker,
 		Caps:  iouring.OpCapNeedDataIO,
 		Prep:  prepIOUringMadvise,
 		Issue: issueIOUringMadvise,
@@ -471,7 +473,7 @@ func prepIOUringMadvise(_ iouring.PrepContext, sqe *linux.IOUringSqe, req *iouri
 	return nil
 }
 
-func issueIOUringMadvise(_ *iouring.IssueContext, req *iouring.Request) iouring.Result {
+func issueIOUringMadvise(ic *iouring.IssueContext, req *iouring.Request) iouring.Result {
 	args, ok := req.Args().(*madviseArgs)
 	if !ok || args == nil {
 		return iouring.Result{Err: linuxerr.EINVAL}
@@ -497,7 +499,7 @@ func issueIOUringMadvise(_ *iouring.IssueContext, req *iouring.Request) iouring.
 		linux.MADV_NORMAL, linux.MADV_RANDOM, linux.MADV_SEQUENTIAL, linux.MADV_WILLNEED:
 		err = nil
 	case linux.MADV_REMOVE:
-		err = linuxerr.ENOSYS
+		err = m.MadviseRemove(ic.Ctx, args.Addr, args.Length)
 	case linux.MADV_HWPOISON:
 		err = linuxerr.EPERM
 	default:
@@ -931,6 +933,9 @@ func issueIOUringPipe(ic *iouring.IssueContext, req *iouring.Request) iouring.Re
 	defer wFile.DecRef(ic.Ctx)
 
 	if args.FileIndex != 0 {
+		if err := req.CheckRevoked(); err != nil {
+			return iouring.Result{Err: err}
+		}
 		return iouring.Result{Err: ic.Ring.InstallDirectPipe(ic.Ctx, req.DataIO(), args.Addr, rFile, wFile, args.FileIndex)}
 	}
 	return iouring.Result{Err: installIOUringPipeFDs(ic, req, args, rFile, wFile)}

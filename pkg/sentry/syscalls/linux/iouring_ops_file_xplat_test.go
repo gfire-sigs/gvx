@@ -102,8 +102,13 @@ func (r *taskRingHelper) submitOnly(sqe rawIOUringSQE) error {
 	if err := putUserU32(r.task, r.ringsAddr+hostarch.Addr(r.params.SqOff.Tail), r.sqTail); err != nil {
 		return err
 	}
+	var flags uintptr
+	if r.params.Flags&linux.IORING_SETUP_SQPOLL != 0 {
+		// The poller can be idle.
+		flags = linux.IORING_ENTER_SQ_WAKEUP
+	}
 	n, _, err := ioUringEnterXplat(r.task, ioUringEnterNo, arch.SyscallArguments{
-		{Value: uintptr(r.ringFD)}, {Value: 1},
+		{Value: uintptr(r.ringFD)}, {Value: 1}, {}, {Value: flags},
 	})
 	if err != nil || n != 1 {
 		return fmt.Errorf("io_uring_enter(1,0,0) = (%d, %w), want (1, nil)", n, err)

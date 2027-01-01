@@ -4,8 +4,33 @@ This file records the observable changes of each `gvx` release. The release work
 
 ## [Unreleased]
 
-- `-gpu=virgl` enables OpenGL on Linux amd64 and arm64 on KVM with a separately built EGL/GBM renderer. Linux requires usable `/dev/kvm` and explicit `--backend=kvm`; `auto` resolves to `systrap` and is rejected. The worker opens one DRM render node, `/dev/dri/renderD128` by default or `GVX_GPU_RENDER_NODE`. Required renderer context failures exit with `GVX_GPU_EXIT_INIT`, and the memory watchdog exits even when stderr is a full pipe. The Linux G3 gate selects `kvm` and skips without `/dev/kvm`. See [GPU extension options](docs/cli.md#415-gpu-extension--tags-ext_gpu).
 - On macOS, guest system calls and wake-ups cost less host CPU time. The thread that runs a guest task now enters the guest itself, without a hand-off to another thread.
+
+## [v0.46.10022026122900] - 2027-01-01
+
+**Resume saved containers and finish your work before upgrading.** This release changes the checkpoint format. Older full checkpoints won't load, even if `io_uring` was off.
+
+- With `-io-uring`, worker requests can open `/proc/self`, `/proc/thread-self` and paths such as `/dev/stdin` on behalf of the submitting process. Restoring a checkpoint no longer lets a queued request install a descriptor after its owner has called `execve`.
+- On named volumes, gvx writes adjacent changes to memory-mapped files together in file order. When space runs out, a synchronous write flushes the complete blocks it reports as written.
+- With `--memory` set, gvx skips frequent residency scans while all allocated memory fits under the limit. The guard checks the refreshed total before it goes idle.
+- If a Binder reader exits after being woken for shared work, the next waiting reader can pick it up.
+
+## [v0.46.10012026122900] - 2027-01-01
+
+**Save your work and stop running containers before upgrading.** This release records reserved tmpfs pages in checkpoints. It cannot restore checkpoints from previous versions.
+
+On Linux amd64 and arm64, `--backend=kvm -gpu=virgl` enables OpenGL with a separately built EGL/GBM renderer. The worker uses `/dev/dri/renderD128` unless you set `GVX_GPU_RENDER_NODE`. You need access to `/dev/kvm`; `auto` and `systrap` don't support this mode. Extension authors should check the [GPU extension options](docs/cli.md#415-gpu-extension--tags-ext_gpu) and update to SPI version 3.
+
+- `rungvx image append IMAGE LAYER NEW_IMAGE` adds a local folder or tar archive to a cached image without changing the base. Use `-keep-blobs` on both pull and append if you plan to save or push the result.
+- `rungvx mount serve` accepts `-uid`, `-gid` and `-umask` to set the ownership and permissions the guest sees. `--exit-on-stdin-close` stops the mount when its input closes. Repeated writes on Windows reuse file identity checks.
+- On macOS, guest programs waiting on an imported pipe or terminal now wake up when input arrives. Signals can interrupt a guest read while it waits.
+- Guests can release pages from tmpfs files and memfds without shrinking the file. `fallocate` supports `KEEP_SIZE` alone or with `PUNCH_HOLE`. `MADV_REMOVE` also releases pages through shared, write-capable mappings.
+
+- The macOS GPU renderer now builds with `spirv-llvm-translator` 23.1.5.
+
+## [v0.46.10002026122900] - 2027-01-01
+
+Source tag only. The GPU renderer build stopped before publication. Use `v0.46.10012026122900` for the complete release.
 
 ## [v0.45.10042026122900] - 2026-12-31
 

@@ -1,12 +1,9 @@
-//go:build darwin || windows
+//go:build windows
 
 // Package fdnotifier contains an adapter that translates IO events from native
 // FDs to the notifications in the waiter package.
 //
-// The Linux implementation in fdnotifier.go uses epoll in edge-triggered mode.
-// Darwin and Windows have no epoll. This file holds the table of observed FDs
-// that both hosts share. The table starts no goroutine and never reports an
-// event. Each host supplies NonBlockingPoll in its own file.
+// Windows tracks observed FDs but does not deliver asynchronous notifications.
 package fdnotifier
 
 import (

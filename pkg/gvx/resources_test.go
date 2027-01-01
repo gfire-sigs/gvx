@@ -17,6 +17,7 @@ package gvx
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"strings"
 	"sync"
@@ -24,6 +25,9 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"z.gfire.dev/gvx/pkg/gvx/control"
+	"z.gfire.dev/gvx/pkg/gvx/tuning"
 )
 
 func TestParseMemory(t *testing.T) {
@@ -247,6 +251,405 @@ func TestMemoryGuardParksWhileKernelIsIdle(t *testing.T) {
 			t.Fatalf("run returned false after activity resumed over limit, want true")
 		}
 	})
+}
+
+// boundedGuard is a memoryGuard with a limit of 100, a maxUsed below it, and
+// a refresh that copies committed to accounted unless throttled is set.
+type boundedGuard struct {
+	memoryGuard
+	bound, committed, accounted atomic.Uint64
+	attempts, refreshes, scans  atomic.Int32
+	throttled                   atomic.Bool
+	refreshNS                   atomic.Int64
+	wake                        chan struct{}
+	mu                          sync.Mutex
+	idleCh                      chan struct{} // nil while a task runs
+}
+
+func newBoundedGuard() *boundedGuard {
+	b := &boundedGuard{wake: make(chan struct{}, 1)}
+	b.bound.Store(100) // The limit itself is allowed.
+	b.refreshNS.Store(int64(500 * time.Millisecond))
+	b.memoryGuard = memoryGuard{
+		limit:   100,
+		maxUsed: b.bound.Load,
+		used: func() uint64 {
+			b.scans.Add(1)
+			b.accounted.Store(b.committed.Load())
+			return b.accounted.Load()
+		},
+		refresh: func() (uint64, bool) {
+			b.attempts.Add(1)
+			if b.throttled.Load() {
+				return 0, false
+			}
+			b.refreshes.Add(1)
+			b.accounted.Store(b.committed.Load())
+			return b.accounted.Load(), true
+		},
+		refreshInterval: func() time.Duration { return time.Duration(b.refreshNS.Load()) },
+		idleActivity: func() (<-chan struct{}, bool) {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			return b.idleCh, b.idleCh != nil
+		},
+		interval: 5 * time.Millisecond,
+		wakeCh:   b.wake,
+		kill:     func() {},
+	}
+	return b
+}
+
+func (b *boundedGuard) setIdle(idle bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !idle {
+		close(b.idleCh)
+		b.idleCh = nil
+		return
+	}
+	b.idleCh = make(chan struct{})
+}
+
+func (b *boundedGuard) start(t *testing.T) <-chan bool {
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	result := make(chan bool, 1)
+	go func() { result <- b.run(ctx) }()
+	return result
+}
+
+func after(d time.Duration) {
+	time.Sleep(d)
+	synctest.Wait()
+}
+
+func TestMemoryGuardChecksRefreshBeforeParking(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBoundedGuard()
+		b.setIdle(true)
+		b.maxUsed = func() uint64 {
+			bound := b.bound.Load()
+			b.committed.Store(101) // A worker allocates without waking a task.
+			return bound
+		}
+		result := b.start(t)
+		after(10 * time.Millisecond)
+		select {
+		case exceeded := <-result:
+			if !exceeded {
+				t.Fatal("guard exited without reporting the overrun")
+			}
+		default:
+			t.Fatal("guard parked after accounting for an overrun")
+		}
+	})
+}
+
+func TestMemoryGuardSkipsScansWhileTheBoundIsBelowTheLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBoundedGuard()
+		result := b.start(t)
+
+		// Refreshes run at 5 ms, 505 ms, and 1005 ms.
+		after(1200 * time.Millisecond)
+		if r, s := b.refreshes.Load(), b.scans.Load(); r != 3 || s != 0 {
+			t.Fatalf("after 1.2s below the bound: %d refreshes and %d scans, want 3 and 0", r, s)
+		}
+
+		// A bound above the limit restores the scan at each interval.
+		b.bound.Store(101)
+		after(50 * time.Millisecond)
+		if got := b.scans.Load(); got < 9 {
+			t.Fatalf("scans after the bound passed the limit = %d, want at least 9", got)
+		}
+		b.committed.Store(101)
+		start := time.Now()
+		if exceeded := <-result; !exceeded {
+			t.Fatalf("run returned false, want true after the use passed the limit")
+		}
+		if d := time.Since(start); d > 5*time.Millisecond {
+			t.Errorf("kill came %v after the use passed the limit, want at most 5ms", d)
+		}
+	})
+}
+
+// TestMemoryGuardLimitsTheCostOfTheBound checks that a slow bound, as many
+// small allocations cause, does not run at every poll.
+func TestMemoryGuardLimitsTheCostOfTheBound(t *testing.T) {
+	for _, tc := range []struct {
+		bound uint64
+		cost  time.Duration
+		run   time.Duration
+		want  int64
+	}{
+		// The first call starts after 1 ms. Each other one starts 45 ms later.
+		{100, 5 * time.Millisecond, 200 * time.Millisecond, 5},
+		{101, 5 * time.Millisecond, 200 * time.Millisecond, 5}, // Above the limit, the guard also scans.
+		// Each other one starts 1.1 s later, not 9 s.
+		{100, time.Second, 5 * time.Second, 5},
+	} {
+		synctest.Test(t, func(t *testing.T) {
+			b := newBoundedGuard()
+			var calls atomic.Int64
+			b.interval = time.Millisecond
+			b.maxUsed = func() uint64 {
+				calls.Add(1)
+				ctx, cancel := context.WithTimeout(t.Context(), tc.cost)
+				defer cancel()
+				<-ctx.Done()
+				return tc.bound
+			}
+			b.start(t)
+			after(tc.run)
+			if got := calls.Load(); got != tc.want {
+				t.Errorf("bound %d, cost %v: %d calls in %v, want %d", tc.bound, tc.cost, got, tc.run, tc.want)
+			}
+		})
+	}
+}
+
+// A task can allocate and then sleep between the two readings. The guard must
+// read the bound after the idle state, or it parks with a guest over the limit.
+func TestMemoryGuardReadsTheBoundAfterTheIdleState(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBoundedGuard()
+		b.refreshNS.Store(int64(time.Hour))
+		var polls atomic.Int32
+		activityCh := make(chan struct{})
+		b.idleActivity = func() (<-chan struct{}, bool) {
+			if polls.Add(1) < 3 {
+				return nil, false
+			}
+			b.bound.Store(200)
+			b.committed.Store(200)
+			return activityCh, true
+		}
+		result := b.start(t)
+		after(time.Second)
+		select {
+		case exceeded := <-result:
+			if !exceeded {
+				t.Fatal("run returned false, want true")
+			}
+		default:
+			t.Fatal("run parked with a guest over the limit")
+		}
+	})
+}
+
+// A page that commits right after a refresh, just before a long sleep, must
+// still reach the accounting, and then the guard must stop polling.
+func TestMemoryGuardRefreshesOnceMoreBeforeItParks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBoundedGuard()
+		b.start(t)
+		after(12 * time.Millisecond) // The first refresh ran at 5 ms.
+		b.committed.Store(40)
+		b.setIdle(true)
+		after(400 * time.Millisecond)
+		if got := b.accounted.Load(); got != 0 {
+			t.Fatalf("accounted = %d before the refresh deadline, want 0", got)
+		}
+		after(100 * time.Millisecond)
+		if got := b.accounted.Load(); got != 40 {
+			t.Fatalf("accounted = %d after the refresh deadline, want 40", got)
+		}
+		n := b.attempts.Load()
+		after(time.Hour)
+		if got := b.attempts.Load(); got != n {
+			t.Fatalf("the parked guard refreshed %d more times, want 0", got-n)
+		}
+		b.setIdle(false)
+		after(20 * time.Millisecond)
+		if got := b.attempts.Load(); got != n+1 {
+			t.Fatalf("refreshes after the guest woke = %d, want 1", got-n)
+		}
+	})
+}
+
+// A throttled refresh must not count: the guard retries it, and it does not
+// park without a time limit before one succeeds.
+func TestMemoryGuardRetriesAThrottledRefresh(t *testing.T) {
+	for _, idle := range []bool{false, true} {
+		t.Run(fmt.Sprintf("idle=%t", idle), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := newBoundedGuard()
+				b.throttled.Store(true)
+				b.committed.Store(40)
+				if idle {
+					b.setIdle(true)
+				}
+				b.start(t)
+				after(52 * time.Millisecond)
+				if a, r := b.attempts.Load(), b.refreshes.Load(); a < 8 || r != 0 {
+					t.Fatalf("while throttled: %d attempts and %d refreshes, want at least 8 and 0", a, r)
+				}
+				b.throttled.Store(false)
+				after(10 * time.Millisecond)
+				if a, r := b.accounted.Load(), b.refreshes.Load(); a != 40 || r != 1 {
+					t.Fatalf("after the throttle: accounted %d with %d refreshes, want 40 with 1", a, r)
+				}
+			})
+		})
+	}
+}
+
+func TestMemoryGuardRefreshBeforeLongPoll(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBoundedGuard()
+		b.interval = 10 * time.Second
+		b.refreshNS.Store(int64(100 * time.Millisecond))
+		b.start(t)
+		after(110 * time.Millisecond)
+		b.committed.Store(63)
+		after(100 * time.Millisecond)
+		if got := b.accounted.Load(); got != 63 {
+			t.Fatalf("accounted after two refresh intervals = %d, want 63", got)
+		}
+	})
+}
+
+func TestMemoryGuardBriefIdleKeepsRefreshDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBoundedGuard()
+		b.interval = 90 * time.Millisecond
+		b.refreshNS.Store(int64(100 * time.Millisecond))
+		b.start(t)
+		after(91 * time.Millisecond)
+		b.committed.Store(63)
+		b.setIdle(true)
+		after(98 * time.Millisecond)
+		b.setIdle(false)
+		after(2 * time.Millisecond)
+		if got := b.accounted.Load(); got != 63 {
+			t.Fatalf("accounted after waking just before refresh = %d, want 63", got)
+		}
+	})
+}
+
+func TestMemoryGuardRefreshAfterRaisingParkedLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBoundedGuard()
+		var limit atomic.Uint64
+		limit.Store(50)
+		b.limitFn = limit.Load
+		b.interval = 10 * time.Second
+		b.refreshNS.Store(int64(100 * time.Millisecond))
+		b.setIdle(true)
+		b.start(t)
+		after(150 * time.Millisecond)
+		limit.Store(200)
+		b.wake <- struct{}{}
+		synctest.Wait()
+		b.setIdle(false)
+		b.committed.Store(65)
+		after(110 * time.Millisecond)
+		if got := b.accounted.Load(); got != 65 {
+			t.Fatalf("accounted after raising parked limit = %d, want 65", got)
+		}
+	})
+}
+
+func TestMemoryGuardFollowsALiveRefreshInterval(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBoundedGuard()
+		b.start(t)
+		set := func(d time.Duration) {
+			b.refreshNS.Store(int64(d))
+			b.wake <- struct{}{}
+			after(12 * time.Millisecond)
+			b.refreshes.Store(0)
+		}
+		after(7 * time.Millisecond)
+		set(100 * time.Millisecond)
+		after(time.Second)
+		if got := b.refreshes.Load(); got < 9 || got > 10 {
+			t.Errorf("refreshes in 1s at 100ms = %d, want 9 or 10", got)
+		}
+		set(2 * time.Second)
+		after(1500 * time.Millisecond)
+		if got := b.refreshes.Load(); got != 0 {
+			t.Errorf("refreshes in 1.5s at 2s = %d, want 0", got)
+		}
+		// A shorter interval must also reach a guard that waits on an idle guest.
+		b.setIdle(true)
+		after(12 * time.Millisecond)
+		b.committed.Store(60)
+		b.refreshNS.Store(int64(20 * time.Millisecond))
+		b.wake <- struct{}{}
+		after(50 * time.Millisecond)
+		if got := b.refreshes.Load(); got != 1 {
+			t.Errorf("refreshes of an idle guest after a shorter interval = %d, want 1", got)
+		}
+	})
+}
+
+// A lower limit must reach a guard that waits on an idle guest.
+func TestMemoryGuardChecksALowerLimitWhileParked(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBoundedGuard()
+		var lim atomic.Uint64
+		lim.Store(100)
+		b.limitFn = lim.Load
+		b.committed.Store(80)
+		b.setIdle(true)
+		result := b.start(t)
+		after(time.Minute)
+		lim.Store(50)
+		b.wake <- struct{}{}
+		after(time.Millisecond) // Less than the poll interval.
+		select {
+		case exceeded := <-result:
+			if !exceeded {
+				t.Fatal("run returned false, want true")
+			}
+		default:
+			t.Fatal("the parked guard ignored the lower limit")
+		}
+	})
+}
+
+// A live update of the tuning must reach the refresh interval of a sandbox
+// that has an explicit memory limit.
+func TestResourceUpdateChangesTheRefreshInterval(t *testing.T) {
+	s := &Sandbox{liveMemoryWake: make(chan struct{}, 1)}
+	s.liveMemoryBytes.Store(1 << 30)
+	for _, want := range []time.Duration{100 * time.Millisecond, 2 * time.Second} {
+		req := control.ResourceUpdateRequest{Tuning: map[string]string{"memory.guard.host_poll_interval": want.String()}}
+		if err := s.applyResourceUpdate(nil, req, false); err != nil {
+			t.Fatalf("applyResourceUpdate(%v): %v", want, err)
+		}
+		if got := time.Duration(s.liveMemoryRefreshNS.Load()); got != want {
+			t.Errorf("refresh interval = %v, want %v", got, want)
+		}
+		if got := time.Duration(s.liveMemoryIntNS.Load()); got != 5*time.Millisecond {
+			t.Errorf("poll interval = %v, want 5ms", got)
+		}
+		select {
+		case <-s.liveMemoryWake:
+		default:
+			t.Error("the update did not wake the guard")
+		}
+	}
+}
+
+func TestStoreMemoryIntervalsFollowsTheTuning(t *testing.T) {
+	var s Sandbox
+	for _, want := range []time.Duration{100 * time.Millisecond, 2 * time.Second} {
+		v, err := (tuning.Values{}).Set("memory.guard.host_poll_interval", want.String())
+		if err != nil {
+			t.Fatalf("Set: %v", err)
+		}
+		_, interval := effectiveMemoryLimit(1<<30, 64<<30, v)
+		s.storeMemoryIntervals(interval, v)
+		if got := time.Duration(s.liveMemoryRefreshNS.Load()); got != want {
+			t.Errorf("refresh interval = %v, want %v", got, want)
+		}
+		if got := time.Duration(s.liveMemoryIntNS.Load()); got != 5*time.Millisecond {
+			t.Errorf("poll interval with an explicit limit = %v, want 5ms", got)
+		}
+	}
 }
 
 func TestMemoryGuardDefersFlushAcrossTransientIdleBounces(t *testing.T) {

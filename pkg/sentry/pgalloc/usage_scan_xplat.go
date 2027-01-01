@@ -143,6 +143,30 @@ func (f *MemoryFile) FlushCommitScan() {
 	}
 }
 
+// TryCommitScan brings the accounting of f up to date, as UpdateUsage(nil)
+// does, and reports whether it did. It returns false without a scan while the
+// rate limit, another scan, or a save prevents one, and after a failed scan.
+func (f *MemoryFile) TryCommitScan() bool {
+	currentUsage, err := f.TotalUsage()
+	if err != nil {
+		return false
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if currentUsage == f.knownCommittedBytes && canSkipUsageScan(nil) {
+		return true
+	}
+	startTime := time.Now()
+	if f.isSaving || f.ongoingCommitScan.Load() || startTime.Before(f.nextCommitScan) {
+		return false
+	}
+	f.ongoingCommitScan.Store(true)
+	err = f.updateUsageLocked(nil)
+	f.ongoingCommitScan.Store(false)
+	f.nextCommitScan = startTime.Add(max(linux.ClockTick, time.Since(startTime)*commitScanIntervalRatio))
+	return err == nil
+}
+
 // CommitScanDelay reports how long remains before UpdateUsage(nil) is allowed
 // to run another residency scan under the commitScanIntervalRatio throttle.
 func (f *MemoryFile) CommitScanDelay() time.Duration {
