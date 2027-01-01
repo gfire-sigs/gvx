@@ -18,7 +18,6 @@ package cmd
 
 import (
 	"context"
-	"fmt"
 	"os"
 
 	"github.com/google/subcommands"
@@ -43,9 +42,6 @@ type Run struct {
 
 	// execFD is the host file descriptor used for program execution.
 	execFD int
-
-	// spec is the cached OCI spec from FetchSpec().
-	spec *specs.Spec
 }
 
 // Name implements subcommands.Command.Name.
@@ -74,23 +70,8 @@ func (r *Run) SetFlags(f *flag.FlagSet) {
 func (r *Run) FetchSpec(conf *config.Config, f *flag.FlagSet) (string, *specs.Spec, error) {
 	if f.NArg() < 1 {
 		f.Usage()
-		return "", nil, fmt.Errorf("a container id is required")
 	}
-
-	id := f.Arg(0)
-	if r.spec != nil {
-		return id, r.spec, nil
-	}
-
-	if r.bundleDir == "" {
-		r.bundleDir = getwdOrDie()
-	}
-	spec, err := specutils.ReadSpec(r.bundleDir, specutils.SpecOpts{Conf: conf, NoRootContainer: r.noRootContainer})
-	if err != nil {
-		return "", nil, fmt.Errorf("reading spec: %w", err)
-	}
-	r.spec = spec
-	return id, spec, nil
+	return r.Create.FetchSpec(conf, f)
 }
 
 // Execute implements subcommands.Command.Execute.

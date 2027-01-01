@@ -61,7 +61,8 @@ func TestSysfsTopologyLibdrmDiscovery(t *testing.T) {
 	v.MustRegisterFilesystemType(sys.Name, sys.FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{AllowUserMount: true, AllowUserList: true})
 	opts := &vfs.MountOptions{
 		GetFilesystemOptions: vfs.GetFilesystemOptions{
-			InternalData: &sys.InternalData{Topologies: []sys.TopologyAddition{topo}},
+			InternalMount: true,
+			InternalData:  &sys.InternalData{Topologies: []sys.TopologyAddition{topo}},
 		},
 	}
 	mntns, err := v.NewMountNamespace(ctx, creds, "", sys.Name, opts, nil)

@@ -40,11 +40,42 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/memmap"
 	"z.gfire.dev/gvx/pkg/sentry/pgalloc"
 	"z.gfire.dev/gvx/pkg/sentry/platform"
+	"z.gfire.dev/gvx/pkg/sentry/selfmaps"
 	"z.gfire.dev/gvx/pkg/sentry/usage"
 )
 
 // These tests start real stub processes. The host kernel is the producer of
 // the process tree, the descriptor table, and the mappings that they count.
+
+func TestStubPlacementUsesBorrowedMaps(t *testing.T) {
+	maps, err := selfmaps.Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer maps.Close()
+	// The executable's text mapping stays in place for the whole test.
+	mappings, err := maps.Mappings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range mappings {
+		if !m.AccessType.Execute || m.Name == "" || m.Name[0] != '/' {
+			continue
+		}
+		holes, err := parseMaps(maps, m.Start, m.End, 1)
+		if err != nil || len(holes) != 0 {
+			t.Fatalf("stub placement in executable text: holes=%v, err=%v", holes, err)
+		}
+		if err := maps.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := parseMaps(maps, m.Start, m.End, 1); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("closed maps descriptor: got %v, want ErrClosed", err)
+		}
+		return
+	}
+	t.Fatal("no executable file mapping")
+}
 
 // sharedPlatform is the one platform of the test binary. The source stub of
 // globalPool keeps the memory file of the first platform, so all tests use it.

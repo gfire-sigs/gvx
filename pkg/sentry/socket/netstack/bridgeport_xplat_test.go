@@ -20,7 +20,12 @@ import (
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	"z.gfire.dev/gvx/pkg/context"
 	"z.gfire.dev/gvx/pkg/marshal/primitive"
+	"z.gfire.dev/gvx/pkg/sentry/fsimpl/nsfs"
+	"z.gfire.dev/gvx/pkg/sentry/inet"
+	"z.gfire.dev/gvx/pkg/sentry/kernel/auth"
+	"z.gfire.dev/gvx/pkg/sentry/ktime"
 	"z.gfire.dev/gvx/pkg/sentry/socket/netlink/nlmsg"
+	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/syserr"
 	"z.gfire.dev/gvx/pkg/tcpip"
 	"z.gfire.dev/gvx/pkg/tcpip/header"
@@ -307,6 +312,195 @@ func TestSetInterfaceBridgePortIsolationMasterAndAtomicity(t *testing.T) {
 	}
 	if afterCount := len(s.Stack.NICInfo()); afterCount != beforeCount {
 		t.Fatalf("failed RTM_NEWLINK(bridge) leaked NICs: before=%d after=%d", beforeCount, afterCount)
+	}
+}
+
+func buildVethPeerNewLinkMsg(name, peerName string, buildPeer func(peer *nlmsg.NestedAttr)) *nlmsg.Message {
+	return buildSetLinkMsg(linux.RTM_NEWLINK, linux.NLM_F_REQUEST|linux.NLM_F_CREATE|linux.NLM_F_EXCL, linux.AF_UNSPEC, 0, func(m *nlmsg.Message) {
+		m.PutAttrString(linux.IFLA_IFNAME, name)
+		peer := make(nlmsg.NestedAttr, (*linux.InterfaceInfoMessage)(nil).SizeBytes())
+		peer.PutAttrString(linux.IFLA_IFNAME, peerName)
+		buildPeer(&peer)
+		var data nlmsg.NestedAttr
+		data.PutAttr(linux.VETH_INFO_PEER|linux.NLA_F_NESTED, primitive.AsByteSlice(peer))
+		var li nlmsg.NestedAttr
+		li.PutAttrString(linux.IFLA_INFO_KIND, "veth")
+		li.PutAttr(linux.IFLA_INFO_DATA|linux.NLA_F_NESTED, primitive.AsByteSlice(data))
+		m.PutNestedAttr(linux.IFLA_LINKINFO|linux.NLA_F_NESTED, li)
+	})
+}
+
+func checkVethBridgePeer(t *testing.T, s *Stack, name string, brID int32) {
+	t.Helper()
+	for id, ifa := range s.Interfaces() {
+		if ifa.Name != name {
+			continue
+		}
+		if ifa.Master != uint32(brID) {
+			t.Errorf("%s master = %d, want %d", name, ifa.Master, brID)
+		}
+		if iso, hp, ok := s.BridgePortFlags(id); !ok || !iso || !hp {
+			t.Errorf("%s BridgePortFlags = (%t, %t, %t), want (true, true, true)", name, iso, hp, ok)
+		}
+		return
+	}
+	t.Fatalf("veth peer %q missing", name)
+}
+
+func TestNewVethPeerBridgePortAttrs(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		nestedFlag uint16
+	}{
+		{name: "unflagged"},
+		{name: "nested", nestedFlag: linux.NLA_F_NESTED},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, brID, _, _ := newTestNetstackForBridge(t)
+			msg := buildVethPeerNewLinkMsg("new0", "new1", func(peer *nlmsg.NestedAttr) {
+				peer.PutAttr(linux.IFLA_MASTER, primitive.AllocateUint32(uint32(brID)))
+				var prot nlmsg.NestedAttr
+				prot.PutAttr(linux.IFLA_BRPORT_ISOLATED, primitive.AllocateUint8(1))
+				peer.PutAttr(linux.IFLA_PROTINFO|tc.nestedFlag, primitive.AsByteSlice(prot))
+				var slave, li nlmsg.NestedAttr
+				slave.PutAttr(linux.IFLA_BRPORT_MODE, primitive.AllocateUint8(1))
+				li.PutAttrString(linux.IFLA_INFO_SLAVE_KIND, "bridge")
+				li.PutAttr(linux.IFLA_INFO_SLAVE_DATA|tc.nestedFlag, primitive.AsByteSlice(slave))
+				peer.PutAttr(linux.IFLA_LINKINFO|tc.nestedFlag, primitive.AsByteSlice(li))
+			})
+			if err := s.SetInterface(context.Background(), msg); err != nil {
+				t.Fatalf("RTM_NEWLINK(veth bridge peer): %v", err)
+			}
+			checkVethBridgePeer(t, s, "new1", brID)
+		})
+	}
+}
+
+func TestNewVethPeerBridgePortInNamespace(t *testing.T) {
+	userNS := auth.NewRootUserNamespace()
+	ctx := auth.ContextWithCredentials(context.Background(), auth.NewRootCredentials(userNS))
+	ctx = context.WithValue(ctx, ktime.CtxRealtimeClock, &ktime.SyntheticClock{})
+	src := newTestRootNetstack(t)
+	rootNS := inet.NewRootNamespace(src, NewStackCreator(src), userNS)
+	defer rootNS.Destroy(ctx)
+	peerNS := inet.NewNamespace(rootNS, userNS)
+	dst := peerNS.Stack().(*Stack)
+
+	var vfsObj vfs.VirtualFilesystem
+	if err := vfsObj.Init(ctx); err != nil {
+		peerNS.Destroy(ctx)
+		t.Fatalf("VirtualFilesystem.Init: %v", err)
+	}
+	defer vfsObj.Release(ctx)
+	fs, err := nsfs.NewFilesystem(&vfsObj)
+	if err != nil {
+		peerNS.Destroy(ctx)
+		t.Fatalf("nsfs.NewFilesystem: %v", err)
+	}
+	defer fs.DecRef(ctx)
+	mnt := vfsObj.NewDisconnectedMount(fs, nil, &vfs.MountOptions{})
+	defer mnt.DecRef(ctx)
+	peerNS.SetInode(nsfs.NewInode(ctx, mnt, peerNS))
+	defer peerNS.DecRef(ctx)
+
+	brID := dst.Stack.NextNICID()
+	if err := dst.Stack.CreateNICWithOptions(brID, stack.NewBridgeEndpoint(defaultMTU), stack.NICOptions{
+		Name: "br0", Kind: "bridge", MinMTU: ethernetMinMTU, MaxMTU: ethernetMaxMTU,
+	}); err != nil {
+		t.Fatalf("CreateNIC(br0): %v", err)
+	}
+
+	const fd = 7
+	ctx = context.WithValue(ctx, inet.CtxNamespaceByFD, func(got int32) (*inet.Namespace, error) {
+		if got != fd {
+			return nil, syserr.ErrBadFD.ToError()
+		}
+		peerNS.IncRef()
+		return peerNS, nil
+	})
+	msg := buildVethPeerNewLinkMsg("new0", "new1", func(peer *nlmsg.NestedAttr) {
+		peer.PutAttr(linux.IFLA_NET_NS_FD, primitive.AllocateUint32(fd))
+		peer.PutAttr(linux.IFLA_MASTER, primitive.AllocateUint32(uint32(brID)))
+		var prot nlmsg.NestedAttr
+		prot.PutAttr(linux.IFLA_BRPORT_ISOLATED, primitive.AllocateUint8(1))
+		prot.PutAttr(linux.IFLA_BRPORT_MODE, primitive.AllocateUint8(1))
+		peer.PutAttr(linux.IFLA_PROTINFO|linux.NLA_F_NESTED, primitive.AsByteSlice(prot))
+	})
+	if err := src.SetInterface(ctx, msg); err != nil {
+		t.Fatalf("RTM_NEWLINK(veth bridge peer in another namespace): %v", err)
+	}
+	checkVethBridgePeer(t, dst, "new1", int32(brID))
+	if !src.Stack.HasNICName("new0") || src.Stack.HasNICName("new1") || dst.Stack.HasNICName("new0") {
+		t.Errorf("veth ends are not split between source (new0) and destination (new1) namespaces")
+	}
+}
+
+func TestNewVethPeerQueueGSOAndGroupAttrs(t *testing.T) {
+	s, _, _, _ := newTestNetstackForBridge(t)
+	msg := buildVethPeerNewLinkMsg("new0", "new1", func(peer *nlmsg.NestedAttr) {
+		peer.PutAttr(linux.IFLA_NUM_TX_QUEUES, primitive.AllocateUint32(1))
+		peer.PutAttr(linux.IFLA_NUM_RX_QUEUES, primitive.AllocateUint32(1))
+		peer.PutAttr(linux.IFLA_GSO_MAX_SEGS, primitive.AllocateUint32(64))
+		peer.PutAttr(linux.IFLA_GSO_MAX_SIZE, primitive.AllocateUint32(65536))
+		peer.PutAttr(linux.IFLA_GROUP, primitive.AllocateUint32(7))
+	})
+	// These attributes are accepted for compatibility, not applied to the NIC.
+	if err := s.SetInterface(context.Background(), msg); err != nil {
+		t.Fatalf("RTM_NEWLINK(veth peer with queues, GSO and group): %v", err)
+	}
+	if !s.Stack.HasNICName("new0") || !s.Stack.HasNICName("new1") {
+		t.Error("RTM_NEWLINK did not create both veth ends")
+	}
+}
+
+type vethPeerLinkEvents struct {
+	addrEventLog
+	links []string
+}
+
+func (l *vethPeerLinkEvents) OnInterfaceChangeEvent(_ context.Context, _ int32, ifa inet.Interface, _ uint32) {
+	l.links = append(l.links, "change "+ifa.Name)
+}
+
+func (l *vethPeerLinkEvents) OnInterfaceDeleteEvent(_ context.Context, _ int32, ifa inet.Interface) {
+	l.links = append(l.links, "delete "+ifa.Name)
+}
+
+func TestNewVethPeerRejectsUnknownAttrsAtomically(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		putAttrs func(*nlmsg.NestedAttr)
+	}{
+		{
+			name: "peer attribute",
+			putAttrs: func(peer *nlmsg.NestedAttr) {
+				peer.PutAttr(0x3fff, primitive.AllocateUint32(1))
+			},
+		},
+		{
+			name: "nested link info attribute",
+			putAttrs: func(peer *nlmsg.NestedAttr) {
+				var li nlmsg.NestedAttr
+				li.PutAttr(0x3fff, primitive.AllocateUint32(1))
+				peer.PutAttr(linux.IFLA_LINKINFO|linux.NLA_F_NESTED, primitive.AsByteSlice(li))
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, _, _ := newTestNetstackForBridge(t)
+			events := &vethPeerLinkEvents{}
+			s.AddInterfaceEventSubscriber(events)
+			msg := buildVethPeerNewLinkMsg("new0", "new1", tc.putAttrs)
+			if err := s.SetInterface(context.Background(), msg); err != syserr.ErrNotSupported {
+				t.Fatalf("RTM_NEWLINK = %v, want EOPNOTSUPP", err)
+			}
+			if s.Stack.HasNICName("new0") || s.Stack.HasNICName("new1") {
+				t.Error("failed RTM_NEWLINK leaked a veth end")
+			}
+			if len(events.links) != 0 {
+				t.Errorf("failed RTM_NEWLINK published link events: %v", events.links)
+			}
+		})
 	}
 }
 

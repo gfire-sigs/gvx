@@ -29,6 +29,7 @@ import (
 	"z.gfire.dev/gvx/internal/xsys/unix"
 	"z.gfire.dev/gvx/pkg/fd"
 	"z.gfire.dev/gvx/pkg/hostarch"
+	"z.gfire.dev/gvx/pkg/sentry/selfmaps"
 )
 
 const deferredMmapChildEnv = "GVX_TEST_KVM_DEFERRED_MMAP_CHILD"
@@ -102,9 +103,13 @@ func TestParseVirtualRegions(t *testing.T) {
 			"7ffc123fe000-7ffc12400000 r-xp 00000000 00:00 0 [vdso]\n" +
 			"ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0 [vsyscall]\n",
 	)
-	got, err := parseVirtualRegions(sample)
+	mappings, err := selfmaps.ParseSnapshot(sample)
 	if err != nil {
-		t.Fatalf("parseVirtualRegions: %v", err)
+		t.Fatal(err)
+	}
+	got := make([]virtualRegion, len(mappings))
+	for i, m := range mappings {
+		got[i] = deferredRegion(m)
 	}
 	want := []virtualRegion{
 		{
@@ -134,16 +139,40 @@ func TestParseVirtualRegions(t *testing.T) {
 		},
 	}
 	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("parseVirtualRegions = %+v, want %+v", got, want)
+		t.Fatalf("deferred regions = %+v, want %+v", got, want)
 	}
 
 	for _, bad := range [][]byte{
+		nil,
+		[]byte("00400000-00400000 r-xp 00000000 00:00 0 empty\n"),
+		[]byte("00400000-00405000 r-xu 00000000 00:00 0 invalid\n"),
 		[]byte("not-a-maps-line\n"),
 		[]byte("00405000-00400000 r-xp 00000000 00:00 0 inverted\n"),
 	} {
-		if _, err := parseVirtualRegions(bad); err == nil {
-			t.Errorf("parseVirtualRegions(%q) = nil, want error", string(bad))
+		if _, err := selfmaps.ParseSnapshot(bad); err == nil {
+			t.Errorf("ParseSnapshot(%q) = nil, want error", bad)
 		}
+	}
+}
+
+func TestDeferredMapsRejectEmptyReread(t *testing.T) {
+	f, err := os.CreateTemp(t.TempDir(), "maps")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if _, err := f.WriteString("00400000-00405000 r-xp 00001000 fd:01 1234 /app\n"); err != nil {
+		t.Fatal(err)
+	}
+	m := &machine{}
+	if _, err := m.readAndValidateMappedRegions(int(f.Fd())); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(0); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.syncMappedRegionsFromFD(int(f.Fd())); err == nil {
+		t.Fatal("accepted an empty second snapshot")
 	}
 }
 
@@ -158,9 +187,9 @@ func TestReadAllFromProcMapsFDObservesLiveMappingAfterSeek(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first readAllFromProcMapsFD: %v", err)
 	}
-	firstRegions, err := parseVirtualRegions(firstRaw)
+	firstRegions, err := selfmaps.ParseSnapshot(firstRaw)
 	if err != nil || len(firstRegions) == 0 {
-		t.Fatalf("first parseVirtualRegions = (%d regions, %v), want non-empty", len(firstRegions), err)
+		t.Fatalf("first ParseSnapshot = (%d regions, %v), want non-empty", len(firstRegions), err)
 	}
 
 	mapping, err := unix.Mmap(-1, 0, 64<<10, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
@@ -174,13 +203,13 @@ func TestReadAllFromProcMapsFDObservesLiveMappingAfterSeek(t *testing.T) {
 	if err != nil {
 		t.Fatalf("second readAllFromProcMapsFD: %v", err)
 	}
-	secondRegions, err := parseVirtualRegions(secondRaw)
+	secondRegions, err := selfmaps.ParseSnapshot(secondRaw)
 	if err != nil {
-		t.Fatalf("second parseVirtualRegions: %v", err)
+		t.Fatalf("second ParseSnapshot: %v", err)
 	}
 	found := false
 	for _, vr := range secondRegions {
-		if vr.virtual <= addr && addr < vr.virtual+vr.length {
+		if vr.Start <= addr && addr < vr.End {
 			found = true
 			break
 		}

@@ -404,7 +404,7 @@ func (r *restorer) restore(l *Loader) error {
 	r.timer.Reached("specs validated")
 
 	tscOffset, willJumpBackwards := r.computeTSCOffset()
-	p, err := createPlatform(l.root.conf, l.root.applicationCores, r.deviceFile, l.sandboxID, r.timer, l.parkedFDs.add, tscOffset)
+	p, err := createPlatform(l.root.conf, l.root.applicationCores, r.deviceFile, l.selfMaps, l.sandboxID, r.timer, l.parkedFDs.add, tscOffset)
 	if err != nil {
 		return fmt.Errorf("creating platform: %v", err)
 	}

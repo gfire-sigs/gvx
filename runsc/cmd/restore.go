@@ -135,10 +135,6 @@ func (r *Restore) Execute(_ context.Context, f *flag.FlagSet, args ...any) subco
 		return util.Errorf("Rootless mode not supported with %q", r.Name())
 	}
 
-	bundleDir := r.bundleDir
-	if bundleDir == "" {
-		bundleDir = getwdOrDie()
-	}
 	if r.imagePath == "" {
 		return util.Errorf("image-path flag must be provided")
 	}
@@ -152,7 +148,6 @@ func (r *Restore) Execute(_ context.Context, f *flag.FlagSet, args ...any) subco
 	runArgs := container.Args{
 		ID:                  id,
 		Spec:                nil,
-		BundleDir:           bundleDir,
 		ConsoleSocket:       r.consoleSocket,
 		PIDFile:             r.pidFile,
 		UserLog:             r.userLog,
@@ -170,15 +165,13 @@ func (r *Restore) Execute(_ context.Context, f *flag.FlagSet, args ...any) subco
 			return util.Errorf("loading container: %v", err)
 		}
 
-		log.Warningf("Container not found, creating new one, cid: %s, spec from: %s", id, bundleDir)
-
 		// Read the spec from the bundle directory.
-		if r.spec == nil {
-			if r.spec, err = specutils.ReadSpec(bundleDir, specutils.SpecOpts{Conf: conf, NoRootContainer: r.noRootContainer}); err != nil {
-				return util.Errorf("reading spec: %v", err)
-			}
+		if _, _, err := r.Create.FetchSpec(conf, f); err != nil {
+			return util.Errorf("%v", err)
 		}
+		log.Warningf("Container not found, creating new one, cid: %s, spec from: %s", id, r.bundleDir)
 		runArgs.Spec = r.spec
+		runArgs.BundleDir = r.bundleDir
 		specutils.LogSpecDebug(runArgs.Spec, conf.OCISeccomp)
 		files, closeFiles, err := r.passFiles()
 		if err != nil {
