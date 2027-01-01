@@ -495,6 +495,62 @@ func TestMemoryGuardRetriesAThrottledRefresh(t *testing.T) {
 	}
 }
 
+func TestMemoryGuardRefreshBeforeLongPoll(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBoundedGuard()
+		b.interval = 10 * time.Second
+		b.refreshNS.Store(int64(100 * time.Millisecond))
+		b.start(t)
+		after(110 * time.Millisecond)
+		b.committed.Store(63)
+		after(100 * time.Millisecond)
+		if got := b.accounted.Load(); got != 63 {
+			t.Fatalf("accounted after two refresh intervals = %d, want 63", got)
+		}
+	})
+}
+
+func TestMemoryGuardBriefIdleKeepsRefreshDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBoundedGuard()
+		b.interval = 90 * time.Millisecond
+		b.refreshNS.Store(int64(100 * time.Millisecond))
+		b.start(t)
+		after(91 * time.Millisecond)
+		b.committed.Store(63)
+		b.setIdle(true)
+		after(98 * time.Millisecond)
+		b.setIdle(false)
+		after(2 * time.Millisecond)
+		if got := b.accounted.Load(); got != 63 {
+			t.Fatalf("accounted after waking just before refresh = %d, want 63", got)
+		}
+	})
+}
+
+func TestMemoryGuardRefreshAfterRaisingParkedLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := newBoundedGuard()
+		var limit atomic.Uint64
+		limit.Store(50)
+		b.limitFn = limit.Load
+		b.interval = 10 * time.Second
+		b.refreshNS.Store(int64(100 * time.Millisecond))
+		b.setIdle(true)
+		b.start(t)
+		after(150 * time.Millisecond)
+		limit.Store(200)
+		b.wake <- struct{}{}
+		synctest.Wait()
+		b.setIdle(false)
+		b.committed.Store(65)
+		after(110 * time.Millisecond)
+		if got := b.accounted.Load(); got != 65 {
+			t.Fatalf("accounted after raising parked limit = %d, want 65", got)
+		}
+	})
+}
+
 func TestMemoryGuardFollowsALiveRefreshInterval(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := newBoundedGuard()

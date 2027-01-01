@@ -179,6 +179,20 @@ func (g memoryGuard) currentInterval() time.Duration {
 	return 250 * time.Millisecond
 }
 
+// nextCheck also covers the first poll and live tuning changes, when the
+// refresh deadline can precede the regular limit check.
+func (g memoryGuard) nextCheck(last time.Time) time.Duration {
+	d := g.currentInterval()
+	if g.maxUsed != nil {
+		until := g.refreshInterval()
+		if !last.IsZero() {
+			until = max(0, until-time.Since(last))
+		}
+		d = min(d, until)
+	}
+	return d
+}
+
 // maxUsedPauseRatio limits the CPU share of maxUsed, whose cost grows with the
 // number of allocations. The guard waits this many times the duration of a call
 // before the next one, as the residency scan of pgalloc does, but not longer than
@@ -223,10 +237,12 @@ func (g memoryGuard) boundedPoll(ctx context.Context, lastRefresh *time.Time, id
 			}
 			*lastRefresh = time.Now()
 		}
-		wait = g.currentInterval()
+		// A throttled scan has no future deadline. Retry at the next
+		// polling interval rather than spinning on the expired deadline.
+		wait = g.nextCheck(time.Time{})
 	}
 	if !idle {
-		return g.currentInterval(), false
+		return min(wait, g.currentInterval()), false
 	}
 	var again <-chan time.Time
 	if !refreshed {
@@ -238,9 +254,10 @@ func (g memoryGuard) boundedPoll(ctx context.Context, lastRefresh *time.Time, id
 	case <-ctx.Done():
 		return 0, false
 	case <-g.wakeCh:
-		return g.currentInterval(), g.flushAndCheck()
+		exceeded := g.flushAndCheck()
+		return g.nextCheck(*lastRefresh), exceeded
 	case <-idleCh:
-		return g.currentInterval(), false
+		return g.nextCheck(*lastRefresh), false
 	case <-again:
 		return 0, false
 	}
@@ -251,7 +268,7 @@ func (g memoryGuard) boundedPoll(ctx context.Context, lastRefresh *time.Time, id
 // asleep, run completes one unthrottled scan and parks until a task wakes.
 // While maxUsed does not pass the limit, boundedPoll replaces these scans.
 func (g memoryGuard) run(ctx context.Context) bool {
-	timer := time.NewTimer(g.currentInterval())
+	timer := time.NewTimer(g.nextCheck(time.Time{}))
 	defer timer.Stop()
 	var (
 		lastRefresh time.Time
@@ -302,7 +319,7 @@ func (g memoryGuard) run(ctx context.Context) bool {
 					return true
 				}
 			}
-			timer.Reset(g.currentInterval())
+			timer.Reset(g.nextCheck(lastRefresh))
 		case <-timer.C:
 			var (
 				idleCh     <-chan struct{}
@@ -362,11 +379,11 @@ func (g memoryGuard) run(ctx context.Context) bool {
 								return true
 							}
 						}
-						timer.Reset(max(g.currentInterval(), boundPause))
+						timer.Reset(max(g.nextCheck(lastRefresh), boundPause))
 						continue
 					case <-idleCh:
 						flushTimer.Stop()
-						timer.Reset(max(g.currentInterval(), boundPause))
+						timer.Reset(max(g.nextCheck(lastRefresh), boundPause))
 						continue
 					case <-flushTimer.C:
 						g.flushScan()
@@ -391,6 +408,8 @@ func (g memoryGuard) run(ctx context.Context) bool {
 					}
 				case <-idleCh:
 				}
+				timer.Reset(max(g.nextCheck(lastRefresh), boundPause))
+				continue
 			}
 			timer.Reset(max(g.currentInterval(), boundPause))
 		}
