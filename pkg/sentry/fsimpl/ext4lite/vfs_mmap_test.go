@@ -524,6 +524,56 @@ func testWriteBackExtentSpace(t *testing.T, pages int) {
 	}
 }
 
+func TestMappedWriteBackExtentSpaceAndHostFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		free  uint64
+		start int
+	}{
+		{"short write needs a leaf", 2, 7},
+		{"hole before existing data", 1, 5},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const size = 10 * blockSize
+			e := newAuDrvCapped(t, tierNative, MinVolumeBytes).e
+			fd := e.mustOpen("/out", linux.O_CREAT|linux.O_RDWR)
+			defer fd.DecRef(e.ctx)
+			if err := fd.SetStat(e.ctx, vfs.SetStatOptions{Stat: linux.Statx{Mask: linux.STATX_SIZE, Size: size}}); err != nil {
+				t.Fatal(err)
+			}
+			want := make([]byte, size)
+			for _, lb := range []int{0, 2, 4, 6} {
+				page := want[lb*blockSize : (lb+1)*blockSize]
+				page[0] = 1
+				e.pwrite(fd, page, int64(lb*blockSize))
+			}
+			n := e.nodeOf("/out")
+			fill := e.mustOpen("/fill", linux.O_CREAT|linux.O_RDWR)
+			defer fill.DecRef(e.ctx)
+			n.v.mu.Lock()
+			free := n.v.freeBlocksTotal - n.v.heldBlocksTotal
+			n.v.mu.Unlock()
+			if err := fill.Allocate(e.ctx, 0, 0, (free-tc.free)*blockSize); err != nil {
+				t.Fatal(err)
+			}
+			mp := e.mapFile(fd, size, true)
+			data := bytes.Repeat([]byte{7}, 2*blockSize)
+			mp.store(uint64(tc.start*blockSize), data)
+			host := n.v.hf
+			if tc.free == 2 {
+				n.v.hf = &fullDisk{hostFile: host, room: blockSize}
+				copy(want[7*blockSize:], data[:blockSize])
+			}
+			mp.remove()
+			n.v.hf = host
+			if err := fd.Sync(e.ctx); !errors.Is(err, linuxerr.ENOSPC) {
+				t.Fatalf("sync = %v, want ENOSPC", err)
+			}
+			wantBytes(t, "data after extent exhaustion", e.readFile("/out"), want)
+		})
+	}
+}
+
 // TestWriteKeepsBlocksThatFit fills the host disk in the middle of a write
 // call that starts inside a block. The call reports the bytes up to the last
 // full block.

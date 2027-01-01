@@ -262,20 +262,25 @@ func (c *fileData) writeChunkLocked(ch *cacheChunk, base uint64, cur []byte, wro
 		// that only after the preceding full pages have reached the disk.
 		for off += blockSize; off+blockSize <= k && off-start < most && differs(off); off += blockSize {
 		}
-		w, err := n.writeBackAt(ch.Buf[start:min(off, k)], int64(base)+int64(start))
-		if w > 0 {
-			*wrote = true
-		}
-		if err != nil {
-			// A joined allocation can leave no room for its extent tree.
-			// After rollback, let each page claim its own metadata first.
-			// Never retry a host I/O error or a failed rollback.
-			if w == 0 && off-start > blockSize && allocationFull(err) {
-				most = blockSize
-				off = start
-				continue
+		for end := min(off, k); start < end; {
+			w, err := n.writeBackAt(ch.Buf[start:end], int64(base)+int64(start))
+			if w > 0 {
+				*wrote = true
 			}
-			return errors.Join(err, readErr)
+			if err != nil {
+				// After allocation rollback, let each page claim its own
+				// metadata first. Never retry host or cleanup errors.
+				if w == 0 && end-start > blockSize && allocationFull(err) {
+					most = blockSize
+					off = start
+					break
+				}
+				return errors.Join(err, readErr)
+			}
+			if w == 0 {
+				return readErr // Truncated past the remaining pages.
+			}
+			start += w
 		}
 	}
 	return readErr

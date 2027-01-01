@@ -260,6 +260,20 @@ func (n *node) writeOnce(p []byte, off int64, back bool, policy allocPolicy) (in
 	if n.flags&flagExtents == 0 || n.isDir() {
 		return 0, linuxerr.EINVAL
 	}
+	if back {
+		// Commit a hole or unwritten extent before overwriting a later
+		// extent. A failed tree update cannot roll back an in-place write.
+		lb := uint32(off / blockSize)
+		if i := n.extentIndex(lb); i < len(n.exts) {
+			e := n.exts[i]
+			bound := e.lblk
+			if bound <= lb {
+				bound = e.end()
+			}
+			end = min(end, uint64(bound)*blockSize)
+			p = p[:end-uint64(off)]
+		}
+	}
 	return n.writeExtentsLocked(p, uint64(off), end, policy)
 }
 
@@ -284,6 +298,12 @@ func (n *node) writeExtentsLocked(p []byte, off, end uint64, policy allocPolicy)
 	if cause != nil {
 		keep, reported = cutAfterFailure(plan.fresh, off, done)
 		final = spliceMapping(n.exts, plan.list, keep)
+		// A short write can leave the only free metadata block reserved
+		// for data that never reached disk. Return that suffix first.
+		if err := n.v.freeRunsFrom(plan.fresh, keep); err != nil {
+			return 0, errors.Join(cause, err, n.v.freeRunsFrom(prefixRuns(plan.fresh, keep), 0))
+		}
+		plan.fresh = prefixRuns(plan.fresh, keep)
 	}
 	changed := !sameExtents(final, n.exts)
 	if err := n.installMappingPolicyLocked(final, plan.fresh, keep, policy); err != nil {
@@ -333,6 +353,20 @@ func isFreshBlock(fresh []extent, lb uint64) bool {
 		}
 	}
 	return false
+}
+
+// prefixRuns trims a private allocation plan in place at file block keep.
+func prefixRuns(runs []extent, keep uint64) []extent {
+	for i, e := range runs {
+		if uint64(e.lblk) >= keep {
+			return runs[:i]
+		}
+		if uint64(e.end()) > keep {
+			runs[i].n = uint32(keep) - e.lblk
+			return runs[:i+1]
+		}
+	}
+	return runs
 }
 
 // keptBlocks returns the number of blocks of the runs that lie below keep.
