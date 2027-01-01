@@ -26,6 +26,7 @@ import (
 	"z.gfire.dev/gvx/pkg/log"
 	"z.gfire.dev/gvx/pkg/ring0"
 	"z.gfire.dev/gvx/pkg/sentry/arch"
+	"z.gfire.dev/gvx/pkg/sentry/selfmaps"
 )
 
 type kvmOneReg struct {
@@ -67,7 +68,7 @@ type kvmVcpuEvents struct {
 }
 
 // updateGlobalOnce does global initialization. It has to be called only once.
-func updateGlobalOnce(fd int) error {
+func updateGlobalOnce(fd int, maps *selfmaps.File) error {
 	// Initialize is idempotent; HWCAP_PACA must be read before any vCPU is
 	// bound (see disableHostPAC).
 	cpuid.Initialize()
@@ -86,12 +87,12 @@ func updateGlobalOnce(fd int) error {
 	ring0.Init()
 	initFaultBlocks()
 
-	excludeVvarRegion = vvarMemslotUnusable(fd)
+	excludeVvarRegion = vvarMemslotUnusable(fd, maps)
 	if excludeVvarRegion {
 		// Not a warning to make tests pass that match on not getting any warnings.
 		log.Infof("PERF: [vvar] region will not be mapped into the KVM guest! Performance will suffer!")
 	}
-	physicalInit()
+	physicalInit(maps)
 
 	// Explicitly configure address space for 48-bit VA.
 	// KVM only supports 48-bit page tables (ring0.VirtualAddressBits == 48).

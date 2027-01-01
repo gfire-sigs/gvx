@@ -87,20 +87,29 @@ func (ft FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.VirtualF
 	if pidns == nil {
 		return nil, nil, fmt.Errorf("procfs requires a PID namespace")
 	}
-	devMinor, err := vfsObj.GetAnonBlockDevMinor()
-	if err != nil {
-		return nil, nil, err
-	}
-
 	mopts := vfs.GenericParseMountOptions(opts.Data)
 	maxCachedDentries := defaultMaxCachedDentries
 	if str, ok := mopts["dentry_cache_limit"]; ok {
 		delete(mopts, "dentry_cache_limit")
+		var err error
 		maxCachedDentries, err = strconv.ParseUint(str, 10, 64)
 		if err != nil {
 			ctx.Warningf("proc.FilesystemType.GetFilesystem: invalid dentry cache limit: dentry_cache_limit=%s", str)
 			return nil, nil, linuxerr.EINVAL
 		}
+	}
+
+	// Mounting proc requires CAP_SYS_ADMIN in the user namespace that owns
+	// the mounting task's PID namespace. Sentry-internal mounts are exempt.
+	if !opts.InternalMount {
+		if err := vfs.CheckMountCapability(ctx, creds, pidns.UserNamespace()); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	devMinor, err := vfsObj.GetAnonBlockDevMinor()
+	if err != nil {
+		return nil, nil, err
 	}
 
 	procfs := &filesystem{

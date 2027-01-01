@@ -93,7 +93,7 @@ func (e *ndEnv) addNamed(opts blockdev.NamedOptions) *blockdev.Device {
 // sets the DMI entries of the mount.
 func (e *ndEnv) mount(productName string) {
 	e.t.Helper()
-	opts := &vfs.MountOptions{}
+	opts := &vfs.MountOptions{GetFilesystemOptions: vfs.GetFilesystemOptions{InternalMount: true}}
 	if productName != "" {
 		opts.GetFilesystemOptions.InternalData = &sys.InternalData{ProductName: productName}
 	}

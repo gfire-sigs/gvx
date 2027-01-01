@@ -912,6 +912,23 @@ func (s *Stack) newVeth(ctx context.Context, linkAttrs map[uint16]nlmsg.BytesVie
 			if !ok {
 				return syserr.ErrInvalidArgument
 			}
+			for attr := range peerLinkAttrs {
+				switch attr {
+				case linux.IFLA_IFNAME:
+				case linux.IFLA_MASTER:
+				case linux.IFLA_PROTINFO, linux.IFLA_PROTINFO | linux.NLA_F_NESTED:
+				case linux.IFLA_LINKINFO, linux.IFLA_LINKINFO | linux.NLA_F_NESTED:
+				case linux.IFLA_ADDRESS:
+				case linux.IFLA_MTU:
+				case linux.IFLA_NET_NS_FD:
+				case linux.IFLA_TXQLEN:
+				case linux.IFLA_NUM_TX_QUEUES, linux.IFLA_NUM_RX_QUEUES, linux.IFLA_GSO_MAX_SEGS, linux.IFLA_GSO_MAX_SIZE, linux.IFLA_GROUP:
+					// Accepted for compatibility, as on the outer link.
+				default:
+					ctx.Debugf("unexpected peer attribute: %x", attr)
+					return syserr.ErrNotSupported
+				}
+			}
 			if v, ok = peerLinkAttrs[linux.IFLA_IFNAME]; ok {
 				peerName = v.String()
 			}

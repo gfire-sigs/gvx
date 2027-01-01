@@ -1,4 +1,4 @@
-// Copyright 2018 The gVisor Authors.
+// Copyright 2026 The gVisor Authors.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -12,23 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package secio
+package selfmaps
 
-import (
-	"io"
-)
+import "z.gfire.dev/gvx/pkg/gohacks"
 
-// FullReader adapts an io.Reader to never return partial reads with a nil
-// error.
-type FullReader struct {
-	Reader io.Reader
-}
-
-// Read implements io.Reader.Read.
-func (r FullReader) Read(dst []byte) (int, error) {
-	n, err := io.ReadFull(r.Reader, dst)
-	if err == io.ErrUnexpectedEOF {
-		return n, io.EOF
-	}
-	return n, err
+// ParseSnapshot parses an immutable listing read from a caller-owned maps FD.
+// Mapping names reference data, so the caller must not reuse its buffer.
+func ParseSnapshot(data []byte) ([]Mapping, error) {
+	return parse(gohacks.StringFromImmutableBytes(data))
 }
