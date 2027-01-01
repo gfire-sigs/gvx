@@ -2,7 +2,7 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
-## [v0.46.10002026122900] - 2027-01-01
+## [Unreleased]
 
 **Save your work and stop running containers before upgrading.** This release records reserved tmpfs pages in checkpoints. It cannot restore checkpoints from previous versions.
 
@@ -12,6 +12,12 @@ On Linux amd64 and arm64, `--backend=kvm -gpu=virgl` enables OpenGL with a separ
 - `rungvx mount serve` accepts `-uid`, `-gid` and `-umask` to set the ownership and permissions the guest sees. `--exit-on-stdin-close` stops the mount when its input closes. Repeated writes on Windows reuse file identity checks.
 - On macOS, guest programs waiting on an imported pipe or terminal now wake up when input arrives. Signals can interrupt a guest read while it waits.
 - Guests can release pages from tmpfs files and memfds without shrinking the file. `fallocate` supports `KEEP_SIZE` alone or with `PUNCH_HOLE`. `MADV_REMOVE` also releases pages through shared, write-capable mappings.
+
+- The macOS GPU renderer now builds with `spirv-llvm-translator` 23.1.5.
+
+## [v0.46.10002026122900] - 2027-01-01
+
+Source tag only. The GPU renderer build stopped before publication. Use `v0.46.10012026122900` for the complete release.
 
 ## [v0.45.10042026122900] - 2026-12-31
 
