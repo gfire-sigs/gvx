@@ -24,6 +24,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -110,12 +111,22 @@ func TestE2ENestedRungvxPatchableSyscall(t *testing.T) {
 		runs = 8
 	}
 	for i := range runs {
-		stdout, stderr, code := runTool(t, outer,
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		cmd := exec.CommandContext(ctx, outer,
 			"run", "-platform=systrap", "-v", probe+":/probe:ro", "-bin", inner,
 			"--", "run", "-platform=systrap", "-bin", "/probe")
-		if code != 0 || !strings.Contains(stdout, "patch-ok") {
-			t.Fatalf("nested patchable syscall run %d/%d = (%d, %q), want (0, output with patch-ok)\nstderr=%s",
-				i+1, runs, code, stdout, stderr)
+		// A hard kill hides where the outer Sentry stalled. Ask for its Go
+		// stacks first and bound the wait even if a child holds a pipe open.
+		cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGQUIT) }
+		cmd.WaitDelay = 10 * time.Second
+		var stderr strings.Builder
+		cmd.Stderr = &stderr
+		stdout, err := cmd.Output()
+		deadlineErr := ctx.Err()
+		cancel()
+		if err != nil || deadlineErr != nil || !strings.Contains(string(stdout), "patch-ok") {
+			t.Fatalf("nested patchable syscall run %d/%d: %v (context: %v), stdout=%q, want patch-ok\nstderr=%s",
+				i+1, runs, err, deadlineErr, stdout, stderr.String())
 		}
 	}
 }

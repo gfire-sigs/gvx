@@ -31,6 +31,7 @@ import (
 	"z.gfire.dev/gvx/internal/systraptest"
 	"z.gfire.dev/gvx/internal/testimage"
 	"z.gfire.dev/gvx/pkg/gvx"
+	"z.gfire.dev/gvx/pkg/hostarch"
 )
 
 // GuestFile describes one file packed into a synthetic OCI layer tar for tests.
@@ -65,11 +66,11 @@ func RequireKVM(t testing.TB) {
 	if runtime.GOOS != "linux" {
 		t.Skipf("KVM backend needs linux, not %s", runtime.GOOS)
 	}
-	if pages := os.Getpagesize(); pages != 4096 {
+	if err := hostarch.CheckHostPageSize(); err != nil {
 		if os.Getenv("GVX_E2E_REQUIRE_KVM") == "1" {
-			t.Fatalf("KVM backend unavailable although GVX_E2E_REQUIRE_KVM=1: %d-byte host pages, want 4096", pages)
+			t.Fatalf("KVM backend unavailable although GVX_E2E_REQUIRE_KVM=1: %v", err)
 		}
-		t.Skipf("KVM backend unavailable: %d-byte host pages, want 4096", pages)
+		t.Skipf("KVM backend unavailable: %v", err)
 	}
 	f, err := os.OpenFile("/dev/kvm", os.O_RDWR, 0)
 	if err != nil {

@@ -196,6 +196,10 @@ type MemoryFile struct {
 	// opts holds options passed to NewMemoryFile. opts is immutable.
 	opts MemoryFileOpts
 
+	// releaseUnit is the minimum granularity for punching backing-file holes.
+	// It can exceed the visible page size in a nested sandbox.
+	releaseUnit uint64
+
 	// savable is true if this MemoryFile will be saved via SaveTo() during
 	// the kernel's SaveTo operation.
 	savable atomicbitops.Bool
@@ -488,8 +492,9 @@ func NewMemoryFile(file *os.File, opts MemoryFileOpts) (*MemoryFile, error) {
 		return nil, err
 	}
 	f := &MemoryFile{
-		opts: opts,
-		file: file,
+		opts:        opts,
+		file:        file,
+		releaseUnit: backingReleaseUnit(file, opts),
 	}
 	f.initFields()
 
@@ -637,6 +642,7 @@ const (
 // allocState holds the state of a call to MemoryFile.Allocate().
 type allocState struct {
 	length     uint64
+	alignment  uint64
 	opts       AllocOpts
 	willCommit bool // either us or our caller
 	recycled   bool
@@ -659,6 +665,7 @@ func (f *MemoryFile) Allocate(length uint64, opts AllocOpts) (memmap.FileRange, 
 
 	alloc := allocState{
 		length:     length,
+		alignment:  f.releaseUnit,
 		opts:       opts,
 		willCommit: opts.Mode != AllocateUncommitted,
 		huge:       opts.Huge && f.opts.ExpectHugepages,
@@ -914,7 +921,7 @@ func largeEnoughGap(unwaste *unwasteSet, alloc *allocState, minSize uint64) unwa
 // whether uwgap can fit it.
 func recycleRange(uwgap unwasteGapIterator, alloc *allocState) (memmap.FileRange, bool) {
 	if !alloc.huge {
-		return alignSmallAllocRange(uwgap.Range(), alloc.length, alloc.opts.Dir)
+		return alignSmallAllocRange(uwgap.Range(), alloc.length, alloc.opts.Dir, alloc.alignment)
 	}
 	var fr memmap.FileRange
 	if alloc.opts.Dir == BottomUp {
@@ -957,7 +964,16 @@ func (f *MemoryFile) extendChunksLocked(alloc *allocState) error {
 			}
 		}
 	}
-	incNrChunks := (alloc.length + chunkMask - tail) / chunkSize
+	// The chunk ends on an alignment boundary. An unaligned prefix of the
+	// free tail cannot contribute to an aligned allocation. The gap search
+	// may also have skipped a tail smaller than its worst-case padding bound.
+	if !alloc.huge && alloc.alignment > uint64(hostarch.PageSize) {
+		tail &^= alloc.alignment - 1
+	}
+	incNrChunks := uint64(1)
+	if alloc.length > tail {
+		incNrChunks = 1 + (alloc.length-tail-1)/chunkSize
+	}
 	newNrChunks := oldNrChunks + incNrChunks
 	if newNrChunks > maxChunks || newNrChunks < oldNrChunks /* overflow */ {
 		return linuxerr.ENOMEM

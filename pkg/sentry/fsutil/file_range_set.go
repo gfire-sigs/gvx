@@ -111,6 +111,10 @@ func (s *FileRangeSet) PagesToFill(required, optional memmap.MappableRange) uint
 //   - optional.IsSupersetOf(required).
 //   - required and optional must be page-aligned.
 func (s *FileRangeSet) Fill(ctx context.Context, required, optional memmap.MappableRange, fileSize uint64, mf *pgalloc.MemoryFile, opts pgalloc.AllocOpts, readAt func(ctx context.Context, dsts safemem.BlockSeq, offset uint64) (uint64, error)) (uint64, error) {
+	return s.fill(ctx, required, optional, fileSize, mf, opts, readAt, nil)
+}
+
+func (s *FileRangeSet) fill(ctx context.Context, required, optional memmap.MappableRange, fileSize uint64, mf *pgalloc.MemoryFile, opts pgalloc.AllocOpts, readAt func(ctx context.Context, dsts safemem.BlockSeq, offset uint64) (uint64, error), allocated func(memmap.MappableRange)) (uint64, error) {
 	gap := s.LowerBoundGap(required.Start)
 	var pagesAlloced uint64
 	for gap.Ok() && gap.Start() < required.End {
@@ -191,6 +195,9 @@ func (s *FileRangeSet) Fill(ctx context.Context, required, optional memmap.Mappa
 			gr.End = gr.Start + done
 			pagesAlloced += gr.Length() >> hostarch.PageShift
 			gap = s.Insert(gap, gr, fr.Start).NextGap()
+			if allocated != nil {
+				allocated(gr)
+			}
 		}
 
 		if err != nil {
@@ -226,45 +233,22 @@ func (s *FileRangeSet) DropAll(mf *pgalloc.MemoryFile) uint64 {
 // bytes after the new EOF on the same page are zeroed, and pages after the new
 // EOF are freed. It returns the number of pages freed.
 func (s *FileRangeSet) Truncate(end uint64, mf *pgalloc.MemoryFile) uint64 {
-	var pagesFreed uint64
-	pgendaddr, ok := hostarch.Addr(end).RoundUp()
-	if ok {
-		pgend := uint64(pgendaddr)
-
-		// Free truncated pages.
-		seg := s.LowerBoundSegmentSplitBefore(pgend)
-		for seg.Ok() {
-			mf.DecRef(seg.FileRange())
-			pagesFreed += seg.Range().Length() >> hostarch.PageShift
-			seg = s.Remove(seg).NextSegment()
-		}
-
-		if end == pgend {
-			return pagesFreed
-		}
+	pgend, ok := hostarch.PageRoundUp(end)
+	if !ok {
+		// No page-aligned segment can extend this far.
+		return 0
 	}
 
-	// Here we know end < end.RoundUp(). If the new EOF lands in the
-	// middle of a page that we have, zero out its contents beyond the new
-	// length.
-	seg := s.FindSegment(end)
-	if seg.Ok() {
-		fr := seg.FileRange()
-		fr.Start += end - seg.Start()
-		ims, err := mf.MapInternal(fr, hostarch.Write)
-		if err != nil {
-			// There's no good recourse from here. This means
-			// that we can't keep cached memory consistent with
-			// the new end of file. The caller may have already
-			// updated the file size on their backing file system.
-			//
-			// We don't want to risk blindly continuing onward,
-			// so in the extremely rare cases this does happen,
-			// we abandon ship.
-			panic(fmt.Sprintf("Failed to map %v: %v", fr, err))
-		}
-		if _, err := safemem.ZeroSeq(ims); err != nil {
-			panic(fmt.Sprintf("Zeroing %v failed: %v", fr, err))
+	var pagesFreed uint64
+	for seg := s.LowerBoundSegmentSplitBefore(pgend); seg.Ok(); seg = s.Remove(seg).NextSegment() {
+		mf.DecRef(seg.FileRange())
+		pagesFreed += seg.Range().Length() >> hostarch.PageShift
+	}
+	if end != pgend {
+		if err := s.ZeroPartialPage(memmap.MappableRange{Start: end, End: pgend}, mf); err != nil {
+			// The caller may already have changed the file size, so it
+			// cannot recover from an inconsistent cache.
+			panic(fmt.Sprintf("Failed to clear truncated page at offset %d: %v", end, err))
 		}
 	}
 	return pagesFreed

@@ -4,7 +4,14 @@ This file records the observable changes of each `gvx` release. The release work
 
 ## [Unreleased]
 
-- `-gpu=virgl` enables OpenGL on Linux amd64 and arm64 on KVM with a separately built EGL/GBM renderer. Linux requires usable `/dev/kvm` and explicit `--backend=kvm`; `auto` resolves to `systrap` and is rejected. The worker opens one DRM render node, `/dev/dri/renderD128` by default or `GVX_GPU_RENDER_NODE`. Required renderer context failures exit with `GVX_GPU_EXIT_INIT`, and the memory watchdog exits even when stderr is a full pipe. The Linux G3 gate selects `kvm` and skips without `/dev/kvm`. See [GPU extension options](docs/cli.md#415-gpu-extension--tags-ext_gpu).
+**Save your work and stop running containers before upgrading.** This release records reserved tmpfs pages in checkpoints. It cannot restore checkpoints from previous versions.
+
+On Linux amd64 and arm64, `--backend=kvm -gpu=virgl` enables OpenGL with a separately built EGL/GBM renderer. The worker uses `/dev/dri/renderD128` unless you set `GVX_GPU_RENDER_NODE`. You need access to `/dev/kvm`; `auto` and `systrap` don't support this mode. Extension authors should check the [GPU extension options](docs/cli.md#415-gpu-extension--tags-ext_gpu) and update to SPI version 3.
+
+- `rungvx image append IMAGE LAYER NEW_IMAGE` adds a local folder or tar archive to a cached image without changing the base. Use `-keep-blobs` on both pull and append if you plan to save or push the result.
+- `rungvx mount serve` accepts `-uid`, `-gid` and `-umask` to set the ownership and permissions the guest sees. `--exit-on-stdin-close` stops the mount when its input closes. Repeated writes on Windows reuse file identity checks.
+- On macOS, guest programs waiting on an imported pipe or terminal now wake up when input arrives. Signals can interrupt a guest read while it waits.
+- Guests can release pages from tmpfs files and memfds without shrinking the file. `fallocate` supports `KEEP_SIZE` alone or with `PUNCH_HOLE`. `MADV_REMOVE` also releases pages through shared, write-capable mappings.
 
 ## [v0.45.10042026122900] - 2026-12-31
 

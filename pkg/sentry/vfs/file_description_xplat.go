@@ -14,6 +14,14 @@
 
 package vfs
 
+// SupportsFallocateModes reports whether the implementation validates
+// nonzero modes. Other implementations could interpret a punch as an
+// allocation, so neither fallocate nor MADV_REMOVE may forward it to them.
+func (fd *FileDescription) SupportsFallocateModes() bool {
+	_, ok := fd.impl.(interface{ ServesFallocateModes() })
+	return ok
+}
+
 // TryDecRefNotLast drops one reference of fd unless it is the last. It
 // returns false, and changes nothing, when fd holds one real reference or
 // none. It never runs Release, so a goroutine that must not block may call
