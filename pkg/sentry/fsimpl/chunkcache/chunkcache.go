@@ -52,6 +52,10 @@ const (
 
 	// MaxReadahead bounds how much of a mapping one Translate call loads.
 	MaxReadahead = 64 << 10
+
+	// WideFault is how far a fault on a Cache with WideFaults loads ahead, and
+	// how far it maps loaded chunks on each side.
+	WideFault = 256 << 10
 )
 
 // ChunkMemory supplies the memory for the chunks of mapped files. A platform
@@ -397,6 +401,10 @@ type Cache struct {
 	WritableMaps int
 	WBErr        error `state:"nosave"`
 
+	// WideFaults lets one fault load and map up to WideFault bytes. Set it
+	// before the first mapping.
+	WideFaults bool `state:"nosave"`
+
 	mf dataMemmapFile
 }
 
@@ -585,9 +593,11 @@ func (c *Cache) ShrinkLocked(size uint64) []*Chunk {
 }
 
 // InvalidateShrink invalidates mappings beyond size and releases dropped chunks.
+// It also removes private copies of pages beyond size. A copy can hold pages
+// that the guest never wrote, and an access beyond the end must fail.
 func (c *Cache) InvalidateShrink(size uint64, dropped []*Chunk) {
 	if pgend, ok := hostarch.PageRoundUp(size); ok {
-		c.Mappings.Invalidate(memmap.MappableRange{Start: pgend, End: math.MaxUint64}, memmap.InvalidateOpts{})
+		c.Mappings.Invalidate(memmap.MappableRange{Start: pgend, End: math.MaxUint64}, memmap.InvalidateOpts{InvalidatePrivate: true})
 	}
 	for _, ch := range dropped {
 		ch.Release()
@@ -604,8 +614,8 @@ func (c *Cache) InvalidateShrink(size uint64, dropped []*Chunk) {
 // A chunk that starts at or after start is dropped. The chunk that straddles
 // start stays, because mappings of its lower pages still use it: the call
 // clears its bytes from start on and loads them again from the backend. Then the
-// mappings from the page of start on are invalidated, and they load the new
-// bytes at their next access. When change fails, the cache keeps its chunks.
+// mappings from the page of start on are invalidated together with their private
+// copies, as on Linux, and they load the new bytes at their next access. When change fails, the cache keeps its chunks.
 func (c *Cache) ShiftFrom(start uint64, change func() error) error {
 	if !c.Active.Load() {
 		return change()
@@ -639,7 +649,7 @@ func (c *Cache) ShiftFrom(start uint64, change func() error) error {
 	}
 	c.DataMu.Unlock()
 	pgstart := hostarch.PageRoundDown(start)
-	c.Mappings.Invalidate(memmap.MappableRange{Start: pgstart, End: math.MaxUint64}, memmap.InvalidateOpts{})
+	c.Mappings.Invalidate(memmap.MappableRange{Start: pgstart, End: math.MaxUint64}, memmap.InvalidateOpts{InvalidatePrivate: true})
 	for _, ch := range dropped {
 		ch.Release()
 	}
@@ -781,7 +791,7 @@ func (c *Cache) Translate(ctx context.Context, required, optional memmap.Mappabl
 	if optional.End > pgend {
 		optional.End = pgend
 	}
-	mr := MaxFillRange(required, optional)
+	mr := c.fillRangeLocked(required, optional)
 	for idx := mr.Start >> ChunkShift; idx <= (mr.End-1)>>ChunkShift; idx++ {
 		if _, err := c.ChunkLocked(idx); err != nil {
 			if idx<<ChunkShift < required.End {
@@ -791,16 +801,99 @@ func (c *Cache) Translate(ctx context.Context, required, optional memmap.Mappabl
 			break
 		}
 	}
+	if c.WideFaults {
+		mr = c.mapRangeLocked(required, mr, optional, at.Write)
+	}
 	perms := hostarch.ReadExecute
 	if at.Write {
 		c.MarkDirtyLocked(mr.Start, mr.End)
 		perms.Write = true
 	}
 	ts := Translations(c.Chunks, mr, perms, &c.mf)
+	if c.WideFaults {
+		ts = joinTranslations(ts)
+	}
 	if beyondEOF {
 		return ts, &memmap.BusError{Err: io.EOF}
 	}
 	return ts, nil
+}
+
+// fillRangeLocked returns the range that a fault on required loads. It reads
+// ahead only when the chunk before the fault is loaded, which a guest that
+// reads in order causes. A guest that reads far apart loads one chunk.
+//
+// +checklocks:c.DataMu
+func (c *Cache) fillRangeLocked(required, optional memmap.MappableRange) memmap.MappableRange {
+	if !c.WideFaults {
+		return MaxFillRange(required, optional)
+	}
+	first := required.Start >> ChunkShift
+	ahead := uint64(ChunkSize)
+	if first > 0 && c.Chunks[first-1] != nil {
+		ahead = WideFault
+	}
+	return memmap.MappableRange{
+		Start: required.Start,
+		End:   max(required.End, min(optional.End, first<<ChunkShift+ahead)),
+	}
+}
+
+// mapRangeLocked returns the range that a fault on required maps. loaded is the
+// range that the fault loaded, and it starts at required.Start.
+//
+// The result covers required and grows over neighboring loaded chunks, up to
+// WideFault bytes on each side. Every translation must overlap required, so
+// the range grows only while the chunks are adjacent in their memory file. A
+// write fault grows only over dirty chunks: it makes no other chunk dirty.
+//
+// +checklocks:c.DataMu
+func (c *Cache) mapRangeLocked(required, loaded, optional memmap.MappableRange, write bool) memmap.MappableRange {
+	mr := memmap.MappableRange{Start: required.Start, End: min(required.End, loaded.End)}
+	lo := max(optional.Start, mr.Start-min(mr.Start, WideFault))
+	hi := min(optional.End, mr.End+WideFault)
+	first, last := mr.Start>>ChunkShift, (mr.End-1)>>ChunkShift
+	for last<<ChunkShift+ChunkSize < hi && c.joinsLocked(last, last+1, last+1, write) {
+		last++
+	}
+	for first<<ChunkShift > lo && c.joinsLocked(first-1, first, first-1, write) {
+		first--
+	}
+	mr.Start = max(lo, first<<ChunkShift)
+	mr.End = min(hi, last<<ChunkShift+ChunkSize)
+	return mr
+}
+
+// joinsLocked reports whether the loaded chunks a and a+1 == b are one range of
+// their memory file, and whether a fault may map the chunk added.
+//
+// +checklocks:c.DataMu
+func (c *Cache) joinsLocked(a, b, added uint64, write bool) bool {
+	ca, cb := c.Chunks[a], c.Chunks[b]
+	if ca == nil || cb == nil || (write && !c.Chunks[added].Dirty) {
+		return false
+	}
+	return adjacent(ca, cb)
+}
+
+// adjacent reports whether b follows a in the memory file of both. Heap chunks
+// are always adjacent, because the cache itself is their file.
+func adjacent(a, b *Chunk) bool {
+	return a.Mem == b.Mem && (a.Mem == nil || a.FR.End == b.FR.Start)
+}
+
+// joinTranslations joins each translation to the one before it when both are one
+// range of the same file.
+func joinTranslations(ts []memmap.Translation) []memmap.Translation {
+	out := ts[:min(len(ts), 1)]
+	for _, t := range ts[len(out):] {
+		if last := &out[len(out)-1]; last.File == t.File && last.Offset+last.Source.Length() == t.Offset {
+			last.Source.End = t.Source.End
+			continue
+		}
+		out = append(out, t)
+	}
+	return out
 }
 
 // dataMemmapFile exposes the chunks of a Cache as a memmap.File.
