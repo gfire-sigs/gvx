@@ -18,9 +18,6 @@ package systrap
 
 import (
 	"fmt"
-	"os"
-	"strconv"
-	"strings"
 	"unsafe"
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
@@ -34,6 +31,7 @@ import (
 	"z.gfire.dev/gvx/pkg/seccomp/precompiledseccomp"
 	"z.gfire.dev/gvx/pkg/sentry/platform/systrap/stubfilter"
 	"z.gfire.dev/gvx/pkg/sentry/platform/systrap/sysmsg"
+	"z.gfire.dev/gvx/pkg/sentry/selfmaps"
 )
 
 // initStubProcess is defined in arch-specific assembly.
@@ -133,52 +131,28 @@ func stubGlobal(stubSysmsg []byte, offset int) *uint64 {
 
 // parseMaps parses the /proc/self/maps file and returns regions where the stub
 // region can be mapped.
-func parseMaps(stubAreaStart, stubAreaEnd, minLen uintptr) ([]mapsRegion, error) {
-	data, err := os.ReadFile("/proc/self/maps")
+func parseMaps(maps *selfmaps.File, stubAreaStart, stubAreaEnd, minLen uintptr) ([]mapsRegion, error) {
+	mappings, err := maps.Mappings()
 	if err != nil {
 		return nil, err
 	}
 
 	regions := []mapsRegion{}
 	rstart := stubAreaStart
-	for _, line := range strings.Split(string(data), "\n") {
-		if line == "" {
+	for _, m := range mappings {
+		if m.End < rstart {
 			continue
 		}
-
-		fields := strings.Fields(line)
-		if len(fields) < 1 {
-			continue
-		}
-
-		addrRange := strings.Split(fields[0], "-")
-		if len(addrRange) != 2 {
-			continue
-		}
-
-		start, err := strconv.ParseUint(addrRange[0], 16, 64)
-		if err != nil {
-			return nil, err
-		}
-
-		end, err := strconv.ParseUint(addrRange[1], 16, 64)
-		if err != nil {
-			return nil, err
-		}
-
-		if uintptr(end) < rstart {
-			continue
-		}
-		if uintptr(start) > stubAreaEnd {
+		if m.Start > stubAreaEnd {
 			break
 		}
-		if rstart+minLen < uintptr(start) {
+		if rstart+minLen < m.Start {
 			regions = append(regions, mapsRegion{
 				start: uintptr(rstart),
-				end:   uintptr(start),
+				end:   m.Start,
 			})
 		}
-		rstart = uintptr(end)
+		rstart = m.End
 	}
 	if rstart+minLen <= stubAreaEnd {
 		regions = append(regions, mapsRegion{
@@ -213,7 +187,7 @@ func alignStubStart(start, length uintptr) uintptr {
 //   - reserved space for stub-thread stack regions.
 //
 // Precondition: `archState` is initialized.
-func stubInit() {
+func stubInit(maps *selfmaps.File) {
 	// *--------stubStart-------------------*
 	// |--------stubInitProcess-------------|
 	// | stub code to init stub processes   |
@@ -284,7 +258,7 @@ func stubInit() {
 			maxRandomOffset := maxRandomOffsetOfStubAddress - mapLen
 			stubStart = hostPageRoundDown(maxStubUserAddress + randomOffset%maxRandomOffset)
 		} else {
-			regions, err := parseMaps(maxStubUserAddress, maximumUserAddress-mapLen+stubROMapEnd, stubROMapEnd)
+			regions, err := parseMaps(maps, maxStubUserAddress, maximumUserAddress-mapLen+stubROMapEnd, stubROMapEnd)
 			if err != nil {
 				panic(fmt.Sprintf("failed to parse /proc/self/maps: %s", err))
 			}

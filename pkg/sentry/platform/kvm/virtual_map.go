@@ -17,15 +17,11 @@
 package kvm
 
 import (
-	"bufio"
 	"fmt"
-	"io"
-	"os"
-	"regexp"
-	"strconv"
 	"strings"
 
 	"z.gfire.dev/gvx/pkg/hostarch"
+	"z.gfire.dev/gvx/pkg/sentry/selfmaps"
 )
 
 type virtualRegion struct {
@@ -35,9 +31,6 @@ type virtualRegion struct {
 	offset     uintptr
 	filename   string
 }
-
-// mapsLine matches a single line from /proc/PID/maps.
-var mapsLine = regexp.MustCompile(`([0-9a-f]+)-([0-9a-f]+) ([r-][w-][x-][sp]) ([0-9a-f]+) [0-9a-f]{2,3}:[0-9a-f]{2,} [0-9]+\s+(.*)`)
 
 var excludeVvarRegion bool
 
@@ -59,77 +52,39 @@ func mmioVirtualRegion(r virtualRegion) bool {
 	return r.virtual == ioeventfdMMIO.mapping
 }
 
-// applyVirtualRegions parses the process maps file.
+// applyVirtualRegions applies `fn` over the mappings in `maps`.
 //
 // Takes a function that's called on each virtualRegion. If function returns
 // true, stops iteration.
 //
 // Unlike mappedRegions, these are not consistent over time.
-func applyVirtualRegions(fn func(vr virtualRegion) bool) error {
-	// Open /proc/self/maps.
-	f, err := os.Open("/proc/self/maps")
+func applyVirtualRegions(maps *selfmaps.File, fn func(vr virtualRegion) bool) error {
+	mappings, err := maps.Mappings()
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-
-	// Parse all entries.
-	r := bufio.NewReader(f)
-	for {
-		b, err := r.ReadBytes('\n')
-		if len(b) > 0 {
-			m := mapsLine.FindSubmatch(b)
-			if m == nil {
-				// This should not happen: kernel bug?
-				return fmt.Errorf("badly formed line: %v", string(b))
-			}
-			start, err := strconv.ParseUint(string(m[1]), 16, 64)
-			if err != nil {
-				return fmt.Errorf("bad start address: %v", string(b))
-			}
-			end, err := strconv.ParseUint(string(m[2]), 16, 64)
-			if err != nil {
-				return fmt.Errorf("bad end address: %v", string(b))
-			}
-			read := m[3][0] == 'r'
-			write := m[3][1] == 'w'
-			execute := m[3][2] == 'x'
-			shared := m[3][3] == 's'
-			offset, err := strconv.ParseUint(string(m[4]), 16, 64)
-			if err != nil {
-				return fmt.Errorf("bad offset: %v", string(b))
-			}
-			if stop := fn(virtualRegion{
-				region: region{
-					virtual: uintptr(start),
-					length:  uintptr(end - start),
-				},
-				accessType: hostarch.AccessType{
-					Read:    read,
-					Write:   write,
-					Execute: execute,
-				},
-				shared:   shared,
-				offset:   uintptr(offset),
-				filename: string(m[5]),
-			}); stop {
-				break
-			}
-		}
-		if err != nil && err == io.EOF {
+	for _, m := range mappings {
+		if stop := fn(virtualRegion{
+			region: region{
+				virtual: m.Start,
+				length:  m.End - m.Start,
+			},
+			accessType: m.AccessType,
+			shared:     m.Shared,
+			offset:     m.Offset,
+			filename:   m.Name,
+		}); stop {
 			break
-		} else if err != nil {
-			return err
 		}
 	}
 
 	return nil
 }
 
-func findRegionStartingWith(name string) (region, error) {
+func findRegionStartingWith(maps *selfmaps.File, name string) (region, error) {
 	var r region
 	var found bool
-	err := applyVirtualRegions(func(vr virtualRegion) bool {
+	err := applyVirtualRegions(maps, func(vr virtualRegion) bool {
 		if strings.HasPrefix(vr.filename, name) {
 			r = vr.region
 			found = true

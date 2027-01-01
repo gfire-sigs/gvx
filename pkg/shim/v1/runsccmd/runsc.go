@@ -793,13 +793,21 @@ func cmdOutput(cmd *exec.Cmd, combined bool) ([]byte, []byte, error) {
 
 	status, err := Monitor.Wait(cmd, ec)
 	if err == nil && status != 0 {
-		err = fmt.Errorf("%q did not terminate successfully", cmd.Args[0])
+		err = fmt.Errorf("%q did not terminate successfully: exit status %d", cmd.Args[0], status)
 	}
 	// The buffers go back to the pool on return, so copy their contents out.
 	if stderr == nil {
 		return cloneBuf(stdout), nil, err
 	}
 	return cloneBuf(stdout), cloneBuf(stderr), err
+}
+
+// CombinedOutput runs cmd through Monitor and returns its combined standard
+// output and standard error. It sets cmd.Stdout and cmd.Stderr, so the caller
+// must not set them. It returns an error if cmd exits with a nonzero status.
+func CombinedOutput(cmd *exec.Cmd) ([]byte, error) {
+	out, _, err := cmdOutput(cmd, true)
+	return out, err
 }
 
 // cloneBuf returns a copy of b's contents that does not alias b.

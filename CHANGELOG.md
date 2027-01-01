@@ -6,6 +6,13 @@ This file records the observable changes of each `gvx` release. The release work
 
 - After a guest truncates a file on a volume or a host share, a private mapping no longer returns old data for pages beyond the new end. The access raises `SIGBUS`, as it does on Linux. Collapsing or inserting a range of a file on a volume also removes the private copies of the pages that move.
 
+## [v0.46.10032026123100] - 2027-01-01
+
+This release tracks gVisor `release-20261231.0`.
+
+- Mounting proc, sysfs, cgroup or mqueue now requires `CAP_SYS_ADMIN` in the user namespace that owns the backing namespace. When one process opens the filesystem and another creates it, both must have permission.
+- Creating a veth pair with an unsupported peer attribute now returns `EOPNOTSUPP` instead of silently ignoring the attribute.
+
 ## [v0.46.10022026122900] - 2027-01-01
 
 **Resume saved containers and finish your work before upgrading.** This release changes the checkpoint format. Older full checkpoints won't load, even if `io_uring` was off.
