@@ -356,7 +356,7 @@ func newMachine(vm int, config *Config) (*machine, error) {
 
 	// Destroy cannot be used on the error paths below: the machine is not
 	// registered in machinePool yet, so release what was acquired directly.
-	if err := m.initShadowVDSO(); err != nil {
+	if err := m.initShadowVDSO(config.SelfMaps); err != nil {
 		unix.Close(m.fd)
 		return nil, err
 	}
@@ -373,7 +373,7 @@ func newMachine(vm int, config *Config) (*machine, error) {
 
 	// Create the upper shared pagetables and kernel(sentry) pagetables.
 	m.upperSharedPageTables = pagetables.New(newAllocator())
-	m.mapUpperHalf(m.upperSharedPageTables)
+	m.mapUpperHalf(config.SelfMaps, m.upperSharedPageTables)
 	m.upperSharedPageTables.Allocator.(*allocator).base.Drain()
 	m.upperSharedPageTables.MarkReadOnlyShared()
 	m.kernel.PageTables = pagetables.NewWithUpper(newAllocator(), m.upperSharedPageTables, ring0.KernelStartAddress)
@@ -461,7 +461,7 @@ func newMachine(vm int, config *Config) (*machine, error) {
 	// called while we hold the slot spinlock.
 	disableAsyncPreemption()
 
-	applyVirtualRegions(func(vr virtualRegion) bool {
+	if err := applyVirtualRegions(config.SelfMaps, func(vr virtualRegion) bool {
 		if excludeVirtualRegion(vr) {
 			return false // skip region.
 		}
@@ -473,7 +473,9 @@ func newMachine(vm int, config *Config) (*machine, error) {
 
 		mapRegion(vr, 0)
 		return false
-	})
+	}); err != nil {
+		panic(fmt.Sprintf("error parsing /proc/self/maps: %v", err))
+	}
 	if len(m.shadowVDSO) > 0 {
 		m.protectShadowVDSO()
 	}

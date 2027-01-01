@@ -24,6 +24,7 @@ import (
 	"z.gfire.dev/gvx/pkg/hostos"
 	"z.gfire.dev/gvx/pkg/hostsyscall"
 	"z.gfire.dev/gvx/pkg/log"
+	"z.gfire.dev/gvx/pkg/sentry/selfmaps"
 )
 
 var (
@@ -58,14 +59,14 @@ func updateSystemValues(fd int) error {
 // vvarMemslotUnusable checks if mapping vvar into a memslot is liable to being
 // blocked by the host. This can happen due to kernel commits 2a8dfab and
 // 0c67288.
-func vvarMemslotUnusable(kvmFd int) bool {
+func vvarMemslotUnusable(kvmFd int, maps *selfmaps.File) bool {
 	version, err := hostos.KernelVersion()
 	// Problematic kernel version range:
 	if err == nil && (version.LessThan(6, 17) || version.AtLeast(7, 1)) {
 		return false
 	}
 
-	vvar, err := findRegionStartingWith("[vvar")
+	vvar, err := findRegionStartingWith(maps, "[vvar")
 	if err != nil {
 		// Very unexpected...
 		log.Warningf("%v", err)

@@ -73,8 +73,8 @@ func (ft FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.VirtualF
 		if cgns != nil {
 			owner = cgns.UserNamespace()
 		}
-		if !creds.HasCapabilityIn(linux.CAP_SYS_ADMIN, owner) {
-			return nil, nil, linuxerr.EPERM
+		if err := vfs.CheckMountCapability(ctx, creds, owner); err != nil {
+			return nil, nil, err
 		}
 	}
 

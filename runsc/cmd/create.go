@@ -158,9 +158,11 @@ func (c *Create) FetchSpec(conf *config.Config, f *flag.FlagSet) (string, *specs
 	if c.spec != nil {
 		return cid, c.spec, nil
 	}
-	if c.bundleDir == "" {
-		c.bundleDir = getwdOrDie()
+	bundleDir, err := absBundleDir(c.bundleDir)
+	if err != nil {
+		return cid, nil, err
 	}
+	c.bundleDir = bundleDir
 	spec, err := specutils.ReadSpec(c.bundleDir, specutils.SpecOpts{Conf: conf, NoRootContainer: c.noRootContainer})
 	if err != nil {
 		return cid, nil, fmt.Errorf("reading spec: %w", err)

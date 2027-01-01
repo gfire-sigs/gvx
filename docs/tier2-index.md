@@ -292,6 +292,7 @@ Consult [`architecture.md`](architecture.md#22-three-tier-upstream-isolation-mod
 | `pkg/sentry/platform/systrap/winsysmsg_arm64_xplat.go` | winRegs is the register block of an arm64 winSysmsg. |
 | `pkg/sentry/platform/systrap/winsysmsg_xplat.go` | The Windows fast path keeps one shared page for each guest thread: the winSysmsg. |
 | `pkg/sentry/platform/systrap/x86decode_xplat.go` | decodeX86 decodes the instruction at the start of b in 64-bit mode. |
+| `pkg/sentry/selfmaps/snapshot_xplat.go` | ParseSnapshot parses an immutable listing read from a caller-owned maps FD. |
 | `pkg/sentry/socket/netfilter/addrtype_matcher_xplat.go` | This file implements the xt_addrtype match (iptables "-m addrtype"). |
 | `pkg/sentry/socket/netfilter/connmark_matcher_xplat.go` | This file implements the xt_connmark match (iptables "-m connmark"). |
 | `pkg/sentry/socket/netfilter/connmark_target_xplat.go` | This file implements the iptables "CONNMARK" target (net/netfilter/xt_connmark.c). |

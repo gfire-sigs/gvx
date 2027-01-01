@@ -118,8 +118,7 @@ func (e *inEnv) isLink(path string) bool {
 // mountWith mounts sysfs with the internal data of data.
 func (e *inEnv) mountWith(data *sys.InternalData) {
 	e.t.Helper()
-	opts := &vfs.MountOptions{}
-	opts.GetFilesystemOptions.InternalData = data
+	opts := &vfs.MountOptions{GetFilesystemOptions: vfs.GetFilesystemOptions{InternalMount: true, InternalData: data}}
 	mntns, err := e.vfs.NewMountNamespace(e.ctx, e.creds, "", sys.Name, opts, nil)
 	if err != nil {
 		e.t.Fatalf("NewMountNamespace(sysfs): %v", err)
