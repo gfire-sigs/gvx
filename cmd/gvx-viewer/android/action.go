@@ -138,6 +138,9 @@ var Profiles = [...]Profile{
 	{"Foldable open", 2208, 1840, 420},
 }
 
+// Screen returns the size and the density of p.
+func (p Profile) Screen() (width, height, density int) { return p.width, p.height, p.density }
+
 // Commands returns the commands that give the screen the profile.
 func (p Profile) Commands() []Command {
 	size, density := "reset", "reset"
@@ -166,6 +169,16 @@ func SetLocation(latitude, longitude float64) []Command {
 			Command{Argv: locationCommand("add-test-provider", name)},
 			Command{Argv: locationCommand("set-test-provider-enabled", name, "true")},
 			Command{Argv: locationCommand("set-test-provider-location", name, "--location", place)})
+	}
+	return c
+}
+
+// MoveLocation returns the commands that move the guest to another place after SetLocation.
+func MoveLocation(latitude, longitude float64) []Command {
+	place := fmt.Sprintf("%.6f,%.6f", latitude, longitude)
+	var c []Command
+	for _, name := range locationProviders {
+		c = append(c, Command{Argv: locationCommand("set-test-provider-location", name, "--location", place)})
 	}
 	return c
 }
@@ -210,6 +223,96 @@ func SetBattery(level int, c Charge) []Command {
 // ResetBattery returns the command that undoes SetBattery.
 func ResetBattery() []Command {
 	return []Command{{Argv: []string{"cmd", "battery", "reset"}}}
+}
+
+// Heat is a thermal state of the device.
+type Heat struct {
+	Name   string // the text for the user
+	status int    // the thermal status of Android
+}
+
+// Heats are the thermal states in the order of the control panel. Android also has the status 6,
+// which tells that the device shuts down.
+var Heats = [...]Heat{{"None", 0}, {"Light", 1}, {"Moderate", 2}, {"Severe", 3}, {"Critical", 4}, {"Emergency", 5}}
+
+// Commands returns the command that gives the device the state and holds it.
+func (h Heat) Commands() []Command {
+	return []Command{{Argv: []string{"cmd", "thermalservice", "override-status", strconv.Itoa(h.status)}}}
+}
+
+// ResetHeat returns the command that gives the thermal state back to Android.
+func ResetHeat() []Command {
+	return []Command{{Argv: []string{"cmd", "thermalservice", "reset"}}}
+}
+
+// Network is a state of the network of the device.
+type Network struct {
+	Name     string        // the text for the user
+	Up, Down uint64        // the speeds in bits per second, or 0 for no limit
+	Delay    time.Duration // the time that an answer comes later
+	Airplane bool          // no network at all
+}
+
+// Networks are the networks in the order of the control panel, and the first one has no limit. The speeds
+// are those of the official emulator. It gives a range for each delay, and the middle of it is here.
+var Networks = [...]Network{
+	{Name: "Full speed"},
+	{Name: "LTE", Up: 58_000_000, Down: 173_000_000},
+	{Name: "EV-DO", Up: 75_000_000, Down: 280_000_000},
+	{Name: "HSDPA", Up: 5_760_000, Down: 13_980_000},
+	{Name: "UMTS", Up: 384_000, Down: 384_000, Delay: 118 * time.Millisecond},
+	{Name: "EDGE", Up: 473_600, Down: 473_600, Delay: 240 * time.Millisecond},
+	{Name: "GPRS", Up: 28_800, Down: 57_600, Delay: 118 * time.Millisecond},
+	{Name: "HSCSD", Up: 14_400, Down: 57_600, Delay: 240 * time.Millisecond},
+	{Name: "GSM", Up: 14_400, Down: 14_400, Delay: 350 * time.Millisecond},
+	{Name: "Airplane mode", Airplane: true},
+}
+
+// Unlimited reports whether n has no limit of the speed and no delay.
+func (n Network) Unlimited() bool { return n.Up == 0 && n.Down == 0 && n.Delay == 0 }
+
+// Commands returns the commands that turn the airplane mode of the device on or off. The setting of Android
+// has no effect on the Ethernet link of the sandbox, so the link goes down too.
+func (n Network) Commands() []Command {
+	mode := []string{"cmd", "connectivity", "airplane-mode"}
+	link := []string{"ip", "link", "set", "eth0"}
+	if n.Airplane {
+		return []Command{{Argv: append(mode, "enable")}, {Argv: append(link, "down")}}
+	}
+	return []Command{{Argv: append(link, "up")}, {Argv: append(mode, "disable")}}
+}
+
+// ReportCommand returns the command that writes a bug report in the guest. It prints a line for
+// each step. See ParseReport.
+func ReportCommand() []string { return []string{"bugreportz", "-p"} }
+
+// ParseReport returns the file of a bug report in the guest from the output of ReportCommand.
+// Without a file, it returns the reason.
+func ParseReport(out string) (file string, err error) {
+	for line := range strings.Lines(out) {
+		word, text, _ := strings.Cut(strings.TrimSpace(line), ":")
+		switch word {
+		case "OK":
+			if strings.HasPrefix(text, "/") && strings.HasSuffix(text, reportSuffix) {
+				return text, nil
+			}
+		case "FAIL":
+			err = errors.New(CleanText(text))
+		}
+	}
+	if err == nil {
+		err = errors.New("the guest gave no bug report")
+	}
+	return "", err
+}
+
+// reportSuffix ends the name of each bug report.
+const reportSuffix = ".zip"
+
+// RemoveReportCommand returns the command that removes the bug report file and the log of its
+// making, which has a name with the same start.
+func RemoveReportCommand(file string) []string {
+	return []string{"sh", "-c", `rm "$1" && rm -f "${1%.zip}"-dumpstate_log-*.txt`, "sh", file}
 }
 
 // ParseLatitude returns the latitude in s.

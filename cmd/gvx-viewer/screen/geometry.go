@@ -112,7 +112,7 @@ func Picture(pix []byte, fw, fh, rotation int) (out []byte, w, h int) {
 // toPicture converts a window position in pixels to a point of the picture, in
 // pixels of the frame. It reports false when Fit gives scale 0.
 func toPicture(x, y float64, v View) (px, py float64, ok bool) {
-	scale, dx, dy := Fit(v.FrameW, v.FrameH, v.WindowW, v.WindowH, v.Rotation)
+	scale, dx, dy := v.place()
 	if scale == 0 {
 		return 0, 0, false
 	}
@@ -140,6 +140,79 @@ type View struct {
 	WindowW, WindowH int     // size of the window in pixels
 	Scale            float64 // window pixels for each DIP
 	Rotation         int     // 0 to 3
+	Zoom             Zoom
+}
+
+// Zoom makes the picture larger than the window. The zero value shows the whole picture.
+type Zoom struct {
+	Factor float64 // the size of the picture as a multiple of the size that Fit gives, or 0 for 1
+	X, Y   float64 // the point of the picture in the center of the window: 0 is the start of a side, and 1 is its end
+}
+
+// The limits of Zoom.Factor. A factor below minZoom is no zoom, because the product of some small
+// steps up and down is not exactly 1. A touchpad gives steps that are only a little above 1.
+const (
+	minZoom = 1.0001
+	maxZoom = 8
+)
+
+// place returns the scale and the offset of the picture in the window. A picture that is larger than
+// the window has no border.
+func (v View) place() (scale, dx, dy float64) {
+	scale, dx, dy = Fit(v.FrameW, v.FrameH, v.WindowW, v.WindowH, v.Rotation)
+	if scale == 0 || v.Zoom.Factor < minZoom {
+		return scale, dx, dy
+	}
+	scale *= v.Zoom.Factor
+	w, h := Size(v.FrameW, v.FrameH, v.Rotation)
+	return scale, offset(float64(w)*scale, v.WindowW, v.Zoom.X), offset(float64(h)*scale, v.WindowH, v.Zoom.Y)
+}
+
+// offset returns the start of one side of the picture in the window. The side has long pixels, and
+// its point center is in the center of the window when no border comes.
+func offset(long float64, window int, center float64) float64 {
+	free := float64(window) - long
+	if free >= 0 {
+		return math.Floor(free / 2)
+	}
+	return min(0, max(free, float64(window)/2-center*long))
+}
+
+// ZoomAt returns the zoom of v after a change by a factor. The point of the picture at the window
+// position (x, y) stays there, unless a border would come.
+func (v View) ZoomAt(x, y, factor float64) Zoom {
+	scale, dx, dy := v.place()
+	z := min(max(v.Zoom.Factor, 1)*factor, maxZoom)
+	if scale == 0 || !(z >= minZoom) { // also for NaN
+		return Zoom{}
+	}
+	x, y = x*v.Scale, y*v.Scale
+	grow := z / max(v.Zoom.Factor, 1)
+	return v.zoomTo(z, x-(x-dx)*grow, y-(y-dy)*grow)
+}
+
+// Pan returns the zoom of v after a move of the picture by (x, y) DIP.
+func (v View) Pan(x, y float64) Zoom {
+	scale, dx, dy := v.place()
+	if scale == 0 || v.Zoom.Factor < minZoom {
+		return Zoom{}
+	}
+	return v.zoomTo(v.Zoom.Factor, dx+x*v.Scale, dy+y*v.Scale)
+}
+
+// zoomTo returns the zoom with a factor that puts the picture at the offset (dx, dy). The offset can be
+// beyond an end of the picture, because place gives the nearest one without a border.
+func (v View) zoomTo(factor, dx, dy float64) Zoom {
+	scale, _, _ := Fit(v.FrameW, v.FrameH, v.WindowW, v.WindowH, v.Rotation)
+	w, h := Size(v.FrameW, v.FrameH, v.Rotation)
+	side := func(n, window int, d float64) float64 {
+		long := float64(n) * scale * factor
+		if long <= float64(window) {
+			return 0.5
+		}
+		return (float64(window)/2 - d) / long
+	}
+	return Zoom{Factor: factor, X: side(w, v.WindowW, dx), Y: side(h, v.WindowH, dy)}
 }
 
 // Matrix maps a point (x, y) to the point (m[0][0]*x + m[0][1]*y + m[0][2],
@@ -149,7 +222,7 @@ type Matrix [2][3]float64
 // Matrix returns the draw matrix. It maps a point of the frame to a window
 // position in pixels. ToFrame is its inverse.
 func (v View) Matrix() Matrix {
-	s, dx, dy := Fit(v.FrameW, v.FrameH, v.WindowW, v.WindowH, v.Rotation)
+	s, dx, dy := v.place()
 	w, h := float64(v.FrameW), float64(v.FrameH)
 	switch v.Rotation {
 	case 1:

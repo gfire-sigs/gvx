@@ -39,7 +39,7 @@ const (
 	realPanelCommand = "real-panel"
 )
 
-// TestMain is the control panel when startPanel starts the test program again. It is also
+// TestMain is the control panel when panels.start starts the test program again. It is also
 // the viewer of TestInterrupt and the panel of TestBrokenPipe. It must not run the tests then, because one of them would
 // start the program again.
 func TestMain(m *testing.M) {
@@ -113,7 +113,7 @@ func interruptedViewer(file string) error {
 	if err := allowInterrupt(); err != nil {
 		return err
 	}
-	if _, err := startPanel([]string{"notes", file}, io.Discard, func(string) {}); err != nil {
+	if _, err := new(panels).start([]string{"notes", file}, io.Discard, func(string) {}); err != nil {
 		return err
 	}
 	if got := waitNote(file, noteReady); got != noteReady {
@@ -200,8 +200,8 @@ func (p *panelStarts) Close() error {
 // picture.
 func TestPanelPlace(t *testing.T) {
 	const (
-		portrait  = "-1354,148,360,720"
-		landscape = "-1004,148,360,720"
+		portrait  = "-1354,148,360,828"
+		landscape = "-1004,148,360,828"
 	)
 	rotated := func() (string, error) { time.Sleep(time.Second); return "    mRotation=1 a\n", nil }
 	for _, tt := range []struct {
@@ -297,7 +297,7 @@ func TestViewerStartsPanel(t *testing.T) {
 				}
 				var want [][]string
 				if tt.starts {
-					want = [][]string{{"-control", "c.sock", "-scale", "1.25", "-at", "-1354,148,360,720"}}
+					want = [][]string{{"-control", "c.sock", "-scale", "1.25", "-at", "-1354,148,360,828"}}
 				}
 				if !slices.EqualFunc(p.args, want, slices.Equal) {
 					t.Errorf("the starts of the panel are %q, want %q", p.args, want)
@@ -327,7 +327,7 @@ func startsFor(d time.Duration) func() (string, error) {
 	}
 }
 
-// startPanel starts the program again, gives the reason of a failure, and ends the panel
+// panels.start starts the program again, gives the reason of a failure, and ends the panel
 // with its standard input.
 func TestStartPanel(t *testing.T) {
 	for _, tt := range []struct{ arg, stderr, reason string }{
@@ -339,7 +339,7 @@ func TestStartPanel(t *testing.T) {
 			failed := make(chan string, 1)
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
-			if _, err := startPanel([]string{tt.arg}, &stderr, func(reason string) { failed <- reason }); err != nil {
+			if _, err := new(panels).start([]string{tt.arg}, &stderr, func(reason string) { failed <- reason }); err != nil {
 				t.Fatal(err)
 			}
 			select {
@@ -354,7 +354,8 @@ func TestStartPanel(t *testing.T) {
 	}
 	t.Run("the input ends the panel", func(t *testing.T) {
 		text, stderr := io.Pipe()
-		input, err := startPanel([]string{"waits"}, stderr, func(reason string) { t.Errorf("the panel failed: %s", reason) })
+		p := new(panels)
+		input, err := p.start([]string{"waits"}, stderr, func(reason string) { t.Errorf("the panel failed: %s", reason) })
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -366,6 +367,7 @@ func TestStartPanel(t *testing.T) {
 		if want := "the input ended after 0 bytes: <nil>\n"; line != want || err != nil {
 			t.Errorf("the panel printed %q and %v, want %q", line, err, want)
 		}
+		p.Wait() // no panel runs
 	})
 }
 

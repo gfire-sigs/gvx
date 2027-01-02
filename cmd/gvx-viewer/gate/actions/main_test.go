@@ -15,11 +15,14 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -81,10 +84,44 @@ func TestVideoLength(t *testing.T) {
 	}
 }
 
+// archive returns a ZIP file with the parts, which are pairs of a name and a text.
+func archive(parts ...string) []byte {
+	var b bytes.Buffer
+	z := zip.NewWriter(&b)
+	for i := 0; i < len(parts); i += 2 {
+		w, _ := z.CreateHeader(&zip.FileHeader{Name: parts[i], Method: zip.Store})
+		io.WriteString(w, parts[i+1])
+	}
+	z.Close()
+	return b.Bytes()
+}
+
+func TestReportFile(t *testing.T) {
+	good := archive("main_entry.txt", "bugreport-a.txt\n", "bugreport-a.txt", "text")
+	damaged := bytes.Replace(good, []byte("textPK"), []byte("tex\x00PK"), 1)
+	for _, tc := range []struct {
+		name string
+		data []byte
+		want string // a part of the error, or empty for none
+	}{
+		{"complete", good, ""},
+		{"empty", nil, "not a valid zip file"},
+		{"cut", good[:len(good)-1], "not a valid zip file"},
+		{"no text", archive("main_entry.txt", "bugreport-a.txt"), "has no text"},
+		{"no main_entry.txt", archive("bugreport-a.txt", "text"), "has no text"},
+		{"damaged", damaged, "bugreport-a.txt: "},
+	} {
+		if err := testReport(tc.data); tc.want == "" && err != nil || tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want)) {
+			t.Errorf("%s: testReport = %v, want %q", tc.name, err, tc.want)
+		}
+	}
+}
+
 // guest is a sandbox with Android.
 type guest struct {
 	fails string // the program that fails
-	video []byte // the recording
+	folds bool   // the device folds
+	video []byte // the recording, or the bug report
 
 	mu     sync.Mutex
 	calls  []string // the requests without the reads of the state
@@ -113,6 +150,9 @@ func (g *guest) call(text string) error {
 func (g *guest) Pause(context.Context) error   { return g.call("pause") }
 func (g *guest) Unpause(context.Context) error { return g.call("unpause") }
 func (g *guest) Close() error                  { return nil }
+func (g *guest) SetNetwork(_ context.Context, up, down uint64, delay time.Duration) error {
+	return g.call(fmt.Sprintf("network %d %d %v", up, down, delay))
+}
 
 // Exec runs a program of the guest.
 func (g *guest) Exec(ctx context.Context, req ctrl.ExecRequest) (ctrl.ExecResult, error) {
@@ -127,8 +167,14 @@ func (g *guest) Exec(ctx context.Context, req ctrl.ExecRequest) (ctrl.ExecResult
 		out = "1\n"
 	case "dumpsys":
 		out = "    mRotation=1 a\n"
+	case "sh":
+		if g.folds {
+			out = "{identifier=6, name='OPENED'}, {identifier=7, name='CLOSED'}, {identifier=8, name='HALF_OPENED'}\n7\n"
+		}
 	case "screencap":
 		out = "\x89PNG\r\n\x1a\n"
+	case "bugreportz":
+		out = "OK:/data/b.zip\n"
 	case "cat":
 		out = string(g.video)
 	case "screenrecord":
@@ -143,6 +189,11 @@ func (g *guest) Exec(ctx context.Context, req ctrl.ExecRequest) (ctrl.ExecResult
 }
 
 func TestRun(t *testing.T) {
+	const reports = "bugreportz -p, cat /data/b.zip, sh -c rm \"$1\" && rm -f \"${1%.zip}\"-dumpstate_log-*.txt sh /data/b.zip"
+	places := filepath.Join(t.TempDir(), "places.gpx")
+	if err := os.WriteFile(places, []byte(`<gpx><wpt lat="37.5" lon="127.25"/></gpx>`), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	const lock = "cmd window fixed-to-user-rotation enabled, cmd window user-rotation lock "
 	provider := func(name string) string {
 		const c = "cmd location providers "
@@ -165,10 +216,18 @@ func TestRun(t *testing.T) {
 		{action: "rotate automatic", calls: "cmd window fixed-to-user-rotation default, cmd window user-rotation free", out: "Automatic: done"},
 		{action: "profile Small phone", calls: "wm size 720x1280, wm density 320", out: "Profile: done"},
 		{action: "profile Default", calls: "wm size reset, wm density reset", out: "Profile: done"},
+		{action: "posture Half open", guest: &guest{folds: true}, calls: "cmd device_state state 8, wm size reset, wm density reset", out: "Posture: done"},
 		{action: "location 37.5 127.25", calls: provider("gps") + ", " + provider("network"), out: "Location: done"},
 		{action: "location clear", calls: "cmd location providers remove-test-provider gps, cmd location providers remove-test-provider network", out: "Location: done"},
 		{action: "battery 37 Discharging", calls: "cmd battery set level 37, cmd battery set status 3, cmd battery unplug, cmd battery set present 1", out: "Battery: done"},
 		{action: "battery reset", calls: "cmd battery reset", out: "Battery: done"},
+		{action: "route " + places + " 1", calls: provider("gps") + ", " + provider("network"), out: "Route: done"},
+		{action: "thermal Severe", calls: "cmd thermalservice override-status 3", out: "Thermal state: done"},
+		{action: "thermal reset", calls: "cmd thermalservice reset", out: "Thermal state: done"},
+		{action: "network GSM", calls: "network 14400 14400 350ms, ip link set eth0 up, cmd connectivity airplane-mode disable", out: "Network: done"},
+		{action: "network Airplane mode", calls: "cmd connectivity airplane-mode enable, ip link set eth0 down", out: "Network: done"},
+		{action: "network reset", calls: "network 0 0 0s, ip link set eth0 up, cmd connectivity airplane-mode disable", out: "Network: done"},
+		{action: "report", guest: &guest{video: archive("main_entry.txt", "a.txt", "a.txt", "text")}, calls: reports, out: "Bug report: DIR"},
 		{action: "screenshot", calls: "screencap -p", out: "Screenshot: DIR"},
 		{action: "record", guest: &guest{video: video(4000)}, calls: "screenrecord --time-limit 180 FILE, cat FILE, rm FILE", out: "Recording: DIR"},
 		{action: "pause", calls: "pause", out: "Pause: done", paused: true},
@@ -176,7 +235,12 @@ func TestRun(t *testing.T) {
 		{action: "start"},
 
 		{action: "key Home", guest: &guest{fails: "input"}, calls: "input keyevent 3", code: 1, out: "Home: no such thing"},
+		{action: "posture Closed", code: 1, out: "no posture in 1m0s"},
 		{action: "location 37.5 200", calls: "", code: 1, out: "the longitude must be"},
+		{action: "route main.go 1", code: 1, out: "Route: the file is not a GPX file"},
+		{action: "route absent.gpx 1", code: 1, out: "absent.gpx"},
+		{action: "report", guest: &guest{video: archive("a.txt", "text")}, calls: reports, code: 1, out: "has no text"},
+		{action: "report", guest: &guest{fails: "bugreportz"}, calls: "bugreportz -p", code: 1, out: "no such thing"},
 		{action: "screenshot", guest: &guest{fails: "screencap"}, calls: "screencap -p", code: 1, out: "no such thing"},
 		{action: "record", guest: &guest{fails: "screenrecord"}, calls: "screenrecord --time-limit 180 FILE", code: 1, out: "no such thing"},
 		{action: "record", guest: &guest{video: video(4000), fails: "rm"}, calls: "screenrecord --time-limit 180 FILE, cat FILE, rm FILE", code: 1, out: "no such thing"},
@@ -190,8 +254,13 @@ func TestRun(t *testing.T) {
 		{action: "key Enter", code: 2, out: "usage"},
 		{action: "rotate", code: 2, out: "usage"},
 		{action: "profile Watch", code: 2, out: "usage"},
+		{action: "posture Flat", code: 2, out: "usage"},
 		{action: "location 37.5", code: 2, out: "usage"},
 		{action: "battery 37 Broken", code: 2, out: "usage"},
+		{action: "route " + places, code: 2, out: "usage"},
+		{action: "route " + places + " 0", code: 2, out: "usage"},
+		{action: "thermal Hot", code: 2, out: "usage"},
+		{action: "network Fast", code: 2, out: "usage"},
 		{action: "screenshot now", code: 2, out: "usage"},
 		{action: "jump", code: 2, out: "usage"},
 	} {
@@ -214,6 +283,9 @@ func TestRun(t *testing.T) {
 				for _, c := range g.calls {
 					if strings.HasPrefix(c, "find ") {
 						cleaned = true
+						continue
+					}
+					if strings.HasPrefix(c, "sh -c cmd device_state ") {
 						continue
 					}
 					if i := strings.Index(c, "/data/local/tmp/"); i >= 0 {

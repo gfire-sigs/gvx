@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -231,18 +232,40 @@ func (c *Client) Import(ctx context.Context, dir, name string, size int64, src i
 // ctx ends first, Pause cancels the request, closes the connection, and returns
 // the cause of the end of ctx. The sandbox can then be paused or not.
 func (c *Client) Pause(ctx context.Context) error {
-	return c.unary(ctx, methodPause)
+	return c.unary(ctx, methodPause, nil)
 }
 
 // Unpause continues a paused sandbox. The end of ctx has the effect that Pause
 // describes.
 func (c *Client) Unpause(ctx context.Context) error {
-	return c.unary(ctx, methodUnpause)
+	return c.unary(ctx, methodUnpause, nil)
 }
 
-// unary sends a request without params and waits for its RESPONSE.
-func (c *Client) unary(ctx context.Context, method string) error {
-	return c.do(ctx, method, nil, func(_ context.Context, r *request) error { return r.reply() })
+// networkParams is the params object of resource.update for the network.
+type networkParams struct {
+	Up    uint64 `json:"eth0_tx_bps"`
+	Down  uint64 `json:"eth0_rx_bps"`
+	Delay int64  `json:"eth0_delay_usec"`
+}
+
+// SetNetwork limits the speeds of the network to up and down bits per second, and it delays each answer. The
+// value 0 is no limit and no delay. The published ports keep their speed. A server without the feature ignores
+// the request, so SetNetwork then gives an error, or it sends nothing for a network without a limit. The end
+// of ctx has the effect that Pause describes.
+func (c *Client) SetNetwork(ctx context.Context, up, down uint64, delay time.Duration) error {
+	p := networkParams{up, down, delay.Microseconds()}
+	if !slices.Contains(c.features, featureLink) {
+		if p == (networkParams{}) {
+			return nil
+		}
+		return ErrOldVersion
+	}
+	return c.unary(ctx, methodUpdate, p)
+}
+
+// unary sends a request with params, or nil for none, and waits for its RESPONSE.
+func (c *Client) unary(ctx context.Context, method string, params any) error {
+	return c.do(ctx, method, params, func(_ context.Context, r *request) error { return r.reply() })
 }
 
 // request is one active request.

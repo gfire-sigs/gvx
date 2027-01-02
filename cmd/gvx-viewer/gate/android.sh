@@ -194,9 +194,12 @@ start_linux() {
 }
 
 # start_android starts Android with its screen server on the host port. It has no
-# volume, so each run starts with empty data.
+# volume for its data, so each run starts with empty data. In the stage panel, the device folds.
 start_android() {
 	guest=Android
+	if [ "$stage" = panel ]; then
+		args+=(-v "$(native "$mod")/device/foldable.xml:/data/system/devicestate/device_state_configuration.xml:ro")
+	fi
 	"$GVX_RUNGVX" "${args[@]}" -android-devices -gpu virgl \
 		-p "127.0.0.1:$port:5900" "$android_image" androidboot.use_memfd=true \
 		androidboot.redroid_gpu_mode=host androidboot.redroid_gpu_node=/dev/dri/renderD128 \
@@ -566,7 +569,7 @@ expect() {
 
 # action runs one action of the control panel and prints the status line of the panel.
 action() {
-	limited 200 "$TMP/actions$exe" -control "$sock" -out "$TMP/files" "$@" >"$TMP/action.log" ||
+	limited "${action_limit:-200}" "$TMP/actions$exe" -control "$sock" -out "$TMP/files" "$@" >"$TMP/action.log" ||
 		fail "the action '$*' failed"
 	cat "$TMP/action.log"
 }
@@ -684,6 +687,26 @@ panel_profiles() {
 	expect_profile Default 720x1280 "$device"
 }
 
+# expect_posture gives the device the posture $1. Android must then have the device state $2 and a
+# screen with the size $3.
+expect_posture() {
+	action posture "$1"
+	expect "the posture $1" "^$2\$" /system/bin/cmd device_state print-state
+	expect "the posture $1" "cur=$3( |\$)" /system/bin/dumpsys window displays
+}
+
+# panel_postures folds the device and opens it. After a restart of Android, a closed device has its
+# size but not its state, and the start of the panel gives the state back.
+panel_postures() {
+	expect "the start" '^0$' /system/bin/cmd device_state print-state
+	expect_posture "Half open" 1 720x1280
+	expect_posture Closed 2 1080x2092
+	in_guest /system/bin/cmd device_state state 0 || fail "cmd device_state failed"
+	action start
+	expect "the start with a closed device" '^2$' /system/bin/cmd device_state print-state
+	expect_posture Open 0 720x1280
+}
+
 # panel_location tests the location. The mark [mock] must first be there, so its absence
 # after Clear has a meaning.
 panel_location() {
@@ -697,6 +720,82 @@ panel_location() {
 	gives 'last location' /system/bin/dumpsys location || fail "dumpsys location failed after Clear"
 	if grep -qF '[mock]' "$TMP/guest.log"; then
 		fail "a provider has the mark [mock] after Clear, see guest.log"
+	fi
+}
+
+# panel_route tests a route with three places at 0, 40, and 60 seconds and with the speed 2. The
+# second place must be there while the route plays, and the last one after its end.
+panel_route() {
+	local pid name
+	{
+		printf '<gpx><trk><trkseg>'
+		for name in 37.51,127.01,00:00 37.52,127.02,00:40 37.53,127.03,01:00; do
+			printf '<trkpt lat="%s" lon="%s"><time>2026-01-02T03:%sZ</time></trkpt>' $(echo "$name" | tr , ' ')
+		done
+		printf '</trkseg></trk></gpx>'
+	} >"$TMP/route.gpx"
+	"$TMP/actions$exe" -control "$sock" -out "$TMP/files" route "$TMP/route.gpx" 2 >"$TMP/action.log" &
+	pid=$!
+	within 30 gives 'last location=.*gps 37\.510000,127\.010000' /system/bin/dumpsys location || fail "the first place of the route did not come"
+	within 30 gives 'last location=.*gps 37\.520000,127\.020000' /system/bin/dumpsys location || fail "the second place of the route did not come"
+	wait_limited 60 "$pid" || fail "the action 'route' failed"
+	cat "$TMP/action.log"
+	for name in gps network; do
+		expect "the last place of the route" "last location=.*$name 37\.530000,127\.030000" /system/bin/dumpsys location
+	done
+	action location clear
+}
+
+# panel_thermal tests the thermal state.
+panel_thermal() {
+	action thermal Severe
+	expect "the thermal state" '^Thermal Status: 3$' /system/bin/dumpsys thermalservice
+	expect "the thermal state" '^IsStatusOverride: true$' /system/bin/dumpsys thermalservice
+	action thermal reset
+	expect "the reset of the thermal state" '^IsStatusOverride: false$' /system/bin/dumpsys thermalservice
+	expect "the reset of the thermal state" '^Thermal Status: 0$' /system/bin/dumpsys thermalservice
+}
+
+# exchange_time prints how many milliseconds a message of 1000 bytes to the DNS address of the NAT takes,
+# from the connection to its end. It prints nothing after a failure. The NAT does not answer a ping.
+exchange_time() {
+	local times
+	times=$(in_guest /system/bin/sh -c 'date +%s%N; { printf "\003\350"; head -c 1000 /dev/zero; } |
+		nc -w 9 10.0.2.3 53 >/dev/null && date +%s%N' | tr -d '\r')
+	# shellcheck disable=SC2086 # two numbers
+	set -- $times
+	if [ $# = 2 ]; then
+		echo $((($2 - $1) / 1000000))
+	fi
+}
+
+# panel_network tests the speed, the delay, and the airplane mode. With GSM, the 1000 bytes need 555 ms.
+# The connection and its end wait 350 ms each.
+panel_network() {
+	local ms
+	action network GSM
+	ms=$(exchange_time)
+	if [ "${ms:-0}" -lt 1255 ]; then
+		fail "with GSM, an exchange takes '$ms' ms, want 1255 or more"
+	fi
+	action network Airplane mode
+	expect "the airplane mode" '^Active default network: none' /system/bin/dumpsys connectivity
+	action network reset
+	expect "the reset of the network" '^Active default network: [0-9]' /system/bin/dumpsys connectivity
+	ms=$(exchange_time)
+	if [ "${ms:-9999}" -ge 1000 ]; then
+		fail "after the reset, an exchange takes '$ms' ms"
+	fi
+}
+
+# panel_report tests the bug report. Android needs some minutes for it. The program actions tests
+# the file, and the guest must keep no file of the report. Android itself keeps a file with statistics.
+panel_report() {
+	local dir=/data/user_de/0/com.android.shell/files/bugreports left
+	action_limit=700 action report
+	left=$(in_guest /system/bin/find "$dir" -type f ! -name dumpstate-stats.txt | tr -d '\r') || fail "find failed"
+	if [ -n "$left" ]; then
+		fail "the guest still has the files of a bug report: $left"
 	fi
 }
 
@@ -796,11 +895,16 @@ panel_stage() {
 	panel_keys
 	panel_rotation
 	panel_profiles
+	panel_postures
 	panel_location
+	panel_route
 	panel_battery
+	panel_thermal
+	panel_network
 	panel_old_recordings
 	panel_record
 	panel_screenshot
+	panel_report
 	action key Power
 	expect Power 'mWakefulness=Asleep' /system/bin/dumpsys power
 	action key Power

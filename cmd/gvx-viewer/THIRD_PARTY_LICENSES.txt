@@ -1742,6 +1742,7 @@ license that can be found src the LICENSE file.
 Files embedded in gvx-viewer
 ============================
 
+z.gfire.dev/gvx/cmd/gvx-viewer/device foldable.xml: gvx-viewer
 z.gfire.dev/gvx/cmd/gvx-viewer/panel page/B612-Bold.woff2: B612
 z.gfire.dev/gvx/cmd/gvx-viewer/panel page/B612-Regular.woff2: B612
 z.gfire.dev/gvx/cmd/gvx-viewer/panel page/B612Mono-Regular.woff2: B612

@@ -15,6 +15,7 @@
 package panel
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -29,14 +30,17 @@ import (
 	"testing/synctest"
 	"time"
 
+	"z.gfire.dev/gvx/cmd/gvx-viewer/android"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/ctrl"
 )
 
 const (
-	pauseCall   = "lifecycle.pause"
-	unpauseCall = "lifecycle.unpause"
-	stateCall   = "getprop sys.boot_completed"
-	movie       = "the recording"
+	pauseCall    = "lifecycle.pause"
+	unpauseCall  = "lifecycle.unpause"
+	stateCall    = "getprop sys.boot_completed"
+	linkCall     = "ip link set eth0 "
+	airplaneCall = "cmd connectivity airplane-mode "
+	movie        = "the recording"
 )
 
 // fakeServer is the control server of a sandbox with an Android guest.
@@ -44,6 +48,7 @@ type fakeServer struct {
 	// commands replaces the answer of a program. The name is the first argument.
 	commands map[string]fakeCommand
 	refused  string        // a capability that the socket does not allow
+	network  error         // the answer to SetNetwork
 	drops    int           // the next connections that fail
 	broken   bool          // the server cannot continue the sandbox
 	mute     bool          // the server pauses and continues, but it gives no reply
@@ -97,8 +102,16 @@ func newServer() *fakeServer {
 			p.write("  Display: mDisplayId=0\n    mRotation=2 a\n")
 			return 0, ""
 		},
-		"screencap":    func(p *process) (int, string) { p.write(string(pngStart) + "pixels"); return 0, "" },
-		"cat":          func(p *process) (int, string) { p.write(movie); return 0, "" },
+		"screencap": func(p *process) (int, string) { p.write(string(pngStart) + "pixels"); return 0, "" },
+		"cat": func(p *process) (int, string) {
+			if strings.HasSuffix(p.argv[1], ".zip") {
+				p.write(zip)
+			} else {
+				p.write(movie)
+			}
+			return 0, ""
+		},
+		"bugreportz":   writesReport("OK:" + guestReport + "\n"),
 		"screenrecord": func(p *process) (int, string) { return record(p, 180*time.Second) },
 	}}
 }
@@ -155,6 +168,16 @@ func (s *fakeServer) setBoot(answer string) {
 	s.boot = answer
 }
 
+// set replaces the program name.
+func (s *fakeServer) set(name string, f fakeCommand) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.commands[name] = f
+}
+
+// foldCall asks the guest whether it folds.
+var foldCall = strings.Join(android.FoldCommand(), " ")
+
 // take returns the requests since the last take without the reads of the state. The name
 // of each recording file is FILE.
 func (s *fakeServer) take() []string {
@@ -165,7 +188,7 @@ func (s *fakeServer) take() []string {
 		if i := strings.Index(c, "/data/local/tmp/gvx-record-"); i >= 0 {
 			c = c[:i] + "FILE"
 		}
-		if c != stateCall && !strings.HasPrefix(c, "find ") {
+		if c != stateCall && c != foldCall && !strings.HasPrefix(c, "find ") {
 			calls = append(calls, c)
 		}
 	}
@@ -198,6 +221,7 @@ type fakeConn struct {
 	s      *fakeServer
 	down   <-chan struct{}
 	closed sync.Once
+	dead   bool // Exec closed the connection after an error, as ctrl.Client does
 }
 
 // Close closes the connection.
@@ -216,6 +240,9 @@ func (c *fakeConn) begin(ctx context.Context, call string) error {
 	defer c.s.mu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("ctrl: %s: %w", call, err)
+	}
+	if c.dead {
+		return errors.New("ctrl: set the deadline: use of closed network connection")
 	}
 	c.s.calls = append(c.s.calls, call)
 	switch {
@@ -255,6 +282,7 @@ func (c *fakeConn) Exec(ctx context.Context, req ctrl.ExecRequest) (ctrl.ExecRes
 		case <-exited:
 			if p.err != nil {
 				c.s.count(&c.s.kills)
+				c.dead = true
 				return ctrl.ExecResult{}, fmt.Errorf("ctrl: exec.start: write standard output: %w", p.err)
 			}
 			return res, nil
@@ -262,6 +290,7 @@ func (c *fakeConn) Exec(ctx context.Context, req ctrl.ExecRequest) (ctrl.ExecRes
 			c.s.count(&c.s.kills)
 			close(killed)
 			<-exited
+			c.dead = true
 			return ctrl.ExecResult{}, fmt.Errorf("ctrl: exec.start: %w", context.Cause(ctx))
 		case <-c.down:
 			close(killed)
@@ -290,6 +319,11 @@ func (s *fakeServer) count(n *int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	*n++
+}
+
+// SetNetwork changes the speed and the delay of the network.
+func (c *fakeConn) SetNetwork(ctx context.Context, up, down uint64, delay time.Duration) error {
+	return cmp.Or(c.begin(ctx, fmt.Sprintf("network %d %d %v", up, down, delay)), c.s.network)
 }
 
 // Pause pauses the sandbox.

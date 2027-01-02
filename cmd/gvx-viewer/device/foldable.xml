@@ -1,0 +1,23 @@
+<device-state-config>
+  <device-state>
+    <identifier>0</identifier><name>OPENED</name>
+    <properties>
+      <property>com.android.server.policy.PROPERTY_FOLDABLE_HARDWARE_CONFIGURATION_FOLD_IN_OPEN</property>
+      <property>com.android.server.policy.PROPERTY_FOLDABLE_DISPLAY_CONFIGURATION_INNER_PRIMARY</property>
+    </properties>
+  </device-state>
+  <device-state>
+    <identifier>1</identifier><name>HALF_OPENED</name>
+    <properties>
+      <property>com.android.server.policy.PROPERTY_FOLDABLE_HARDWARE_CONFIGURATION_FOLD_IN_HALF_OPEN</property>
+      <property>com.android.server.policy.PROPERTY_FOLDABLE_DISPLAY_CONFIGURATION_INNER_PRIMARY</property>
+    </properties>
+  </device-state>
+  <device-state>
+    <identifier>2</identifier><name>CLOSED</name>
+    <properties>
+      <property>com.android.server.policy.PROPERTY_FOLDABLE_HARDWARE_CONFIGURATION_FOLD_IN_CLOSED</property>
+      <property>com.android.server.policy.PROPERTY_FOLDABLE_DISPLAY_CONFIGURATION_OUTER_PRIMARY</property>
+    </properties>
+  </device-state>
+</device-state-config>

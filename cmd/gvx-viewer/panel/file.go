@@ -21,14 +21,15 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
-// pngStart is the start of each PNG file.
-var pngStart = []byte("\x89PNG\r\n\x1a\n")
-
-// errNotPNG ends a screenshot that is not a PNG file.
-var errNotPNG = errors.New("the answer of the guest is not a PNG file")
+// The start of each PNG file and of each ZIP file.
+var (
+	pngStart = []byte("\x89PNG\r\n\x1a\n")
+	zipStart = []byte("PK\x03\x04")
+)
 
 // output is a new file on this computer.
 type output struct {
@@ -39,7 +40,7 @@ type output struct {
 
 // create makes the folder dir and a new file in it. The name has prefix and the present
 // time. A number after the time keeps the name different from each file that exists. The
-// file must start with start.
+// file must start with start. Other users cannot read it, because it can have personal data.
 func create(dir, prefix, suffix string, start []byte) (*output, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
@@ -47,7 +48,7 @@ func create(dir, prefix, suffix string, start []byte) (*output, error) {
 	base := filepath.Join(dir, prefix+time.Now().Format("20060102-150405"))
 	name := base + suffix
 	for n := 2; ; n++ {
-		f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		f, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 		if err == nil {
 			return &output{f: f, start: start, grew: make(chan struct{}, 1)}, nil
 		}
@@ -62,7 +63,7 @@ func create(dir, prefix, suffix string, start []byte) (*output, error) {
 func (o *output) Write(p []byte) (int, error) {
 	n := min(len(p), len(o.start))
 	if !bytes.Equal(p[:n], o.start[:n]) {
-		return 0, errNotPNG
+		return 0, o.wrong()
 	}
 	o.start = o.start[n:]
 	select {
@@ -72,11 +73,17 @@ func (o *output) Write(p []byte) (int, error) {
 	return o.f.Write(p)
 }
 
+// wrong returns the error for a file with another start.
+func (o *output) wrong() error {
+	kind := strings.ToUpper(strings.TrimPrefix(filepath.Ext(o.f.Name()), "."))
+	return fmt.Errorf("the answer of the guest is not a %s file", kind)
+}
+
 // finish closes the file and returns its path. When err is not nil, or when the file is
 // not complete, finish removes the file and returns the error.
 func (o *output) finish(err error) (string, error) {
 	if err == nil && len(o.start) > 0 {
-		err = errNotPNG
+		err = o.wrong()
 	}
 	if closeErr := o.f.Close(); err == nil {
 		err = closeErr

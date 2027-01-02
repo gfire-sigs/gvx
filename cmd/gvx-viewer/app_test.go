@@ -604,6 +604,31 @@ func checkWindow(t *testing.T, w *fakeWindow, closes, frames int) {
 	}
 }
 
+// An interrupt during a wake closes the window at once or asks for one more wake.
+func TestInterruptDuringWake(t *testing.T) {
+	const runs = 300_000
+	a := guestApp(t, guestState{})
+	a.follow = nil
+	h := a.host.(*fakeHost)
+	lost := 0
+	for range runs {
+		a.closing = false
+		a.stopped.Store(false)
+		a.woken.Store(true)
+		h.wakes.Store(0)
+		var g sync.WaitGroup
+		g.Go(a.interrupt)
+		a.onWake()
+		g.Wait()
+		if !a.closing && h.wakes.Load() == 0 {
+			lost++
+		}
+	}
+	if lost > 0 {
+		t.Errorf("%d of %d interrupts have no effect", lost, runs)
+	}
+}
+
 // TestAppEndStates runs each end of the viewer through onWake and onClosed, the calls
 // that ggwd makes, and it verifies the exit status that main reads.
 func TestAppEndStates(t *testing.T) {

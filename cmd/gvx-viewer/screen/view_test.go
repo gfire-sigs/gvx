@@ -16,6 +16,7 @@ package screen
 
 import (
 	"fmt"
+	"math"
 	"testing"
 )
 
@@ -242,5 +243,126 @@ func TestPicture(t *testing.T) {
 		if x, y := int(p[0])|int(p[1])<<8, int(p[2])|int(p[3])<<8; x != tt.fx || y != tt.fy {
 			t.Errorf("rotation %d: the picture has the frame pixel %d, %d at %d, %d; want %d, %d", tt.rotation, x, y, tt.lx, tt.ly, tt.fx, tt.fy)
 		}
+	}
+}
+
+// A zoomed picture keeps the rule of TestViewRoundTrip for each pixel that the window shows, and it
+// leaves no border on a side that it can fill.
+func TestZoomRoundTrip(t *testing.T) {
+	shown := 0
+	for rotation := range 4 {
+		for _, win := range [][2]int{{70, 70}, {100, 31}, {31, 100}} {
+			for _, z := range []Zoom{{1.5, 0.5, 0.5}, {3, 0, 1}, {3, 1, 0}, {8, 0.3, 0.6}, {8, -5, 9}} {
+				v := View{FrameW: 7, FrameH: 4, WindowW: win[0], WindowH: win[1], Scale: 1.5, Rotation: rotation, Zoom: z}
+				noBorder(t, v)
+				shown += zoomTrip(t, v)
+			}
+		}
+	}
+	if shown < 100 {
+		t.Errorf("the windows show only %d pixels", shown)
+	}
+}
+
+// noBorder verifies that a side of the picture fills the window or is completely in it.
+func noBorder(t *testing.T, v View) {
+	t.Helper()
+	scale, dx, dy := v.place()
+	w, h := Size(v.FrameW, v.FrameH, v.Rotation)
+	for _, side := range [][3]float64{{dx, float64(w) * scale, float64(v.WindowW)}, {dy, float64(h) * scale, float64(v.WindowH)}} {
+		start, end, window := side[0], side[0]+side[1], side[2]
+		fills := start <= 0 && end >= window-1e-9
+		if side[1] <= window {
+			fills = start >= 0 && end <= window+1e-9
+		}
+		if !fills {
+			t.Errorf("%+v: a side goes from %g to %g in a window of %g pixels", v, start, end, window)
+		}
+	}
+}
+
+// zoomTrip draws the center of each pixel of the frame and finds the pixel again. It returns the
+// number of pixels that the window shows.
+func zoomTrip(t *testing.T, v View) (shown int) {
+	t.Helper()
+	for i := range v.FrameW * v.FrameH {
+		px, py := i%v.FrameW, i/v.FrameW
+		x, y := v.Matrix().apply(float64(px)+0.5, float64(py)+0.5)
+		if x < 0 || y < 0 || x > float64(v.WindowW) || y > float64(v.WindowH) {
+			continue
+		}
+		shown++
+		if fx, fy := v.Frame(x/v.Scale, y/v.Scale); fx != px || fy != py || !v.Inside(x/v.Scale, y/v.Scale) {
+			t.Errorf("%+v: the pixel (%d, %d) is drawn at %g, %g, and Frame gives (%d, %d)", v, px, py, x, y, fx, fy)
+		}
+	}
+	return shown
+}
+
+func TestZoomAt(t *testing.T) {
+	// The picture has 400 x 800 pixels in a window of 800 x 800, so it has a border of 200 pixels.
+	v := View{FrameW: 200, FrameH: 400, WindowW: 800, WindowH: 800, Scale: 2}
+	at := func(v View, x, y float64) [2]int {
+		fx, fy := v.Frame(x, y)
+		return [2]int{fx, fy}
+	}
+	for _, tt := range []struct {
+		name         string
+		x, y, factor float64
+		steps        int
+		want         float64
+	}{
+		{"larger", 250.25, 150.25, 4, 1, 4},
+		{"small steps from a picture with a border", 200, 150.25, 1.25, 7, 4.76837158203125},
+		{"very small steps", 200, 150.25, 1.001, 1000, math.Pow(1.001, 1000)},
+		{"above the limit", 250.25, 150.25, 100, 1, 8},
+		{"smaller than the window", 200, 200, 0.5, 1, 0},
+		{"a step up and down", 250.25, 150.25, 1, 1, 0},
+		{"narrower than the window", 200, 150.25, 1.5, 1, 1.5},
+		{"not a number", 250.25, 150.25, math.NaN(), 1, 0},
+	} {
+		z := v
+		for range tt.steps {
+			z.Zoom = z.ZoomAt(tt.x, tt.y, tt.factor)
+		}
+		if math.Abs(z.Zoom.Factor-tt.want) > 1e-9 {
+			t.Errorf("%s: the factor is %g, want %g", tt.name, z.Zoom.Factor, tt.want)
+		}
+		if got, want := at(z, tt.x, tt.y), at(v, tt.x, tt.y); got != want {
+			t.Errorf("%s: the pixel below the mouse is %v, and it was %v", tt.name, got, want)
+		}
+	}
+	// Up and down again with the same steps gives the whole picture.
+	z := v
+	for _, factor := range []float64{1.25, 1.25, 1.25, 0.8, 0.8, 0.8} {
+		z.Zoom = z.ZoomAt(130, 20, factor)
+	}
+	if z != v {
+		t.Errorf("after three steps up and three steps down, the zoom is %+v", z.Zoom)
+	}
+	if got := (View{Scale: 1}).ZoomAt(1, 1, 2); got != (Zoom{}) {
+		t.Errorf("without a frame, the zoom is %+v", got)
+	}
+}
+
+func TestPan(t *testing.T) {
+	v := View{FrameW: 200, FrameH: 400, WindowW: 800, WindowH: 800, Scale: 2}
+	if got := v.Pan(10, 10); got != (Zoom{}) {
+		t.Errorf("without a zoom, Pan gives %+v", got)
+	}
+	v.Zoom = v.ZoomAt(200, 200, 4) // 1600 x 3200 pixels, so a frame pixel has 4 DIP
+	fx, fy := v.Frame(202, 202)
+	v.Zoom = v.Pan(40, -80)
+	if x, y := v.Frame(242, 122); x != fx || y != fy {
+		t.Errorf("after the move, the pixel is %d, %d, want %d, %d", x, y, fx, fy)
+	}
+	// A move beyond the end stops there, and the way back has no delay.
+	v.Zoom = v.Pan(1e6, 1e6)
+	if x, y := v.Frame(0, 0); x != 0 || y != 0 {
+		t.Errorf("at the end, the first pixel is %d, %d", x, y)
+	}
+	v.Zoom = v.Pan(-4, -8)
+	if x, y := v.Frame(2, 2); x != 1 || y != 2 {
+		t.Errorf("after the way back, the first pixel is %d, %d, want 1, 2", x, y)
 	}
 }
