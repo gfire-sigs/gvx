@@ -176,7 +176,7 @@ Verbose output (`rungvx version -V`) appends deterministic key-value lines:
 compiler: gc
 buildmode: exe
 trimpath: true
-spi: 3
+spi: 4
 extension gpu: modes=venus,virgl
 ```
 
@@ -202,8 +202,10 @@ package gvx
 // Version 3 changed the RecvMsgFDs grant: after lockdown core reserves each
 // descriptor number for process life and rejects close and descriptor
 // replacement on it; the extension disconnects the socket with shutdown(2)
-// instead of releasing it. Additive optional interfaces keep the same version.
-const SPIVersion = 3
+// instead of releasing it.
+// Version 4 added PreLockdownEnv.HostBlockSize. Additive optional interfaces
+// keep the same version.
+const SPIVersion = 4
 
 // Extension configures an optional host-backed capability for one Sandbox.
 // Implementations must be immutable and safe to reuse across Sandboxes.
@@ -233,8 +235,9 @@ type ValidationEnv struct {
 }
 
 type PreLockdownEnv struct {
-	PlatformName     string // "hvf", "whpx", or "systrap"
+	PlatformName     string // "hvf", "whpx", "kvm", or "systrap"
 	HostMappingAlign uint64 // 16384 on hvf and 16K Linux; 4096 on whpx, 4K Linux, winsystrap
+	HostBlockSize    uint64 // resolved backend host block size; 0 when the platform maps single guest pages
 	HostRAMBytes     uint64
 	SharedMemory     *shm.Importer
 	SpawnHelper      func(ctx context.Context, spec HelperSpec) (*HelperProcess, error)
@@ -260,6 +263,8 @@ type BoundExtension interface {
 	Stats() (json.RawMessage, error)
 }
 ```
+
+`PreLockdownEnv.HostBlockSize` is zero when the resolved backend maps single guest pages. Linux `systrap` with sub-block translation reports 16 KiB; backends without host-block translation report zero.
 
 Seam 1 enforces these mandatory contracts:
 
@@ -291,12 +296,13 @@ Extensions must satisfy four cleanup invariants:
 
 `pkg/gvx/shm` wraps host descriptors or Win32 sections into `ImportedRegion` values that implement `memmap.Mappable` and `memmap.File`. `pkg/gvx/shm` must never import `pkg/gvx`, because device packages consume it directly.
 
-`pkg/gvx/shm` includes the `Importer` interface, the trust contract, and per-OS importers (`import_darwin.go`, `import_linux.go`, `import_windows.go`). `hvf` (`darwin/arm64`) was the first real producer, and Linux uses `kvm` (`linux/{amd64,arm64}`). Each remaining backend requires a dedicated pull request alongside its first real producer.
+`pkg/gvx/shm` includes the `Importer` interface, the trust contract, and per-OS importers (`import_darwin.go`, `import_linux.go`, `import_windows.go`). `hvf` (`darwin/arm64`) was the first real producer. Linux uses `kvm` (`linux/{amd64,arm64}`) and `systrap` (`linux/{amd64,arm64}`). Each remaining backend requires a dedicated pull request alongside its first real producer.
 
 | Backend | Rollout Stage | Guest Mapping Mechanism |
 | :--- | :--- | :--- |
 | **`hvf` (`darwin/arm64`)** | Stage 2 | Maps one `MAP_SHARED` view in Sentry; `MapInternal` feeds `hvcommon.RegionMap` (`hv_vm_map`). |
 | **`kvm` (`linux/{amd64,arm64}`)** | With Linux GPU producer | Maps one `MAP_SHARED` view in Sentry; `MapInternal` feeds KVM address-space mappings. |
+| **Linux `systrap` (`linux/{amd64,arm64}`)** | With Linux GPU producer | Retains a duplicated `FD_CLOEXEC` descriptor and returns it from `DataFD()`; host block translation must be off. |
 | **`whpx` (`windows/{amd64,arm64}`)** | With Windows GPU producer | Maps one `MapViewOfFile` view in Sentry; `MapInternal` feeds `whpx` `resolvePinnedBlocks` (`WHvMapGpaRange`). |
 | **`winsystrap` (`windows/{amd64,arm64}`)** | With Windows GPU producer | Exports `memmap.WindowsSectionFile` (`ChunkSection`) and connects it in `address_space_windows.go`. |
 

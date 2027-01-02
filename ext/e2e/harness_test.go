@@ -19,6 +19,7 @@ package e2e
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net"
 	"os"
@@ -128,6 +129,24 @@ func requireRegistry(t *testing.T) {
 		t.Skipf("registry unreachable: %v", err)
 	}
 	_ = conn.Close()
+}
+
+// probeRungvxSystemInfo asks the built rungvx binary for its host backend
+// probe, so subprocess gates check the exact build they will run.
+func probeRungvxSystemInfo(t *testing.T, bin string) gvx.SystemInfo {
+	t.Helper()
+	cmd := exec.Command(bin, "info", "--format", "json", "-cache-dir", t.TempDir(), "-volume-dir", t.TempDir())
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("run %s info: %v\nstderr:\n%s", bin, err, stderr.String())
+	}
+	var info gvx.SystemInfo
+	if err := json.Unmarshal(stdout.Bytes(), &info); err != nil {
+		t.Fatalf("parse %s info JSON: %v\nstdout:\n%s", bin, err, stdout.String())
+	}
+	return info
 }
 
 func toolPath(t *testing.T, pkg string) string {
