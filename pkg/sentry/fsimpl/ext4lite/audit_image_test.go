@@ -115,6 +115,13 @@ func (p *auPages) punchHole(off, length int64) {
 	}
 	first := (off + auPage - 1) / auPage
 	last := end / auPage
+	if last-first > int64(len(p.pages)) {
+		// The image is sparse, so it has fewer pages than the hole.
+		maps.DeleteFunc(p.pages, func(idx int64, _ *[auPage]byte) bool {
+			return first <= idx && idx < last
+		})
+		return
+	}
 	for idx := first; idx < last; idx++ {
 		delete(p.pages, idx)
 	}
