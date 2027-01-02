@@ -453,11 +453,17 @@ func (v *volume) commitTxn(images []blockWrite, revokes []uint64, barrier bool) 
 		}
 	}
 	txn := encodeTxn(j.seq, v.fsUUID(), images, revokes, v.now().Unix())
-	if err := v.writeLog(j, j.head, txn.buf); err != nil {
-		return err
+	err := v.writeLog(j, j.head, txn.buf)
+	if err == nil {
+		err = hostError(v.hf.Sync())
 	}
-	if err := v.hf.Sync(); err != nil {
-		return hostError(err)
+	if err != nil {
+		// The transaction can be whole on the host all the same. The next commit
+		// starts the log again with a later sequence number, so that a replay
+		// cannot write this transaction over newer home blocks.
+		j.seq++
+		j.head = j.super.maxlen
+		return err
 	}
 	j.unsynced = false
 	j.head += txn.blocks

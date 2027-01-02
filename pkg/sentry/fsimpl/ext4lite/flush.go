@@ -183,6 +183,9 @@ func (v *volume) flushLocked() error {
 	if err := v.writePendingHome(); err != nil {
 		return err
 	}
+	if err := v.finishRelease(); err != nil {
+		return err
+	}
 	plan, err := v.snapshotPlan()
 	if err != nil {
 		return err
@@ -426,28 +429,11 @@ func (p *flushPlan) blockImages(hf hostFile) ([]blockWrite, error) {
 	if err != nil {
 		return nil, err
 	}
-	var out []blockWrite
-	seen := make(map[uint64]int)
-	add := func(list []blockWrite) {
-		for _, w := range list {
-			if i, ok := seen[w.blk]; ok {
-				out[i] = w
-				continue
-			}
-			seen[w.blk] = len(out)
-			out = append(out, w)
-		}
-	}
-	add(p.leaves)
-	add(inodeBlocks)
-	add(p.dirs)
-	add(p.bitmaps)
-	add(p.descs)
-	add(p.backups)
+	var super []blockWrite
 	if p.hasSuper {
-		add([]blockWrite{p.super})
+		super = []blockWrite{p.super}
 	}
-	return out, nil
+	return uniqueWrites(p.leaves, inodeBlocks, p.dirs, p.bitmaps, p.descs, p.backups, super), nil
 }
 
 // patchInodeBlocks returns the inode table blocks that the images change. Each
@@ -554,60 +540,24 @@ func (v *volume) writePlanJournal(plan *flushPlan) error {
 	}
 	err = v.commitTxn(images, plan.revokes, barrier)
 	if errors.Is(err, errJournalTooBig) {
-		err = v.commitChunked(plan, images)
+		return v.writeLargePlan(plan, barrier)
 	}
 	if err != nil {
 		v.restorePlan(plan)
 		return err
 	}
-	v.commitPlan(plan)
 	v.writeHome(images)
+	v.finishPlan(plan)
+	return nil
+}
+
+// finishPlan releases what the plan held after all of it is durable.
+func (v *volume) finishPlan(plan *flushPlan) {
+	v.commitPlan(plan)
 	v.evictIdle(plan.nodes)
 	v.mu.Lock()
 	v.flushedOnce = true
 	v.mu.Unlock()
-	return nil
-}
-
-// commitChunked commits a plan that is larger than the journal in several
-// transactions. The transactions cannot be atomic together, so the first one
-// sets the error flag of the superblock, and the last one clears it. A crash in
-// between makes the next mount repair the volume with fsckLite. A plan this big
-// is rare: the throttle of the guest operations keeps the dirty set small.
-func (v *volume) commitChunked(plan *flushPlan, images []blockWrite) error {
-	j := v.j
-	limit := int((j.super.maxlen-j.super.first)/2) - 8
-	if limit < 16 {
-		return errJournalTooBig
-	}
-	var body []blockWrite
-	for _, w := range images {
-		if w.blk != 0 {
-			body = append(body, w)
-		}
-	}
-	super := func(state uint16) blockWrite {
-		var b0 [blockSize]byte
-		v.mu.Lock()
-		copy(b0[superOffset:], v.sb[:])
-		v.mu.Unlock()
-		le.PutUint16(b0[superOffset+sbState:], state)
-		return blockWrite{0, b0[:]}
-	}
-	v.mu.Lock()
-	state := v.state
-	v.mu.Unlock()
-	if err := v.commitTxn([]blockWrite{super(state | stateError)}, plan.revokes, plan.allocated); err != nil {
-		return err
-	}
-	for len(body) > 0 {
-		n := min(len(body), limit)
-		if err := v.commitTxn(body[:n], nil, false); err != nil {
-			return err
-		}
-		body = body[n:]
-	}
-	return v.commitTxn([]blockWrite{super(state)}, nil, false)
 }
 
 // writeHome writes the committed images to their home blocks. A failure keeps
