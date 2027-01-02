@@ -1,0 +1,60 @@
+# Expected outcomes of liburing 2.5. It has no patch set, so an expected failure
+# hides the later subcases of its test. Every other test must exit 0.
+#
+# A line has one of these forms. "@<arch>" behind a test name limits the line to
+# that host architecture.
+#
+#   fail <test> <exit code> "<output>" <reason>
+#   hang <test> <reason>
+#   skip <test> <reason>
+#   note <test> "<output>" <reason>
+#
+# "fail" pins the exit code and a part of the output, so that a crash or an
+# earlier failure does not count. "note" lists output of a passing test, and
+# every other output line of a passing test fails the gate. An entry that no
+# longer occurs fails the gate too.
+# A reason names a decision or divergence of docs/components/io-uring.md
+# Section 11.7, a cause outside gvx io_uring, or a defect of the liburing
+# release. Engine defects do not belong in this file.
+
+# IORING_SETUP_IOPOLL is refused (Section 11.7). The patches of liburing 2.9 run
+# the later subcases of these tests.
+fail 500f9fbadef8 1 "ring setup failed" The only ring uses IORING_SETUP_IOPOLL.
+fail cq-overflow 1 "test_overflow_handling(batch=0, mult=2, poll=1, defer=0) failed" The poll=1 subcase uses IORING_SETUP_IOPOLL.
+fail defer 1 "poll_ring setup failed" The second ring uses IORING_SETUP_IOPOLL.
+fail iopoll 1 "ring create failed: -22" Every ring uses IORING_SETUP_IOPOLL.
+fail iopoll-overflow 1 "ring create failed: -22" The only ring uses IORING_SETUP_IOPOLL.
+fail link 1 "poll_ring setup failed" The second ring uses IORING_SETUP_IOPOLL.
+fail msg-ring 1 "ring setup failed: -22" One ring uses IORING_SETUP_IOPOLL.
+fail msg-ring-overflow 1 "test IOPOLL failed" The second subcase uses IORING_SETUP_IOPOLL.
+fail read-before-exit 1 "Test IOPOLL failed loop" The second loop uses IORING_SETUP_IOPOLL.
+fail rsrc_tags 1 "test_tag failed, type 1" test_files uses a ring with IORING_SETUP_IOPOLL.
+
+# IORING_OP_URING_CMD is refused (Section 11.7).
+fail socket-io-cmd 1 "values does not match" The test accepts only -ENOTSUP for a missing IORING_OP_URING_CMD. liburing 2.9 also accepts -EINVAL.
+
+# Causes outside io_uring that stop a program early.
+fail connect-rep 1 "Connect got -103" A second connect(2) on a TCP socket after ECONNREFUSED returns ECONNABORTED in pkg/tcpip, also without io_uring.
+fail send-zerocopy 1 "send failed fixed buf 0, conn 0, addr 1, cork 1" pkg/tcpip refuses UDP MSG_MORE with EINVAL, also in plain sendto(2).
+
+# Defects of liburing 2.5. Linux v6.18 fails or hangs these tests as well.
+fail file-register 1 "Registration succeeded, but expected fail" test_basic registers 100 descriptors from an array of 10, so the result depends on heap content (corrected by liburing a8e5f9583ae7).
+fail io_uring_register 1 "but call succeeded" test_iovec_size expects EFAULT for a file mapping on tmpfs, whose pages Linux pins (corrected by liburing e286c03894f6).
+fail send_recv 1 "test_invalid failed" SENDMSG with a NULL header fails at prep and stops the batch, but the test expects two submissions (corrected by liburing c28878c52377).
+hang poll-race-mshot test_mshot waits for a final CQE of a drained AF_UNIX stream, which Linux v6.17 and later do not post (corrected by liburing e755a5f8614a).
+
+# Refused features (Section 11.7) that the test accepts as missing.
+skip no-mmap-inval IORING_SETUP_NO_MMAP is refused.
+skip reg-fd-only IORING_SETUP_REGISTERED_FD_ONLY and IORING_SETUP_NO_MMAP are refused.
+
+# Tests that need a device or a kernel facility.
+skip double-poll-crash@arm64 The test runs only on x86.
+skip fc2a85cb02ef The guest has no failslab fault injection.
+skip fsnotify fanotify_init(2) returns ENOSYS in gVisor.
+skip io_uring_passthrough The test needs an NVMe device as its argument, and IORING_OP_URING_CMD is refused.
+skip wq-aff The test looks for iou-wrk and iou-sqp threads in /proc, but the engine runs workers and pollers as goroutines.
+note ring-leak "sendmsg: Invalid argument" SCM_RIGHTS refuses an io_uring descriptor with EINVAL, as Linux does (net/core/scm.c), so the test builds no reference cycle.
+
+# Output of a test that runs completely.
+note stdout "This is a pipe test" The test writes this line to standard output.
+note stdout "This is a fixed pipe test" The test writes this line to standard output.

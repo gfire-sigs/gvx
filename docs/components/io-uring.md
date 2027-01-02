@@ -1207,7 +1207,7 @@ The tables below record each item moved between "implement" and "refuse", and ea
 
 ## 12. Test Strategy
 
-A guest program or liburing produces the data that crosses the syscall boundary. Building fixtures from the engine's own layout would let a matching mistake on both sides pass unnoticed.
+A guest program or liburing produces the data that crosses the syscall boundary. Building fixtures from the engine's own layout would let a matching mistake on both sides pass unnoticed. This section lists the test layers, the guest probe, the benchmarks, and the liburing gate (Section 12.4).
 
 ### 12.1 Test Layers
 
@@ -1218,6 +1218,7 @@ A guest program or liburing produces the data that crosses the syscall boundary.
 | Syscall table | `pkg/sentry/syscalls/linux/table_xplat_test.go` | Real `AMD64` and `ARM64` tables | Entries 425 to 427 bind the `gvx` functions. |
 | Guest probe | `internal/acceptprog/iouringprobe`, `e2e/iouring_*_e2e_test.go` | Static `GOOS=linux` Go program with its own uapi transcription | Every feature on every backend (`fixedAddressBackends`). |
 | Benchmarks | `pkg/sentry/syscalls/linux/iouring_bench_xplat_test.go`, `internal/acceptprog/microbench`, `e2e/microbench_e2e_test.go` | Real rings in a test kernel, and a static guest program | The cost of a request against the plain system call that does the same work. |
+| liburing gate (opt-in) | `e2e/iouring_liburing_*_test.go` | Upstream liburing test programs, built in a guest | Unmodified liburing programs behave as on Linux v6.18, except for the listed expectations. |
 
 The probe transcribes layouts independently from `pkg/abi/linux` on purpose. A shared definition would let producer and consumer agree on a wrong offset. The AGENTS.md rule "One contract per shared format" governs layouts shared between `gvx` packages; the probe is a guest producer, like liburing.
 
@@ -1298,6 +1299,134 @@ benchstat old.txt new.txt
 # 3-5. Guest benchmarks on every backend, 5 runs of each case
 GVX_E2E_BENCH_REPEAT=5 scripts/bench/iouring-compare.sh -o iouring-bench.log
 ```
+
+### 12.4 liburing Conformance Gate
+
+`TestE2ELiburingConformance` runs only with `GVX_E2E_LIBURING=1`. It builds the upstream liburing tests in an `alpine:3.20` guest and runs each program in its own sandbox. It needs no C toolchain on the host.
+
+The gate runs these steps:
+
+1. Install the compiler, `patch`, and `procps-ng` in a guest with `-net=nat`.
+2. Download the source archive of the release from the `axboe/liburing` repository on GitHub.
+3. Compare the SHA-256 of the archive with the profile. A mismatch fails the gate.
+4. Copy `test/<base>.c` to `test/<base>-gvx-sub.c` for each variant patch.
+5. Apply each patch with `patch --fuzz=0`. A patch that does not apply fails the gate.
+6. Build the library and the tests.
+7. Compare the built binaries with `tests.txt`. A missing or unlisted binary fails the gate.
+8. Run each binary with `IOUring.Enabled`, its overrides, and a timeout of 180 seconds. An expected hang ends after 60 seconds.
+9. Compare each result and its output with `expectations.txt`.
+
+`GVX_E2E_LIBURING_VERSION` selects the release, and `GVX_E2E_LIBURING_TESTS` selects a comma-separated subset. No CI workflow runs the gate. Without `GVX_E2E_LIBURING=1` it skips. With it, a missing registry or backend and `GVX_E2E_OFFLINE=1` fail the gate.
+
+Each run builds liburing again unless `GVX_E2E_LIBURING_CACHE_DIR` names a persistent cache. The cache key is a digest of the release, the archive digest, the build script, and the patch set. The guest builds into a private staging directory, and one rename publishes a complete build. Two gates that share the cache therefore never see a partial build. A published build also works after a copy, such as a restored CI cache, because its host files carry their modes. When a published build does not match its profile, the gate leaves it alone and runs from its own copy. The gate removes staging directories that are older than 48 hours.
+
+#### Release Profiles
+
+`e2e/testdata/liburing/<version>/` holds the profile of one release. Profiles exist for 2.9 and 2.5.
+
+| File | Content |
+| :--- | :--- |
+| `archive.sha256` | Digest of the source archive. |
+| `tests.txt` | Exact list of test binaries. |
+| `expectations.txt` | Every outcome that is not a clean pass, with its reason. |
+| `*.patch` | Patch set. Only 2.9 has one. |
+| `LICENSE` | License of the liburing sources that the patches quote. |
+
+A program stops at its first failed subcase, so an expected failure hides every later subcase. The patch set of 2.9 closes this gap. In 2.5 it stays open.
+
+A release without a profile needs its archive digest in `GVX_E2E_LIBURING_SHA256`. It runs without patches and expectations, so every failure and every skip fails the gate. A test program that does not compile also fails it.
+
+#### Expected Outcomes
+
+A test without an entry in `expectations.txt` must exit 0. An entry that no longer occurs fails the gate until it is removed.
+
+| Entry | Accepted Outcome |
+| :--- | :--- |
+| `fail` | The pinned exit code with the pinned output. A crash or an earlier failure therefore does not count. |
+| `hang` | The program still runs at its timeout. A timeout during sandbox creation does not count. |
+| `skip` | Exit code 77, which liburing uses for a skipped test. |
+| `note` | Exit code 0 with the pinned output. |
+
+A sandbox error is never an expected outcome. A test with a patch or an override can have no `fail`, `hang`, or `skip` entry.
+
+Some programs exit 0 although they left something out, and most of them print a line about it. Each output line of a passing test therefore needs a `note` or a patch marker. Any other line fails the gate, and the gate logs the output of every program.
+
+A program that leaves something out without output stays invisible to the gate. These cases are known:
+
+| Test | Untested Part | Cause |
+| :--- | :--- | :--- |
+| `resize-rings`, `read-mshot`, `nop` | Resizing, incremental buffers, and large SQE and CQE formats | Section 11.7 refuses the feature. |
+| `iopoll-leak` | Polled reads | The test ignores that the setup of its `IORING_SETUP_IOPOLL` ring fails. |
+| `tty-write-dpoll` | Everything | The guest has no `/dev/ttyS0`. |
+| `kallsyms` | Everything | The guest has no `/proc/kallsyms`. |
+| `socket` | `IORING_OP_SOCKET`, only if the engine refuses it | The test falls back to `socket(2)`. |
+
+`timeout` measures elapsed wall-clock time and is sensitive to load. Its multishot timeouts of 200 milliseconds may expire at most 5 percent late. After a failure on a busy host, repeat the test alone.
+
+#### Patch Rules
+
+Four patch kinds exist. Every patched test must pass.
+
+| Rule | Refused Feature | Variant | Backport | Visible Skip |
+| :--- | :--- | :--- | :--- | :--- |
+| Purpose | Skips a subcase that needs a refused feature (Section 11.7). | Bypasses a cause outside `io_uring` in the copy `<base>-gvx-sub`. The base test stays an expected failure. | Applies the liburing commit that corrected the test. | Turns the exit code 0 behind a silent skip into 77, which fails the gate. |
+| Condition | The kernel refuses the feature at run time. | A plain system call shows the cause at run time. | None. | None. |
+| Other assertions | Unchanged. | Unchanged. | As upstream. | Unchanged. |
+| Output | One `gvx-skip:` marker for each skip. A missing marker fails the gate. | Same. | None. | None. |
+| Header | Names the license, the feature, and Section 11.7. | Names the license and the cause. | Names the license and the commit. | Names the license and the skipped function. |
+
+`TestLiburingProfilesValid` verifies these rules for every patch, except for the unchanged assertions, which need a review.
+
+| Patch (2.9) | Kind | Effect |
+| :--- | :--- | :--- |
+| `cq-overflow` | `IORING_SETUP_IOPOLL` | Skips `test_overflow_handling` with `poll=1`. |
+| `defer` | `IORING_SETUP_IOPOLL` | Skips `test_canceled_userdata` and `test_thread_link_cancel`. |
+| `link` | `IORING_SETUP_IOPOLL` | Skips `test_single_link_fail`. |
+| `msg-ring` | `IORING_SETUP_IOPOLL` | Skips `test_own` on the `IOPOLL` ring. |
+| `msg-ring-overflow` | `IORING_SETUP_IOPOLL` | Skips `test` with an `IOPOLL` destination ring. |
+| `read-before-exit` | `IORING_SETUP_IOPOLL` | Skips the `test(IORING_SETUP_IOPOLL)` loop. |
+| `rsrc_tags` | `IORING_SETUP_IOPOLL` | Skips `test_files` on the `IOPOLL` ring. |
+| `bind-listen` | `IORING_OP_URING_CMD` | Omits the `SOCKET_URING_OP_SETSOCKOPT` link step of `setup_srv`. |
+| `connect-rep-gvx-sub` | Variant | A second `connect(2)` after `ECONNREFUSED` returns `ECONNABORTED`. Each `CONNECT` must return the result of a plain `connect(2)` on a parallel socket. |
+| `send-zerocopy-gvx-sub` | Variant | A UDP `sendto(2)` with `MSG_MORE` returns `EINVAL`. The UDP cork cases of `test_inet_send` are skipped, and with them every `mix_register` case. |
+| `poll-race-mshot` | Backport | `test_mshot` no longer waits for a final CQE on a drained `AF_UNIX` stream. Linux v6.17 and later do not post it (Section 5.3). |
+| `regbuf-clone` | Visible skip | A skip of `test_offsets`, which covers the offsets of `REGISTER_CLONE_BUFFERS`, fails the gate. |
+
+`socket-getsetsock-cmd` has no variant. It first calls `getsockopt(2)` with `SO_PEERNAME`, which netstack does not implement. Every later subcase submits the refused `IORING_OP_URING_CMD`, so the failure hides no supported subcase.
+
+`TestLoopbackStackNonIOUringSocketDivergences` in `pkg/netbackend` pins the TCP and UDP causes without `io_uring`.
+
+#### Overrides
+
+Two tests exceed a documented sandbox limit without a refused feature. `liburingLimitOverrides` raises the limit for that test only, in every release.
+
+| Test | Override | Reason |
+| :--- | :--- | :--- |
+| `sq-poll-dup` | `MaxSQPollRings` 12 | The test creates three groups of four `SQPOLL` rings and leaks one ring. A closed ring keeps its slot until its poller exits (Section 15.1), so rings of an earlier group can still count. |
+| `poll` | `MaxInflight` 131,072 | `test_self_poll` keeps 65,536 `POLL_ADD` requests pending and then submits a `NOP`. Linux bounds pending requests only by memory. |
+
+`poll` takes 28 to 58 seconds on a `darwin/arm64` host, depending on its load. Each CQE of `test_self_poll` wakes every request that still polls the ring, so the cost grows with the square of their number. Linux removes a one-shot poll from the wait queue at its first wake.
+
+### 12.5 liburing Test Map
+
+The table maps liburing 2.9 programs to the milestone that they cover. Every program in it passes, directly or through its patch or variant, except `ring-leak`. That program skips because `SCM_RIGHTS` refuses an `io_uring` descriptor with `EINVAL`, as Linux does.
+
+| Milestone | liburing Tests |
+| :--- | :--- |
+| M1, M2 | `nop`, `probe`, `io_uring_setup`, `io_uring_enter`, `io_uring_register`, `cq-full`, `cq-overflow`, `cq-size`, `eventfd`, `eventfd-disable`, `eventfd-reg` |
+| M3 | `read-write`, `fsync`, `defer-taskrun`, `submit-reuse`, `sq-full` |
+| M4 | `exit-no-cleanup`, `ring-leak` |
+| M5 | `link`, `link-timeout`, `link_drain`, `defer`, `multicqes_drain`, `timeout` |
+| M6 | `poll`, `poll-cancel`, `poll-mshot-update`, `poll-many`, `poll-ring` |
+| M7a | `file-register`, `file-update`, `fd-install` |
+| M7b | `fixed-buf-iter`, `fixed-link`, `rsrc_tags` |
+| M7c | `personality`, `register-restrictions` |
+| M8 | `buf-ring`, `read-mshot` |
+| M9 | `send_recv`, `send_recvmsg`, `send-zerocopy`, `recv-multishot`, `accept`, `accept-link`, `connect`, `shutdown`, `socket`, `bind-listen` |
+| M10a | `openat2`, `open-close`, `statx`, `rename`, `unlink`, `mkdir`, `symlink`, `hardlink`, `xattr` |
+| M10b | `fallocate`, `fadvise`, `madvise`, `splice`, `truncate` |
+| M11 | `msg-ring`, `futex`, `waitid` |
+| M12 | `sq-poll-kthread`, `sq-poll-share`, `sqpoll-sleep`, `sqpoll-exec` |
 
 ---
 
@@ -1772,7 +1901,7 @@ func Shutdown(ctx context.Context, k *kernel.Kernel)
 
 #### M14: Conformance Gate and Documentation
 
-M14 adds the opt-in liburing conformance gate and the benchmarks of Section 12.3, and makes the documentation edits of Section 14. The gate needs the opcode groups, so it lands with them (Section 1.1). This change already makes the `README.md`, `docs/compatibility.md`, and `docs/architecture.md` edits.
+M14 adds the opt-in liburing conformance gate (Section 12.4) and the benchmarks of Section 12.3, and makes the documentation edits of Section 14. An earlier change made the `README.md`, `docs/compatibility.md`, and `docs/architecture.md` edits.
 
 ### 13.3 Acceptance Procedure
 
@@ -1813,7 +1942,7 @@ The remaining edits land with Wave 3 and release steps. `docs/cli.md` already do
 | `README.md` | Done | Documents opt-in `-io-uring` / `gvx.Config.IOUring` and refused features. |
 | `docs/compatibility.md` | Done | States `ENOSYS` default, registered core opcodes, refused features, and `munmap` divergence. |
 | `docs/architecture.md` | Done | Records `pkg/sentry/iouring` in Tier 1, per-`Kernel` `Registry`, list of task exit hooks, and checkpoint quiesce. |
-| `AGENTS.md` | Pending Wave 3 | Add `GVX_E2E_LIBURING`, `GVX_E2E_LIBURING_VERSION`, and `GVX_E2E_LIBURING_TESTS` when the liburing gate lands. |
+| `docs/environment.md` | Done | Lists the `GVX_E2E_LIBURING*` variables of the liburing gate. |
 | `CHANGELOG.md` | Release-time | Add feature summary entry on release. |
 | `docs/components/io-uring.md` | Historical | The milestone plan records the original opcode groups and their test coverage. |
 

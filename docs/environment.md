@@ -75,6 +75,11 @@ CI sets some of these variables to select and shape test suites. The others are 
 | `GVX_E2E_BENCH_ONLY` | Comma-separated names of the micro-benchmarks to run. | All | `e2e/microbench_e2e_test.go` |
 | `GVX_E2E_BENCH_IOURING` | `on` or `both` runs the micro-benchmarks with `io_uring` and adds the cases that compare it with plain system calls. | `off` | `e2e/microbench_e2e_test.go` |
 | `GVX_E2E_THROUGHPUT_MIB` | Enables `TestE2ENATThroughput` and sets the transfer size in MiB. | Skip | `e2e/nat_throughput_e2e_test.go` |
+| `GVX_E2E_LIBURING` | `1` runs the liburing conformance gate `TestE2ELiburingConformance`. It then fails without a reachable registry or a working backend. | Skip | `e2e/iouring_liburing_e2e_test.go` |
+| `GVX_E2E_LIBURING_VERSION` | liburing release that the gate builds. | `2.9` | `e2e/iouring_liburing_e2e_test.go` |
+| `GVX_E2E_LIBURING_SHA256` | SHA-256 of the source archive of a release without a profile in `e2e/testdata/liburing`. The gate refuses it for a release with a profile. | Unset | `e2e/iouring_liburing_e2e_test.go` |
+| `GVX_E2E_LIBURING_TESTS` | Comma-separated liburing tests that the gate runs. An unknown name fails the gate. | All built tests | `e2e/iouring_liburing_e2e_test.go` |
+| `GVX_E2E_LIBURING_CACHE_DIR` | Persistent cache directory for the liburing builds. | Directory that lasts for one test run | `e2e/iouring_liburing_build_test.go` |
 | `GVX_E2E_CONFORMANCE` | `1` runs the Sonobuoy conformance tests (15 minutes or longer). | Skip | `e2e/k3s_conformance_e2e_test.go` |
 | `GVX_E2E_CONFORMANCE_FOCUS` | Replaces the focus expression of the Services conformance test. The minimum passed count becomes `1`. | `\[sig-network\] Services.*\[Conformance\]`, at least 10 passed | `e2e/k3s_conformance_e2e_test.go` |
 | `GVX_E2E_CONFORMANCE_PROBE` | Any value starts a pod and node connectivity probe. | No probe | `e2e/k3s_conformance_e2e_test.go` |
