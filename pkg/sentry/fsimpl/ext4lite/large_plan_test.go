@@ -249,7 +249,7 @@ func (c *largeCase) crashRecovery(t *testing.T, what string, img *auPages, rng *
 	second := crashImages(end(), rng, 1)
 	for range 2 {
 		k := rng.IntN(len(second))
-		c.checkLargeState(t, fmt.Sprintf("%s, then crash %d of the recovery", what, k), second[k], false)
+		c.checkLargeState(t, fmt.Sprintf("%s, then crash %d of the recovery", what, k), second[k](), false)
 	}
 }
 
@@ -268,7 +268,8 @@ func TestCrashDuringLargeFlush(t *testing.T) {
 			mustSync(t, v)
 			w := end()
 			rng := auSeed(c.name)
-			for i, img := range crashImages(w, rng, 1) {
+			for i, image := range crashImages(w, rng, 1) {
+				img := image()
 				what := fmt.Sprintf("crash %d", i)
 				c.checkLargeState(t, what, img, false)
 				checkCounts(t, what, img)
@@ -364,7 +365,8 @@ func TestLargeDeleteOnFullVolume(t *testing.T) {
 	mustSync(t, v)
 	w := end()
 	crashed := 0
-	for i, img := range crashImages(w, auSeed(t.Name()), 0) {
+	for i, image := range crashImages(w, auSeed(t.Name()), 0) {
+		img := image()
 		f := newAuFile(img)
 		v, err := mountHostFile(f, limit)
 		if err != nil {
