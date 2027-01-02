@@ -399,12 +399,20 @@ func (v *volume) startSession() error {
 // flushMu.
 func (v *volume) resetLog() error {
 	j := v.j
+	// The log is the only copy of a home write that failed.
+	if err := v.writePendingHome(); err != nil {
+		return err
+	}
 	if j.unsynced {
 		if err := v.hf.Sync(); err != nil {
 			return hostError(err)
 		}
 		j.unsynced = false
 	}
+	// Until the new start is durable, the next commit must try the reset again.
+	// A commit behind the old log would be lost when the new start did reach the
+	// disk, because a replay then looks for the commit at the start.
+	j.head = j.super.maxlen
 	j.super.start = j.super.first
 	j.super.sequence = j.seq
 	if err := v.writeLog(j, 0, j.super.encode()); err != nil {
@@ -473,6 +481,9 @@ func txnBlocks(images, revokes int) uint32 {
 // and has flushed every change to the home blocks.
 func (v *volume) endSession(clean bool) error {
 	j := v.j
+	if err := v.writePendingHome(); err != nil {
+		return err
+	}
 	if j.unsynced {
 		if err := v.hf.Sync(); err != nil {
 			return hostError(err)

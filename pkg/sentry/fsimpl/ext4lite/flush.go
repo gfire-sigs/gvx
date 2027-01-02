@@ -612,6 +612,9 @@ func (v *volume) writePendingHome() error {
 		t.pmu.Lock()
 		delete(t.pending, w.blk)
 		t.pmu.Unlock()
+		if v.j != nil {
+			v.j.unsynced = true
+		}
 	}
 	return nil
 }

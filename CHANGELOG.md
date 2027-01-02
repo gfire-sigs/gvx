@@ -2,6 +2,10 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [Unreleased]
+
+- A failed write to the host file of a named volume no longer loses metadata that only the journal holds, when a later flush or the unmount clears the journal.
+
 ## [v0.46.10032026123100] - 2027-01-01
 
 This release tracks gVisor `release-20261231.0`.
