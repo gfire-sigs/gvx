@@ -104,9 +104,9 @@ type node struct {
 	dirtyLeaf  bool
 	dirtyXattr bool
 	deleted    bool
-	// countedTree is the part of volume.dirtyTree that this node adds.
+	// countedBlocks is the part of volume.dirtyBlocks that this node adds.
 	// volume.nodeMu protects it.
-	countedTree int
+	countedBlocks int
 	// orphan is true while the node is in the orphan list of the volume. The
 	// field dtime then holds the next inode of the list.
 	orphan bool
@@ -158,9 +158,7 @@ func (n *node) markAllDirty() {
 	n.dirtyLeaf = true
 	n.dirtyXattr = true
 	if n.dir != nil {
-		for _, b := range n.dir.blocks {
-			b.dirty = true
-		}
+		n.dir.touchAll()
 	}
 	n.v.markDirty(n)
 }
@@ -313,8 +311,8 @@ func (n *node) destroyLocked() error {
 	if err := n.v.freeInode(n.ino, n.isDir()); err != nil && errs == nil {
 		errs = err
 	}
+	// updateOrphans clears n.orphan. Until then the throttle counts the neighbor.
 	n.deleted = true
-	n.orphan = false
 	n.nblocks = 0
 	n.inline, n.exts, n.leaves, n.ixs, n.ixLevels = nil, nil, nil, nil, nil
 	n.dir, n.xa = nil, nil
@@ -628,6 +626,33 @@ func (n *node) snapshot(p *flushPlan) {
 	if n.dir != nil {
 		p.dirs = append(p.dirs, n.dirBlockImagesLocked()...)
 	}
+}
+
+// flushBlocksLocked returns an upper bound of the blocks that the next flush
+// writes for the node. The caller holds n.mu.
+func (n *node) flushBlocksLocked() int {
+	blocks := 1 // The inode.
+	if n.orphan || n.links == 0 && !n.deleted {
+		// The node joins or leaves the orphan list, so the flush also writes the
+		// inode of its neighbor in the list.
+		blocks++
+	}
+	if n.xattrRelease != nil {
+		blocks++
+	}
+	if n.deleted {
+		return blocks
+	}
+	if n.dirtyLeaf {
+		blocks += len(n.leaves) + len(n.ixs)
+	}
+	if n.dirtyXattr {
+		blocks++
+	}
+	if n.dir != nil {
+		blocks += n.dir.dirty
+	}
+	return blocks
 }
 
 func (n *node) hasDirtyDirBlocks() bool {

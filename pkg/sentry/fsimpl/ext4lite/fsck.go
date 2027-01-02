@@ -109,6 +109,7 @@ func (n *node) loadDirTolerantLocked(parent uint32) (repaired bool) {
 		blocks = append(blocks, blk)
 	}
 	d.blocks, d.index, d.loaded = blocks, index, true
+	d.countDirty()
 	return repaired
 }
 
@@ -288,7 +289,7 @@ func (v *volume) fsckLite() error {
 			}
 			if ft := fileTypeOfMode(n.mode); e.ft != ft {
 				e.ft = ft
-				e.blk.dirty = true
+				dir.dir.touch(e.blk)
 				repairedDirs[dir.ino] = dir
 			}
 			if n.isDir() {

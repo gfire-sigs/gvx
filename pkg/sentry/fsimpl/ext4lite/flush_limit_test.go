@@ -213,3 +213,111 @@ func TestTwoLargeTreesNeedTwoFlushes(t *testing.T) {
 	writeAll(t, b, blockSize, pattern(2, blockSize))
 	mustSync(t, v)
 }
+
+// lastEntry is a long name. Sixteen names like it do not fit into one block.
+var lastEntry = fmt.Sprintf("%0250d", 15)
+
+// twoBlockDir makes a directory with two blocks. The entries "first" and
+// lastEntry lie in different blocks.
+func twoBlockDir(t *testing.T, v *volume, root *node, name string) *node {
+	t.Helper()
+	n := createChild(t, v, root, name, modeDir|0o755)
+	add := func(name string) {
+		if err := n.addEntry(name, root.ino, ftDir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("first")
+	for e := range 16 {
+		add(fmt.Sprintf("%0250d", e))
+	}
+	d := n.dir
+	if len(d.blocks) != 2 || d.index["first"].blk == d.index[lastEntry].blk {
+		t.Fatalf("the directory has %d blocks, or both entries lie in one", len(d.blocks))
+	}
+	return n
+}
+
+// TestThrottleCountsDirectoryBlocks changes two blocks in each of many
+// directories. Every flush must fit into the journal, although the directories
+// stay below the limit of nodes.
+func TestThrottleCountsDirectoryBlocks(t *testing.T) {
+	v, err := mountHostFile(newAuFile(nil), VolumeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := mustRoot(t, v)
+	dirs := make([]*node, maxDirtyNodes-1)
+	for i := range dirs {
+		dirs[i] = twoBlockDir(t, v, root, fmt.Sprintf("d%d", i))
+		mustSync(t, v)
+	}
+	// Each directory writes its inode and two blocks.
+	const each = 3
+	for i, n := range dirs {
+		if err := v.throttle(); err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range []string{"first", lastEntry} {
+			if err := n.replaceEntry(e, n.ino, ftDir); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if want := len(v.dirtyNodes) * each; v.dirtyBlocks != want || want >= maxDirtyBlocks+each {
+			t.Fatalf("directory %d: %d dirty blocks, want %d and less than %d", i, v.dirtyBlocks, want, maxDirtyBlocks+each)
+		}
+	}
+	mustSync(t, v)
+}
+
+// planBlocks returns how many blocks the plan writes for its nodes.
+func planBlocks(t *testing.T, v *volume, p *flushPlan) int {
+	t.Helper()
+	inodes, err := patchInodeBlocks(v.hf, p.inodes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return len(uniqueWrites(p.leaves, inodes, p.dirs))
+}
+
+// TestThrottleCountsOrphanNeighbors unlinks open files whose neighbors in the
+// orphan list lie in other blocks of the inode table. The flush writes the
+// neighbors too, so the throttle must count them.
+func TestThrottleCountsOrphanNeighbors(t *testing.T) {
+	v, err := mountHostFile(newAuFile(nil), VolumeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := mustRoot(t, v)
+	const files, perBlock = 120, blockSize / inodeSize
+	var first []*node // One file from each block.
+	for i := 0; len(first) < files; i++ {
+		n := createChild(t, v, root, fmt.Sprintf("f%d", i), modeRegular|0o644)
+		if (n.ino-1)%perBlock == 0 {
+			first = append(first, n)
+		}
+	}
+	mustSync(t, v)
+	check := func(what string, change func(n *node), from int) {
+		for i := from; i < files; i += 2 {
+			change(first[i])
+		}
+		counted := v.dirtyBlocks
+		p, err := v.snapshotPlan()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if wrote := planBlocks(t, v, p); wrote <= files/2 || wrote > counted {
+			t.Errorf("%s: the plan writes %d blocks, the throttle counted %d", what, wrote, counted)
+		}
+		v.restorePlan(p)
+		mustSync(t, v)
+	}
+	unlink := func(n *node) { setLinks(n, 0) }
+	for i := 0; i < files; i += 2 {
+		unlink(first[i])
+	}
+	mustSync(t, v)
+	check("join the list", unlink, 1)
+	check("leave the list", v.putNode, 1)
+}

@@ -73,6 +73,34 @@ type dirData struct {
 	// of free space.
 	firstFree int
 	loaded    bool
+	// dirty counts the dirty blocks.
+	dirty int
+}
+
+// touch marks b, which is one of blocks, for the next flush.
+func (d *dirData) touch(b *dirBlock) {
+	if !b.dirty {
+		b.dirty = true
+		d.dirty++
+	}
+}
+
+// touchAll marks every block for the next flush.
+func (d *dirData) touchAll() {
+	for _, b := range d.blocks {
+		b.dirty = true
+	}
+	d.dirty = len(d.blocks)
+}
+
+// countDirty sets dirty again after a change of the blocks.
+func (d *dirData) countDirty() {
+	d.dirty = 0
+	for _, b := range d.blocks {
+		if b.dirty {
+			d.dirty++
+		}
+	}
 }
 
 // dirEnt is one entry that a directory listing returns. next is the cookie of
@@ -229,6 +257,7 @@ func (n *node) dirBlockImagesLocked() []blockWrite {
 		out = append(out, blockWrite{phys, b.image()})
 		b.dirty = false
 	}
+	n.dir.countDirty()
 	return out
 }
 
@@ -282,7 +311,7 @@ func (n *node) initDirPolicy(parent uint32, policy allocPolicy) error {
 	up := &dirEntry{name: "..", ino: parent, ft: ftDir, off: entryLen(1), blk: b}
 	b.entries = []*dirEntry{self, up}
 	b.used = entryLen(1) + entryLen(2)
-	n.dir = &dirData{blocks: []*dirBlock{b}, index: map[string]*dirEntry{".": self, "..": up}, loaded: true}
+	n.dir = &dirData{blocks: []*dirBlock{b}, index: map[string]*dirEntry{".": self, "..": up}, loaded: true, dirty: 1}
 	n.markDirtyLocked()
 	return nil
 }
@@ -336,16 +365,17 @@ func (b *dirBlock) place(e *dirEntry) bool {
 	return false
 }
 
-// insertAt puts e at position i of the live entries, and sets the block of e.
+// insertAt puts e at position i of the live entries, and sets the block of e. The
+// caller marks the block as dirty.
 func (b *dirBlock) insertAt(i int, e *dirEntry) {
 	e.blk = b
 	b.entries = slices.Insert(b.entries, i, e)
 	b.used += entryLen(len(e.name))
-	b.dirty = true
 }
 
 // remove takes e out of the block. The record of e joins the record in front
-// of it, so the entries behind e keep their offsets.
+// of it, so the entries behind e keep their offsets. The caller marks the block
+// as dirty.
 func (b *dirBlock) remove(e *dirEntry) {
 	i := slices.Index(b.entries, e)
 	if i < 0 {
@@ -353,7 +383,6 @@ func (b *dirBlock) remove(e *dirEntry) {
 	}
 	b.entries = slices.Delete(b.entries, i, i+1)
 	b.used -= entryLen(len(e.name))
-	b.dirty = true
 }
 
 func (b *dirBlock) emptyWithout(e *dirEntry) bool {
@@ -390,6 +419,7 @@ func (n *node) addEntryPolicy(name string, ino uint32, ft uint8, policy allocPol
 		}
 		if b.place(e) {
 			placed = true
+			n.dir.touch(b)
 			if i == n.dir.firstFree && blockSize-b.used < minEntryLen {
 				n.dir.firstFree = i + 1
 			}
@@ -430,8 +460,9 @@ func (n *node) appendDirBlockLocked(policy allocPolicy) (*dirBlock, error) {
 	}
 	n.nblocks++
 	n.size += blockSize
-	b := &dirBlock{idx: len(n.dir.blocks), dirty: true}
+	b := &dirBlock{idx: len(n.dir.blocks)}
 	n.dir.blocks = append(n.dir.blocks, b)
+	n.dir.touch(b)
 	return b, nil
 }
 
@@ -464,6 +495,9 @@ func (n *node) removeEntry(name string) error {
 		}
 	}
 	e.blk.remove(e)
+	if e.blk.idx < len(n.dir.blocks) {
+		n.dir.touch(e.blk)
+	}
 	if e.blk.idx < len(n.dir.blocks) && e.blk.idx < n.dir.firstFree && blockSize-e.blk.used >= minEntryLen {
 		n.dir.firstFree = e.blk.idx
 	}
@@ -489,6 +523,7 @@ func (n *node) dropTailLocked(keep int) ([]extent, error) {
 		return nil, err
 	}
 	n.dir.blocks = n.dir.blocks[:keep]
+	n.dir.countDirty()
 	if n.dir.firstFree > keep {
 		n.dir.firstFree = keep
 	}
@@ -536,7 +571,7 @@ func (n *node) replaceEntry(name string, ino uint32, ft uint8) error {
 		return linuxerr.ENOENT
 	}
 	e.ino, e.ft = ino, ft
-	e.blk.dirty = true
+	n.dir.touch(e.blk)
 	n.markDirtyLocked()
 	return nil
 }

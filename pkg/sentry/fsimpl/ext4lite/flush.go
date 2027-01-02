@@ -103,37 +103,49 @@ func (p *flushPlan) blockNumbers() []uint64 {
 
 // markDirty registers n for the next flush. The caller holds n.mu.
 func (v *volume) markDirty(n *node) {
-	tree := 0
-	if n.dirtyLeaf && !n.deleted {
-		tree = len(n.leaves) + len(n.ixs)
-	}
+	blocks := n.flushBlocksLocked()
 	v.nodeMu.Lock()
 	v.dirtyNodes[n.ino] = n
-	v.dirtyTree += tree - n.countedTree
-	n.countedTree = tree
+	v.dirtyBlocks += blocks - n.countedBlocks
+	n.countedBlocks = blocks
 	v.nodeMu.Unlock()
 }
 
 // maxDirtyNodes is the number of dirty nodes at which a guest operation waits
-// for a flush. A node adds an inode block and a few more blocks to the next
-// transaction, so the limit keeps a transaction far below the size of the
-// journal.
-const maxDirtyNodes = 96
+// for a flush. Every flush costs the host at least one sync, so a low limit
+// makes a program wait that changes many files. maxDirtyBlocks keeps the
+// transaction within the journal.
+const maxDirtyNodes = 400
 
-// maxDirtyTree is the number of changed extent blocks at which a guest operation
-// waits for a flush. It is half of the smallest journal.
-const maxDirtyTree = journalBlocks / 2
+// maxDirtyNodesNoJournal is the limit for a volume without a journal. The next
+// mount after a crash repairs such a volume, so less of it may change at once.
+const maxDirtyNodesNoJournal = 96
+
+// maxDirtyBlocks is the number of blocks of the dirty nodes at which a guest
+// operation waits for a flush. It is half of the smallest journal, and a larger
+// journal raises the limit: see dirtyBlockLimit. The other
+// half has room for the bitmaps and the descriptors, and for what the running
+// operations add.
+const maxDirtyBlocks = journalBlocks / 2
 
 // smallTree is the size of an extent tree that never waits for a flush of other
-// nodes.
+// nodes, and the number of blocks of other nodes that no tree waits for.
 const smallTree = 32
 
 // dirtyNodeLimit returns the dirty node threshold for the volume journal.
 func (v *volume) dirtyNodeLimit() int {
-	if v.j != nil && v.j.super.maxlen > journalBlocks {
-		return max(maxDirtyNodes, int(v.j.super.maxlen)/10)
+	if v.j == nil {
+		return maxDirtyNodesNoJournal
 	}
-	return maxDirtyNodes
+	return max(maxDirtyNodes, int(v.j.super.maxlen)/10)
+}
+
+// dirtyBlockLimit returns the threshold of blocks for the volume journal.
+func (v *volume) dirtyBlockLimit() int {
+	if v.j == nil {
+		return maxDirtyBlocks
+	}
+	return max(maxDirtyBlocks, int(v.j.super.maxlen/2))
 }
 
 // throttle flushes before an operation when too many nodes wait for a flush.
@@ -146,13 +158,13 @@ func (v *volume) throttle() error {
 }
 
 // flushDue reports whether the dirty nodes need a flush before more of them
-// change. A flush writes every extent block of a file whose extents changed, so
-// two or more fragmented files can fill the journal below the limit of nodes.
+// change. A node can add many blocks: a flush writes every extent block of a file
+// whose extents changed. So the nodes can fill the journal below their limit.
 func (v *volume) flushDue() bool {
 	v.nodeMu.Lock()
 	defer v.nodeMu.Unlock()
 	n := len(v.dirtyNodes)
-	return n >= v.dirtyNodeLimit() || (n > 1 && v.dirtyTree >= maxDirtyTree)
+	return n >= v.dirtyNodeLimit() || (n > 1 && v.dirtyBlocks >= v.dirtyBlockLimit())
 }
 
 // treeNeedsFlush reports whether the other dirty nodes must reach the disk
@@ -164,8 +176,8 @@ func (v *volume) treeNeedsFlush(n *node, blocks int) bool {
 	}
 	v.nodeMu.Lock()
 	defer v.nodeMu.Unlock()
-	others := v.dirtyTree - n.countedTree
-	return others > 0 && others+blocks > maxDirtyTree
+	others := v.dirtyBlocks - n.countedBlocks
+	return others > smallTree && others+blocks > v.dirtyBlockLimit()
 }
 
 // sync commits every dirty metadata block and makes the changes before the
@@ -251,10 +263,10 @@ func (v *volume) snapshotPlan() (*flushPlan, error) {
 	dirty := make([]*node, 0, len(v.dirtyNodes))
 	for _, n := range v.dirtyNodes {
 		dirty = append(dirty, n)
-		n.countedTree = 0
+		n.countedBlocks = 0
 	}
 	clear(v.dirtyNodes)
-	v.dirtyTree = 0
+	v.dirtyBlocks = 0
 	v.nodeMu.Unlock()
 	slices.SortFunc(dirty, func(a, b *node) int { return int(a.ino) - int(b.ino) })
 	for _, n := range dirty {

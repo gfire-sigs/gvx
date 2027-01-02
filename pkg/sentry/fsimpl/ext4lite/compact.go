@@ -166,7 +166,6 @@ func (v *volume) compactLocked() error {
 	}
 	low := uint64(lo) * blocksPerGroup
 	var errs []error
-	dirBlocks := 0
 	for _, ino := range v.allocatedInodes() {
 		n, err := v.getNode(ino)
 		if err != nil {
@@ -174,16 +173,12 @@ func (v *volume) compactLocked() error {
 			continue
 		}
 		n.mu.Lock()
-		if n.isDir() && n.touchedAbove(low) {
-			dirBlocks += int(n.size / blockSize)
-		}
 		err = n.relocateLocked(low)
 		n.mu.Unlock()
 		v.putNode(n)
 		// Each move is complete on its own. A flush in between keeps the next one
 		// small enough for the journal.
-		if v.flushDue() || dirBlocks >= maxDirtyTree/2 {
-			dirBlocks = 0
+		if v.flushDue() {
 			if ferr := v.flushLocked(); ferr != nil {
 				return errors.Join(append(errs, err, ferr)...)
 			}
@@ -324,9 +319,8 @@ func (n *node) relocateLocked(low uint64) (err error) {
 		n.dirtyXattr = true
 	}
 	if n.isDir() {
-		for _, b := range n.dir.blocks {
-			b.dirty = true
-		}
+		n.dir.touchAll()
+		n.markDirtyLocked()
 	}
 	return errors.Join(errs...)
 }
@@ -338,7 +332,7 @@ func (n *node) moveTooLargeLocked(list []extent) bool {
 	if n.v.j == nil {
 		return false
 	}
-	return len(list) > maxDirtyTree/2*leafExtents || n.isDir() && len(n.dir.blocks) > maxDirtyTree/2
+	return len(list) > maxDirtyBlocks/2*leafExtents || n.isDir() && len(n.dir.blocks) > maxDirtyBlocks/2
 }
 
 // touchedAbove reports whether the node holds a block at or above low.

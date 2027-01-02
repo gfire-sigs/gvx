@@ -140,12 +140,12 @@ type volume struct {
 	// no migration runs. Only the holder of v.mu writes it.
 	migOn atomic.Bool
 
-	// nodeMu protects nodes, dirtyNodes, and dirtyTree.
+	// nodeMu protects nodes, dirtyNodes, and dirtyBlocks.
 	nodeMu     sync.Mutex
 	nodes      map[uint32]*node
 	dirtyNodes map[uint32]*node
-	// dirtyTree counts the extent blocks that the dirty nodes write.
-	dirtyTree int
+	// dirtyBlocks is an upper bound of the blocks that the dirty nodes write.
+	dirtyBlocks int
 }
 
 // blocksCountLocked returns the size of the volume in blocks.
