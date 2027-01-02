@@ -36,6 +36,7 @@ type webPage struct {
 	from    *bufio.Reader
 	session string
 	calls   int
+	chooser int      // the file input that the page opened, or 0
 	faults  []string // the exceptions and the errors in the console of the page
 }
 
@@ -89,7 +90,8 @@ func openPage(t *testing.T, program, address, settings string) *webPage {
 	in, to := pipe(t)
 	from, out := pipe(t)
 	cmd := exec.Command(program, "--headless", "--remote-debugging-pipe", "--user-data-dir="+profile,
-		"--no-first-run", "--no-default-browser-check", "--disable-gpu", "--screen-info={1600x900}", "--app="+address)
+		"--no-first-run", "--no-default-browser-check", "--disable-gpu", "--screen-info={1600x900}",
+		"--use-fake-device-for-media-stream", "--app="+address)
 	givePipes(cmd, in, out)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -193,6 +195,7 @@ func (p *webPage) try(method string, params object, result any) error {
 			Params struct {
 				ExceptionDetails struct{ Exception struct{ Description string } }
 				Entry            struct{ Level, Text, URL string }
+				BackendNodeID    int
 			}
 			Error  struct{ Message string }
 			Result json.RawMessage
@@ -205,6 +208,8 @@ func (p *webPage) try(method string, params object, result any) error {
 			p.faults = append(p.faults, m.Params.ExceptionDetails.Exception.Description)
 		case m.Method == "Log.entryAdded" && m.Params.Entry.Level == "error":
 			p.faults = append(p.faults, m.Params.Entry.Text+" "+m.Params.Entry.URL)
+		case m.Method == "Page.fileChooserOpened":
+			p.chooser = m.Params.BackendNodeID
 		case m.ID == id && m.Error.Message != "":
 			err = errors.New(m.Error.Message)
 		case m.ID == id:
@@ -287,6 +292,22 @@ func (p *webPage) until(script string, want any) {
 func (p *webPage) text(selector, want string) {
 	p.t.Helper()
 	p.until(fmt.Sprintf("document.querySelector(%q).textContent", selector), want)
+}
+
+// choose waits until the page asks the user for a file, and it gives the file to the page. The
+// test must first turn on Page.setInterceptFileChooserDialog.
+func (p *webPage) choose(file string) {
+	p.t.Helper()
+	for range 200 {
+		if p.chooser != 0 {
+			p.call("DOM.setFileInputFiles", object{"files": []string{file}, "backendNodeId": p.chooser}, nil)
+			p.chooser = 0
+			return
+		}
+		p.eval("0") // it reads the events of the browser
+		time.Sleep(25 * time.Millisecond)
+	}
+	p.t.Fatal("the page did not ask for a file")
 }
 
 // drag presses a button of the mouse on the center of an element, moves the mouse by dy, and

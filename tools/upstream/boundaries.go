@@ -164,6 +164,7 @@ var boundaryRules = []importRule{
 		tier:    Tier1Additive,
 		subtree: true,
 		allowed: []string{
+			"github.com/ebitengine/oto/v3",
 			"github.com/ironpark/ggfx",
 			"github.com/ironpark/ggui/wdfx",
 			"github.com/ironpark/ggwd",

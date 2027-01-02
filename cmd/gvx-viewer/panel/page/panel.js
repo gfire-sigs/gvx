@@ -1,6 +1,7 @@
 // The script of the control panel, see ../server.go. The server gives the view of the panel as
 // lines of JSON. A button sends its value and the fields of its form.
 
+import { listen } from './microphone.js';
 import { Scene, center, travel } from './scene.js';
 
 // Each mode has its word, the lift of the cube, and its light.
@@ -17,6 +18,11 @@ const find = selector => document.querySelector(selector);
 const lever = find('.lever');
 const record = find('[value=Record]');
 const [word, time] = record.querySelectorAll('span span');
+const microphone = find('[value=Microphone]');
+const reportTime = find('[name=report] span span');
+const route = find('[value=Route]');
+const [routeWord, part] = route.querySelectorAll('span span');
+const file = find('[type=file]');
 const level = find('[name=level]');
 const groups = document.querySelectorAll('fieldset');
 const sleep = time => new Promise(done => setTimeout(done, time));
@@ -55,9 +61,15 @@ function show(next) {
   write(lever, view.sandbox);
   record.dataset.text = view.record;
   write(word, view.record);
+  microphone.ariaPressed = Boolean(view.microphone);
+  route.dataset.text = view.route;
+  write(routeWord, view.route);
+  write(part, view.route === 'Stop' ? ` ${view.played}%` : '');
   for (const b of document.querySelectorAll('[name=profile] button')) {
-    b.ariaPressed = b.value === `Profile ${view.profile}`;
+    b.ariaPressed = [`Profile ${view.profile}`, `Posture ${view.posture}`].includes(b.value);
   }
+  find('.sizes').hidden = view.posture;
+  find('.postures').hidden = !view.posture;
   count();
   for (const group of groups) turn(group, view.on.includes(group.name));
   const usable = view.on.includes('sandbox');
@@ -76,18 +88,22 @@ function turn(group, on) {
   focus = null;
 }
 
-// count shows the time while a recording runs. The time is not in the name of the button,
-// because a screen reader would say it each second.
+// count shows the time while a recording or a bug report runs. The time is not in the name of the
+// button, because a screen reader would say it each second.
 let clock = 0;
 function count() {
   clearTimeout(clock);
-  let text = '';
-  if (view.began) {
-    const past = Math.max(0, Date.now() - Date.parse(view.began)), seconds = Math.floor(past / 1000);
-    text = ` ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
-    clock = setTimeout(count, 1000 - past % 1000);
+  let next = 0;
+  for (const [element, start] of [[time, view.began], [reportTime, view.report]]) {
+    let text = '';
+    if (start) {
+      const past = Math.max(0, Date.now() - Date.parse(start)), seconds = Math.floor(past / 1000);
+      text = ` ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`;
+      next = Math.min(next || 1000, 1000 - past % 1000);
+    }
+    element.textContent = text;
   }
-  time.textContent = text;
+  if (next) clock = setTimeout(count, next);
 }
 
 // The connection.
@@ -177,7 +193,7 @@ async function run() {
     else break;
   }
   document.body.classList.remove('hidden');
-  show({ mode: 'ended', status: 'You can close this window.', file: '', on: [], record: 'Record', sandbox: 'Pause' });
+  show({ mode: 'ended', posture: view.posture, status: 'You can close this window.', file: '', on: [], record: 'Record', route: 'Play a route', sandbox: 'Pause' });
   close(); // a browser can refuse this
 }
 
@@ -186,13 +202,37 @@ async function run() {
 function press(button) {
   const fields = button.form ? Object.fromEntries(new FormData(button.form)) : {};
   const body = JSON.stringify({ ...fields, button: button.value });
-  ask('/press', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body }).catch(settle);
+  return ask('/press', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body }).catch(settle);
+}
+
+// speak gives Android the voice of the user. The press turns the microphone of Android on. When the
+// server does not take the voice any more, the page closes the microphone of the user.
+let speaks = false;
+async function speak() {
+  if (speaks) return;
+  speaks = true;
+  try {
+    const voice = await listen();
+    await press(microphone);
+    await voice(async body => (await ask('/microphone', { method: 'POST', body })).status === 204);
+  } catch {
+    write(find('.status'), 'Microphone: the browser gives no microphone');
+  }
+  speaks = false;
 }
 
 document.addEventListener('submit', event => event.preventDefault());
 document.addEventListener('click', event => {
   const button = event.target.closest('button');
-  if (button && button !== lever) press(button);
+  if (button === route && view.route !== 'Stop') file.click();
+  else if (button === microphone && !view.microphone) speak();
+  else if (button && button !== lever) press(button);
+});
+
+file.addEventListener('change', () => {
+  const [body] = file.files, speed = file.form.elements.speed.value;
+  if (body) ask(`/route?speed=${speed}`, { method: 'POST', body }).catch(settle);
+  file.value = ''; // the same file gives another change
 });
 
 function showLevel() {

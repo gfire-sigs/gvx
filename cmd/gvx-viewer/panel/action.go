@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"time"
 
 	"z.gfire.dev/gvx/cmd/gvx-viewer/android"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/ctrl"
@@ -106,6 +107,62 @@ func (r *Runner) SetProfile(p android.Profile) {
 	})
 }
 
+// SetPosture gives a device that folds the posture p. It has no effect on another device.
+func (r *Runner) SetPosture(p android.Posture) {
+	r.mu.Lock()
+	fold, folds := r.fold, r.posture != ""
+	r.mu.Unlock()
+	if !folds {
+		return
+	}
+	r.act(ControlProfile, "Posture", func(c Conn) (string, error) {
+		_, err := r.sequence(fold.Commands(p))(c)
+		if err == nil {
+			r.mu.Lock()
+			r.posture = p.Name
+			r.mu.Unlock()
+		}
+		return "", err
+	})
+}
+
+// readFold asks the guest whether it folds. After a restart of a closed device, it also gives Android the
+// state again. The controls for the size of the screen are busy in this time. After a failure, a read of the
+// state starts readFold again.
+func (r *Runner) readFold() {
+	var (
+		fold android.Fold
+		now  android.Posture
+	)
+	_, err := r.connect(ctrl.CapExec, func(c Conn) (string, error) {
+		out, err := r.command(c, android.FoldCommand())
+		if err != nil {
+			return "", err
+		}
+		var again []android.Command
+		fold, now, again = android.ParseFold(out)
+		return r.sequence(again)(c)
+	})
+	r.mu.Lock()
+	r.busy[ControlProfile] = false
+	if err == nil || now.Name != "" {
+		r.fold, r.posture = fold, now.Name
+	}
+	r.mu.Unlock()
+	r.changed()
+	if err == nil {
+		return
+	}
+	select {
+	case <-r.actions.Done():
+	case <-time.After(stateRetry):
+	}
+	r.mu.Lock()
+	r.asked = false
+	r.lookNow()
+	r.mu.Unlock()
+}
+
 // SetLocation puts the guest at a place. A text that is not a number of the correct
 // range gives a message, and no command runs.
 func (r *Runner) SetLocation(latitude, longitude string) {
@@ -138,6 +195,39 @@ func (r *Runner) SetBattery(level string, c android.Charge) {
 // ResetBattery gives the battery back to Android.
 func (r *Runner) ResetBattery() {
 	r.act(ControlBattery, "Battery", r.sequence(android.ResetBattery()))
+}
+
+// SetHeat gives the device the thermal state h.
+func (r *Runner) SetHeat(h android.Heat) {
+	r.act(ControlHeat, "Thermal state", r.sequence(h.Commands()))
+}
+
+// ResetHeat gives the thermal state back to Android.
+func (r *Runner) ResetHeat() {
+	r.act(ControlHeat, "Thermal state", r.sequence(android.ResetHeat()))
+}
+
+// SetNetwork gives the device the network n. The airplane mode keeps the speed and the delay. A socket that
+// does not allow a limit has none to remove.
+func (r *Runner) SetNetwork(n android.Network) {
+	r.act(ControlNetwork, "Network", func(c Conn) (string, error) {
+		if !n.Airplane {
+			_, err := r.connect(ctrl.CapNetwork, r.speed(n))
+			if err != nil && !(n.Unlimited() && errors.Is(err, ctrl.ErrNotAllowed)) {
+				return "", err
+			}
+		}
+		return r.sequence(n.Commands())(c)
+	})
+}
+
+// speed returns an action that sets the speed and the delay of n.
+func (r *Runner) speed(n android.Network) func(c Conn) (string, error) {
+	return func(c Conn) (string, error) {
+		ctx, cancel := context.WithTimeoutCause(r.actions, commandLimit, request.LimitError(commandLimit))
+		defer cancel()
+		return "", request.Result(ctx, c.SetNetwork(ctx, n.Up, n.Down, n.Delay))
+	}
 }
 
 // Sandbox pauses the sandbox, or it continues a paused one. An answer that the sandbox
@@ -251,13 +341,17 @@ func (r *Runner) command(c Conn, argv []string) (string, error) {
 // sequence returns an action that runs the commands of list one after the other until
 // one fails.
 func (r *Runner) sequence(list []android.Command) func(c Conn) (string, error) {
-	return func(c Conn) (string, error) {
-		for _, cmd := range list {
-			_, err := r.command(c, cmd.Argv)
-			if _, exited := errors.AsType[request.ExitError](err); err != nil && !(exited && cmd.AnyExit) {
-				return "", err
-			}
+	return func(c Conn) (string, error) { return "", runAll(r.actions, c, list) }
+}
+
+// runAll runs the commands of list one after the other until one fails. The end of ctx also ends
+// the command that runs.
+func runAll(ctx context.Context, c Conn, list []android.Command) error {
+	for _, cmd := range list {
+		_, err := request.Command(ctx, c, cmd.Argv, commandLimit, commandBytes)
+		if _, exited := errors.AsType[request.ExitError](err); err != nil && !(exited && cmd.AnyExit) {
+			return err
 		}
-		return "", nil
 	}
+	return nil
 }

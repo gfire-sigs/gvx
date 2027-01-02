@@ -28,6 +28,10 @@
 // dropping an update. Any other error disables touch for the session without
 // interrupting mouse or keyboard input.
 //
+// Hold Ctrl and Alt to zoom. The wheel then scales the picture at the pointer,
+// up to 8 times the fitted size, and the left button moves it. The title shows
+// the scale. Rotating the screen resets it.
+//
 // # Android guests
 //
 // Use -android with -control and a socket that allows exec and input.touch.
@@ -42,10 +46,24 @@
 // orientation. A minute of uninterrupted logging resets the failure count.
 //
 // The control panel opens once in a browser. It can send keys, rotate the
-// display, set a screen profile, change location and battery settings, and
-// capture screenshots and recordings. Pause requires lifecycle.pause.
-// The browser may open a tab instead of a separate window or refuse to move
-// it next to the viewer. Closing the panel leaves the viewer running.
+// display, set a screen profile, change location, battery, thermal and network
+// settings, play a route, and capture screenshots, recordings and bug reports.
+// Pause requires lifecycle.pause. The browser may open a tab instead of a
+// separate window or refuse to move it next to the viewer. Closing the panel
+// leaves the viewer running. For a foldable device, the panel shows postures
+// instead of screen profiles.
+//
+// A route is a GPX or KML file. The location follows its places at 1, 2, 5 or
+// 10 times the recorded speed, or one place a second if the file has no usable
+// times. The last place stays until Clear.
+//
+// A network profile sets the speed and delay of a mobile network, from LTE to
+// GSM. It requires resource.network and the server feature eth0_link. Published
+// ports keep their speed, so the screen and adb stay responsive. Airplane mode
+// needs only exec. A profile outlives the panel until Reset.
+//
+// A bug report is the ZIP file that Android writes for developers. It takes
+// several minutes and can contain personal data.
 //
 // The panel saves screenshots and recordings in the gvx subfolder of Pictures.
 // On Windows, OneDrive may sync this folder. On Linux the panel also writes
@@ -58,6 +76,75 @@
 // sandbox it paused. Saving can take over a minute. If the panel crashes during
 // a pause, run rungvx unpause. The next panel session removes guest recordings
 // older than a day.
+//
+// # Sound, clipboard and microphone
+//
+// With -android, the viewer plays the sound of Android. It leaves the sound
+// alone with -mute, and it stops with the window.
+//
+// -clipboard shares text in both directions, including Korean text and emoji.
+// Android shows its preview for each text from the computer, and it says that
+// Shell pasted from your clipboard after a copy in Android. A text of the
+// computer goes to Android when the window has the focus. A text above 500 KB, which
+// is about 160,000 Korean characters, isn't shared.
+//
+// The Microphone button of the panel gives the voice of the user to each app
+// that records. The browser asks for permission first, and it can ask again for
+// each new panel. A reload of the page turns the microphone off.
+//
+// Android has no commands for these functions. The viewer starts a small program
+// in the guest for them, as the user shell and without an installed app. The
+// program takes about 80 MB of guest memory and ends with the viewer. With -mute
+// and without -clipboard, it doesn't start. The microphone has its own copy while
+// it is on.
+//
+// # Bluetooth
+//
+// The image has no Bluetooth radio, only a simulated one with no other device near
+// it. -bluetooth PATH joins the Bluetooth of the guest with the one of a second
+// Android. The two can then find each other, pair and exchange data. The Bluetooth
+// of the computer isn't used.
+//
+// PATH is the control socket of the second sandbox. It must allow exec and
+// net.dial. Give the flag to only one of the two viewers.
+//
+// The Bluetooth of the guest turns off and on when the join starts and when it
+// ends. The Bluetooth of the second Android must be on, and the viewer waits for
+// it. After it was off, the viewer turns it off and on one more time, because the
+// simulated radio needs a new start.
+//
+// A pairing stays valid for later joins. A new guest gets the address of an earlier
+// one. So after the data of a guest is gone, forget it in the Bluetooth settings of
+// the second Android before you pair again.
+//
+// During the join, a small program takes the place of the Bluetooth service of the
+// image. It runs as root and adds about 40 MB of guest memory. The service starts
+// again when the viewer ends.
+//
+// # Saved devices
+//
+// The device command keeps Android devices for later starts:
+//
+//	gvx-viewer device create Phone -screen phone
+//	gvx-viewer device start Phone
+//	gvx-viewer device list
+//	gvx-viewer device delete Phone
+//
+// A device has a name, an image, a screen size, and limits for memory and
+// processors. Its data stays in its own volume. With -bluetooth NAME, its Bluetooth
+// joins the one of an earlier device while its window is open.
+//
+// device start runs the sandbox with rungvx and opens the viewer and its panel. The
+// first start downloads the image. The screen and adb use free loopback ports.
+//
+// Closing the window waits for the panel and stops the device. Ctrl+C in the
+// terminal does the same. With -keep the device keeps running, and device show
+// opens its window again. A stop shuts Android down first. If Android doesn't
+// end within 20 seconds, rungvx stop ends the sandbox.
+//
+// Definitions and the other device files are in gvx/devices in the user's data
+// folder, or in GVX_DEVICE_DIR. The viewer looks for rungvx in GVX_RUNGVX, next
+// to its own executable, and in PATH.
 //
 // # File drops
 //
@@ -86,7 +173,7 @@
 //   - A chord uses the US position of a key. On a German layout, Ctrl+Z sends Ctrl+Y.
 //   - On macOS, an IME that consumes a key also sends it.
 //   - The marked text of an IME is not drawn. A Korean syllable appears when it is complete.
-//   - The clipboard exchange is Latin-1.
+//   - Without -android, the clipboard exchange is Latin-1.
 //   - On macOS, Option text (for example @ on a German layout) is not sent.
 //   - On X11, AltGr sends a short Alt press.
 //   - At most 1024 runes of one text event are sent. The rest of the event is dropped.
@@ -100,4 +187,16 @@
 //     seconds and the panel saves the file.
 //   - On a slow connection, the viewer coalesces moves for the same contacts.
 //     Once the queue fills, a later update can replace a brief tap.
+//   - Closing the panel cancels a bug report. Android can still finish its own
+//     copy, which then stays in the guest.
+//   - The thermal state changes what apps read. It doesn't slow the guest down.
+//   - The voice can have a gap of 0.2 seconds when an app starts to record, or when
+//     the sound of a viewer starts or ends.
+//   - With -bluetooth, the address of the guest depends on the number of guests that
+//     joined the second Android before it. With three or more Androids, another order
+//     of the starts needs a new pairing.
+//   - While the second Android of -bluetooth is paused, its radio doesn't answer.
+//     Then Android can restart the Bluetooth of the guest until Continue.
+//   - The sound needs an output device on the computer when it starts. After about
+//     10 seconds without any device, it ends until the next start of the viewer.
 package main

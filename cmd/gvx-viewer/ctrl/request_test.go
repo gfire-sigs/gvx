@@ -321,6 +321,22 @@ func TestExecReturnsOutputAndExitCode(t *testing.T) {
 	})
 }
 
+// The user and the variables go to the server only when the caller sets them.
+func TestExecUser(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, s := session(t, recordedHello(t))
+		done := run(func() (ExecResult, error) {
+			return c.Exec(t.Context(), ExecRequest{Argv: []string{"true"}, Env: []string{"A=1", "B=x y"}, User: "2000:2000"})
+		})
+		s.want(t, frameRequest, 1, `{"method":"exec.start","params":{"argv":["true"],"env":["A=1","B=x y"],"user":"2000:2000"}}`)
+		s.started(t, 1)
+		s.exit(t, 1, 0)
+		if o := result(t, done); o.err != nil {
+			t.Error(o.err)
+		}
+	})
+}
+
 func TestExecRefusal(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c, s := session(t, recordedHello(t))
@@ -767,6 +783,44 @@ func TestUnaryRequests(t *testing.T) {
 						t.Errorf("%s = %v after %v, want the end of the context after 5s", tc.name, o.err, o.at.Sub(start))
 					}
 				})
+			})
+		})
+	}
+}
+
+// The client asks only for what the server has, because an older server ignores a field that it does not know.
+func TestSetNetwork(t *testing.T) {
+	const slow = 118 * time.Millisecond
+	for _, tt := range []struct {
+		name, features string
+		up, down       uint64
+		delay          time.Duration
+		want           string // the params, or empty for no request
+		error          string
+	}{
+		{"all", `"net_qos","eth0_link"`, 384000, 14400, slow, `{"eth0_tx_bps":384000,"eth0_rx_bps":14400,"eth0_delay_usec":118000}`, ""},
+		{"reset", `"eth0_link"`, 0, 0, 0, `{"eth0_tx_bps":0,"eth0_rx_bps":0,"eth0_delay_usec":0}`, ""},
+		{"a delay without the feature", `"net_qos"`, 0, 0, slow, "", "ctrl: this version of gvx cannot make the network slow"},
+		{"a speed without the feature", `"net_qos"`, 0, 14400, 0, "", "ctrl: this version of gvx cannot make the network slow"},
+		{"reset without the feature", `"net_qos"`, 0, 0, 0, "", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, s := session(t, changedHello(t, `"zstd"`, tt.features))
+				done := run(func() (ExecResult, error) { return ExecResult{}, c.SetNetwork(t.Context(), tt.up, tt.down, tt.delay) })
+				if tt.want == "" {
+					s.wantQuiet(t)
+				} else {
+					s.want(t, frameRequest, 1, `{"method":"resource.update","params":`+tt.want+`}`)
+					s.send(t, frameResponse, 0, 1, []byte(`{"ok":true,"result":{}}`))
+				}
+				got := ""
+				if err := result(t, done).err; err != nil {
+					got = err.Error()
+				}
+				if got != tt.error {
+					t.Errorf("SetNetwork gives the error %q, want %q", got, tt.error)
+				}
 			})
 		})
 	}

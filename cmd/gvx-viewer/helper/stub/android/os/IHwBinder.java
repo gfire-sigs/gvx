@@ -11,14 +11,19 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+package android.os;
 
-//go:build !windows
+/** Declares a class of Android that has no public API. */
+public interface IHwBinder {
+    interface DeathRecipient {
+        void serviceDied(long cookie);
+    }
 
-package main
+    void transact(int method, HwParcel request, HwParcel reply, int flags) throws RemoteException;
 
-import "syscall"
+    IHwInterface queryLocalInterface(String descriptor);
 
-// ownSession gives the control panel its own session, which has no terminal.
-func ownSession() *syscall.SysProcAttr {
-	return &syscall.SysProcAttr{Setsid: true}
+    boolean linkToDeath(DeathRecipient recipient, long cookie);
+
+    boolean unlinkToDeath(DeathRecipient recipient);
 }

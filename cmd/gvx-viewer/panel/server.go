@@ -33,6 +33,7 @@ import (
 	"time"
 
 	"z.gfire.dev/gvx/cmd/gvx-viewer/android"
+	"z.gfire.dev/gvx/cmd/gvx-viewer/helper"
 )
 
 // pages holds the files of the page in the folder page.
@@ -124,6 +125,8 @@ func (s *site) run(l net.Listener, show func(address string) (clean func(), err 
 	mux.HandleFunc("GET /{$}", s.serveFile)
 	mux.HandleFunc("GET /view", s.sameOrigin(s.serveView))
 	mux.HandleFunc("POST /press", s.sameOrigin(s.servePress))
+	mux.HandleFunc("POST /route", s.sameOrigin(s.serveRoute))
+	mux.HandleFunc("POST /microphone", s.sameOrigin(s.serveVoice))
 	web := &http.Server{Handler: s.guard(mux), ReadTimeout: netLimit, WriteTimeout: netLimit}
 	go web.Serve(l)
 	defer func() {
@@ -329,10 +332,38 @@ func (s *site) streamView(ctx context.Context, next line, send func(line) bool) 
 
 // fields are the values of the fields beside a button.
 type fields struct {
-	Latitude  string `json:"latitude"`
-	Longitude string `json:"longitude"`
-	Level     string `json:"level"`
-	Charge    charge `json:"charge"`
+	Latitude  string  `json:"latitude"`
+	Longitude string  `json:"longitude"`
+	Level     string  `json:"level"`
+	Charge    charge  `json:"charge"`
+	Heat      heat    `json:"thermal"`
+	Network   network `json:"network"`
+}
+
+// network is a network of the guest. The page gives its name.
+type network struct{ android.Network }
+
+// UnmarshalText finds the network with the name text.
+func (n *network) UnmarshalText(text []byte) error {
+	i := slices.IndexFunc(android.Networks[:], func(n android.Network) bool { return n.Name == string(text) })
+	if i < 0 {
+		return errors.New("unknown network")
+	}
+	n.Network = android.Networks[i]
+	return nil
+}
+
+// heat is a thermal state. The page gives its name.
+type heat struct{ android.Heat }
+
+// UnmarshalText finds the thermal state with the name text.
+func (h *heat) UnmarshalText(text []byte) error {
+	i := slices.IndexFunc(android.Heats[:], func(h android.Heat) bool { return h.Name == string(text) })
+	if i < 0 {
+		return errors.New("unknown thermal state")
+	}
+	h.Heat = android.Heats[i]
+	return nil
 }
 
 // charge is a state of the battery. The page gives its name.
@@ -381,28 +412,75 @@ func (s *site) servePress(w http.ResponseWriter, req *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// speeds are the speeds of a route. The page gives the text.
+var speeds = map[string]int{"1": 1, "2": 2, "5": 5, "10": 10}
+
+// serveRoute plays the route file in the body of the request. The view shows the result.
+func (s *site) serveRoute(w http.ResponseWriter, req *http.Request) {
+	if !knows(req, s.token) {
+		http.Error(w, "wrong key", http.StatusForbidden)
+		return
+	}
+	speed := speeds[req.URL.Query().Get("speed")]
+	if speed == 0 {
+		http.Error(w, "wrong speed", http.StatusBadRequest)
+		return
+	}
+	s.r.PlayRoute(req.Body, speed)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// serveVoice gives the voice in the body of the request to Android, see [Runner.Voice]. While the
+// microphone is off, the reply has a text, and the page then ends its voice. This is not an error.
+func (s *site) serveVoice(w http.ResponseWriter, req *http.Request) {
+	if !knows(req, s.token) {
+		http.Error(w, "wrong key", http.StatusForbidden)
+		return
+	}
+	pcm, err := io.ReadAll(http.MaxBytesReader(w, req.Body, helper.MaxVoice))
+	if err != nil || len(pcm)%2 != 0 {
+		http.Error(w, "wrong voice", http.StatusBadRequest)
+		return
+	}
+	if !s.r.Voice(pcm) {
+		io.WriteString(w, "the microphone is off")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 // buttons returns the action of each button of the page.
 func buttons(r *Runner) map[string]func(f fields) {
 	turn := func(name string, t android.Turn) func(fields) {
 		return func(fields) { r.Turn(name, t) }
 	}
 	list := map[string]func(f fields){
-		"Rotate left":        turn("Rotate left", android.TurnLeft),
-		"Rotate right":       turn("Rotate right", android.TurnRight),
-		"Automatic":          func(fields) { r.Automatic() },
-		"Screenshot":         func(fields) { r.Screenshot() },
-		"Record":             func(fields) { r.Record() },
-		"Set the location":   func(f fields) { r.SetLocation(f.Latitude, f.Longitude) },
-		"Clear the location": func(fields) { r.ClearLocation() },
-		"Set the battery":    func(f fields) { r.SetBattery(f.Level, f.Charge.Charge) },
-		"Reset the battery":  func(fields) { r.ResetBattery() },
-		"Sandbox":            func(fields) { r.Sandbox() },
+		"Rotate left":             turn("Rotate left", android.TurnLeft),
+		"Rotate right":            turn("Rotate right", android.TurnRight),
+		"Automatic":               func(fields) { r.Automatic() },
+		"Screenshot":              func(fields) { r.Screenshot() },
+		"Record":                  func(fields) { r.Record() },
+		"Microphone":              func(fields) { r.Microphone() }, // see serveVoice for the voice
+		"Set the location":        func(f fields) { r.SetLocation(f.Latitude, f.Longitude) },
+		"Clear the location":      func(fields) { r.ClearLocation() },
+		"Set the battery":         func(f fields) { r.SetBattery(f.Level, f.Charge.Charge) },
+		"Reset the battery":       func(fields) { r.ResetBattery() },
+		"Route":                   func(fields) { r.StopRoute() }, // see serveRoute for its start
+		"Set the thermal state":   func(f fields) { r.SetHeat(f.Heat.Heat) },
+		"Reset the thermal state": func(fields) { r.ResetHeat() },
+		"Set the network":         func(f fields) { r.SetNetwork(f.Network.Network) },
+		"Reset the network":       func(fields) { r.SetNetwork(android.Networks[0]) },
+		"Bug report":              func(fields) { r.Report() },
+		"Sandbox":                 func(fields) { r.Sandbox() },
 	}
 	for _, k := range android.Keys {
 		list[k.Name] = func(fields) { r.Key(k) }
 	}
 	for _, p := range android.Profiles {
 		list["Profile "+p.Name] = func(fields) { r.SetProfile(p) }
+	}
+	for _, p := range android.Postures {
+		list["Posture "+p.Name] = func(fields) { r.SetPosture(p) }
 	}
 	return list
 }

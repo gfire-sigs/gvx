@@ -11,16 +11,7 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+package android.os;
 
-package main
-
-import (
-	"syscall"
-
-	"golang.org/x/sys/windows"
-)
-
-// ownSession gives the control panel its own console, which has no window.
-func ownSession() *syscall.SysProcAttr {
-	return &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
-}
+/** Declares a class of Android that has no public API. */
+public interface IHwInterface {}

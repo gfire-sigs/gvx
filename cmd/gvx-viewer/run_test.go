@@ -39,6 +39,10 @@ type fakeDesktop struct {
 	silent   bool
 	run      func(d *fakeDesktop, h ggwd.Handler) // runs after the window opened
 	panel    startFunc                            // starts the control panel
+	sharing  *fakeSharing                         // gets the sound and the clipboard text; nil for a new one
+
+	server net.Conn // the last screen connection
+	sent   []byte   // the bytes that the viewer sent on it, without those of the handshake
 
 	host   fakeHost
 	wakes  chan struct{}
@@ -64,16 +68,21 @@ func (d *fakeDesktop) connect(_, _ string, limit time.Duration) (net.Conn, error
 		return nil, errors.New("connection refused")
 	}
 	client, server := net.Pipe()
+	d.server = server
 	go func() {
 		defer server.Close()
 		if !d.silent {
 			fakeHandshake(d.t, server, 720, 1280)
 		}
 		// The server reads the requests until the client closes.
-		for {
-			if _, err := server.Read(make([]byte, 64)); err != nil {
+		for b := make([]byte, 64); ; {
+			n, err := server.Read(b)
+			if err != nil {
 				return
 			}
+			d.mu.Lock()
+			d.sent = append(d.sent, b[:n]...)
+			d.mu.Unlock()
 		}
 	}()
 	return client, nil
@@ -117,7 +126,13 @@ func (d *fakeDesktop) viewer(t *testing.T) viewer {
 		}
 	}
 	d.g.start = time.Now()
-	return viewer{connect: d.connect, control: d.g.dial, loop: d.loop, host: &d.host, panel: d.panel}
+	if d.sharing == nil {
+		d.sharing = new(fakeSharing)
+	}
+	return viewer{
+		connect: d.connect, control: d.g.dial, loop: d.loop, host: &d.host, panel: d.panel,
+		helper: d.sharing.helper, player: d.sharing.player, bluetooth: d.sharing.bluetooth,
+	}
 }
 
 // start runs the viewer with args and returns its exit code, its stderr text, and the

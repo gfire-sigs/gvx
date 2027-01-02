@@ -41,6 +41,8 @@ func TestFlags(t *testing.T) {
 		{"defaults", []string{"-connect", testLocal}, config{addr: testLocal, snapshotAfter: 5 * time.Second}},
 		{"allow-remote", []string{"-connect", "192.168.0.2:5901", "-allow-remote"}, config{addr: "192.168.0.2:5901", allowRemote: true, snapshotAfter: 5 * time.Second}},
 		{"clipboard", []string{"-connect", testLocal, "-clipboard"}, config{addr: testLocal, clipboard: true, snapshotAfter: 5 * time.Second}},
+		{"bluetooth", []string{"-connect", testLocal, "-control", "c.sock", "-android", "-bluetooth", "other.sock"}, config{addr: testLocal, control: "c.sock", android: true, bluetooth: "other.sock", snapshotAfter: 5 * time.Second}},
+		{"mute", []string{"-connect", testLocal, "-mute"}, config{addr: testLocal, mute: true, snapshotAfter: 5 * time.Second}},
 		{"title", []string{"-connect", testLocal, "-title", "Desk"}, config{addr: testLocal, title: "Desk", snapshotAfter: 5 * time.Second}},
 		{"equals form", []string{"-connect=" + testLocal}, config{addr: testLocal, snapshotAfter: 5 * time.Second}},
 		{"control", []string{"-connect", testLocal, "-control", `C:\run\sandbox.sock`}, config{addr: testLocal, control: `C:\run\sandbox.sock`, snapshotAfter: 5 * time.Second}},
@@ -58,6 +60,10 @@ func TestFlags(t *testing.T) {
 		})
 	}
 
+	whole, err := filepath.Abs("c.sock")
+	if err != nil {
+		t.Fatal(err)
+	}
 	refused := []struct {
 		name string
 		args []string
@@ -68,6 +74,12 @@ func TestFlags(t *testing.T) {
 		{"extra argument", []string{"-connect", testLocal, "extra"}},
 		{"remote address without the flag", []string{"-connect", "192.168.0.2:5901"}},
 		{"empty -control", []string{"-connect", testLocal, "-control", ""}},
+		{"empty -bluetooth", []string{"-connect", testLocal, "-control", "c.sock", "-android", "-bluetooth", ""}},
+		{"-bluetooth without -android", []string{"-connect", testLocal, "-control", "c.sock", "-bluetooth", "other.sock"}},
+		{"-bluetooth with the same sandbox", []string{"-connect", testLocal, "-control", "c.sock", "-android", "-bluetooth", "./c.sock"}},
+		{"-bluetooth with a prefix", []string{"-connect", testLocal, "-control", "c.sock", "-android", "-bluetooth", "unix://c.sock"}},
+		{"-bluetooth with a short prefix", []string{"-connect", testLocal, "-control", "unix:c.sock", "-android", "-bluetooth", "c.sock"}},
+		{"-bluetooth with the whole path", []string{"-connect", testLocal, "-control", "c.sock", "-android", "-bluetooth", whole}},
 		{"-android without -control", []string{"-connect", testLocal, "-android"}},
 	}
 	for _, tt := range refused {
@@ -85,6 +97,29 @@ func TestFlags(t *testing.T) {
 			t.Errorf("parseFlags(-h) error = %v, want flag.ErrHelp", err)
 		}
 	})
+}
+
+// The flag -bluetooth refuses each name of the own socket.
+func TestFlagsSameSocket(t *testing.T) {
+	dir, err := os.MkdirTemp("", "v") // t.TempDir is too long for a socket
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	own, other := filepath.Join(dir, "c.sock"), filepath.Join(dir, "C.SOCK")
+	l, err := net.Listen("unix", own)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if _, err := os.Stat(other); err != nil { // the file system distinguishes the two names
+		if err := os.Symlink(own, other); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := parseFlags([]string{"-connect", testLocal, "-control", own, "-android", "-bluetooth", other}, io.Discard); err == nil {
+		t.Errorf("the socket %s passes for the one of another sandbox, but it is %s", other, own)
+	}
 }
 
 func TestFlagsSnapshot(t *testing.T) {

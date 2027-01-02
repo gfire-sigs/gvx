@@ -13,11 +13,12 @@
 // limitations under the License.
 
 // Package ctrl is a client of the control socket of a gvx sandbox. It sends touch
-// lists (input.touch), runs commands (exec.start), imports files (fs.import), and
-// pauses and continues the sandbox (lifecycle.pause and lifecycle.unpause). It
-// holds its own copy of the wire format: the frame header, each frame type, and
-// the credit of a stream. Dial names the capabilities that the caller needs. A
-// connection runs one request at a time.
+// lists (input.touch), runs commands (exec.start), imports files (fs.import),
+// connects to the ports of the guest (net.dial), and pauses and continues the
+// sandbox (lifecycle.pause and lifecycle.unpause). It holds its own copy of the
+// wire format: the frame header, each frame type, and the credit of a stream. Dial
+// names the capabilities that the caller needs. A connection runs one request at a
+// time.
 //
 // The client obeys the frame limit of the HELLO of the server and the credit of
 // each stream. The caller gives the time limit of each request with its context,
@@ -60,7 +61,7 @@ const (
 	flagEndStream = 0x01
 
 	// The channels of a DATA frame.
-	channelGeneric = 0 // the tar stream of fs.import
+	channelGeneric = 0 // the tar stream of fs.import, and both directions of net.dial
 	channelStdin   = 1
 	channelStdout  = 2
 	channelStderr  = 3
@@ -89,6 +90,8 @@ const (
 	methodImport  = "fs.import"
 	methodPause   = "lifecycle.pause"
 	methodUnpause = "lifecycle.unpause"
+	methodUpdate  = "resource.update" // changes the speed and the delay of the network
+	methodDial    = "net.dial"
 
 	// The events of exec.start.
 	eventSignal = "exec.signal" // the client sends a signal to the process
@@ -108,7 +111,14 @@ const (
 	CapImport = "fs.import"
 	// CapPause allows Pause and Unpause.
 	CapPause = "lifecycle.pause"
+	// CapNetwork allows SetNetwork.
+	CapNetwork = "resource.network"
+	// CapDial allows Connect.
+	CapDial = "net.dial"
 )
+
+// featureLink is the feature in HELLO that SetNetwork needs.
+const featureLink = "eth0_link"
 
 // The limits of one touch list. The server refuses a list that breaks one.
 const (

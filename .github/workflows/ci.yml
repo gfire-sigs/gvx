@@ -176,7 +176,7 @@ jobs:
             git fetch --depth=1 origin "$BEFORE"
             base=$BEFORE
           fi
-          if git diff --name-only "$base" HEAD | grep -qE '^(cmd/gvx-viewer/|pkg/gvx/control/|\.github/workflows/ci\.yml$)'; then
+          if git diff --name-only "$base" HEAD | grep -qE '^(cmd/gvx-viewer/|pkg/gvx/control/|scripts/android/(build-viewer-helper|lib)\.sh$|\.github/workflows/ci\.yml$)'; then
             echo run=true >> "$GITHUB_OUTPUT"
           else
             echo run=false >> "$GITHUB_OUTPUT"
@@ -193,6 +193,12 @@ jobs:
           for target in windows/amd64 windows/arm64 darwin/arm64 linux/amd64 linux/arm64; do
             GOOS=${target%/*} GOARCH=${target#*/} CGO_ENABLED=0 go build ./...
           done
+      - name: Verify the Android program of the viewer
+        # The viewer embeds helper.dex, and a build of its source must give the same bytes.
+        if: steps.viewer.outputs.run == 'true'
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;36.1.0" "platforms;android-36" > /dev/null
+          JAVA_HOME=$JAVA_HOME_21_X64 scripts/android/build-viewer-helper.sh -check
       - name: Test viewer control wire interoperability
         if: steps.viewer.outputs.run == 'true'
         run: go test -race -count=1 -run '^TestViewerCtrlLiveInterop$' ./pkg/gvx/control

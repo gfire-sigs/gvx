@@ -104,6 +104,8 @@ func Result(ctx context.Context, err error) error {
 		return nil
 	case ctx.Err() != nil:
 		return context.Cause(ctx)
+	case errors.Is(err, ctrl.ErrOldVersion):
+		return err // the client sent nothing, and the connection stays usable
 	case !refused:
 		return NoConnection(err)
 	case refusal.Code == CodePaused:
