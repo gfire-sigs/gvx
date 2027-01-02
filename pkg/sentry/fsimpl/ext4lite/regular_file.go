@@ -212,34 +212,35 @@ func (fd *regularFD) pwrite(ctx context.Context, src usermem.IOSequence, offset 
 	if d.fs.readOnly {
 		return 0, offset, linuxerr.EROFS
 	}
-	// Try to reuse free space first, flush any held blocks on errSpaceHeld, and
-	// retry once with allocGrowHeld so concurrent churn does not fail with ENOSPC.
+	// Allocator-held space and journal admission have independent retries.
+	// A journal retry does not change the allocator policy.
 	durable := fd.vfsfd.StatusFlags()&(linux.O_DSYNC|linux.O_SYNC) != 0 || opts.Flags&(linux.RWF_DSYNC|linux.RWF_SYNC) != 0
 	cur, pos := src, offset
 	var total int64
 	var werr error
-	retryKillCap := false
-	for retry := 0; ; retry++ {
-		policy := allocReuseHeld
-		if retry > 0 {
-			policy = allocGrowHeld
-		}
+	retryKillCap, retriedTree := false, false
+	policy := allocReuseHeld
+write:
+	for {
 		n, end, killCapFailed, err := fd.pwriteGated(ctx, cur, pos, opts, policy, retryKillCap)
 		total += n
 		finalOff, werr = end, err
-		if !errors.Is(err, errSpaceHeld) || retry > 0 {
-			break
+		switch {
+		case err == errTreeBudget && !retriedTree:
+			retriedTree = true
+		case errors.Is(err, errSpaceHeld) && policy == allocReuseHeld:
+			policy = allocGrowHeld
+		default:
+			break write
 		}
-		if d.fs.v.hasHeld() {
-			if serr := d.fs.v.sync(); serr != nil {
-				if total > 0 {
-					d.fs.dev.AccountIO(ctx, blockdev.Write, uint64(total), 1)
-				}
-				if durable {
-					return 0, offset, toLinuxErr(serr)
-				}
-				return total, finalOff, toLinuxErr(serr)
+		if serr := d.fs.v.sync(); serr != nil {
+			if total > 0 {
+				d.fs.dev.AccountIO(ctx, blockdev.Write, uint64(total), 1)
 			}
+			if durable {
+				return 0, offset, toLinuxErr(serr)
+			}
+			return total, finalOff, toLinuxErr(serr)
 		}
 		cur, pos = cur.DropFirst64(n), end
 		retryKillCap = killCapFailed
@@ -268,8 +269,10 @@ func (fd *regularFD) pwriteGated(ctx context.Context, src usermem.IOSequence, of
 	if err := d.fs.v.throttle(); err != nil {
 		return 0, offset, false, err
 	}
-	d.fs.v.gate.enterOp()
-	defer d.fs.v.gate.exit()
+	if err := d.fs.v.enterWrite(); err != nil {
+		return 0, offset, false, err
+	}
+	defer d.fs.v.gate.exitOp()
 	ino.wmu.Lock()
 	defer ino.wmu.Unlock()
 

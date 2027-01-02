@@ -731,7 +731,7 @@ func TestCompactionMovesASharedXattrBlockPrivately(t *testing.T) {
 	err := f.relocateLocked(acl)
 	moved := f.fileACL
 	f.mu.Unlock()
-	v.gate.exit()
+	v.gate.exitOp()
 	if err != nil {
 		t.Fatalf("relocate: %v", err)
 	}

@@ -193,6 +193,11 @@ func decodeJournalSuper(b []byte, blocks uint32) (journalSuper, error) {
 	if s.first < 1 || s.first >= s.maxlen || (s.start != 0 && (s.start < s.first || s.start >= s.maxlen)) {
 		return s, corrupt("journal log starts at %d, first block is %d of %d", s.start, s.first, s.maxlen)
 	}
+	// Admission and compaction budgets need the usable part of the
+	// smallest supported journal, not just a large enough backing inode.
+	if s.maxlen-s.first < journalBlocks-1 {
+		return s, corrupt("journal has only %d usable blocks", s.maxlen-s.first)
+	}
 	if s.compat&^jbd2KnownCompat != 0 || s.incompat&^jbd2KnownIncompat != 0 || s.roCompat != 0 {
 		return s, corrupt("journal uses unsupported features %#x/%#x/%#x", s.compat, s.incompat, s.roCompat)
 	}

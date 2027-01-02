@@ -1,0 +1,24 @@
+gvx visible-skip patch for liburing 2.9 test/regbuf-clone.c.
+
+SPDX-License-Identifier: MIT
+Copyright 2020 Jens Axboe
+The patched source is part of liburing, whose LICENSE file holds the terms.
+
+Silent skip: test_offsets returns T_EXIT_SKIP when the kernel refuses its
+first request with EINVAL, and main then exits 0 without output.
+
+The patched test exits with T_EXIT_SKIP instead, which fails the gate. A
+kernel with offset support in IORING_REGISTER_CLONE_BUFFERS never takes this
+path. Every assertion stays unchanged.
+
+--- a/test/regbuf-clone.c
++++ b/test/regbuf-clone.c
+@@ -633,7 +633,7 @@
+ 
+ 	ret = test_offsets();
+ 	if (ret == T_EXIT_SKIP) {
+-		return T_EXIT_PASS;
++		return T_EXIT_SKIP;
+ 	} else if (ret != T_EXIT_PASS) {
+ 		fprintf(stderr, "test_offset failed\n");
+ 		return T_EXIT_FAIL;

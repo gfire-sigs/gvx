@@ -514,8 +514,19 @@ func (n *node) setExtentsLocked(list []extent) error {
 }
 
 // setExtentsPolicyLocked is setExtentsLocked with an explicit block-allocation
-// policy for new extent tree blocks.
+// policy for new extent tree blocks. Admission is independent of that policy.
 func (n *node) setExtentsPolicyLocked(list []extent, policy allocPolicy) error {
+	held, err := n.reserveTreeLocked(len(list), false)
+	if err != nil {
+		return err
+	}
+	defer n.v.releaseTreeReservation(held)
+	return n.setAdmittedExtentsLocked(list, policy)
+}
+
+// setAdmittedExtentsLocked installs a mapping covered by the caller's journal
+// reservation. The reservation remains charged until markDirty counts the tree.
+func (n *node) setAdmittedExtentsLocked(list []extent, policy allocPolicy) error {
 	alloc := func(goal uint64) (uint64, error) {
 		blk, _, err := n.v.allocBlocksPolicy(goal, 1, policy)
 		return blk, err
@@ -526,6 +537,107 @@ func (n *node) setExtentsPolicyLocked(list []extent, policy allocPolicy) error {
 	}
 	n.commitTreeLocked(u)
 	return nil
+}
+
+// errTreeBudget is transient. Flushing the other admitted trees may make room;
+// changing the allocator policy alone cannot make room in the journal.
+var errTreeBudget = errors.New("ext4lite: extent trees wait for the next flush")
+
+// treeBlocksForExtents counts the external blocks in a canonical tree.
+func treeBlocksForExtents(extents int) int {
+	blocks := 0
+	for extents > rootExtents {
+		extents = (extents + leafExtents - 1) / leafExtents
+		blocks += extents
+	}
+	return blocks
+}
+
+// treeJournalMargin leaves room for an inode image, the superblock and
+// allocation-related metadata when the largest allowable tree is rewritten.
+const treeJournalMargin = 8
+
+// reserveTreeLocked charges the projected extent blocks before changing file
+// data or publishing the tree. The caller holds n.mu and releases the charge
+// after publishing or abandoning the change. Other in-flight writes can
+// increase the dirty count but cannot spend this reservation.
+func (n *node) reserveTreeLocked(extents int, back bool) (int, error) {
+	v := n.v
+	if v.j == nil {
+		return 0, nil
+	}
+	blocks := treeBlocksForExtents(extents)
+	if blocks == 0 {
+		return 0, nil
+	}
+	capacity := v.j.logCapacity()
+	if txnBlocks(blocks+treeJournalMargin+1, 0) > capacity {
+		return 0, linuxerr.ENOSPC
+	}
+
+	v.nodeMu.Lock()
+	defer v.nodeMu.Unlock()
+	extra := blocks - n.countedTree
+	if extra <= 0 {
+		return 0, nil
+	}
+	// The flush may restore the snapshot after a failure. Budget for it
+	// until the flush cannot put those trees back into the dirty set.
+	others := len(v.dirtyNodes)
+	mapped := v.mappedWriters
+	if v.dirtyNodes[n.ino] != nil {
+		others--
+	} else if back {
+		// writeBackAt reserved this inode before entering the data path.
+		mapped--
+	}
+	extra++ // Hold the inode image until the tree is published.
+	// Allow space for inode, xattr, directory and orphan-chain updates
+	// outside the tree. A near-capacity rewrite must not overlap another
+	// writer that has entered the gate but has not published its charges.
+	if blocks >= maxDirtyTree {
+		v.gate.mu.Lock()
+		busy := v.gate.writers > 1
+		v.gate.mu.Unlock()
+		if busy || mapped != 0 || v.snapshotTree != 0 || v.reservedTree != 0 || others > 1 {
+			return 0, errTreeBudget
+		}
+	}
+	if txnBlocks(v.snapshotTree+v.dirtyTree+v.reservedTree+extra+mapped+4*others+treeJournalMargin, 0) > capacity {
+		return 0, errTreeBudget
+	}
+	v.reservedTree += extra
+	return extra, nil
+}
+
+func (v *volume) releaseTreeReservation(held int) {
+	if held != 0 {
+		v.nodeMu.Lock()
+		v.reservedTree -= held
+		v.nodeMu.Unlock()
+	}
+}
+
+// spliceExtentBound bounds the extent count of any mapping that a short
+// write could keep. At the first block of a new prefix extent, the prefix
+// grows by one. In between these points only the old suffix count can fall.
+// The bound need not account for joins, which can only reduce the count.
+func spliceExtentBound(old, next []extent, start, limit uint64) int {
+	first, last := start/blockSize, limit/blockSize
+	i := extentIndexIn(old, uint32(first))
+	prefix := extentIndexIn(next, uint32(first))
+	if prefix < len(next) && uint64(next[prefix].lblk) < first {
+		prefix++
+	}
+	most := max(len(next), prefix+len(old)-i)
+	for ; prefix < len(next) && uint64(next[prefix].lblk) < last; prefix++ {
+		cut := next[prefix].lblk + 1
+		for i < len(old) && old[i].end() <= cut {
+			i++
+		}
+		most = max(most, prefix+1+len(old)-i)
+	}
+	return most
 }
 
 // extentIndexIn returns the index of the first extent of list that ends after
@@ -614,7 +726,7 @@ func removeRange(list []extent, lb0, lb1 uint32) (out, freed []extent) {
 func (n *node) mapListLocked(fresh []extent, lb0, lb1 uint32) []extent {
 	base := make([]extent, 0, len(n.exts)+2)
 	for _, e := range n.exts {
-		if !e.uninit || e.end() <= lb0 || e.lblk >= lb1 {
+		if !e.uninit || lb0 == lb1 || e.end() <= lb0 || e.lblk >= lb1 {
 			base = appendRun(base, e)
 			continue
 		}

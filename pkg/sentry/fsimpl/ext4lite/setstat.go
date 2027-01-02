@@ -95,8 +95,31 @@ func (i *inode) setAtime(mnt *vfs.Mount) {
 		return
 	}
 	defer mnt.EndWrite()
-	now := i.fs.now()
-	i.mutate(func(n *node) { n.atime = now })
+	i.n.touchAtime(i.fs.now())
+}
+
+// touchAtime records a read-side timestamp without enlarging an ordinary
+// metadata transaction. A later ordinary change to the node includes atime.
+func (n *node) touchAtime(now tstamp) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.deleted || n.atime == now {
+		return
+	}
+	n.atime = now
+	if n.dirtyInode {
+		return
+	}
+	v := n.v
+	v.nodeMu.Lock()
+	defer v.nodeMu.Unlock()
+	if _, queued := v.drainingAtimes[n]; queued {
+		return
+	}
+	if v.pendingAtimes == nil {
+		v.pendingAtimes = make(map[*node]struct{})
+	}
+	v.pendingAtimes[n] = struct{}{}
 }
 
 // truncate sets the size of a regular file and trims the mapped-page cache.

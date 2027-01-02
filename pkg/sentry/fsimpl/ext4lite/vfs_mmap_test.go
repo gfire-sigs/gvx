@@ -20,38 +20,33 @@ import (
 	"fmt"
 	"os"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
+	"z.gfire.dev/gvx/pkg/cpuid"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/memutil"
+	"z.gfire.dev/gvx/pkg/sentry/arch"
+	"z.gfire.dev/gvx/pkg/sentry/limits"
 	"z.gfire.dev/gvx/pkg/sentry/memmap"
+	"z.gfire.dev/gvx/pkg/sentry/mm"
 	"z.gfire.dev/gvx/pkg/sentry/pgalloc"
+	"z.gfire.dev/gvx/pkg/sentry/platform"
 	"z.gfire.dev/gvx/pkg/sentry/usage"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/usermem"
 )
 
-// recordingSpace is a memmap.MappingSpace that records invalidations.
-type recordingSpace struct {
-	mu          sync.Mutex
-	invalidated []hostarch.AddrRange
-
-	// onInvalidate runs inside Invalidate, before the call returns. Tests use
-	// it to observe the state of the file cache at that moment.
+type testMappingSpace struct {
+	// onInvalidate observes the state of the file cache during Invalidate.
 	onInvalidate func()
 }
 
-func (s *recordingSpace) Invalidate(ar hostarch.AddrRange, opts memmap.InvalidateOpts) {
-	s.mu.Lock()
-	s.invalidated = append(s.invalidated, ar)
-	hook := s.onInvalidate
-	s.mu.Unlock()
-	if hook != nil {
-		hook()
+func (s *testMappingSpace) Invalidate(hostarch.AddrRange, memmap.InvalidateOpts) {
+	if s.onInvalidate != nil {
+		s.onInvalidate()
 	}
 }
 
@@ -59,7 +54,7 @@ func (s *recordingSpace) Invalidate(ar hostarch.AddrRange, opts memmap.Invalidat
 type mapping struct {
 	e        *env
 	m        memmap.Mappable
-	ms       *recordingSpace
+	ms       *testMappingSpace
 	ar       hostarch.AddrRange
 	id       memmap.MappingIdentity
 	writable bool
@@ -73,7 +68,7 @@ func (e *env) mapFile(fd *vfs.FileDescription, length uint64, writable bool) *ma
 	if err := fd.ConfigureMMap(e.ctx, opts); err != nil {
 		e.t.Fatalf("ConfigureMMap: %v", err)
 	}
-	mp := &mapping{e: e, m: opts.Mappable, ms: &recordingSpace{}, id: opts.MappingIdentity, writable: writable,
+	mp := &mapping{e: e, m: opts.Mappable, ms: &testMappingSpace{}, id: opts.MappingIdentity, writable: writable,
 		ar: hostarch.AddrRange{Start: 0x10000, End: 0x10000 + hostarch.Addr(length)}}
 	if err := mp.m.AddMapping(e.ctx, mp.ms, mp.ar, 0, writable); err != nil {
 		e.t.Fatalf("AddMapping: %v", err)
@@ -693,6 +688,117 @@ func TestTruncateInvalidatesBeforeItReleasesChunkMemory(t *testing.T) {
 		t.Errorf("released %d chunks after truncating to half a chunk, want 2", got)
 	}
 	mp.remove()
+}
+
+// privateCopyPlatform lets the memory manager exercise COW without executing
+// guest code or installing address-space mappings.
+type privateCopyPlatform struct{ platform.Platform }
+
+func (privateCopyPlatform) SupportsAddressSpaceIO() bool  { return false }
+func (privateCopyPlatform) MinUserAddress() hostarch.Addr { return hostarch.Addr(hostarch.PageSize) }
+func (privateCopyPlatform) MaxUserAddress() hostarch.Addr { return 0x0000_7fff_ffff_f000 }
+func (privateCopyPlatform) MapUnit() uint64               { return 0 }
+func (privateCopyPlatform) NewAddressSpace(platform.AddressSpaceOptions) (platform.AddressSpace, error) {
+	return privateCopyAddressSpace{}, nil
+}
+
+type privateCopyAddressSpace struct{ platform.AddressSpace }
+
+func (privateCopyAddressSpace) Release() {}
+
+func (privateCopyAddressSpace) Unmap(hostarch.Addr, uint64) {}
+
+func mapPrivateFile(t *testing.T, e *env, fd *vfs.FileDescription, size uint64) (*mm.MemoryManager, hostarch.Addr) {
+	t.Helper()
+	mem := newTestChunkMemory(t)
+	manager, err := mm.NewMemoryManager(privateCopyPlatform{}, mem.MemoryFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { manager.DecUsers(e.ctx) })
+	if _, err := manager.SetMmapLayout(arch.New(arch.Host), limits.FromContext(e.ctx)); err != nil {
+		t.Fatalf("SetMmapLayout: %v", err)
+	}
+	opts := memmap.MMapOpts{Length: size, Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.ReadWrite}
+	if err := fd.ConfigureMMap(e.ctx, &opts); err != nil {
+		t.Fatalf("ConfigureMMap: %v", err)
+	}
+	defer opts.MappingIdentity.DecRef(e.ctx)
+	addr, err := manager.MMap(e.ctx, opts)
+	if err != nil {
+		t.Fatalf("MMap: %v", err)
+	}
+	return manager, addr
+}
+
+// Linux ext4 discards the whole COW page that straddles a shift offset.
+// Ordinary truncate, by contrast, retains the COW copy of a partial EOF page.
+func TestFileChangesRemovePrivateCopies(t *testing.T) {
+	cpuid.Initialize()
+	page := uint64(hostarch.PageSize)
+	size := 4 * page
+	type testCase struct {
+		name      string
+		mode, off uint64 // mode 0 is truncate.
+		keptPages uint64
+	}
+	cases := []testCase{
+		{"truncate", 0, page, 1},
+		{"truncate-partial-page", 0, page + 1, 2},
+		{"collapse", collapse, page, 1},
+		{"insert", insert, page, 1},
+	}
+	if page > blockSize {
+		cases = append(cases,
+			testCase{"collapse-partial-page", collapse, page + blockSize, 1},
+			testCase{"insert-partial-page", insert, page + blockSize, 1})
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			want := blocksPattern(1, int(size/blockSize))
+			fd := e.fileWith("f", want)
+			manager, addr := mapPrivateFile(t, e, fd, size)
+
+			const privateByte = 0xA5
+			for off := uint64(0); off < size; off += page {
+				if n, err := manager.CopyOut(e.ctx, addr+hostarch.Addr(off), []byte{privateByte}, usermem.IOOpts{}); n != 1 || err != nil {
+					t.Fatalf("private write at %d = (%d, %v)", off, n, err)
+				}
+			}
+
+			if tc.mode == 0 {
+				if err := fd.SetStat(e.ctx, vfs.SetStatOptions{Stat: linux.Statx{Mask: linux.STATX_SIZE, Size: tc.off}}); err != nil {
+					t.Fatalf("truncate: %v", err)
+				}
+				want = want[:tc.off]
+				beyondEOF := addr + hostarch.Addr(tc.keptPages*page)
+				if n, err := manager.CopyIn(e.ctx, beyondEOF, make([]byte, 1), usermem.IOOpts{}); n != 0 || err == nil {
+					t.Errorf("private read wholly beyond EOF = (%d, %v), want an access failure", n, err)
+				}
+			} else {
+				if err := e.allocate(fd, tc.mode, tc.off, blockSize); err != nil {
+					t.Fatal(err)
+				}
+				if tc.mode == collapse {
+					copy(want[tc.off:], want[tc.off+blockSize:])
+					want = want[:size-blockSize]
+				} else {
+					copy(want[tc.off+blockSize:], want[tc.off:])
+					clear(want[tc.off : tc.off+blockSize])
+				}
+			}
+
+			for pg := uint64(0); pg < tc.keptPages; pg++ {
+				want[pg*page] = privateByte
+			}
+			got := make([]byte, len(want))
+			if n, err := manager.CopyIn(e.ctx, addr, got, usermem.IOOpts{}); n != len(got) || err != nil {
+				t.Fatalf("private read after %s = (%d, %v), want %d bytes", tc.name, n, err, len(got))
+			}
+			wantBytes(t, "private mapping after "+tc.name, got, want)
+		})
+	}
 }
 
 func TestChunkMemoryTranslationsSpanChunks(t *testing.T) {

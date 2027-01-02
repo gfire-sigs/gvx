@@ -75,6 +75,11 @@ CI sets some of these variables to select and shape test suites. The others are 
 | `GVX_E2E_BENCH_ONLY` | Comma-separated names of the micro-benchmarks to run. | All | `e2e/microbench_e2e_test.go` |
 | `GVX_E2E_BENCH_IOURING` | `on` or `both` runs the micro-benchmarks with `io_uring` and adds the cases that compare it with plain system calls. | `off` | `e2e/microbench_e2e_test.go` |
 | `GVX_E2E_THROUGHPUT_MIB` | Enables `TestE2ENATThroughput` and sets the transfer size in MiB. | Skip | `e2e/nat_throughput_e2e_test.go` |
+| `GVX_E2E_LIBURING` | `1` runs the liburing conformance gate `TestE2ELiburingConformance`. It then fails without a reachable registry or a working backend. | Skip | `e2e/iouring_liburing_e2e_test.go` |
+| `GVX_E2E_LIBURING_VERSION` | liburing release that the gate builds. | `2.9` | `e2e/iouring_liburing_e2e_test.go` |
+| `GVX_E2E_LIBURING_SHA256` | SHA-256 of the source archive of a release without a profile in `e2e/testdata/liburing`. The gate refuses it for a release with a profile. | Unset | `e2e/iouring_liburing_e2e_test.go` |
+| `GVX_E2E_LIBURING_TESTS` | Comma-separated liburing tests that the gate runs. An unknown name fails the gate. | All built tests | `e2e/iouring_liburing_e2e_test.go` |
+| `GVX_E2E_LIBURING_CACHE_DIR` | Persistent cache directory for the liburing builds. | Directory that lasts for one test run | `e2e/iouring_liburing_build_test.go` |
 | `GVX_E2E_CONFORMANCE` | `1` runs the Sonobuoy conformance tests (15 minutes or longer). | Skip | `e2e/k3s_conformance_e2e_test.go` |
 | `GVX_E2E_CONFORMANCE_FOCUS` | Replaces the focus expression of the Services conformance test. The minimum passed count becomes `1`. | `\[sig-network\] Services.*\[Conformance\]`, at least 10 passed | `e2e/k3s_conformance_e2e_test.go` |
 | `GVX_E2E_CONFORMANCE_PROBE` | Any value starts a pod and node connectivity probe. | No probe | `e2e/k3s_conformance_e2e_test.go` |
@@ -114,6 +119,9 @@ These gates run in `ext/e2e/` and pull images of roughly 1 GB. Consult [`compone
 | `GVX_PROBE_LAYOUT` | Enables the stub layout measurement. The value is the stub count. | Skip | `pkg/sentry/platform/systrap/probe_layout_windows_test.go` |
 | `GVX_PROBE_BRINGUP` | Enables the stub bring-up measurement. The value is the number of requests. | Skip | `pkg/sentry/platform/systrap/probe_bringup_windows_test.go` |
 | `GVX_SLOT_STRESS_SECONDS` | Duration for the Windows `systrap` fast-path slot stress test. A positive value overrides the default. | `3` seconds | `pkg/sentry/platform/systrap/fastisland_reclaim_windows_test.go` |
+| `GVX_IOURING_MATRIX_DUMP` | Directory for one `<mode>.tsv` result table per mode of the `io_uring` off-task matrix. | No dump | `pkg/sentry/syscalls/linux/iouring_offtask_matrix_xplat_test.go` |
+| `GVX_IOURING_MATRIX_KINDS` | Regular expression that selects the file kinds of the off-task matrix. | All kinds | `pkg/sentry/syscalls/linux/iouring_offtask_matrix_xplat_test.go` |
+| `GVX_UPDATE_OFFTASK_FIXTURE` | `1` rewrites the EROFS image of the off-task matrix instead of comparing it. | Compare | `pkg/oci/offtask_fixture_test.go` |
 | `GVX_IOURING_PATH_ROOT` | Parent directory for the temporary directories of the `iouringprobe` path tests. | `os.TempDir()` | `internal/acceptprog/iouringprobe/path.go` |
 | `GVX_GATE_PORT` | Host port forwarded to the guest VNC server during viewer tests. | `5901` | `cmd/gvx-viewer/gate/run.sh`, `cmd/gvx-viewer/gate/android.sh` |
 | `GVX_CACHE_DIR` | Image cache passed to `rungvx -cache-dir` by the viewer tests. | Default `rungvx` cache | `cmd/gvx-viewer/gate/run.sh`, `cmd/gvx-viewer/gate/android.sh` |

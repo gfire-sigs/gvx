@@ -2,6 +2,15 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [Unreleased]
+
+**Resume saved containers and back up important volumes before upgrading.** Older full checkpoints won't load, even without `io_uring`. The named-volume format is unchanged.
+
+Earlier versions could lose files or fail to mount a volume after a crash during a large allocation or deletion. This could happen with a single file larger than about 8 GiB. The fix prevents new damage but cannot recover files already overwritten.
+
+- `ext4lite` keeps the journal until the corresponding metadata reaches disk. Large commits update the allocation bitmaps in stages so a crash cannot leave the filesystem pointing to blocks marked free. If a repair is interrupted, the next writable mount can retry it.
+- After a guest truncates a file on a named volume or host share, accessing a private mapping beyond the last page raises `SIGBUS` instead of returning stale data. Inserting or collapsing a file range on a volume also invalidates private copies of the moved pages.
+
 ## [v0.46.10032026123100] - 2027-01-01
 
 This release tracks gVisor `release-20261231.0`.

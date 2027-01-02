@@ -69,6 +69,9 @@ type volume struct {
 	// adds to the inode table. createJournal sets it.
 	journalInode        inodeImage
 	pendingJournalInode bool
+	// release is the last step of a large plan that a failure interrupted.
+	// flushMu protects it.
+	release *pendingRelease
 	// revokePending lists the blocks that the guest freed since the last
 	// snapshot and that a transaction of the current log can hold as metadata.
 	// inflight holds the blocks of the transaction that is being written.
@@ -137,10 +140,19 @@ type volume struct {
 	// no migration runs. Only the holder of v.mu writes it.
 	migOn atomic.Bool
 
-	// nodeMu protects nodes and dirtyNodes.
-	nodeMu     sync.Mutex
-	nodes      map[uint32]*node
-	dirtyNodes map[uint32]*node
+	// nodeMu protects the node cache, deferred metadata and tree budgets.
+	nodeMu          sync.Mutex
+	nodes           map[uint32]*node
+	dirtyNodes      map[uint32]*node
+	pendingOrphans  map[*node]struct{}
+	drainingOrphans map[*node]struct{}
+	pendingAtimes   map[*node]struct{}
+	drainingAtimes  map[*node]struct{}
+	// A failed snapshot must still fit alongside changes made during I/O.
+	dirtyTree     int
+	reservedTree  int
+	snapshotTree  int
+	mappedWriters int
 }
 
 // blocksCountLocked returns the size of the volume in blocks.
@@ -335,10 +347,14 @@ func openVolume(hf hostFile, opts volumeOptions) (*volume, error) {
 	// A volume with a journal is consistent after a replay. A volume without a
 	// journal, or one that an unknown writer left unclean, needs the repair.
 	unclean := v.state&stateValid == 0 && !recovered
-	if v.state&stateError != 0 || unclean {
+	repair := v.state&stateError != 0 || unclean
+	if repair {
 		if err := v.fsckLite(); err != nil {
 			return nil, err
 		}
+	}
+	if err := v.reclaimLeakedBlocks(); err != nil {
+		return nil, err
 	}
 	root, err := v.getNode(rootIno)
 	if err != nil {
@@ -364,8 +380,27 @@ func openVolume(hf hostFile, opts volumeOptions) (*volume, error) {
 		v.deferredOrphanCleanup = true
 		return v, nil
 	}
+	repairJournal := repair && v.j != nil
+	if repairJournal {
+		// An empty log counts as recovery once its session header reaches
+		// disk. Make the repair marker durable first, even for an image
+		// that originally lacked only the valid bit.
+		v.state |= stateError
+		if err := v.writeSuperblockNow(); err != nil {
+			return nil, err
+		}
+	}
 	if err := v.ensureSessionStartedLocked(); err != nil {
 		return nil, err
+	}
+	if repairJournal {
+		// Commit the cleared marker with the repaired tree. In particular,
+		// an extent leaf and its directory inode must change together.
+		v.state &^= stateError
+		v.sbDirty = true
+		if err := v.flushLocked(); err != nil {
+			return nil, err
+		}
 	}
 	// A crash can leave inodes that a guest unlinked and still held open.
 	cleaned, err := v.cleanOrphans()
@@ -528,7 +563,12 @@ func (v *volume) loadGroups(n uint32, freshFormatted bool) error {
 				g.punched = &p
 			}
 		}
-		g.desc.freeBlocks = blocksPerGroup - g.blocks.count()
+		free := blocksPerGroup - g.blocks.count()
+		if g.desc.freeBlocks != free && !v.readOnly {
+			// A crash in the last step of a large plan leaves an old count.
+			g.dirty = true
+		}
+		g.desc.freeBlocks = free
 		g.desc.freeInodes = inodesPerGroup - g.inodes.count()
 		v.groups[gi] = g
 		v.freeBlocksTotal += uint64(g.desc.freeBlocks)

@@ -75,6 +75,8 @@ var probeModes = map[string]probeMode{
 	"checkpoint-two-rings":           {run: plainMode(runCheckpointTwoRings)},
 	"checkpoint-sqpoll-fresh":        {run: plainMode(runCheckpointSQPollFresh)},
 	"checkpoint-fifo-create-worker":  {run: plainMode(runCheckpointFIFOCreateWorker)},
+	"checkpoint-armed":               {run: plainMode(runCheckpointArmed)},
+	"checkpoint-fifo-worker":         {run: plainMode(runCheckpointFIFOWorker)},
 	"checkpoint-net-armed":           {run: plainMode(runCheckpointNetArmed)},
 	"checkpoint-wait-ops":            {run: plainMode(runCheckpointWaitOps)},
 	"pause-linked-write":             {run: plainMode(runPauseLinkedWrite)},

@@ -1,0 +1,75 @@
+gvx required-subcase variant of liburing 2.9 test/send-zerocopy.c.
+
+SPDX-License-Identifier: MIT
+Copyright 2020 Jens Axboe
+The patched source is part of liburing, whose LICENSE file holds the terms.
+
+Non-io_uring cause: pkg/tcpip/transport/internal/network rejects UDP
+MSG_MORE with EINVAL (plain sendto(2) shows it).
+The base test send-zerocopy stays an expected failure for this cause,
+which stops its later subcases. The gate copies test/send-zerocopy.c to
+test/send-zerocopy-gvx-sub.c, applies this patch, and requires
+send-zerocopy-gvx-sub to pass.
+
+A plain-syscall probe detects the cause. Only when the probe reports it,
+the variant prints a "gvx-skip:" line and skips the UDP cork cases of
+test_inet_send. The skip also drops the mix_register cases, because
+test_inet_send sets mix_register only together with cork. Every other
+subcase and assertion stays unchanged, including every IPv6 case.
+Skip paths: 1. Each path prints one "gvx-skip:" line.
+
+--- a/test/send-zerocopy-gvx-sub.c
++++ b/test/send-zerocopy-gvx-sub.c
+@@ -253,6 +253,32 @@
+ 	}
+ 
+ 	return T_EXIT_PASS;
++}
++
++static int gvx_no_udp_cork;
++
++/* gvx: return 1 when a plain UDP sendto(2) with MSG_MORE fails with EINVAL. */
++static int gvx_udp_more_rejected(void)
++{
++	struct sockaddr_in sa = { };
++	socklen_t len = sizeof(sa);
++	char c = 0;
++	int fd, ret;
++
++	fd = socket(AF_INET, SOCK_DGRAM, 0);
++	if (fd < 0)
++		return 0;
++	sa.sin_family = AF_INET;
++	sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++	if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) ||
++	    getsockname(fd, (struct sockaddr *)&sa, &len)) {
++		close(fd);
++		return 0;
++	}
++	ret = sendto(fd, &c, 1, MSG_MORE, (struct sockaddr *)&sa, sizeof(sa));
++	ret = ret < 0 && errno == EINVAL;
++	close(fd);
++	return ret;
+ }
+ 
+ static int create_socketpair_ip(struct sockaddr_storage *addr,
+@@ -632,6 +658,8 @@
+ 			}
+ 			if (tcp && (conf.cork || conf.addr))
+ 				continue;
++			if (!tcp && conf.cork && gvx_no_udp_cork)
++				continue;
+ 			if (conf.mix_register && (!conf.cork || conf.fixed_buf))
+ 				continue;
+ 			if (!client_connect && conf.addr == NULL)
+@@ -918,6 +946,10 @@
+ 		return T_EXIT_SKIP;
+ 	}
+ 
++	gvx_no_udp_cork = gvx_udp_more_rejected();
++	if (gvx_no_udp_cork)
++		printf("gvx-skip: non-io_uring cause (UDP MSG_MORE returns EINVAL): UDP cork test_inet_send cases\n");
++
+ 	page_sz = sysconf(_SC_PAGESIZE);
+ 
+ 	len = LARGE_BUF_SIZE;

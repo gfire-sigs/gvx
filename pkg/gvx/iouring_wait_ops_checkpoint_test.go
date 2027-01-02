@@ -167,12 +167,22 @@ func TestIOUringArmedWaitOpsReadyBetweenQuiesceAndSave(t *testing.T) {
 		t.Fatalf("QuiesceForSave: %v", err)
 	}
 	armed.makeReady(t, h)
+	restored := saveQuiescedAndRestore(t, h, name)
+	expectReady(t, h, *armed.ring, "resumed kernel")
+	expectReady(t, restored, *armed.ring, "restored kernel")
+}
+
+// saveQuiescedAndRestore saves h after QuiesceForSave, resumes h, and returns a
+// kernel that it restored from the saved state.
+func saveQuiescedAndRestore(t *testing.T, h *ckptTaskHarness, name string) *ckptTaskHarness {
+	t.Helper()
+	sctx := h.k.SupervisorContext()
 	h.k.Pause()
-	var stateBuf, pagesMetaBuf, pagesBuf bufWriteCloser
+	var state, pagesMeta, pages bufWriteCloser
 	err := h.k.ReceiveTaskStatesChecked()
 	if err == nil {
-		pages := stateio.NewIOWriter(&pagesBuf, 256<<10, 64, 4)
-		err = h.k.SaveTo(sctx, &stateBuf, &pagesMetaBuf, pages, true, true, nil, vfs.PrepareSaveOptions{}, nil)
+		w := stateio.NewIOWriter(&pages, 256<<10, 64, 4)
+		err = h.k.SaveTo(sctx, &state, &pagesMeta, w, true, true, nil, vfs.PrepareSaveOptions{}, nil)
 	}
 	h.k.BeforeResume(sctx)
 	iouring.ResumeAfterSave(h.k)
@@ -181,8 +191,5 @@ func TestIOUringArmedWaitOpsReadyBetweenQuiesceAndSave(t *testing.T) {
 	if err != nil {
 		t.Fatalf("save: %v", err)
 	}
-	expectReady(t, h, *armed.ring, "resumed kernel")
-
-	restored := restoreCkptTestKernel(t, name, stateBuf.Bytes(), pagesMetaBuf.Bytes(), pagesBuf.Bytes())
-	expectReady(t, restored, *armed.ring, "restored kernel")
+	return restoreCkptTestKernel(t, name, state.Bytes(), pagesMeta.Bytes(), pages.Bytes())
 }

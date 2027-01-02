@@ -1,0 +1,59 @@
+# Expected outcomes of liburing 2.9 with the patch set of this directory. Every
+# other test must exit 0.
+#
+# A line has one of these forms. "@<arch>" behind a test name limits the line to
+# that host architecture.
+#
+#   fail <test> <exit code> "<output>" <reason>
+#   hang <test> <reason>
+#   skip <test> <reason>
+#   note <test> "<output>" <reason>
+#
+# "fail" pins the exit code and a part of the output, so that a crash or an
+# earlier failure does not count. "note" lists output of a passing test, and
+# every other output line of a passing test fails the gate. An entry that no
+# longer occurs fails the gate too.
+# A reason names a decision or divergence of docs/components/io-uring.md
+# Section 11.7, a cause outside gvx io_uring, or a defect of the liburing
+# release. Engine defects do not belong in this file.
+
+# IORING_SETUP_IOPOLL is refused (Section 11.7).
+fail 500f9fbadef8 1 "ring setup failed" The only ring uses IORING_SETUP_IOPOLL.
+fail iopoll 1 "ring create failed: -22" Every ring uses IORING_SETUP_IOPOLL.
+fail iopoll-overflow 1 "ring create failed: -22" The only ring uses IORING_SETUP_IOPOLL.
+
+# Causes outside io_uring that stop a program early. The variant <test>-gvx-sub
+# runs the later subcases of the first two.
+fail connect-rep 1 "Connect got -103" A second connect(2) on a TCP socket after ECONNREFUSED returns ECONNABORTED in pkg/tcpip, also without io_uring.
+fail send-zerocopy 1 "send failed fixed buf 0, conn 0, addr 1, cork 1" pkg/tcpip refuses UDP MSG_MORE with EINVAL, also in plain sendto(2).
+fail socket-getsetsock-cmd 134 "run_get_peername: 148" netstack has no SO_PEERNAME, so the plain getsockopt(2) before the first request fails. Every later subcase needs the refused IORING_OP_URING_CMD.
+
+# Refused features (Section 11.7) that the test accepts as missing.
+skip accept-non-empty IORING_FEAT_RECVSEND_BUNDLE is not advertised.
+skip buf-ring-nommap IORING_SETUP_NO_MMAP is refused.
+skip init-mem IORING_SETUP_NO_MMAP is refused.
+skip min-timeout IORING_FEAT_MIN_TIMEOUT is not advertised.
+skip min-timeout-wait IORING_FEAT_MIN_TIMEOUT is not advertised.
+skip no-mmap-inval IORING_SETUP_NO_MMAP is refused.
+skip read-inc-file IOU_PBUF_RING_INC is refused.
+skip recvsend_bundle IORING_FEAT_RECVSEND_BUNDLE is not advertised.
+skip recvsend_bundle-inc IOU_PBUF_RING_INC is refused.
+skip reg-fd-only IORING_SETUP_REGISTERED_FD_ONLY and IORING_SETUP_NO_MMAP are refused.
+skip socket-io-cmd IORING_OP_URING_CMD is refused.
+note reg-wait "regions are not supported, skip" IORING_REGISTER_MEM_REGION is refused, and main then returns, so the test covers only this refusal.
+
+# Tests that need a device, a kernel facility, or an argument.
+skip cmd-discard The test needs a block device as its argument, and IORING_OP_URING_CMD is refused.
+skip double-poll-crash@arm64 The test runs only on x86.
+skip fc2a85cb02ef The guest has no failslab fault injection.
+skip fsnotify fanotify_init(2) returns ENOSYS in gVisor.
+skip io_uring_passthrough The test needs an NVMe device as its argument, and IORING_OP_URING_CMD is refused.
+skip napi-test The test needs network namespaces and test/napi-test.sh, and NAPI is refused.
+skip read-mshot-stdin The test reads standard input only with the argument "stdin", which no liburing script passes.
+skip ring-leak SCM_RIGHTS refuses an io_uring descriptor with EINVAL, as Linux does (net/core/scm.c).
+skip uring_cmd_ublk The guest has no ublk driver.
+skip wq-aff The test looks for iou-wrk and iou-sqp threads in /proc, but the engine runs workers and pollers as goroutines.
+
+# Output of a test that runs completely.
+note stdout "This is a pipe test" The test writes this line to standard output.
+note stdout "This is a fixed pipe test" The test writes this line to standard output.
