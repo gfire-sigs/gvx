@@ -71,8 +71,23 @@ func liburingTestdata() fs.FS {
 }
 
 // liburingGuestScript runs $1 in /tmp. sqpoll-exec and timeout look for
-// exec-target.t in the working directory and open it for writing.
-const liburingGuestScript = `cd /tmp && cp /workspace/bin/exec-target.t . && exec "$1"`
+// exec-target.t in the working directory and open it for writing. When $2
+// names a start marker, a child observes the shell's PID across exec and
+// writes the marker only after the kernel installs the test executable.
+const liburingGuestScript = `cd /tmp && cp /workspace/bin/exec-target.t . || exit $?
+if [ -n "$2" ]; then
+  parent=$$
+  (
+    while [ -d "/proc/$parent" ]; do
+      if [ "$(readlink "/proc/$parent/exe" 2>/dev/null)" = "$1" ]; then
+        printf '\n%s\n' "$2" >&2
+        exit
+      fi
+      sleep 0.05
+    done
+  ) &
+fi
+exec "$1"`
 
 // runLiburingTest runs one test program from buildDir in its own sandbox.
 func runLiburingTest(t *testing.T, plat gvx.PlatformType, prof liburingProfile, buildDir, name string) liburingRun {
@@ -82,6 +97,10 @@ func runLiburingTest(t *testing.T, plat gvx.PlatformType, prof liburingProfile, 
 	ctx, cancel := context.WithTimeout(t.Context(), prof.timeout(name))
 	defer cancel()
 
+	startMarker := ""
+	if prof.expect[name].end == liburingEndHang {
+		startMarker = liburingStartMarker
+	}
 	var outBuf, errBuf bytes.Buffer
 	sb, err := gvx.New(ctx, gvx.Config{
 		Platform:            plat,
@@ -89,7 +108,7 @@ func runLiburingTest(t *testing.T, plat gvx.PlatformType, prof liburingProfile, 
 		OCIImage:            liburingGuestImage,
 		OCICacheDir:         sharedCacheDir(t),
 		WorkspacePath:       buildDir,
-		Argv:                []string{"/bin/sh", "-c", liburingGuestScript, "sh", "/workspace/bin/" + name + ".t"},
+		Argv:                []string{"/bin/sh", "-c", liburingGuestScript, "sh", "/workspace/bin/" + name + ".t", startMarker},
 		Envv:                []string{"PATH=/workspace/tools:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LD_LIBRARY_PATH=/workspace/lib", "TMPDIR=/tmp", "HOME=/tmp"},
 		IOUring:             gvx.IOUringConfig{Enabled: true, Limits: liburingLimitOverrides[name]},
 		Stdout:              &outBuf,
@@ -120,7 +139,7 @@ func runLiburingTest(t *testing.T, plat gvx.PlatformType, prof liburingProfile, 
 		run.err = errors.Join(run.err, fmt.Errorf("sandbox close hung for more than %s", liburingCloseWatchdog))
 		return run
 	}
-	run.stdout, run.stderr = outBuf.String(), errBuf.String()
+	run.captureOutput(outBuf.String(), errBuf.String())
 	return run
 }
 

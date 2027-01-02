@@ -277,9 +277,10 @@ func TestLiburingClassification(t *testing.T) {
 		{"expected failure hangs", liburingRun{name: "iopoll", timedOut: true}, liburingUnexpected},
 		{"expected failure without a sandbox", liburingRun{name: "iopoll", err: sandboxErr}, liburingUnexpected},
 
-		{"expected hang", liburingRun{name: "race", timedOut: true}, liburingExpectedFail},
+		{"expected hang", liburingRun{name: "race", timedOut: true, started: true}, liburingExpectedFail},
+		{"expected hang with only a startup timeout", liburingRun{name: "race", timedOut: true}, liburingUnexpected},
 		{"expected hang without a sandbox", liburingRun{name: "race", err: sandboxErr}, liburingUnexpected},
-		{"expected hang with a close failure", liburingRun{name: "race", timedOut: true, err: sandboxErr}, liburingUnexpected},
+		{"expected hang with a close failure", liburingRun{name: "race", timedOut: true, started: true, err: sandboxErr}, liburingUnexpected},
 		{"expected hang passes", liburingRun{name: "race"}, liburingUnexpected},
 		{"expected hang fails", liburingRun{name: "race", exitCode: 1}, liburingUnexpected},
 
@@ -294,6 +295,31 @@ func TestLiburingClassification(t *testing.T) {
 		}
 		if (got.reason == "") != (got.outcome == liburingPass) {
 			t.Errorf("%s: outcome %d has reason %q", c.why, got.outcome, got.reason)
+		}
+	}
+}
+
+func TestLiburingHangStartEvidence(t *testing.T) {
+	prof := liburingProfile{expect: map[string]liburingExpectation{
+		"race": {end: liburingEndHang, reason: "hangs"},
+	}}
+	const guestOutput = "guest diagnostic: " + liburingStartMarker + "\n"
+	for _, tc := range []struct {
+		stderr string
+		want   liburingOutcome
+	}{
+		{guestOutput, liburingUnexpected},
+		{"\n" + liburingStartMarker, liburingUnexpected},
+		{guestOutput + "\n" + liburingStartMarker + "\n", liburingExpectedFail},
+	} {
+		run := liburingRun{name: "race", timedOut: true}
+		run.captureOutput(guestOutput, tc.stderr)
+		got := prof.classify(run)
+		if got.outcome != tc.want {
+			t.Errorf("stderr %q: outcome %d (%s), want %d", tc.stderr, got.outcome, got.reason, tc.want)
+		}
+		if tc.want == liburingExpectedFail && got.stderr != guestOutput {
+			t.Errorf("stderr after removing the start marker = %q, want %q", got.stderr, guestOutput)
 		}
 	}
 }
@@ -584,6 +610,8 @@ func TestLiburingPatchValidationRejects(t *testing.T) {
 		{"variant base skips", "iopoll-gvx-sub.patch", variant + diff("iopoll-gvx-sub", true)},
 		{"backport of a variant", "poll-gvx-sub.patch", backport + diff("poll-gvx-sub", false)},
 		{"backport skips a subcase", "link.patch", backport + diff("link", true)},
+		{"backport declares and marks a skip", "link.patch", backport + "Skip paths: 1.\n\n" + diff("link", true)},
+		{"backport declares zero skips", "link.patch", backport + "Skip paths: 0.\n\n" + diff("link", false)},
 		{"backport names a short commit", "link.patch", strings.Replace(backport, commit, commit[:12], 1) + diff("link", false)},
 		{"visible skip changes other code", "link.patch", silent + diff("link", false)},
 		{"visible skip hides a skip", "link.patch", silent + strings.NewReplacer("PASS", "SKIP", "SKIP", "PASS").Replace(visible)},

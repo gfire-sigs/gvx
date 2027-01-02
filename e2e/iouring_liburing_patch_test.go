@@ -131,11 +131,15 @@ func validateLiburingPatch(p liburingPatch, expect map[string]liburingExpectatio
 		errs = append(errs, fmt.Errorf("%s: header must name the refused feature and its Section 11.7 row, the upstream fix, or the silent skip", p.name))
 	}
 
-	switch declared, markers := liburingPatchSkipPaths(header), len(p.markers()); {
-	case needsSkipPaths && declared == 0:
+	count, declared := liburingPatchSkipPaths(header)
+	markers := len(p.markers())
+	switch {
+	case !needsSkipPaths && (declared || markers != 0):
+		errs = append(errs, fmt.Errorf("%s: this patch may not declare skip paths or add %q lines", p.name, liburingSkipMarker))
+	case needsSkipPaths && count == 0:
 		errs = append(errs, fmt.Errorf("%s: header must declare \"Skip paths: N\" with N > 0", p.name))
-	case markers != declared:
-		errs = append(errs, fmt.Errorf("%s: adds %d %q lines, header declares %d skip paths", p.name, markers, liburingSkipMarker, declared))
+	case markers != count:
+		errs = append(errs, fmt.Errorf("%s: adds %d %q lines, header declares %d skip paths", p.name, markers, liburingSkipMarker, count))
 	}
 	return errs
 }
@@ -162,19 +166,20 @@ func validateLiburingVisibleSkip(p liburingPatch, diff string) []error {
 }
 
 // liburingPatchSkipPaths returns the positive N of a "Skip paths: N" header
-// line, or 0 when the header declares none.
-func liburingPatchSkipPaths(header string) int {
+// line, or 0 if none is valid, and reports whether any such line exists.
+func liburingPatchSkipPaths(header string) (count int, declared bool) {
 	for line := range strings.SplitSeq(header, "\n") {
 		rest, ok := strings.CutPrefix(strings.TrimSpace(line), "Skip paths:")
 		if !ok {
 			continue
 		}
-		count, _, _ := strings.Cut(strings.TrimSpace(rest), " ")
-		if n, err := strconv.Atoi(strings.TrimSuffix(count, ".")); err == nil && n > 0 {
-			return n
+		declared = true
+		value, _, _ := strings.Cut(strings.TrimSpace(rest), " ")
+		if n, err := strconv.Atoi(strings.TrimSuffix(value, ".")); err == nil && n > 0 {
+			return n, true
 		}
 	}
-	return 0
+	return 0, declared
 }
 
 // validateLiburingPatchDiff verifies that diff edits only the source of the

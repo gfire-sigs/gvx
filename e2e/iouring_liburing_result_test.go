@@ -43,15 +43,27 @@ const (
 	liburingEndSkip liburingEnd = "skip"
 )
 
+const liburingStartMarker = "gvx-liburing-started"
+
 // liburingRun is the raw outcome of one test program in its own sandbox.
 type liburingRun struct {
 	name     string
 	exitCode int
-	timedOut bool  // The program was still running at its timeout.
+	timedOut bool  // The sandbox run reached its deadline.
+	started  bool  // The guest launcher observed exec of the test binary.
 	err      error // Sandbox failure; a nonzero guest exit is not an error.
 	stdout   string
 	stderr   string
 	duration time.Duration
+}
+
+// captureOutput removes the launcher's start marker from the test's output.
+func (r *liburingRun) captureOutput(stdout, stderr string) {
+	r.stdout, r.stderr = stdout, stderr
+	if before, after, ok := strings.Cut(stderr, "\n"+liburingStartMarker+"\n"); ok {
+		r.started = true
+		r.stderr = before + after
+	}
 }
 
 // end returns how the program ended.
@@ -98,6 +110,9 @@ func (p liburingProfile) judge(run liburingRun) (liburingOutcome, string) {
 	}
 	observed := run.end()
 	exp, listed := p.expect[run.name]
+	if observed == liburingEndHang && exp.end == liburingEndHang && !run.started {
+		return liburingUnexpected, "the sandbox reached its deadline without evidence that the test started"
+	}
 	switch {
 	case !listed && observed == liburingEndPass:
 		return p.judgePass(run)
