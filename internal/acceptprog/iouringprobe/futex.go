@@ -19,6 +19,7 @@ package main
 import (
 	"fmt"
 	"runtime"
+	"sync/atomic"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -73,6 +74,19 @@ func futexWakeAll(word *uint32, want int) error {
 	n, _, errno := unix.Syscall6(unix.SYS_FUTEX, uintptr(unsafe.Pointer(word)), futexWakePrivate, 10, 0, 0, 0)
 	if errno != 0 || int(n) != want {
 		return fmt.Errorf("futex(FUTEX_WAKE) = (%d, %w), want (%d, 0)", n, errno, want)
+	}
+	return nil
+}
+
+// wakeRestoredFutex changes word and wakes its waiter, a request that waited on
+// word at a checkpoint. The engine arms such a request again after the guest
+// resumes, so the wake can find no waiter. The changed word then completes the
+// request. Only its CQE proves the result.
+func wakeRestoredFutex(word *uint32) error {
+	atomic.StoreUint32(word, 1)
+	n, _, errno := unix.Syscall6(unix.SYS_FUTEX, uintptr(unsafe.Pointer(word)), futexWakePrivate, 10, 0, 0, 0)
+	if errno != 0 || n > 1 {
+		return fmt.Errorf("futex(FUTEX_WAKE) = (%d, %w), want (0 or 1, 0)", n, errno)
 	}
 	return nil
 }

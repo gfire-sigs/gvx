@@ -4,3 +4,6 @@
 ext/workers/gpu-renderer/gvx_gpu_protocol.h text eol=lf
 ext/workers/gpu-renderer/licenses/*.txt text eol=lf
 ext/workers/gpu-renderer/third_party.lock text eol=lf
+# Gate data for liburing: a CR in a checked-out patch would break path checks
+# and patch(1) context lines.
+e2e/testdata/liburing/** text eol=lf

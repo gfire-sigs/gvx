@@ -115,6 +115,13 @@ func (p *auPages) punchHole(off, length int64) {
 	}
 	first := (off + auPage - 1) / auPage
 	last := end / auPage
+	if last-first > int64(len(p.pages)) {
+		// The image is sparse, so it has fewer pages than the hole.
+		maps.DeleteFunc(p.pages, func(idx int64, _ *[auPage]byte) bool {
+			return first <= idx && idx < last
+		})
+		return
+	}
 	for idx := first; idx < last; idx++ {
 		delete(p.pages, idx)
 	}
@@ -150,6 +157,15 @@ type auOp struct {
 func (op *auOp) apply(p *auPages) {
 	switch op.kind {
 	case auWrite:
+		// The log owns immutable bytes and auPages replaces pages on write.
+		// Share complete pages instead of copying a journal for each crash.
+		if op.off%auPage == 0 && len(op.data)%auPage == 0 {
+			for i := 0; i < len(op.data); i += auPage {
+				p.pages[(op.off+int64(i))/auPage] = (*[auPage]byte)(op.data[i:])
+			}
+			p.ensure(op.off + int64(len(op.data)))
+			return
+		}
 		p.writeAt(op.data, op.off)
 	case auEnsure:
 		p.ensure(op.size)

@@ -54,7 +54,17 @@ Inode `8` reserves a 1,024-block (4 MiB) big-endian JBD2 journal in group `0` ru
 4. Write home blocks asynchronously; the next commit, file data flush, or journal wrap makes them durable.
 5. Keep freed blocks in `heldBlocks` until the freeing commit is durable, and link unlinked open inodes into `s_last_orphan`.
 
-`fsync`, `fdatasync`, `sync`, and `O_SYNC`/`O_DSYNC` flush immediately; a background worker commits every 5 seconds or 96 dirty nodes. A commit takes every dirty node of the volume, so calls that wait for the flush of another call share the next host flush. Legacy unjournaled images upgrade at writable mount when group `0` has 1,024 free blocks, or else use ordered writes and `fsckLite`.
+A commit that changes many groups, such as the delete of a file above about 8 GiB, can exceed the journal. It first leaves out the unchanged blocks. If it still does not fit, it runs in three steps, and the block bitmaps on disk always cover every block that the tree uses:
+
+1. Commit the block bitmaps with the new blocks set and the freed blocks still set.
+2. Commit inodes, extent blocks, directories, inode bitmaps, and the superblock in one transaction.
+3. Commit the final bitmaps and free counts. Only then can the freed blocks be reused.
+
+A crash between steps can leave unused blocks marked as used. If the bitmaps count fewer free blocks than the superblock, a writable mount checks which blocks still have owners before reclaiming space. When `fsckLite` repairs a journaled volume, it keeps the error flag on disk until the repaired tree commits. A second crash then triggers another repair or replays the completed one.
+
+The second step must fit in one transaction. A change to a very fragmented file may return `ENOSPC` even with free data blocks if the extent tree alone needs more journal space than the volume provides. An oversized transaction fails rather than publishing a partial tree.
+
+`fsync`, `fdatasync`, `sync`, and `O_SYNC`/`O_DSYNC` flush immediately. A background worker commits every 5 seconds. With the default journal, a write first triggers a flush at 96 dirty nodes or 512 dirty extent blocks. Access times and unlinked files awaiting final cleanup can span several batches. Legacy images without a journal upgrade on a writable mount when group `0` has 1,024 free blocks. Otherwise they use ordered writes and `fsckLite`.
 
 ### 2.4 Shared Locks, Overlays, Block Statistics, and Validation
 
@@ -91,6 +101,6 @@ Consult [`../compatibility.md`](../compatibility.md) for host-wide limits; the i
 | `mkfs.go`, `ondisk.go`, `geometry.go`, `open.go`, `volume.go`, `volume_api.go` | Image creation, superblock and `meta_bg` geometry, lock probing, mount API. |
 | `alloc.go`, `bitmap.go`, `extent.go`, `data.go`, `regular_file.go`, `mmap.go`, `fallocate.go` | Block/inode allocator, extent tree, `chunkcache` `mmap`, `fallocate`, `RWF_*` I/O. |
 | `dir.go`, `directory.go`, `dentry.go`, `node.go`, `symlink.go`, `special.go`, `tmpfile.go`, `orphan.go`, `xattr*.go` | VFS2 directory and inode operations, `O_TMPFILE`, orphan list, xattrs. |
-| `jbd2.go`, `journal.go`, `flush.go`, `flusher.go`, `gate.go`, `fsck.go` | Ordered JBD2 journal, atomic flush gate, replay, and `fsckLite` repair. |
+| `jbd2.go`, `journal.go`, `flush.go`, `large_plan.go`, `flusher.go`, `gate.go`, `fsck.go` | Ordered JBD2 journal, atomic flush gate, replay, and `fsckLite` repair. |
 | `storage*.go`, `compact.go`, `trim.go`, `hostfile.go`, `blockstats.go`, `save_restore.go` | OS storage tiers, tail compaction, hole punching, block counters, checkpointing. |
 | Tests | `pkg/sentry/fsimpl/ext4lite/*_test.go`, `e2e/volume*_e2e_test.go`, `e2e/root_volume_e2e_test.go`, `e2e/overlay_upper_e2e_test.go`, `scripts/pjdfstest`. |

@@ -205,6 +205,25 @@ func (n *node) writeBackAt(p []byte, off int64) (int, error) {
 	// triggers it, so it enters the gate itself. The gate accepts a nested entry.
 	n.v.gate.enterInner()
 	defer n.v.gate.exit()
+	v := n.v
+	v.nodeMu.Lock()
+	fresh := v.dirtyNodes[n.ino] == nil
+	if fresh {
+		// Even an overwrite of initialized data needs an inode image.
+		if v.dirtyTree+v.reservedTree >= maxDirtyTree || len(v.dirtyNodes)+v.mappedWriters >= v.dirtyNodeLimit() {
+			v.nodeMu.Unlock()
+			return 0, errTreeBudget
+		}
+		v.mappedWriters++
+	}
+	v.nodeMu.Unlock()
+	if fresh {
+		defer func() {
+			v.nodeMu.Lock()
+			v.mappedWriters--
+			v.nodeMu.Unlock()
+		}()
+	}
 	return n.writeRange(p, off, true, allocGrowHeld)
 }
 
@@ -274,15 +293,23 @@ func (n *node) writeOnce(p []byte, off int64, back bool, policy allocPolicy) (in
 			p = p[:end-uint64(off)]
 		}
 	}
-	return n.writeExtentsLocked(p, uint64(off), end, policy)
+	return n.writeExtentsLocked(p, uint64(off), end, policy, back)
 }
 
 // writeExtentsLocked writes p, which ends at end, through the mapping of an
 // extent node. It plans the mapping of the write, writes the data, and then
 // installs the blocks that the data fills. A failed host write keeps only the
 // blocks that it filled. The caller holds n.mu for writing.
-func (n *node) writeExtentsLocked(p []byte, off, end uint64, policy allocPolicy) (int, error) {
+func (n *node) writeExtentsLocked(p []byte, off, end uint64, policy allocPolicy, back bool) (int, error) {
 	plan := n.planPolicyLocked(off, end, false, policy)
+	mappingChanged := !sameExtents(plan.list, n.exts)
+	if mappingChanged {
+		held, err := n.reserveTreeLocked(spliceExtentBound(n.exts, plan.list, off, plan.limit), back)
+		if err != nil {
+			return 0, joinCleanup(err, n.v.freeRunsFrom(plan.fresh, 0))
+		}
+		defer n.v.releaseTreeReservation(held)
+	}
 	var done uint64
 	var werr error
 	if plan.limit > off {
@@ -297,7 +324,9 @@ func (n *node) writeExtentsLocked(p []byte, off, end uint64, policy allocPolicy)
 	final := plan.list
 	if cause != nil {
 		keep, reported = cutAfterFailure(plan.fresh, off, done)
-		final = spliceMapping(n.exts, plan.list, keep)
+		if mappingChanged {
+			final = spliceMapping(n.exts, plan.list, keep)
+		}
 		// A short write can leave the only free metadata block reserved
 		// for data that never reached disk. Return that suffix first.
 		if err := n.v.freeRunsFrom(plan.fresh, keep); err != nil {
@@ -306,7 +335,7 @@ func (n *node) writeExtentsLocked(p []byte, off, end uint64, policy allocPolicy)
 		plan.fresh = prefixRuns(plan.fresh, keep)
 	}
 	changed := !sameExtents(final, n.exts)
-	if err := n.installMappingPolicyLocked(final, plan.fresh, keep, policy); err != nil {
+	if err := n.installAdmittedMappingLocked(final, plan.fresh, keep, policy); err != nil {
 		if cause == nil {
 			return 0, err
 		}
@@ -391,7 +420,19 @@ func (n *node) installMappingPolicyLocked(final, fresh []extent, keep uint64, po
 	if sameExtents(final, n.exts) {
 		return n.v.freeRunsFrom(fresh, 0)
 	}
-	if err := n.setExtentsPolicyLocked(final, policy); err != nil {
+	held, err := n.reserveTreeLocked(len(final), false)
+	if err != nil {
+		return joinCleanup(err, n.v.freeRunsFrom(fresh, 0))
+	}
+	defer n.v.releaseTreeReservation(held)
+	return n.installAdmittedMappingLocked(final, fresh, keep, policy)
+}
+
+func (n *node) installAdmittedMappingLocked(final, fresh []extent, keep uint64, policy allocPolicy) error {
+	if sameExtents(final, n.exts) {
+		return n.v.freeRunsFrom(fresh, 0)
+	}
+	if err := n.setAdmittedExtentsLocked(final, policy); err != nil {
 		return joinCleanup(err, n.v.freeRunsFrom(fresh, 0))
 	}
 	n.nblocks += keptBlocks(fresh, keep)
@@ -428,8 +469,10 @@ func (n *node) planLocked(start, end uint64, zeroAll bool) mapPlan {
 func (n *node) planPolicyLocked(start, end uint64, zeroAll bool, policy allocPolicy) mapPlan {
 	lb0, lb1 := uint32(start/blockSize), uint32((end+blockSize-1)/blockSize)
 	p := mapPlan{limit: end}
+	convert := false
 	for cur := lb0; cur < lb1 && p.err == nil; {
 		if e, ok := extentAt(n.exts, cur); ok {
+			convert = convert || !zeroAll && e.uninit
 			cur = e.end()
 			continue
 		}
@@ -443,7 +486,7 @@ func (n *node) planPolicyLocked(start, end uint64, zeroAll bool, policy allocPol
 	}
 	p.limit = max(p.limit, start)
 	convEnd := lb0
-	if !zeroAll && p.limit > start {
+	if convert && p.limit > start {
 		if err := n.zeroUninitEdges(start, p.limit); err != nil {
 			p.err, p.limit = err, start
 		} else {
@@ -758,7 +801,10 @@ func (n *node) preallocatePolicy(off, length uint64, keepSize bool, policy alloc
 	}
 	plan := n.planPolicyLocked(off, end, true, policy)
 	if err := n.installMappingPolicyLocked(plan.list, plan.fresh, allBlocks, policy); err != nil {
-		return joinCleanup(plan.err, err)
+		if plan.err == nil || err == errTreeBudget && allocationFull(plan.err) {
+			return err
+		}
+		return errors.Join(plan.err, err)
 	}
 	if plan.err != nil {
 		return plan.err

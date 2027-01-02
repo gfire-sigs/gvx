@@ -15,15 +15,18 @@
 package netbackend
 
 import (
+	"bytes"
 	"maps"
 	"math/rand"
 	"testing"
+	"time"
 
 	"z.gfire.dev/gvx/pkg/tcpip"
 	"z.gfire.dev/gvx/pkg/tcpip/header"
 	"z.gfire.dev/gvx/pkg/tcpip/network/ipv4"
 	"z.gfire.dev/gvx/pkg/tcpip/stack"
 	"z.gfire.dev/gvx/pkg/tcpip/transport/tcp"
+	"z.gfire.dev/gvx/pkg/tcpip/transport/udp"
 	"z.gfire.dev/gvx/pkg/waiter"
 )
 
@@ -86,6 +89,70 @@ func TestRawSocketsNeedTheOption(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestLoopbackStackNonIOUringSocketDivergences pins, without io_uring, the two
+// netstack differences from Linux that the liburing gate expects in its tests
+// connect-rep and send-zerocopy. When a subtest fails because the difference
+// is gone, remove the matching expectation and variant patch from
+// e2e/testdata/liburing/<version>.
+func TestLoopbackStackNonIOUringSocketDivergences(t *testing.T) {
+	s, err := NewLoopbackStack(StackOptions{})
+	if err != nil {
+		t.Fatalf("NewLoopbackStack: %v", err)
+	}
+	defer s.Close()
+	closedPort := tcpip.FullAddress{Addr: header.IPv4Loopback, Port: 1}
+
+	// Linux refuses the second connect again.
+	t.Run("tcp_reconnect_after_refusal", func(t *testing.T) {
+		var wq waiter.Queue
+		we, ch := waiter.NewChannelEntry(waiter.WritableEvents | waiter.EventErr)
+		wq.EventRegister(&we)
+		defer wq.EventUnregister(&we)
+		ep, tcpipErr := s.NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
+		if tcpipErr != nil {
+			t.Fatalf("NewEndpoint: %v", tcpipErr)
+		}
+		defer ep.Close()
+		if _, ok := ep.Connect(closedPort).(*tcpip.ErrConnectStarted); !ok {
+			t.Fatal("first Connect did not start")
+		}
+		select {
+		case <-ch:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the refused Connect reported no event")
+		}
+		first := ep.LastError()
+		if _, ok := first.(*tcpip.ErrConnectionRefused); !ok {
+			t.Fatalf("first Connect = %v, want ErrConnectionRefused", first)
+		}
+		second := ep.Connect(closedPort)
+		if _, ok := second.(*tcpip.ErrConnectionAborted); !ok {
+			t.Errorf("second Connect = %v, want ErrConnectionAborted", second)
+		}
+	})
+
+	// Linux corks the datagram.
+	t.Run("udp_msg_more", func(t *testing.T) {
+		var wq waiter.Queue
+		ep, tcpipErr := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
+		if tcpipErr != nil {
+			t.Fatalf("NewEndpoint: %v", tcpipErr)
+		}
+		defer ep.Close()
+		send := func(more bool) tcpip.Error {
+			_, err := ep.Write(bytes.NewReader([]byte("x")), tcpip.WriteOptions{To: &closedPort, More: more})
+			return err
+		}
+		if err := send(false); err != nil {
+			t.Fatalf("Write without More: %v", err)
+		}
+		corked := send(true)
+		if _, ok := corked.(*tcpip.ErrInvalidOptionValue); !ok {
+			t.Errorf("Write with More = %v, want ErrInvalidOptionValue", corked)
+		}
+	})
 }
 
 func TestReceiveBufferLimitFollowsMemory(t *testing.T) {

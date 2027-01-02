@@ -49,11 +49,7 @@ func (fs *filesystem) newChildLocked(parent *dentry, name string, mode uint16, u
 		return nil, toWriteOpErr(err)
 	}
 	fail := func(err error) (*inode, error) {
-		n.mu.Lock()
-		n.links = 0
-		n.mu.Unlock()
-		fs.v.putNode(n)
-		return nil, toWriteOpErr(err)
+		return nil, toWriteOpErr(joinCleanup(err, n.discardNew()))
 	}
 	if err := installInheritedACLs(n, access, def, policy); err != nil {
 		return fail(err)

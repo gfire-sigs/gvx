@@ -24,13 +24,122 @@ package ext4lite
 // list names the next one. The mount frees every inode of the list. ext4lite
 // keeps the same format, so the Linux kernel can clean the list too.
 //
-// The volume derives the list from the nodes that have no link and that a
-// guest still holds. The snapshot of a flush rebuilds the chain when this set
-// changes, so each transaction holds a consistent chain.
+// The list contains zero-link nodes still held by the guest or pending
+// destruction. A flush changes each removed inode and its predecessor in the
+// same transaction, so a crash leaves a valid chain of the remaining inodes.
 
 import (
 	"slices"
 )
+
+// orphanBatchLimit leaves room for each orphan's inode, predecessor, shared
+// xattr block and allocator metadata, as well as a batch of atime updates.
+// A large release can stage block bitmaps separately from the inode changes.
+func (v *volume) orphanBatchLimit() int {
+	if v.j == nil {
+		return maxDirtyNodes
+	}
+	return min(maxDirtyNodes, max(1, int(v.j.logCapacity())/16))
+}
+
+// canReapOrphanLocked reports whether an ordinary transaction has room for
+// an eager reclaim. The caller holds nodeMu.
+func (v *volume) canReapOrphanLocked() bool {
+	if len(v.dirtyNodes) >= v.orphanBatchLimit() {
+		return false
+	}
+	if v.j == nil {
+		return true
+	}
+	trees := v.snapshotTree + v.dirtyTree + v.reservedTree
+	return trees < maxDirtyTree && txnBlocks(trees+4*len(v.dirtyNodes)+4, 0) <= v.j.logCapacity()
+}
+
+// queueOrphanLocked schedules n for destruction. The caller holds nodeMu.
+func (v *volume) queueOrphanLocked(n *node) {
+	if _, queued := v.drainingOrphans[n]; queued {
+		return
+	}
+	if v.pendingOrphans == nil {
+		v.pendingOrphans = make(map[*node]struct{})
+	}
+	v.pendingOrphans[n] = struct{}{}
+}
+
+// hasDeferredMetadata reports whether the current flush still owes a batch.
+// Entries added after its initial cut wait for the next flush.
+func (v *volume) hasDeferredMetadata() bool {
+	v.nodeMu.Lock()
+	defer v.nodeMu.Unlock()
+	return len(v.drainingOrphans) != 0 || len(v.drainingAtimes) != 0
+}
+
+// admitDeferredMetadata puts one maintenance batch in an otherwise empty
+// snapshot. The caller holds flushMu and keeps the operation gate closed.
+func (v *volume) admitDeferredMetadata() error {
+	limit := v.orphanBatchLimit()
+	var orphans, atimes [maxDirtyNodes]*node
+	var no, na int
+	v.nodeMu.Lock()
+	if len(v.dirtyNodes) != 0 {
+		v.nodeMu.Unlock()
+		return nil
+	}
+	for n := range v.drainingOrphans {
+		orphans[no] = n
+		no++
+		if no == limit {
+			break
+		}
+	}
+	for n := range v.drainingAtimes {
+		atimes[na] = n
+		na++
+		if na == limit {
+			break
+		}
+	}
+	v.nodeMu.Unlock()
+	if no != 0 {
+		v.mu.Lock()
+		closing := v.closed
+		v.mu.Unlock()
+		for _, n := range orphans[:no] {
+			if err := v.reapDeferredOrphan(n, closing); err != nil {
+				return err
+			}
+		}
+	}
+	for _, n := range atimes[:na] {
+		n.mu.Lock()
+		v.nodeMu.Lock()
+		_, queued := v.drainingAtimes[n]
+		v.nodeMu.Unlock()
+		if queued {
+			// markDirtyLocked removes the queue entry. If this batch reaped
+			// the inode, destroyLocked already removed it.
+			n.markDirtyLocked()
+		}
+		n.mu.Unlock()
+	}
+	return nil
+}
+
+func (v *volume) reapDeferredOrphan(n *node, closing bool) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	v.nodeMu.Lock()
+	delete(v.drainingOrphans, n)
+	reap := (n.refs == 0 || closing) && n.links == 0 && !n.deleted
+	if !reap && !n.dirtyInode && !n.dirtyLeaf && !n.dirtyXattr && !n.snapshotting {
+		v.evictNodeLocked(n)
+	}
+	v.nodeMu.Unlock()
+	if reap {
+		return n.destroyLocked()
+	}
+	return nil
+}
 
 // updateOrphans refreshes the set of orphan nodes from the nodes that the
 // snapshot copied. When the set changes, it rebuilds the chain and adds the
@@ -83,6 +192,7 @@ func (v *volume) updateOrphans(p *flushPlan, dirty []*node) {
 			n.orphan = true
 			n.dtime = next
 			p.inodes = append(p.inodes, n.serializeLocked())
+			p.orphanLinks = append(p.orphanLinks, n)
 		}
 		n.mu.Unlock()
 	}
@@ -126,6 +236,17 @@ func (v *volume) cleanOrphans() (bool, error) {
 			}
 		}
 		ino = next
+		if v.flushDue() {
+			// Each flush drops a part of the list, so a long list does not need one
+			// large transaction. The rest of the list stays valid.
+			v.mu.Lock()
+			v.setSbU32(sbLastOrphan, ino)
+			v.sbDirty = true
+			v.mu.Unlock()
+			if err := v.flushLocked(); err != nil {
+				return false, err
+			}
+		}
 	}
 	v.mu.Lock()
 	v.setSbU32(sbLastOrphan, 0)
@@ -187,18 +308,21 @@ func (v *volume) completeDeferredOrphans() error {
 	// Rebuild v.orphans for all rebound open nodes that have zero links.
 	clear(v.orphans)
 	v.nodeMu.Lock()
+	nodes := make([]*node, 0, len(v.nodes))
 	for ino, n := range v.nodes {
-		if ino < firstIno {
-			continue
+		if ino >= firstIno {
+			nodes = append(nodes, n)
 		}
+	}
+	v.nodeMu.Unlock()
+	for _, n := range nodes {
 		n.mu.RLock()
 		live := n.links == 0 && !n.deleted
 		n.mu.RUnlock()
 		if live {
-			v.orphans[ino] = n
+			v.orphans[n.ino] = n
 		}
 	}
-	v.nodeMu.Unlock()
 
 	inos := make([]uint32, 0, len(v.orphans))
 	for ino := range v.orphans {

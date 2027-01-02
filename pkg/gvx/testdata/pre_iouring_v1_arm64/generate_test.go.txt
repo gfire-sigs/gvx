@@ -1,0 +1,54 @@
+package gvx
+
+import (
+	"context"
+	"io"
+	"net"
+	"os"
+	"runtime"
+	"testing"
+	"time"
+
+	"z.gfire.dev/gvx/internal/testelf"
+	"z.gfire.dev/gvx/internal/testimage"
+)
+
+// TestGenerateBundle saves a /bin/cat sandbox to the directory BUNDLE_DIR.
+func TestGenerateBundle(t *testing.T) {
+	catELF, err := testelf.BuildGuestCatELF64(runtime.GOARCH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	layer, err := testimage.Tar(testimage.File{Name: "bin/cat", Data: catELF, Mode: 0o755})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdin, stdinW := net.Pipe()
+	defer stdin.Close()
+	stdout := newNotifyBuffer()
+	cfg := newCheckpointTestConfig(t, t.TempDir())
+	cfg.NetworkMode = NetModeNone
+	cfg.OCILayerTars = [][]byte{layer}
+	cfg.CheckpointDir = os.Getenv("BUNDLE_DIR")
+	cfg.Argv = []string{"/bin/cat", "/proc/self/fd/0"}
+	cfg.Stdin, cfg.Stdout = stdin, stdout
+	sb, err := New(context.Background(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sb.Close()
+	done := make(chan error, 1)
+	go func() {
+		_, err := sb.Run(context.Background())
+		done <- err
+	}()
+	go func() { _, _ = io.WriteString(stdinW, "live\n") }()
+	stdout.waitForSubstring(t, "live\n", 15*time.Second)
+	if err := sb.Checkpoint(context.Background(), CheckpointOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	_ = stdinW.Close()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

@@ -17,6 +17,7 @@ package ext4lite
 import (
 	"bytes"
 	"sync"
+	"sync/atomic"
 
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 )
@@ -58,6 +59,10 @@ type node struct {
 	refs int
 
 	mu sync.RWMutex
+
+	// retained keeps dirty mapped pages reachable until a transient
+	// journal reservation failure can be retried. It is not saved state.
+	retained atomic.Bool
 
 	mode  uint16
 	uid   uint32
@@ -104,6 +109,13 @@ type node struct {
 	dirtyLeaf  bool
 	dirtyXattr bool
 	deleted    bool
+
+	// snapshotting pins the node until its inode image commits or its dirty
+	// state is restored after a failed flush.
+	snapshotting bool
+	// countedTree is the part of volume.dirtyTree that this node adds.
+	// volume.nodeMu protects it.
+	countedTree int
 	// orphan is true while the node is in the orphan list of the volume. The
 	// field dtime then holds the next inode of the list.
 	orphan bool
@@ -146,22 +158,6 @@ func (n *node) markDirtyLocked() {
 	n.v.markDirty(n)
 }
 
-// markAllDirty makes the next flush write every block of the node again. A
-// failed flush calls it.
-func (n *node) markAllDirty() {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	n.dirtyInode = true
-	n.dirtyLeaf = true
-	n.dirtyXattr = true
-	if n.dir != nil {
-		for _, b := range n.dir.blocks {
-			b.dirty = true
-		}
-	}
-	n.v.markDirty(n)
-}
-
 // maxInline is the largest content that the inode holds without a block: the
 // 60 bytes of i_block and the value of the system.data attribute in the space
 // behind the extra fields. The attribute needs its magic number, one entry,
@@ -194,46 +190,76 @@ func (v *volume) getNode(ino uint32) (*node, error) {
 	return n, nil
 }
 
-// putNode drops a reference. The last reference of an unlinked node frees the
-// storage of the node.
+// putNode drops a reference. The last reference of an unlinked node frees its
+// storage, either here or in a bounded flush batch.
 func (v *volume) putNode(n *node) {
+	// The caller still owns its reference if it might be the last one.
+	// Avoid taking the inode lock to drop an extra lookup reference.
 	v.nodeMu.Lock()
-	n.refs--
-	last := n.refs == 0
-	v.nodeMu.Unlock()
-	if !last {
+	if n.refs > 1 {
+		n.refs--
+		v.nodeMu.Unlock()
 		return
 	}
-	// The last reference can drop after the unlink call returned, so the free
-	// of the blocks and the inode enters the gate on its own.
+	v.nodeMu.Unlock()
+
+	n.mu.Lock()
+	defer n.mu.Unlock()
 	v.mu.Lock()
 	saved := v.savedForCheckpoint
 	v.mu.Unlock()
-	if saved {
-		v.evict(n)
+
+	v.nodeMu.Lock()
+	n.refs--
+	if n.refs != 0 {
+		v.nodeMu.Unlock()
 		return
 	}
-	v.gate.enterInner()
-	defer v.gate.exit()
-	n.mu.Lock()
-	unlinked := n.links == 0 && !n.deleted
-	if unlinked {
-		_ = n.destroyLocked()
+	if saved {
+		v.evictNodeLocked(n)
+		v.nodeMu.Unlock()
+		return
 	}
-	dirty := n.dirtyInode || n.dirtyLeaf || n.dirtyXattr
-	n.mu.Unlock()
-	if !dirty {
-		v.evict(n)
+	if n.links == 0 && !n.deleted {
+		// Leave room for inode images that splice the orphan chain. Put the
+		// inode in the dirty set before releasing nodeMu so concurrent closes
+		// do not all claim the same room. This path can hold fs.mu, so it
+		// must not wait for another operation to leave the gate.
+		if v.canReapOrphanLocked() && v.gate.tryEnterInner() {
+			v.dirtyNodes[n.ino] = n
+			delete(v.pendingOrphans, n)
+			delete(v.drainingOrphans, n)
+			v.nodeMu.Unlock()
+			_ = n.destroyLocked()
+			v.gate.exit()
+			return
+		}
+		v.queueOrphanLocked(n)
+	} else if !n.dirtyInode && !n.dirtyLeaf && !n.dirtyXattr && !n.snapshotting {
+		v.evictNodeLocked(n)
 	}
+	v.nodeMu.Unlock()
 }
 
-// evict removes an idle clean node from the cache.
-func (v *volume) evict(n *node) {
-	v.nodeMu.Lock()
-	defer v.nodeMu.Unlock()
-	if n.refs == 0 && v.nodes[n.ino] == n {
-		delete(v.nodes, n.ino)
+// evictNodeLocked removes an idle clean node that has no deferred work. Both
+// n.mu and v.nodeMu are held.
+func (v *volume) evictNodeLocked(n *node) {
+	if n.refs != 0 || v.nodes[n.ino] != n {
+		return
 	}
+	if _, ok := v.pendingOrphans[n]; ok {
+		return
+	}
+	if _, ok := v.drainingOrphans[n]; ok {
+		return
+	}
+	if _, ok := v.pendingAtimes[n]; ok {
+		return
+	}
+	if _, ok := v.drainingAtimes[n]; ok {
+		return
+	}
+	delete(v.nodes, n.ino)
 }
 
 // unrebindNode drops a reference that rebindNode added without destroying an
@@ -250,12 +276,14 @@ func (v *volume) unrebindNode(n *node) {
 // evictIdle removes every idle node that the last flush wrote.
 func (v *volume) evictIdle(nodes []*node) {
 	for _, n := range nodes {
-		n.mu.RLock()
-		dirty := n.dirtyInode || n.dirtyLeaf || n.dirtyXattr
-		n.mu.RUnlock()
-		if !dirty {
-			v.evict(n)
+		n.mu.Lock()
+		n.snapshotting = false
+		if !n.dirtyInode && !n.dirtyLeaf && !n.dirtyXattr {
+			v.nodeMu.Lock()
+			v.evictNodeLocked(n)
+			v.nodeMu.Unlock()
 		}
+		n.mu.Unlock()
 	}
 }
 
@@ -292,6 +320,19 @@ func (v *volume) newNodePolicy(mode uint16, uid, gid, rdev uint32, now tstamp, p
 	n.markDirtyLocked()
 	n.mu.Unlock()
 	return n, nil
+}
+
+// discardNew rolls back the only reference to an unpublished inode under
+// the creating operation's gate. An incomplete directory or symlink cannot
+// be parsed by orphan recovery, so it must never join the on-disk chain.
+func (n *node) discardNew() error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.v.nodeMu.Lock()
+	n.refs--
+	n.v.nodeMu.Unlock()
+	n.links = 0
+	return n.destroyLocked()
 }
 
 // destroyLocked frees the blocks and the inode of an unlinked node. The caller
@@ -596,6 +637,30 @@ func (n *node) serializeLocked() (im inodeImage) {
 	return im
 }
 
+// nodeSnapshot records which blocks a failed inode snapshot must re-dirty.
+// The inode itself is always included.
+type nodeSnapshot struct {
+	leaf, xattr bool
+	dirs        []*dirBlock
+}
+
+// restoreSnapshot re-dirties the parts of n that p copied, without overwriting
+// dirty flags set by guest operations while the flush was writing.
+func (n *node) restoreSnapshot(p *flushPlan) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.snapshotting = false
+	s := p.nodeSnapshots[n]
+	if !n.deleted {
+		n.dirtyLeaf = n.dirtyLeaf || s.leaf
+		n.dirtyXattr = n.dirtyXattr || s.xattr
+		for _, b := range s.dirs {
+			b.dirty = true
+		}
+	}
+	n.markDirtyLocked()
+}
+
 // snapshot adds the images of the node to the plan and clears the dirty flags.
 // It takes n.mu.
 func (n *node) snapshot(p *flushPlan) {
@@ -604,12 +669,14 @@ func (n *node) snapshot(p *flushPlan) {
 	if !n.dirtyInode && !n.dirtyLeaf && !n.dirtyXattr && !n.hasDirtyDirBlocks() {
 		return
 	}
+	n.snapshotting = true
 	n.emitReleasedBlockLocked(p)
 	if n.deleted {
 		p.inodes = append(p.inodes, inodeImage{ino: n.ino})
 		n.dirtyInode, n.dirtyLeaf, n.dirtyXattr = false, false, false
 		return
 	}
+	s := nodeSnapshot{leaf: n.dirtyLeaf, xattr: n.dirtyXattr}
 	if n.dirtyLeaf {
 		p.leaves = append(p.leaves, n.leafImagesLocked()...)
 		n.dirtyLeaf = false
@@ -623,7 +690,18 @@ func (n *node) snapshot(p *flushPlan) {
 	p.inodes = append(p.inodes, n.serializeLocked())
 	n.dirtyInode = false
 	if n.dir != nil {
+		for _, b := range n.dir.blocks {
+			if b.dirty {
+				s.dirs = append(s.dirs, b)
+			}
+		}
 		p.dirs = append(p.dirs, n.dirBlockImagesLocked()...)
+	}
+	if s.leaf || s.xattr || len(s.dirs) != 0 {
+		if p.nodeSnapshots == nil {
+			p.nodeSnapshots = make(map[*node]nodeSnapshot)
+		}
+		p.nodeSnapshots[n] = s
 	}
 }
 

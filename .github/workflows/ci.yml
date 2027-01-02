@@ -334,7 +334,7 @@ jobs:
         env:
           EXT4LITE_REQUIRE_E2FSCK: "1"
           EXT4LITE_REQUIRE_LOOPMOUNT: "1"
-        run: go test -race -count=1 $OWNED_STORAGE
+        run: go test -race -count=1 -timeout 15m $OWNED_STORAGE
       - name: Test core and runtime packages
         if: matrix.shard == 'runtime'
         run: go test -race -count=1 $OWNED_CORE $OWNED_RUNTIME ./pkg/sentry/platform/systrap/... ./pkg/sentry/platform/kvm/...

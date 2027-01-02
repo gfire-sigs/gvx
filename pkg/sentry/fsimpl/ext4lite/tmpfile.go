@@ -78,12 +78,7 @@ func (fs *filesystem) openTmpfile(ctx context.Context, rp *vfs.ResolvingPath, op
 			return toWriteOpErr(err)
 		}
 		if err := installInheritedACLs(n, access, def, policy); err != nil {
-			// The node has no link yet, so the engine frees it, as newChildLocked does.
-			n.mu.Lock()
-			n.links = 0
-			n.mu.Unlock()
-			fs.v.putNode(n)
-			return toWriteOpErr(err)
+			return toWriteOpErr(joinCleanup(err, n.discardNew()))
 		}
 		ino = fs.inodeForNodeLocked(n)
 		return nil

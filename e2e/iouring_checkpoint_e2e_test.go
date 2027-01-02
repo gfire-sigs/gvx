@@ -389,3 +389,41 @@ func TestE2EIOUringCheckpointFIFOCreateWorker(t *testing.T) {
 		})
 	}
 }
+
+// TestE2EIOUringCheckpointFIFOWorkerRequeue verifies that an OPENAT without
+// O_CREAT, which waits in a worker for a FIFO writer, continues after a
+// checkpoint with LeaveRunning and after a restore.
+func TestE2EIOUringCheckpointFIFOWorkerRequeue(t *testing.T) {
+	bin := acceptprog.BuildIOUringProbe(t, runtime.GOARCH)
+	for _, b := range fixedAddressBackends() {
+		t.Run(b.name, func(t *testing.T) {
+			requireFixedAddressBackend(t, b)
+			runIOUringCheckpointRestoreScenario(t, b, bin, ioUringCheckpointScenario{
+				mode:                  "checkpoint-fifo-worker",
+				readyMarker:           "READY:fifo-worker",
+				verifyMarker:          "VERIFIED:fifo-worker",
+				alsoCheckLeaveRunning: true,
+			})
+		})
+	}
+}
+
+// TestE2EIOUringCheckpointConcurrentSandboxes checkpoints and restores a
+// sandbox with armed requests of several opcode groups and a blocked
+// io_uring_enter call. A second sandbox in the same host process runs the core
+// and SQPOLL subtests at the same time.
+func TestE2EIOUringCheckpointConcurrentSandboxes(t *testing.T) {
+	bin := acceptprog.BuildIOUringProbe(t, runtime.GOARCH)
+	for _, b := range fixedAddressBackends() {
+		t.Run(b.name, func(t *testing.T) {
+			requireFixedAddressBackend(t, b)
+			defer runIOUringLoad(t, b, bin, "core", "sqpoll")()
+			runIOUringCheckpointRestoreScenario(t, b, bin, ioUringCheckpointScenario{
+				mode:                  "checkpoint-armed",
+				readyMarker:           "READY:armed",
+				verifyMarker:          "VERIFIED:armed",
+				alsoCheckLeaveRunning: true,
+			})
+		})
+	}
+}

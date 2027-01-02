@@ -8,6 +8,15 @@ This file records the observable changes of each `gvx` release. The release work
 - `rungvx update` changes the link on a running sandbox with `--eth0-tx-bps`, `--eth0-rx-bps`, and `--eth0-delay`. The control protocol has the new feature `eth0_link` with the fields `eth0_tx_bps`, `eth0_rx_bps`, and `eth0_delay_usec`.
 - `-net=nat,capture=FILE` (and `Config.Eth0Capture`) records the packets of guest `eth0` in the `pcap` format, up to `1 GiB`. The record has no packets of published ports, and `rungvx` prints a warning when it ends early.
 
+## [v0.46.10042026123100] - 2027-01-02
+
+**Resume saved containers and back up important volumes before upgrading.** Older full checkpoints won't load, even without `io_uring`. The named-volume format is unchanged.
+
+Earlier versions could lose files or fail to mount a volume after a crash during a large allocation or deletion. This could happen with a single file larger than about 8 GiB. The fix prevents new damage but cannot recover files already overwritten.
+
+- `ext4lite` keeps the journal until the corresponding metadata reaches disk. Large commits update the allocation bitmaps in stages so a crash cannot leave the filesystem pointing to blocks marked free. If a repair is interrupted, the next writable mount can retry it.
+- After a guest truncates a file on a named volume or host share, accessing a private mapping beyond the last page raises `SIGBUS` instead of returning stale data. Inserting or collapsing a file range on a volume also invalidates private copies of the moved pages.
+
 ## [v0.46.10032026123100] - 2027-01-01
 
 This release tracks gVisor `release-20261231.0`.

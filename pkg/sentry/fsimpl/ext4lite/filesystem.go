@@ -270,39 +270,43 @@ func (fs *filesystem) beginWrite(mnt *vfs.Mount) error {
 	if err := mnt.CheckBeginWrite(); err != nil {
 		return err
 	}
-	fs.v.gate.enterOp()
+	if err := fs.v.enterWrite(); err != nil {
+		mnt.EndWrite()
+		return toLinuxErr(err)
+	}
 	return nil
 }
 
 // endWrite ends the operation that beginWrite started.
 func (fs *filesystem) endWrite(mnt *vfs.Mount) {
-	fs.v.gate.exit()
+	fs.v.gate.exitOp()
 	mnt.EndWrite()
 }
 
-// retryHeld runs op with allocReuseHeld first. When op fails because freed
-// space waits for a flush, it flushes the volume and retries once with
-// allocGrowHeld so concurrent churn does not fail with ENOSPC if another writer
-// claims the released space first. op must return with the gate open and with no
-// node lock.
+// retryHeld flushes and retries once for allocator-held space and once for
+// journal admission. Only allocator pressure changes the allocator policy.
+// op must return outside the gate and with no node lock.
 func (fs *filesystem) retryHeld(op func(policy allocPolicy) error) error {
-	err := op(allocReuseHeld)
-	if err == nil {
-		return nil
-	}
-	if !errors.Is(err, errSpaceHeld) && (!linuxerr.Equals(linuxerr.ENOSPC, err) || !fs.v.hasHeld()) {
-		return toLinuxErr(err)
-	}
-	if fs.v.hasHeld() {
-		if serr := fs.v.sync(); serr != nil {
-			return toLinuxErr(serr)
+	policy := allocReuseHeld
+	retriedTree := false
+	for {
+		err := op(policy)
+		switch {
+		case err == errTreeBudget && !retriedTree:
+			retriedTree = true
+		case policy == allocReuseHeld && (errors.Is(err, errSpaceHeld) || linuxerr.Equals(linuxerr.ENOSPC, err) && fs.v.hasHeld()):
+			policy = allocGrowHeld
+		default:
+			return toLinuxErr(err)
+		}
+		if err := fs.v.sync(); err != nil {
+			return toLinuxErr(err)
 		}
 	}
-	return toLinuxErr(op(allocGrowHeld))
 }
 
-// retryFlushHeld runs flush, syncs the volume if held space blocked the flush,
-// and retries once without discarding deferred write-back errors.
+// retryFlushHeld handles allocator-held space separately from the journal
+// admission retry in flushMapped, without discarding deferred write-back errors.
 func (fs *filesystem) retryFlushHeld(flush func() error) error {
 	err := flush()
 	if !errors.Is(err, errSpaceHeld) {
@@ -316,9 +320,8 @@ func (fs *filesystem) retryFlushHeld(flush func() error) error {
 	return flush()
 }
 
-// writeOp runs op as one guest operation that changes the volume. op runs in the
-// gate, and the wrapper retries it once after a flush when the volume ran out of
-// space that a flush frees.
+// writeOp runs op as one guest operation that changes the volume. The wrapper
+// drops the gate before flushing and retrying transient space failures.
 func (fs *filesystem) writeOp(mnt *vfs.Mount, op func(policy allocPolicy) error) error {
 	return fs.retryHeld(func(policy allocPolicy) error {
 		if err := fs.beginWrite(mnt); err != nil {
@@ -334,6 +337,11 @@ func (fs *filesystem) writeOp(mnt *vfs.Mount, op func(policy allocPolicy) error)
 // compacts the trailing groups, truncates the host file, and sets the valid bit.
 func (fs *filesystem) Release(ctx context.Context) {
 	fs.stopFlusher()
+	// Unmap may have deferred dirty pages until the journal can be flushed
+	// outside the mapping locks. Drain them before destroying cached inodes.
+	if err := fs.syncMappedInodes(true); err != nil {
+		ctx.Warningf("ext4lite: flushing retained mapped data: %v", err)
+	}
 	fs.mu.Lock()
 	inodes := fs.inodes
 	fs.inodes = make(map[uint32]*inode)
@@ -391,10 +399,15 @@ func (fs *filesystem) syncAll() error {
 // syncMapped writes the dirty mapped data of every inode to the host file. The
 // volume drain of a live migration calls it before the flush of the volume.
 func (fs *filesystem) syncMapped() error {
+	return fs.syncMappedInodes(false)
+}
+
+func (fs *filesystem) syncMappedInodes(retainedOnly bool) error {
 	fs.mu.Lock()
-	list := make([]*inode, 0, len(fs.inodes))
+	var list []*inode
 	for _, ino := range fs.inodes {
-		if ino.isRegular() {
+		if ino.isRegular() && ino.n != nil && (!retainedOnly || ino.n.retained.Load()) {
+			ino.refs++
 			list = append(list, ino)
 		}
 	}
@@ -411,6 +424,12 @@ func (fs *filesystem) syncMapped() error {
 			errs = append(errs, err)
 		}
 	}
+	ctx := context.Background()
+	fs.mu.Lock()
+	for _, ino := range list {
+		fs.putInodeLocked(ctx, ino)
+	}
+	fs.unlock(ctx)
 	return errors.Join(errs...)
 }
 

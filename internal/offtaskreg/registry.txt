@@ -1,0 +1,71 @@
+# Registrations that the io_uring off-task matrix covers.
+#
+# TestIOUringOffTaskMatrixRegistries requires the matrix kernel to have exactly
+# these registrations. TestOffTaskMatrixCoversKernelVFS in pkg/gvx requires
+# every registration of the production kernel to appear here.
+#
+#   filesystem <Go type>
+#   device <path below /dev>
+#   socket <family> <Go type of the provider>
+#   netlink <protocol>
+#   inert <registration>
+#
+# rpcfs has no registered type; the matrix mounts it with rpcfs.NewFilesystem.
+# An inert provider never creates a socket in a gvx kernel. On Linux, the
+# seccomp filter of pkg/gvx links hostinet, whose providers return no socket
+# unless the network stack is a hostinet.Stack.
+
+filesystem *devpts.FilesystemType
+filesystem *fuse.FilesystemType
+filesystem *mqfs.FilesystemType
+filesystem binderfs.FilesystemType
+filesystem cgroup2fs.FilesystemType
+filesystem dev.FilesystemType
+filesystem erofs.FilesystemType
+filesystem ext4lite.FilesystemType
+filesystem ext4ro.FilesystemType
+filesystem hostfs.FilesystemType
+filesystem overlay.FilesystemType
+filesystem proc.FilesystemType
+filesystem sys.BPFFilesystemType
+filesystem sys.FilesystemType
+filesystem tmpfs.FilesystemType
+
+device ashmem
+device dma_heap/system
+device full
+device fuse
+device hw_random
+device kmsg
+device loop-control
+device loop0
+device loop1
+device loop2
+device loop3
+device loop4
+device loop5
+device loop6
+device loop7
+device net/tun
+device null
+device random
+device tty
+device uinput
+device urandom
+device zero
+
+socket 1 *unix.provider
+socket 1 unix.seqpacketProvider
+socket 10 *netstack.provider
+socket 16 *netlink.socketProvider
+socket 17 *netstack.provider
+socket 2 *netstack.provider
+
+netlink 0
+netlink 12
+netlink 15
+netlink 16
+
+inert socket 2 *hostinet.socketProvider
+inert socket 10 *hostinet.socketProvider
+inert socket 17 *hostinet.socketProvider
