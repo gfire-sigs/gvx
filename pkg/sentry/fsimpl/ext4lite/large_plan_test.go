@@ -258,6 +258,7 @@ func (c *largeCase) crashRecovery(t *testing.T, what string, img *auPages, rng *
 // flush, and no block may leak. A second crash during the recovery must not
 // change that.
 func TestCrashDuringLargeFlush(t *testing.T) {
+	t.Parallel()
 	for _, c := range largeCases {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
@@ -307,6 +308,7 @@ func (c *largeCase) failAt(t *testing.T, at int, what string) {
 // image must recover to a whole state, and after the host works again, the next
 // sync must make the new state durable without a leak.
 func TestHostFailureDuringLargeFlush(t *testing.T) {
+	t.Parallel()
 	for _, c := range largeCases {
 		t.Run(c.name, func(t *testing.T) {
 			t.Parallel()
