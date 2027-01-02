@@ -69,6 +69,9 @@ type volume struct {
 	// adds to the inode table. createJournal sets it.
 	journalInode        inodeImage
 	pendingJournalInode bool
+	// release is the last step of a large plan that a failure interrupted.
+	// flushMu protects it.
+	release *pendingRelease
 	// revokePending lists the blocks that the guest freed since the last
 	// snapshot and that a transaction of the current log can hold as metadata.
 	// inflight holds the blocks of the transaction that is being written.
@@ -137,10 +140,12 @@ type volume struct {
 	// no migration runs. Only the holder of v.mu writes it.
 	migOn atomic.Bool
 
-	// nodeMu protects nodes and dirtyNodes.
+	// nodeMu protects nodes, dirtyNodes, and dirtyBlocks.
 	nodeMu     sync.Mutex
 	nodes      map[uint32]*node
 	dirtyNodes map[uint32]*node
+	// dirtyBlocks is an upper bound of the blocks that the dirty nodes write.
+	dirtyBlocks int
 }
 
 // blocksCountLocked returns the size of the volume in blocks.
@@ -340,6 +345,9 @@ func openVolume(hf hostFile, opts volumeOptions) (*volume, error) {
 			return nil, err
 		}
 	}
+	if err := v.reclaimLeakedBlocks(); err != nil {
+		return nil, err
+	}
 	root, err := v.getNode(rootIno)
 	if err != nil {
 		return nil, err
@@ -528,7 +536,12 @@ func (v *volume) loadGroups(n uint32, freshFormatted bool) error {
 				g.punched = &p
 			}
 		}
-		g.desc.freeBlocks = blocksPerGroup - g.blocks.count()
+		free := blocksPerGroup - g.blocks.count()
+		if g.desc.freeBlocks != free && !v.readOnly {
+			// A crash in the last step of a large plan leaves an old count.
+			g.dirty = true
+		}
+		g.desc.freeBlocks = free
 		g.desc.freeInodes = inodesPerGroup - g.inodes.count()
 		v.groups[gi] = g
 		v.freeBlocksTotal += uint64(g.desc.freeBlocks)

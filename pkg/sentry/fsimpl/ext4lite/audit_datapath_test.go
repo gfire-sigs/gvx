@@ -605,6 +605,9 @@ func TestAuditMultiExtentJournalUpgrade(t *testing.T) {
 	if got := v.dirtyNodeLimit(); got != 409 {
 		t.Fatalf("dirtyNodeLimit() for 4096-block journal = %d, want 409", got)
 	}
+	if got := v.dirtyBlockLimit(); got != 2048 {
+		t.Fatalf("dirtyBlockLimit() for 4096-block journal = %d, want 2048", got)
+	}
 	v.j.super.maxlen = origMax
 }
 

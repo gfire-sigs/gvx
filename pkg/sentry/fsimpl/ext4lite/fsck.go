@@ -109,9 +109,13 @@ func (n *node) loadDirTolerantLocked(parent uint32) (repaired bool) {
 		blocks = append(blocks, blk)
 	}
 	d.blocks, d.index, d.loaded = blocks, index, true
+	d.countDirty()
 	return repaired
 }
 
+// fsckLite checks and repairs the tree, and it builds the bitmaps again from
+// the blocks that the inodes own. ownedBlocks in large_plan.go finds the same
+// owners without a repair.
 func (v *volume) fsckLite() error {
 	if v.readOnly {
 		return corrupt("the volume was not unmounted cleanly and cannot be repaired in a read-only mount")
@@ -285,7 +289,7 @@ func (v *volume) fsckLite() error {
 			}
 			if ft := fileTypeOfMode(n.mode); e.ft != ft {
 				e.ft = ft
-				e.blk.dirty = true
+				dir.dir.touch(e.blk)
 				repairedDirs[dir.ino] = dir
 			}
 			if n.isDir() {

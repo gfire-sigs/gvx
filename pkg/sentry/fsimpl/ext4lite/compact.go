@@ -32,7 +32,9 @@ var errNoRoom = errors.New("ext4lite: no free block below the compaction target"
 // shutdownLocked ends a writable mount. The caller holds flushMu.
 func (v *volume) shutdownLocked() error {
 	var errs []error
-	v.destroyUnlinkedNodes()
+	if err := v.destroyUnlinkedNodes(); err != nil {
+		return err
+	}
 	if err := v.flushLocked(); err != nil {
 		return err
 	}
@@ -42,6 +44,10 @@ func (v *volume) shutdownLocked() error {
 		// inode that a failed move left in a trailing group still needs that group,
 		// so the shutdown keeps every group and the host file size.
 		errs = append(errs, compactErr)
+		// A change that is not on disk must not meet the clean mark below.
+		if err := v.flushLocked(); err != nil {
+			return errors.Join(append(errs, err)...)
+		}
 	}
 	removed := 0
 	if compactErr == nil {
@@ -99,7 +105,9 @@ func (v *volume) shutdownLocked() error {
 
 // destroyUnlinkedNodes frees the nodes that no directory names. A guest that
 // unlinked a file and kept it open leaves such a node behind.
-func (v *volume) destroyUnlinkedNodes() {
+//
+// It flushes in between, so that each flush fits into the journal.
+func (v *volume) destroyUnlinkedNodes() error {
 	v.nodeMu.Lock()
 	var nodes []*node
 	for _, n := range v.nodes {
@@ -112,7 +120,13 @@ func (v *volume) destroyUnlinkedNodes() {
 			_ = n.destroyLocked()
 		}
 		n.mu.Unlock()
+		if v.flushDue() {
+			if err := v.flushLocked(); err != nil {
+				return err
+			}
+		}
 	}
+	return nil
 }
 
 // compactTarget returns the first group whose blocks move to lower groups, or
@@ -162,6 +176,13 @@ func (v *volume) compactLocked() error {
 		err = n.relocateLocked(low)
 		n.mu.Unlock()
 		v.putNode(n)
+		// Each move is complete on its own. A flush in between keeps the next one
+		// small enough for the journal.
+		if v.flushDue() {
+			if ferr := v.flushLocked(); ferr != nil {
+				return errors.Join(append(errs, err, ferr)...)
+			}
+		}
 		if err != nil && !errors.Is(err, errNoRoom) {
 			errs = append(errs, err)
 		}
@@ -250,6 +271,9 @@ func (n *node) relocateLocked(low uint64) (err error) {
 	if len(newList) > maxTreeExtents {
 		return nil
 	}
+	if n.moveTooLargeLocked(newList) {
+		return nil
+	}
 	below := func(uint64) (uint64, error) { return n.allocBelowOneLocked(low) }
 	tree, err = n.prepareTreeLocked(newList, func(blk uint64) bool { return blk < low }, below)
 	if err != nil {
@@ -295,11 +319,20 @@ func (n *node) relocateLocked(low uint64) (err error) {
 		n.dirtyXattr = true
 	}
 	if n.isDir() {
-		for _, b := range n.dir.blocks {
-			b.dirty = true
-		}
+		n.dir.touchAll()
+		n.markDirtyLocked()
 	}
 	return errors.Join(errs...)
+}
+
+// moveTooLargeLocked reports whether the flush of a move to the extents of list
+// could be too big for the journal. A move only saves space, so the node can
+// stay where it is.
+func (n *node) moveTooLargeLocked(list []extent) bool {
+	if n.v.j == nil {
+		return false
+	}
+	return len(list) > maxDirtyBlocks/2*leafExtents || n.isDir() && len(n.dir.blocks) > maxDirtyBlocks/2
 }
 
 // touchedAbove reports whether the node holds a block at or above low.
