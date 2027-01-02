@@ -18,7 +18,6 @@ package main
 
 import (
 	"fmt"
-	"sync/atomic"
 
 	"golang.org/x/sys/unix"
 )
@@ -66,8 +65,7 @@ func runCheckpointWaitOps() error {
 				return err
 			}
 			for _, word := range []*uint32{&words[0], &words[2]} {
-				atomic.StoreUint32(word, 1)
-				if err := futexWakeAll(word, 1); err != nil {
+				if err := wakeRestoredFutex(word); err != nil {
 					return err
 				}
 			}

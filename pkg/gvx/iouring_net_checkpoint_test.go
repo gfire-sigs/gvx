@@ -26,7 +26,6 @@ import (
 	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
 	"z.gfire.dev/gvx/pkg/sentry/memmap"
-	"z.gfire.dev/gvx/pkg/sentry/state/stateio"
 	slinux "z.gfire.dev/gvx/pkg/sentry/syscalls/linux"
 	"z.gfire.dev/gvx/pkg/sentry/vfs"
 	"z.gfire.dev/gvx/pkg/usermem"
@@ -180,23 +179,7 @@ func TestIOUringNetReadyBetweenQuiesceAndSave(t *testing.T) {
 		return err
 	})
 
-	h.k.Pause()
-	if err := h.k.ReceiveTaskStatesChecked(); err != nil {
-		h.k.Unpause()
-		t.Fatalf("ReceiveTaskStatesChecked: %v", err)
-	}
-	var state, pagesMeta, pages bufWriteCloser
-	if err := h.k.SaveTo(
-		sctx, &state, &pagesMeta, stateio.NewIOWriter(&pages, 256<<10, 64, 4), true, true, nil, vfs.PrepareSaveOptions{}, nil,
-	); err != nil {
-		h.k.Unpause()
-		t.Fatalf("SaveTo: %v", err)
-	}
-	h.k.BeforeResume(sctx)
-	iouring.ResumeAfterSave(h.k)
-	h.k.Unpause()
-	h.k.OnCheckpointAttempt(nil)
+	restored := saveQuiescedAndRestore(t, h, name)
 	h.run(t, s.verify)
-
-	restoreCkptTestKernel(t, name, state.Bytes(), pagesMeta.Bytes(), pages.Bytes()).run(t, s.verify)
+	restored.run(t, s.verify)
 }

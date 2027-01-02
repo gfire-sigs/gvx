@@ -175,6 +175,7 @@ func TestIOUringProvideBuffersErrors(t *testing.T) {
 		withOffset := provideSQE(addr, 64, 1, 0, 0)
 		withOffset.off = math.MaxUint16 + 1
 		return r.expectStages(true, []ringStep{
+			{"opcode flags", withOpFlags(provideSQE(addr, 64, 1, 0, 0), 1), errRes(linuxerr.EINVAL)},
 			{"no buffers", provideSQE(addr, 64, 0, 0, 0), errRes(linuxerr.E2BIG)},
 			{"too many buffers", provideSQE(addr, 64, math.MaxUint16+2, 0, 0), errRes(linuxerr.E2BIG)},
 			{"count before length", provideSQE(addr, 0, 0, 0, 0), errRes(linuxerr.E2BIG)},
@@ -307,14 +308,30 @@ func TestIOUringBufRingRegistration(t *testing.T) {
 		mmapped := func(entries uint32, addr uint64) hostarch.Addr {
 			return r.putBufReg(linux.IOUringBufReg{RingAddr: addr, RingEntries: entries, Bgid: 1, Flags: linux.IOU_PBUF_RING_MMAP})
 		}
+		status := func(group uint32) hostarch.Addr {
+			st := linux.IOUringBufStatus{BufGroup: group}
+			raw := make([]byte, st.SizeBytes())
+			st.MarshalBytes(raw)
+			return hostarch.Addr(r.arena.put(raw))
+		}
+		if err := r.expect("PROVIDE_BUFFERS", provideSQE(uint64(page), 64, 1, 3, 0), 0); err != nil {
+			return err
+		}
 		return r.expectRegisters([]registerStep{
 			{"entries not a power of two", register, mmapped(3, 0), 1, linuxerr.EINVAL},
 			{"too many entries", register, mmapped(65536, 0), 1, linuxerr.EINVAL},
+			{"reserved field", register, r.putBufReg(linux.IOUringBufReg{RingEntries: 4, Bgid: 1, Resv: [3]uint64{2: 1}}), 1, linuxerr.EINVAL},
+			{"refused IOU_PBUF_RING_INC", register, r.putBufReg(linux.IOUringBufReg{RingAddr: uint64(page), RingEntries: 4, Bgid: 1, Flags: linux.IOU_PBUF_RING_INC}), 1, linuxerr.EINVAL},
 			{"address with IOU_PBUF_RING_MMAP", register, mmapped(4, uint64(page)), 1, linuxerr.EINVAL},
 			{"register", register, valid, 1, nil},
 			{"register twice", register, valid, 1, linuxerr.EEXIST},
 			{"unregister ignores the address and the entries", unregister, valid, 1, nil},
 			{"unregister twice", unregister, valid, 1, linuxerr.ENOENT},
+			{"register with IOU_PBUF_RING_MMAP", register, mmapped(4, 0), 1, nil},
+			{"unregister with IOU_PBUF_RING_MMAP", unregister, valid, 1, nil},
+			{"register the group again", register, valid, 1, nil},
+			{"status of a missing group", linux.IORING_REGISTER_PBUF_STATUS, status(2), 1, linuxerr.ENOENT},
+			{"status of a PROVIDE_BUFFERS group", linux.IORING_REGISTER_PBUF_STATUS, status(3), 1, linuxerr.EINVAL},
 		})
 	})
 }

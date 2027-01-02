@@ -336,6 +336,7 @@ func TestIOUringRecvPrepFieldValidation(t *testing.T) {
 			{"RECV with IORING_RECVSEND_FIXED_BUF", edited(recv, func(s *rawIOUringSQE) { s.ioPrio = linux.IORING_RECVSEND_FIXED_BUF }), linuxerr.EINVAL},
 			{"multishot RECV without buffer select", edited(recv, func(s *rawIOUringSQE) { s.ioPrio = linux.IORING_RECV_MULTISHOT }), linuxerr.EINVAL},
 			{"multishot RECV with MSG_WAITALL", edited(netMultishot(recv, 0), func(s *rawIOUringSQE) { s.opFlags = linux.MSG_WAITALL }), linuxerr.EINVAL},
+			{"RECVMSG with addr2", edited(recvMsg(MessageHeader64{}), func(s *rawIOUringSQE) { s.off = 1 }), linuxerr.EINVAL},
 			{"RECVMSG with a bad msghdr", netMsgSQE(linux.IORING_OP_RECVMSG, b, 0), linuxerr.EFAULT},
 			{"RECVMSG with a negative msg_namelen", recvMsg(MessageHeader64{Name: uint64(buf), NameLen: 1 << 31}), linuxerr.EINVAL},
 			{"RECVMSG with too many iovecs", recvMsg(MessageHeader64{Iov: iov, IovLen: linux.UIO_MAXIOV + 1}), linuxerr.EMSGSIZE},

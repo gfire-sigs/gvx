@@ -75,20 +75,7 @@ func TestE2EIOUringCheckpointNetArmedConcurrentSandboxes(t *testing.T) {
 	for _, b := range fixedAddressBackends() {
 		t.Run(b.name, func(t *testing.T) {
 			requireFixedAddressBackend(t, b)
-			loadDone := make(chan struct{})
-			go func() {
-				// A failed boot ends this goroutine through t.Fatal or t.Skip.
-				defer close(loadDone)
-				// WHPX allows one partition per host process.
-				if b.plat == gvx.PlatformWHPX {
-					return
-				}
-				code, out := runIOUringProbe(t, b, bin, gvx.IOUringConfig{Enabled: true}, "net")
-				if code != 0 || !strings.Contains(out, "DONE\n") {
-					t.Errorf("concurrent iouringprobe net exited with %d:\n%s", code, out)
-				}
-			}()
-			defer func() { <-loadDone }()
+			defer runIOUringLoad(t, b, bin, "net")()
 			runIOUringCheckpointRestoreScenario(t, b, bin, ioUringCheckpointScenario{
 				mode:                  "checkpoint-net-armed",
 				readyMarker:           "READY:net-armed",
@@ -97,4 +84,25 @@ func TestE2EIOUringCheckpointNetArmedConcurrentSandboxes(t *testing.T) {
 			})
 		})
 	}
+}
+
+// runIOUringLoad runs areas of iouringprobe in another sandbox of this process.
+// The returned function waits for the end of the load.
+func runIOUringLoad(t *testing.T, b gateBackend, bin string, areas ...string) func() {
+	done := make(chan struct{})
+	go func() {
+		// A failed boot ends this goroutine through t.Fatal or t.Skip.
+		defer close(done)
+		// WHPX allows one partition per host process.
+		if b.plat == gvx.PlatformWHPX {
+			return
+		}
+		for _, area := range areas {
+			code, out := runIOUringProbe(t, b, bin, gvx.IOUringConfig{Enabled: true}, area)
+			if code != 0 || !strings.Contains(out, "DONE\n") {
+				t.Errorf("concurrent iouringprobe %s exited with %d:\n%s", area, code, out)
+			}
+		}
+	}()
+	return func() { <-done }
 }
