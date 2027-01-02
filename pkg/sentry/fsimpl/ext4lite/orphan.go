@@ -105,20 +105,7 @@ func (v *volume) admitDeferredMetadata() error {
 		closing := v.closed
 		v.mu.Unlock()
 		for _, n := range orphans[:no] {
-			n.mu.Lock()
-			v.nodeMu.Lock()
-			delete(v.drainingOrphans, n)
-			reap := (n.refs == 0 || closing) && n.links == 0 && !n.deleted
-			if !reap && !n.dirtyInode && !n.dirtyLeaf && !n.dirtyXattr && !n.snapshotting {
-				v.evictNodeLocked(n)
-			}
-			v.nodeMu.Unlock()
-			var err error
-			if reap {
-				err = n.destroyLocked()
-			}
-			n.mu.Unlock()
-			if err != nil {
+			if err := v.reapDeferredOrphan(n, closing); err != nil {
 				return err
 			}
 		}
@@ -134,6 +121,22 @@ func (v *volume) admitDeferredMetadata() error {
 			n.markDirtyLocked()
 		}
 		n.mu.Unlock()
+	}
+	return nil
+}
+
+func (v *volume) reapDeferredOrphan(n *node, closing bool) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	v.nodeMu.Lock()
+	delete(v.drainingOrphans, n)
+	reap := (n.refs == 0 || closing) && n.links == 0 && !n.deleted
+	if !reap && !n.dirtyInode && !n.dirtyLeaf && !n.dirtyXattr && !n.snapshotting {
+		v.evictNodeLocked(n)
+	}
+	v.nodeMu.Unlock()
+	if reap {
+		return n.destroyLocked()
 	}
 	return nil
 }

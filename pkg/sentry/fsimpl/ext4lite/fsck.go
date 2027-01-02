@@ -286,8 +286,7 @@ func (v *volume) fsckLite() error {
 			}
 			n, err := load(e.ino)
 			if err != nil {
-				var host *linuxerrWrap
-				if errors.As(err, &host) {
+				if _, ok := errors.AsType[*linuxerrWrap](err); ok {
 					return err
 				}
 				drop(err.Error())

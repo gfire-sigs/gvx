@@ -20,6 +20,8 @@ import (
 	"iter"
 	"math/rand/v2"
 	"testing"
+
+	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 )
 
 // setRuns gives the node the extents and counts their blocks.
@@ -268,6 +270,16 @@ func TestLeakRecoveryRetriesExtentRead(t *testing.T) {
 	img.writeAt(buf[:], off)
 	if _, err := mountHostFile(failExtentRead{newAuFile(img), leaf}, VolumeOptions{}); !errors.Is(err, errAuInjected) {
 		t.Fatalf("mount with unreadable leaf: got %v, want injected failure", err)
+	}
+	fallback := newAuFile(img.clone())
+	fallback.tier = tierFallback
+	recovered, err := mountHostFile(fallback, VolumeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fallback.avail = 0
+	if _, _, err := recovered.allocBlocksPolicy(uint64(free), 1, allocGrowHeld); !errors.Is(err, linuxerr.ENOSPC) {
+		t.Fatalf("reallocation without host space = %v, want ENOSPC", err)
 	}
 	res, err := auRecover(t, img)
 	if err != nil {

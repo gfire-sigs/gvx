@@ -22,6 +22,7 @@ import (
 	"slices"
 
 	"z.gfire.dev/gvx/internal/xsys/unix"
+	gvcontext "z.gfire.dev/gvx/pkg/context"
 	gverrors "z.gfire.dev/gvx/pkg/errors"
 	"z.gfire.dev/gvx/pkg/errors/linuxerr"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/chunkcache"
@@ -107,6 +108,18 @@ func (c *fileData) afterLoad(context.Context) {
 	}
 }
 
+// InvalidateUnsavable runs with the memory manager's mapping lock held.
+// Leave a budget-blocked chunk dirty for PrepareSave, which can commit a
+// batch and retry without that lock. Other writeback errors still veto save.
+func (c *fileData) InvalidateUnsavable(gvcontext.Context) error {
+	prior := c.TakeWritebackErr()
+	err := c.FlushRange(0, ^uint64(0))
+	if err == errTreeBudget {
+		return toLinuxErr(prior)
+	}
+	return toLinuxErr(errors.Join(prior, err))
+}
+
 // dropForSave invalidates active translations and releases every cached chunk
 // after PrepareSave flushed dirty pages to the volume.
 func (c *fileData) dropForSave() {
@@ -176,8 +189,13 @@ func (c *fileData) fileSize() uint64 {
 // RetainWritebackLocked lets unmap keep dirty pages that could not obtain
 // journal space. Unmap cannot flush the journal while holding mapping locks.
 func (c *fileData) RetainWritebackLocked(err error) bool {
-	if err != errTreeBudget {
+	if !errors.Is(err, errTreeBudget) {
 		return false
+	}
+	if err != errTreeBudget {
+		// Report a real I/O error even when a later chunk had to wait
+		// for the journal. The dirty cache must survive both failures.
+		c.WBErr = errors.Join(c.WBErr, err)
 	}
 	c.ino.n.retained.Store(true)
 	return true

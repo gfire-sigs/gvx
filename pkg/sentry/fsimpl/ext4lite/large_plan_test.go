@@ -198,12 +198,11 @@ func checkCounts(t *testing.T, what string, img *auPages) {
 // checkLargeState checks a recovered image. It must hold the whole state before
 // the flush or the whole state after it. The oracle has compared each bitmap
 // with the blocks that the inodes own.
-func (c *largeCase) checkLargeState(t *testing.T, what string, img *auPages, needNew bool) {
+func (c *largeCase) checkLargeState(t *testing.T, what string, img *auPages, needNew bool) bool {
 	t.Helper()
 	res, err := auRecover(t, img)
 	if err != nil {
-		t.Errorf("%s: %v", what, err)
-		return
+		t.Fatalf("%s: %v", what, err)
 	}
 	if !res.OK() {
 		t.Errorf("%s: %.600s", what, res.String())
@@ -236,10 +235,11 @@ func (c *largeCase) checkLargeState(t *testing.T, what string, img *auPages, nee
 	if len(want) != 0 {
 		t.Errorf("%s: %d files of the state (new %v) are missing", what, len(want), isNew)
 	}
+	return isNew
 }
 
 // crashRecovery mounts the image and crashes again during the recovery.
-func (c *largeCase) crashRecovery(t *testing.T, what string, img *auPages, rng *rand.Rand) {
+func (c *largeCase) crashRecovery(t *testing.T, what string, img *auPages, rng *rand.Rand, wantNew bool) {
 	t.Helper()
 	f := newAuFile(img.clone())
 	_, end := f.beginWindow()
@@ -257,7 +257,9 @@ func (c *largeCase) crashRecovery(t *testing.T, what string, img *auPages, rng *
 	a, b := rng.IntN(count), rng.IntN(count)
 	for k, second := range crashImages(w, rng, 1) {
 		if k == a || k == b {
-			c.checkLargeState(t, fmt.Sprintf("%s, then crash %d of the recovery", what, k), second, false)
+			if got := c.checkLargeState(t, fmt.Sprintf("%s, then crash %d of the recovery", what, k), second, false); got != wantNew {
+				t.Errorf("%s: crash %d during recovery changed the committed tree", what, k)
+			}
 		}
 	}
 }
@@ -267,7 +269,6 @@ func (c *largeCase) crashRecovery(t *testing.T, what string, img *auPages, rng *
 // flush, and no block may leak. A second crash during the recovery must not
 // change that.
 func TestCrashDuringLargeFlush(t *testing.T) {
-	t.Parallel()
 	for _, c := range largeCases {
 		t.Run(c.name, func(t *testing.T) {
 			f, v, root := c.start(t)
@@ -278,12 +279,12 @@ func TestCrashDuringLargeFlush(t *testing.T) {
 			rng := auSeed(c.name)
 			for i, img := range crashImages(w, rng, 1) {
 				what := fmt.Sprintf("crash %d", i)
-				c.checkLargeState(t, what, img, false)
+				isNew := c.checkLargeState(t, what, img, false)
 				checkCounts(t, what, img)
 				if i%6 != 0 {
 					continue
 				}
-				c.crashRecovery(t, what, img, rng)
+				c.crashRecovery(t, what, img, rng, isNew)
 			}
 			c.checkLargeState(t, "after the sync", f.snapshot(), true)
 		})
@@ -316,7 +317,6 @@ func (c *largeCase) failAt(t *testing.T, at int, what string) {
 // image must recover to a whole state, and after the host works again, the next
 // sync must make the new state durable without a leak.
 func TestHostFailureDuringLargeFlush(t *testing.T) {
-	t.Parallel()
 	for _, c := range largeCases {
 		t.Run(c.name, func(t *testing.T) {
 			f, v, root := c.start(t)

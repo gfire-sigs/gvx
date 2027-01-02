@@ -311,6 +311,96 @@ func TestMappedInodeOnlyWritebackIsBounded(t *testing.T) {
 	mustSync(t, e.fs.v)
 }
 
+func TestMappedBudgetAndReadErrorKeepDirtyPages(t *testing.T) {
+	e := newAuDrv(t).e
+	fd := e.mustOpen("/mixed", linux.O_CREAT|linux.O_RDWR)
+	defer fd.DecRef(e.ctx)
+	ino := fd.Impl().(*regularFD).dentry.inode
+	v := e.fs.v
+	e.write(fd, pattern(2, 2*chunkSize))
+	mustSync(t, v)
+	mp := e.mapFile(fd, 2*chunkSize, true)
+	want := pattern(7, 2*chunkSize)
+	mp.store(0, want)
+	// The comparison read fails on the first chunk. Another writer's
+	// reservation prevents the second chunk reaching the data write.
+	host := v.hf
+	v.hf = failExtentRead{host, ino.n.exts[0].pblk}
+	v.nodeMu.Lock()
+	v.reservedTree = maxDirtyTree
+	v.nodeMu.Unlock()
+	mp.remove()
+	v.nodeMu.Lock()
+	v.reservedTree = 0
+	v.nodeMu.Unlock()
+	v.hf = host
+	if err := fd.OnClose(e.ctx); !linuxerr.Equals(linuxerr.EIO, err) {
+		t.Fatalf("deferred writeback error = %v, want EIO", err)
+	}
+	if err := fd.Sync(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	wantBytes(t, "retried dirty pages", readAll(t, ino.n), want)
+}
+
+func TestCheckpointDefersMappedJournalPressure(t *testing.T) {
+	e := newAuDrv(t).e
+	var mappings []*mapping
+	for i := range maxDirtyNodes + 1 {
+		fd := e.mustOpen(fmt.Sprintf("/map%d", i), linux.O_CREAT|linux.O_RDWR)
+		e.write(fd, pattern(1, blockSize))
+		mp := e.mapFile(fd, blockSize, true)
+		fd.DecRef(e.ctx)
+		mappings = append(mappings, mp)
+		t.Cleanup(mp.remove)
+	}
+	mustSync(t, e.fs.v)
+	want := pattern(2, blockSize)
+	for _, mp := range mappings {
+		mp.store(0, want)
+		if err := mp.m.InvalidateUnsavable(e.ctx); err != nil {
+			t.Fatalf("invalidate mapped data before save: %v", err)
+		}
+	}
+	if err := e.fs.flushMappedForSave(); err != nil {
+		t.Fatal(err)
+	}
+	mustSync(t, e.fs.v)
+	for i := range mappings {
+		n := e.nodeOf(fmt.Sprintf("/map%d", i))
+		wantBytes(t, "checkpoint data", readAll(t, n), want)
+		e.fs.v.putNode(n)
+	}
+}
+
+func TestFailedMkdirDoesNotPublishAnOrphan(t *testing.T) {
+	e := newAuDrvCapped(t, tierNative, MinVolumeBytes).e
+	v := e.fs.v
+	fill := e.mustOpen("/fill", linux.O_CREAT|linux.O_RDWR)
+	defer fill.DecRef(e.ctx)
+	if err := fill.Allocate(e.ctx, 0, 0, e.freeBlocks()*blockSize); err != nil {
+		t.Fatal(err)
+	}
+	mustSync(t, v)
+	// One slot is the root directory. The failed mkdir reaches the
+	// deferred orphan threshold while building its first directory block.
+	for i := range v.orphanBatchLimit() - 2 {
+		fd := e.mustOpen(fmt.Sprintf("/f%d", i), linux.O_CREAT|linux.O_RDWR)
+		fd.DecRef(e.ctx)
+	}
+	free := v.statfs().ffree
+	if err := e.mkdir("/failed"); !linuxerr.Equals(linuxerr.ENOSPC, err) {
+		t.Fatalf("mkdir = %v, want ENOSPC", err)
+	}
+	if got := v.statfs().ffree; got != free {
+		t.Fatalf("failed mkdir left %d free inodes, want %d", got, free)
+	}
+	mustSync(t, v)
+	if v.orphanHead != 0 {
+		t.Fatal("failed mkdir left an unparseable orphan")
+	}
+}
+
 func TestExtentAdmissionRetainsLastUnmap(t *testing.T) {
 	e := newAuDrv(t).e
 	largeFD := e.mustOpen("/large", linux.O_CREAT|linux.O_RDWR)
@@ -338,7 +428,7 @@ func TestExtentAdmissionRetainsLastUnmap(t *testing.T) {
 	smallFD.DecRef(e.ctx)
 	// Even when the inode loses its last dentry, a volume sync must find
 	// and write the pages retained by unmap once it commits the large tree.
-	e.fs.mu.Lock()
+	e.fs.lock(e.ctx)
 	e.fs.pruneLocked(e.ctx, e.fs.root)
 	e.fs.unlock(e.ctx)
 	if err := e.fs.Sync(e.ctx); err != nil {

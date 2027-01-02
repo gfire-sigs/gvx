@@ -345,6 +345,14 @@ func (v *volume) reclaimLeakedBlocks() error {
 		if n == 0 {
 			continue
 		}
+		if v.hf.Tier() == tierFallback {
+			// As in commitPlan, these freed blocks may no longer have
+			// backing storage when a later allocation reuses them.
+			punched := lazyBitmap(&g.punched)
+			for i, word := range g.blocks {
+				punched[i] |= word &^ owned[gi][i]
+			}
+		}
 		g.blocks = owned[gi]
 		g.desc.freeBlocks += n
 		v.freeBlocksTotal += uint64(n)
@@ -404,8 +412,7 @@ func (o *blockOwners) claimInode(ino uint32, raw []byte) (bool, error) {
 		if err := n.parseContent(raw); err != nil {
 			// A failed read is retryable. Do not publish new free counts
 			// until the ownership scan has read every extent block.
-			var host *linuxerrWrap
-			if errors.As(err, &host) {
+			if _, ok := errors.AsType[*linuxerrWrap](err); ok {
 				return false, err
 			}
 			return false, nil

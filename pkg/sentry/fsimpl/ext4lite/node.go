@@ -322,6 +322,19 @@ func (v *volume) newNodePolicy(mode uint16, uid, gid, rdev uint32, now tstamp, p
 	return n, nil
 }
 
+// discardNew rolls back the only reference to an unpublished inode under
+// the creating operation's gate. An incomplete directory or symlink cannot
+// be parsed by orphan recovery, so it must never join the on-disk chain.
+func (n *node) discardNew() error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.v.nodeMu.Lock()
+	n.refs--
+	n.v.nodeMu.Unlock()
+	n.links = 0
+	return n.destroyLocked()
+}
+
 // destroyLocked frees the blocks and the inode of an unlinked node. The caller
 // holds n.mu for writing and no reference remains.
 func (n *node) destroyLocked() error {

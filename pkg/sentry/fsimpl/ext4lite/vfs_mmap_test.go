@@ -708,6 +708,29 @@ func (privateCopyAddressSpace) Release() {}
 
 func (privateCopyAddressSpace) Unmap(hostarch.Addr, uint64) {}
 
+func mapPrivateFile(t *testing.T, e *env, fd *vfs.FileDescription, size uint64) (*mm.MemoryManager, hostarch.Addr) {
+	t.Helper()
+	mem := newTestChunkMemory(t)
+	manager, err := mm.NewMemoryManager(privateCopyPlatform{}, mem.MemoryFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { manager.DecUsers(e.ctx) })
+	if _, err := manager.SetMmapLayout(arch.New(arch.Host), limits.FromContext(e.ctx)); err != nil {
+		t.Fatalf("SetMmapLayout: %v", err)
+	}
+	opts := memmap.MMapOpts{Length: size, Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.ReadWrite}
+	if err := fd.ConfigureMMap(e.ctx, &opts); err != nil {
+		t.Fatalf("ConfigureMMap: %v", err)
+	}
+	defer opts.MappingIdentity.DecRef(e.ctx)
+	addr, err := manager.MMap(e.ctx, opts)
+	if err != nil {
+		t.Fatalf("MMap: %v", err)
+	}
+	return manager, addr
+}
+
 // Linux ext4 discards the whole COW page that straddles a shift offset.
 // Ordinary truncate, by contrast, retains the COW copy of a partial EOF page.
 func TestFileChangesRemovePrivateCopies(t *testing.T) {
@@ -732,27 +755,10 @@ func TestFileChangesRemovePrivateCopies(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			mem := newTestChunkMemory(t)
 			e := newEnv(t)
 			want := blocksPattern(1, int(size/blockSize))
 			fd := e.fileWith("f", want)
-			manager, err := mm.NewMemoryManager(privateCopyPlatform{}, mem.MemoryFile)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer manager.DecUsers(e.ctx)
-			if _, err := manager.SetMmapLayout(arch.New(arch.Host), limits.FromContext(e.ctx)); err != nil {
-				t.Fatalf("SetMmapLayout: %v", err)
-			}
-			opts := memmap.MMapOpts{Length: size, Private: true, Perms: hostarch.ReadWrite, MaxPerms: hostarch.ReadWrite}
-			if err := fd.ConfigureMMap(e.ctx, &opts); err != nil {
-				t.Fatalf("ConfigureMMap: %v", err)
-			}
-			defer opts.MappingIdentity.DecRef(e.ctx)
-			addr, err := manager.MMap(e.ctx, opts)
-			if err != nil {
-				t.Fatalf("MMap: %v", err)
-			}
+			manager, addr := mapPrivateFile(t, e, fd, size)
 
 			const privateByte = 0xA5
 			for off := uint64(0); off < size; off += page {
