@@ -35,22 +35,30 @@ func setRuns(t *testing.T, n *node, list []extent) {
 	}
 }
 
-// crashImages returns images that a crash can leave in the window: one at each
-// host flush, and for each epoch images that lack some of its writes. One of them has
-// only the last write of the epoch, which shows a missing flush before it.
-func crashImages(w auWindow, rng *rand.Rand, samples int) []*auPages {
-	var out []*auPages
+// crashImages returns functions that make the images a crash can leave in the
+// window: one at each host flush, and for each epoch images that lack some of its
+// writes. One of them has only the last write of the epoch, which shows a missing
+// flush before it. An image of a large volume needs much memory, so the caller
+// makes one at a time.
+func crashImages(w auWindow, rng *rand.Rand, samples int) []func() *auPages {
+	var out []func() *auPages
 	for _, ep := range w.epochs() {
-		out = append(out, w.prefix(ep[1]))
-		if ep[1]-ep[0] < 2 {
+		lo, hi := ep[0], ep[1]
+		out = append(out, func() *auPages { return w.prefix(hi) })
+		if hi-lo < 2 {
 			continue
 		}
-		out = append(out, w.prefix(ep[0]+1+rng.IntN(ep[1]-ep[0]-1)))
-		last := w.prefix(ep[0])
-		w.ops[ep[1]-1].apply(last)
-		out = append(out, last)
+		mid := lo + 1 + rng.IntN(hi-lo-1)
+		out = append(out, func() *auPages { return w.prefix(mid) }, func() *auPages {
+			last := w.prefix(lo)
+			w.ops[hi-1].apply(last)
+			return last
+		})
 		for s := range samples {
-			out = append(out, w.powerLoss(ep[0], ep[1], rng, []float64{0.5, 0.95}[s%2], s%2 == 0))
+			seed := rng.Uint64()
+			out = append(out, func() *auPages {
+				return w.powerLoss(lo, hi, rand.New(rand.NewPCG(seed, 0)), []float64{0.5, 0.95}[s%2], s%2 == 0)
+			})
 		}
 	}
 	return out
@@ -130,11 +138,11 @@ func TestCrashDuringOrphanCleanup(t *testing.T) {
 	}
 	images := crashImages(end(), auSeed(t.Name()), 3)
 	files := 1100*(inodesPerBlock-1) + 3
-	for i, img := range images {
+	for i, image := range images {
 		if i%4 != 0 {
 			continue
 		}
-		res, err := auRecover(t, img)
+		res, err := auRecover(t, image())
 		if err != nil {
 			t.Fatalf("crash %d: %v", i, err)
 		}
