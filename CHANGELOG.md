@@ -5,6 +5,7 @@ This file records the observable changes of each `gvx` release. The release work
 ## [Unreleased]
 
 - A failed write to the host file of a named volume no longer loses metadata that only the journal holds, when a later flush or the unmount clears the journal.
+- A flush of a named volume with many fragmented files, a compaction, and the cleanup of many unlinked files now stay within the size of the journal more often.
 
 ## [v0.46.10032026123100] - 2027-01-01
 

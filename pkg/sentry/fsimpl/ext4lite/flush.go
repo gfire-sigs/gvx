@@ -103,8 +103,14 @@ func (p *flushPlan) blockNumbers() []uint64 {
 
 // markDirty registers n for the next flush. The caller holds n.mu.
 func (v *volume) markDirty(n *node) {
+	tree := 0
+	if n.dirtyLeaf && !n.deleted {
+		tree = len(n.leaves) + len(n.ixs)
+	}
 	v.nodeMu.Lock()
 	v.dirtyNodes[n.ino] = n
+	v.dirtyTree += tree - n.countedTree
+	n.countedTree = tree
 	v.nodeMu.Unlock()
 }
 
@@ -113,6 +119,14 @@ func (v *volume) markDirty(n *node) {
 // transaction, so the limit keeps a transaction far below the size of the
 // journal.
 const maxDirtyNodes = 96
+
+// maxDirtyTree is the number of changed extent blocks at which a guest operation
+// waits for a flush. It is half of the smallest journal.
+const maxDirtyTree = journalBlocks / 2
+
+// smallTree is the size of an extent tree that never waits for a flush of other
+// nodes.
+const smallTree = 32
 
 // dirtyNodeLimit returns the dirty node threshold for the volume journal.
 func (v *volume) dirtyNodeLimit() int {
@@ -125,13 +139,33 @@ func (v *volume) dirtyNodeLimit() int {
 // throttle flushes before an operation when too many nodes wait for a flush.
 // The caller holds no lock and has not entered the gate.
 func (v *volume) throttle() error {
-	v.nodeMu.Lock()
-	n := len(v.dirtyNodes)
-	v.nodeMu.Unlock()
-	if n < v.dirtyNodeLimit() {
+	if !v.flushDue() {
 		return nil
 	}
 	return v.sync()
+}
+
+// flushDue reports whether the dirty nodes need a flush before more of them
+// change. A flush writes every extent block of a file whose extents changed, so
+// two or more fragmented files can fill the journal below the limit of nodes.
+func (v *volume) flushDue() bool {
+	v.nodeMu.Lock()
+	defer v.nodeMu.Unlock()
+	n := len(v.dirtyNodes)
+	return n >= v.dirtyNodeLimit() || (n > 1 && v.dirtyTree >= maxDirtyTree)
+}
+
+// treeNeedsFlush reports whether the other dirty nodes must reach the disk
+// before n gets a tree of the given number of blocks. The throttle runs before
+// an operation and cannot see how large the tree of that operation becomes.
+func (v *volume) treeNeedsFlush(n *node, blocks int) bool {
+	if v.j == nil || blocks < smallTree {
+		return false
+	}
+	v.nodeMu.Lock()
+	defer v.nodeMu.Unlock()
+	others := v.dirtyTree - n.countedTree
+	return others > 0 && others+blocks > maxDirtyTree
 }
 
 // sync commits every dirty metadata block and makes the changes before the
@@ -214,8 +248,10 @@ func (v *volume) snapshotPlan() (*flushPlan, error) {
 	dirty := make([]*node, 0, len(v.dirtyNodes))
 	for _, n := range v.dirtyNodes {
 		dirty = append(dirty, n)
+		n.countedTree = 0
 	}
 	clear(v.dirtyNodes)
+	v.dirtyTree = 0
 	v.nodeMu.Unlock()
 	slices.SortFunc(dirty, func(a, b *node) int { return int(a.ino) - int(b.ino) })
 	for _, n := range dirty {
@@ -667,6 +703,11 @@ func (v *volume) restorePlan(p *flushPlan) {
 	for _, n := range p.nodes {
 		n.markAllDirty()
 	}
+	if p.orphanChanged {
+		for _, n := range v.orphans {
+			n.markAllDirty()
+		}
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	clear(v.inflight)
@@ -681,11 +722,6 @@ func (v *volume) restorePlan(p *flushPlan) {
 	v.revokePending = append(p.revokes, v.revokePending...)
 	if p.journalInode {
 		v.pendingJournalInode = true
-	}
-	if p.orphanChanged {
-		for _, n := range v.orphans {
-			n.markAllDirty()
-		}
 	}
 	for _, gi := range p.backupOf {
 		if gi < uint32(len(v.groups)) {

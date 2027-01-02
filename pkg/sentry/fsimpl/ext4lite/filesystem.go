@@ -293,16 +293,16 @@ func (fs *filesystem) retryHeld(op func(policy allocPolicy) error) error {
 	if !errors.Is(err, errSpaceHeld) && (!linuxerr.Equals(linuxerr.ENOSPC, err) || !fs.v.hasHeld()) {
 		return toLinuxErr(err)
 	}
-	if fs.v.hasHeld() {
-		if serr := fs.v.sync(); serr != nil {
-			return toLinuxErr(serr)
-		}
+	if serr := fs.v.sync(); serr != nil {
+		return toLinuxErr(serr)
 	}
 	return toLinuxErr(op(allocGrowHeld))
 }
 
 // retryFlushHeld runs flush, syncs the volume if held space blocked the flush,
-// and retries once without discarding deferred write-back errors.
+// and retries once without discarding deferred write-back errors. A write-back
+// uses allocGrowHeld, which never waits for the extent trees of other nodes, so
+// only held space can block it.
 func (fs *filesystem) retryFlushHeld(flush func() error) error {
 	err := flush()
 	if !errors.Is(err, errSpaceHeld) {

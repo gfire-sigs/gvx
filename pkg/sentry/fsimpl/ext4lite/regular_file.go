@@ -230,16 +230,14 @@ func (fd *regularFD) pwrite(ctx context.Context, src usermem.IOSequence, offset 
 		if !errors.Is(err, errSpaceHeld) || retry > 0 {
 			break
 		}
-		if d.fs.v.hasHeld() {
-			if serr := d.fs.v.sync(); serr != nil {
-				if total > 0 {
-					d.fs.dev.AccountIO(ctx, blockdev.Write, uint64(total), 1)
-				}
-				if durable {
-					return 0, offset, toLinuxErr(serr)
-				}
-				return total, finalOff, toLinuxErr(serr)
+		if serr := d.fs.v.sync(); serr != nil {
+			if total > 0 {
+				d.fs.dev.AccountIO(ctx, blockdev.Write, uint64(total), 1)
 			}
+			if durable {
+				return 0, offset, toLinuxErr(serr)
+			}
+			return total, finalOff, toLinuxErr(serr)
 		}
 		cur, pos = cur.DropFirst64(n), end
 		retryKillCap = killCapFailed
