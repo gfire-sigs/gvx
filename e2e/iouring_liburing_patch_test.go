@@ -131,17 +131,24 @@ func validateLiburingPatch(p liburingPatch, expect map[string]liburingExpectatio
 		errs = append(errs, fmt.Errorf("%s: header must name the refused feature and its Section 11.7 row, the upstream fix, or the silent skip", p.name))
 	}
 
+	if err := validateLiburingSkipPaths(p, header, needsSkipPaths); err != nil {
+		errs = append(errs, err)
+	}
+	return errs
+}
+
+func validateLiburingSkipPaths(p liburingPatch, header string, required bool) error {
 	count, declared := liburingPatchSkipPaths(header)
 	markers := len(p.markers())
 	switch {
-	case !needsSkipPaths && (declared || markers != 0):
-		errs = append(errs, fmt.Errorf("%s: this patch may not declare skip paths or add %q lines", p.name, liburingSkipMarker))
-	case needsSkipPaths && count == 0:
-		errs = append(errs, fmt.Errorf("%s: header must declare \"Skip paths: N\" with N > 0", p.name))
+	case !required && (declared || markers != 0):
+		return fmt.Errorf("%s: this patch may not declare skip paths or add %q lines", p.name, liburingSkipMarker)
+	case required && count == 0:
+		return fmt.Errorf("%s: header must declare \"Skip paths: N\" with N > 0", p.name)
 	case markers != count:
-		errs = append(errs, fmt.Errorf("%s: adds %d %q lines, header declares %d skip paths", p.name, markers, liburingSkipMarker, count))
+		return fmt.Errorf("%s: adds %d %q lines, header declares %d skip paths", p.name, markers, liburingSkipMarker, count)
 	}
-	return errs
+	return nil
 }
 
 // validateLiburingVisibleSkip verifies that diff changes nothing except the
