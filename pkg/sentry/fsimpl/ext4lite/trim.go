@@ -103,12 +103,7 @@ func allMarkedPunched(p *bitmap, off, n uint32) bool {
 	if p == nil {
 		return false
 	}
-	for i := off; i < off+n; i++ {
-		if !p.test(i) {
-			return false
-		}
-	}
-	return true
+	return p.firstFree(off, nil) >= off+n
 }
 
 // punchAllFreeBestEffortLocked punches all unpunched free unheld runs of at

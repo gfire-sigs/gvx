@@ -21,8 +21,10 @@ package ext4lite
 // structural checks of the mode that is not strict.
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
+	"math/bits"
 	"slices"
 	"sort"
 	"strings"
@@ -669,52 +671,86 @@ func (c *auChecker) walk() {
 	}
 }
 
+// Build expected allocation maps from the independent tree walk. Sparse
+// crash images can contain millions of free blocks across thousands of
+// groups. Checking each bitmap word avoids two map lookups per free slot.
+type auGroupUsage struct {
+	blocks [auBPG / 64]uint64
+	inodes [auIPG / 64]uint64
+	dirs   uint32
+}
+
+func (c *auChecker) expectedUsage() map[int]*auGroupUsage {
+	used := make(map[int]*auGroupUsage)
+	group := func(g int) *auGroupUsage {
+		if used[g] == nil {
+			used[g] = &auGroupUsage{}
+		}
+		return used[g]
+	}
+	for b := range c.claim {
+		group(int(b / auBPG)).blocks[b%auBPG/64] |= 1 << (b % 64)
+	}
+	for ino, e := range c.ino {
+		i := ino - 1
+		u := group(int(i / auIPG))
+		u.inodes[i%auIPG/64] |= 1 << (i % 64)
+		if e.mode&0xF000 == 0x4000 {
+			u.dirs++
+		}
+	}
+	return used
+}
+
+// checkAllocation compares every bit, including the reserved prefix, and
+// counts free slots from the image, independently of the expected counts.
+func (c *auChecker) checkAllocation(kind string, base uint64, disk []byte, want []uint64, reserved int) uint32 {
+	var free uint32
+	for i, expected := range want {
+		actual := auLE.Uint64(disk[8*i:])
+		free += uint32(64 - bits.OnesCount64(actual))
+		if n := reserved - i*64; n > 0 {
+			expected |= uint64(1)<<min(n, 64) - 1
+		}
+		for diff := actual ^ expected; diff != 0; diff &= diff - 1 {
+			bit := bits.TrailingZeros64(diff)
+			set := actual&(1<<bit) != 0
+			c.res.problemf("%s %d: bitmap says used=%v, tree says used=%v", kind, base+uint64(i*64+bit), set, !set)
+		}
+	}
+	return free
+}
+
 // bitmaps checks the bitmaps and the counters of a clean image.
 func (c *auChecker) bitmaps() {
 	r := c.res
 	sb := c.read(0, 1024, 1024)
 	var totalFreeB, totalFreeI uint64
+	used := c.expectedUsage()
+	var empty auGroupUsage
+	var bm, im [auBlock]byte
+	padding := bytes.Repeat([]byte{0xff}, auBlock-512)
 	for g := 0; g < c.groups; g++ {
 		d := c.desc(g)
 		bb, ib, _ := c.bitmapBlocks(g)
-		bm := c.read(bb, 0, auBlock)
-		im := c.read(ib, 0, auBlock)
-		for i := 512; i < auBlock; i++ {
-			if bm[i] != 0xFF || im[i] != 0xFF {
-				r.problemf("group %d: bitmap padding byte %d is %#x/%#x", g, i, bm[i], im[i])
-				break
-			}
+		c.img.readAt(bm[:], int64(bb)*auBlock)
+		c.img.readAt(im[:], int64(ib)*auBlock)
+		if !bytes.Equal(bm[512:], padding) || !bytes.Equal(im[512:], padding) {
+			r.problemf("group %d: invalid bitmap padding", g)
 		}
-		var freeB, freeI uint32
-		for i := range auBPG {
-			blk := uint64(g*auBPG + i)
-			set := bm[i/8]>>(i%8)&1 == 1
-			want := c.isMeta(blk)
-			if _, owned := c.claim[blk]; owned {
-				want = true
-			}
-			if set != want {
-				r.problemf("block %d: bitmap says used=%v, tree says used=%v", blk, set, want)
-			}
-			if !set {
-				freeB++
-			}
+		u := used[g]
+		if u == nil {
+			u = &empty
 		}
-		dirs := uint32(0)
-		for i := range auIPG {
-			ino := uint32(g*auIPG + i + 1)
-			set := im[i/8]>>(i%8)&1 == 1
-			want := ino < auFirstIno || c.ino[ino] != nil
-			if set != want {
-				r.problemf("inode %d: bitmap says used=%v, tree says used=%v", ino, set, want)
-			}
-			if !set {
-				freeI++
-			}
-			if e := c.ino[ino]; e != nil && e.mode&0xF000 == 0x4000 {
-				dirs++
-			}
+		reserved := 0
+		if g == 0 {
+			reserved = auFirstIno - 1
+		} else if g >= auMaxInodeGroups {
+			reserved = auIPG
 		}
+		freeB := c.checkAllocation("block", uint64(g*auBPG), bm[:], u.blocks[:], auOverhead(g)+2+auITableBlks)
+		freeI := c.checkAllocation("inode", uint64(g*auIPG)+1, im[:], u.inodes[:], reserved)
+		dirs := u.dirs
 		gotB := uint32(auLE.Uint16(d[0x0C:])) | uint32(auLE.Uint16(d[0x2C:]))<<16
 		gotI := uint32(auLE.Uint16(d[0x0E:])) | uint32(auLE.Uint16(d[0x2E:]))<<16
 		gotD := uint32(auLE.Uint16(d[0x10:])) | uint32(auLE.Uint16(d[0x30:]))<<16

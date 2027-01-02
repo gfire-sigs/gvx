@@ -17,6 +17,7 @@ package ext4lite
 import (
 	"errors"
 	"io"
+	"math/bits"
 )
 
 // A clean unmount returns the unused tail of the host file to the host. The
@@ -197,13 +198,16 @@ func (v *volume) allocatedInodes() []uint32 {
 	defer v.mu.Unlock()
 	var out []uint32
 	for gi, g := range v.groups {
-		for idx := uint32(0); idx < inodesPerGroup; idx++ {
-			if !g.inodes.test(idx) {
-				continue
-			}
-			ino := uint32(gi)*inodesPerGroup + idx + 1
-			if ino == rootIno || ino >= firstIno {
-				out = append(out, ino)
+		if gi >= maxInodeGroups {
+			break
+		}
+		for word, used := range g.inodes {
+			for ; used != 0; used &= used - 1 {
+				idx := uint32(word*64 + bits.TrailingZeros64(used))
+				ino := uint32(gi)*inodesPerGroup + idx + 1
+				if ino == rootIno || ino >= firstIno {
+					out = append(out, ino)
+				}
 			}
 		}
 	}
