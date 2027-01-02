@@ -103,8 +103,14 @@ func (p *flushPlan) blockNumbers() []uint64 {
 
 // markDirty registers n for the next flush. The caller holds n.mu.
 func (v *volume) markDirty(n *node) {
+	tree := 0
+	if n.dirtyLeaf && !n.deleted {
+		tree = len(n.leaves) + len(n.ixs)
+	}
 	v.nodeMu.Lock()
 	v.dirtyNodes[n.ino] = n
+	v.dirtyTree += tree - n.countedTree
+	n.countedTree = tree
 	v.nodeMu.Unlock()
 }
 
@@ -113,6 +119,14 @@ func (v *volume) markDirty(n *node) {
 // transaction, so the limit keeps a transaction far below the size of the
 // journal.
 const maxDirtyNodes = 96
+
+// maxDirtyTree is the number of changed extent blocks at which a guest operation
+// waits for a flush. It is half of the smallest journal.
+const maxDirtyTree = journalBlocks / 2
+
+// smallTree is the size of an extent tree that never waits for a flush of other
+// nodes.
+const smallTree = 32
 
 // dirtyNodeLimit returns the dirty node threshold for the volume journal.
 func (v *volume) dirtyNodeLimit() int {
@@ -125,13 +139,33 @@ func (v *volume) dirtyNodeLimit() int {
 // throttle flushes before an operation when too many nodes wait for a flush.
 // The caller holds no lock and has not entered the gate.
 func (v *volume) throttle() error {
-	v.nodeMu.Lock()
-	n := len(v.dirtyNodes)
-	v.nodeMu.Unlock()
-	if n < v.dirtyNodeLimit() {
+	if !v.flushDue() {
 		return nil
 	}
 	return v.sync()
+}
+
+// flushDue reports whether the dirty nodes need a flush before more of them
+// change. A flush writes every extent block of a file whose extents changed, so
+// two or more fragmented files can fill the journal below the limit of nodes.
+func (v *volume) flushDue() bool {
+	v.nodeMu.Lock()
+	defer v.nodeMu.Unlock()
+	n := len(v.dirtyNodes)
+	return n >= v.dirtyNodeLimit() || (n > 1 && v.dirtyTree >= maxDirtyTree)
+}
+
+// treeNeedsFlush reports whether the other dirty nodes must reach the disk
+// before n gets a tree of the given number of blocks. The throttle runs before
+// an operation and cannot see how large the tree of that operation becomes.
+func (v *volume) treeNeedsFlush(n *node, blocks int) bool {
+	if v.j == nil || blocks < smallTree {
+		return false
+	}
+	v.nodeMu.Lock()
+	defer v.nodeMu.Unlock()
+	others := v.dirtyTree - n.countedTree
+	return others > 0 && others+blocks > maxDirtyTree
 }
 
 // sync commits every dirty metadata block and makes the changes before the
@@ -147,6 +181,9 @@ func (v *volume) flushLocked() error {
 		return nil
 	}
 	if err := v.writePendingHome(); err != nil {
+		return err
+	}
+	if err := v.finishRelease(); err != nil {
 		return err
 	}
 	plan, err := v.snapshotPlan()
@@ -214,8 +251,10 @@ func (v *volume) snapshotPlan() (*flushPlan, error) {
 	dirty := make([]*node, 0, len(v.dirtyNodes))
 	for _, n := range v.dirtyNodes {
 		dirty = append(dirty, n)
+		n.countedTree = 0
 	}
 	clear(v.dirtyNodes)
+	v.dirtyTree = 0
 	v.nodeMu.Unlock()
 	slices.SortFunc(dirty, func(a, b *node) int { return int(a.ino) - int(b.ino) })
 	for _, n := range dirty {
@@ -390,28 +429,11 @@ func (p *flushPlan) blockImages(hf hostFile) ([]blockWrite, error) {
 	if err != nil {
 		return nil, err
 	}
-	var out []blockWrite
-	seen := make(map[uint64]int)
-	add := func(list []blockWrite) {
-		for _, w := range list {
-			if i, ok := seen[w.blk]; ok {
-				out[i] = w
-				continue
-			}
-			seen[w.blk] = len(out)
-			out = append(out, w)
-		}
-	}
-	add(p.leaves)
-	add(inodeBlocks)
-	add(p.dirs)
-	add(p.bitmaps)
-	add(p.descs)
-	add(p.backups)
+	var super []blockWrite
 	if p.hasSuper {
-		add([]blockWrite{p.super})
+		super = []blockWrite{p.super}
 	}
-	return out, nil
+	return uniqueWrites(p.leaves, inodeBlocks, p.dirs, p.bitmaps, p.descs, p.backups, super), nil
 }
 
 // patchInodeBlocks returns the inode table blocks that the images change. Each
@@ -518,60 +540,24 @@ func (v *volume) writePlanJournal(plan *flushPlan) error {
 	}
 	err = v.commitTxn(images, plan.revokes, barrier)
 	if errors.Is(err, errJournalTooBig) {
-		err = v.commitChunked(plan, images)
+		return v.writeLargePlan(plan, barrier)
 	}
 	if err != nil {
 		v.restorePlan(plan)
 		return err
 	}
-	v.commitPlan(plan)
 	v.writeHome(images)
+	v.finishPlan(plan)
+	return nil
+}
+
+// finishPlan releases what the plan held after all of it is durable.
+func (v *volume) finishPlan(plan *flushPlan) {
+	v.commitPlan(plan)
 	v.evictIdle(plan.nodes)
 	v.mu.Lock()
 	v.flushedOnce = true
 	v.mu.Unlock()
-	return nil
-}
-
-// commitChunked commits a plan that is larger than the journal in several
-// transactions. The transactions cannot be atomic together, so the first one
-// sets the error flag of the superblock, and the last one clears it. A crash in
-// between makes the next mount repair the volume with fsckLite. A plan this big
-// is rare: the throttle of the guest operations keeps the dirty set small.
-func (v *volume) commitChunked(plan *flushPlan, images []blockWrite) error {
-	j := v.j
-	limit := int((j.super.maxlen-j.super.first)/2) - 8
-	if limit < 16 {
-		return errJournalTooBig
-	}
-	var body []blockWrite
-	for _, w := range images {
-		if w.blk != 0 {
-			body = append(body, w)
-		}
-	}
-	super := func(state uint16) blockWrite {
-		var b0 [blockSize]byte
-		v.mu.Lock()
-		copy(b0[superOffset:], v.sb[:])
-		v.mu.Unlock()
-		le.PutUint16(b0[superOffset+sbState:], state)
-		return blockWrite{0, b0[:]}
-	}
-	v.mu.Lock()
-	state := v.state
-	v.mu.Unlock()
-	if err := v.commitTxn([]blockWrite{super(state | stateError)}, plan.revokes, plan.allocated); err != nil {
-		return err
-	}
-	for len(body) > 0 {
-		n := min(len(body), limit)
-		if err := v.commitTxn(body[:n], nil, false); err != nil {
-			return err
-		}
-		body = body[n:]
-	}
-	return v.commitTxn([]blockWrite{super(state)}, nil, false)
 }
 
 // writeHome writes the committed images to their home blocks. A failure keeps
@@ -612,6 +598,9 @@ func (v *volume) writePendingHome() error {
 		t.pmu.Lock()
 		delete(t.pending, w.blk)
 		t.pmu.Unlock()
+		if v.j != nil {
+			v.j.unsynced = true
+		}
 	}
 	return nil
 }
@@ -664,6 +653,11 @@ func (v *volume) restorePlan(p *flushPlan) {
 	for _, n := range p.nodes {
 		n.markAllDirty()
 	}
+	if p.orphanChanged {
+		for _, n := range v.orphans {
+			n.markAllDirty()
+		}
+	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	clear(v.inflight)
@@ -678,11 +672,6 @@ func (v *volume) restorePlan(p *flushPlan) {
 	v.revokePending = append(p.revokes, v.revokePending...)
 	if p.journalInode {
 		v.pendingJournalInode = true
-	}
-	if p.orphanChanged {
-		for _, n := range v.orphans {
-			n.markAllDirty()
-		}
 	}
 	for _, gi := range p.backupOf {
 		if gi < uint32(len(v.groups)) {

@@ -126,6 +126,17 @@ func (v *volume) cleanOrphans() (bool, error) {
 			}
 		}
 		ino = next
+		if v.flushDue() {
+			// Each flush drops a part of the list, so a long list does not need one
+			// large transaction. The rest of the list stays valid.
+			v.mu.Lock()
+			v.setSbU32(sbLastOrphan, ino)
+			v.sbDirty = true
+			v.mu.Unlock()
+			if err := v.flushLocked(); err != nil {
+				return false, err
+			}
+		}
 	}
 	v.mu.Lock()
 	v.setSbU32(sbLastOrphan, 0)

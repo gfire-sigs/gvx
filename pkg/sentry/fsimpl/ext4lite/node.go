@@ -104,6 +104,9 @@ type node struct {
 	dirtyLeaf  bool
 	dirtyXattr bool
 	deleted    bool
+	// countedTree is the part of volume.dirtyTree that this node adds.
+	// volume.nodeMu protects it.
+	countedTree int
 	// orphan is true while the node is in the orphan list of the volume. The
 	// field dtime then holds the next inode of the list.
 	orphan bool

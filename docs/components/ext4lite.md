@@ -54,7 +54,15 @@ Inode `8` reserves a 1,024-block (4 MiB) big-endian JBD2 journal in group `0` ru
 4. Write home blocks asynchronously; the next commit, file data flush, or journal wrap makes them durable.
 5. Keep freed blocks in `heldBlocks` until the freeing commit is durable, and link unlinked open inodes into `s_last_orphan`.
 
-`fsync`, `fdatasync`, `sync`, and `O_SYNC`/`O_DSYNC` flush immediately; a background worker commits every 5 seconds or 96 dirty nodes. A commit takes every dirty node of the volume, so calls that wait for the flush of another call share the next host flush. Legacy unjournaled images upgrade at writable mount when group `0` has 1,024 free blocks, or else use ordered writes and `fsckLite`.
+A commit that changes many groups, such as the delete of a file above about 8 GiB, can exceed the journal. It first leaves out the unchanged blocks. If it still does not fit, it runs in three steps, and the block bitmaps on disk always cover every block that the tree uses:
+
+1. Commit the block bitmaps with the new blocks set and the freed blocks still set.
+2. Commit inodes, extent blocks, directories, inode bitmaps, and the superblock in one transaction.
+3. Commit the final bitmaps and free counts. Only then can the freed blocks be reused.
+
+A crash between the steps keeps the old or the new tree and can leave unused blocks marked as used. The bitmaps then count fewer free blocks than the superblock. A writable mount detects this and frees every block that no allocated inode owns. The second step must fit into the journal. If one file alone changes more than about 1,000 extent blocks (about 340,000 extents) at once, each later flush of the volume fails, and `fsync` returns an error. The volume keeps its last committed state.
+
+`fsync`, `fdatasync`, `sync`, and `O_SYNC`/`O_DSYNC` flush immediately; a background worker commits every 5 seconds, and an operation commits first when 96 nodes or 512 extent blocks are dirty. A change that gives a file 32 or more extent blocks first waits for a flush when the dirty extent blocks of all files would exceed 512. A commit takes every dirty node of the volume, so calls that wait for the flush of another call share the next host flush. Legacy unjournaled images upgrade at writable mount when group `0` has 1,024 free blocks, or else use ordered writes and `fsckLite`.
 
 ### 2.4 Shared Locks, Overlays, Block Statistics, and Validation
 
@@ -91,6 +99,6 @@ Consult [`../compatibility.md`](../compatibility.md) for host-wide limits; the i
 | `mkfs.go`, `ondisk.go`, `geometry.go`, `open.go`, `volume.go`, `volume_api.go` | Image creation, superblock and `meta_bg` geometry, lock probing, mount API. |
 | `alloc.go`, `bitmap.go`, `extent.go`, `data.go`, `regular_file.go`, `mmap.go`, `fallocate.go` | Block/inode allocator, extent tree, `chunkcache` `mmap`, `fallocate`, `RWF_*` I/O. |
 | `dir.go`, `directory.go`, `dentry.go`, `node.go`, `symlink.go`, `special.go`, `tmpfile.go`, `orphan.go`, `xattr*.go` | VFS2 directory and inode operations, `O_TMPFILE`, orphan list, xattrs. |
-| `jbd2.go`, `journal.go`, `flush.go`, `flusher.go`, `gate.go`, `fsck.go` | Ordered JBD2 journal, atomic flush gate, replay, and `fsckLite` repair. |
+| `jbd2.go`, `journal.go`, `flush.go`, `large_plan.go`, `flusher.go`, `gate.go`, `fsck.go` | Ordered JBD2 journal, atomic flush gate, replay, and `fsckLite` repair. |
 | `storage*.go`, `compact.go`, `trim.go`, `hostfile.go`, `blockstats.go`, `save_restore.go` | OS storage tiers, tail compaction, hole punching, block counters, checkpointing. |
 | Tests | `pkg/sentry/fsimpl/ext4lite/*_test.go`, `e2e/volume*_e2e_test.go`, `e2e/root_volume_e2e_test.go`, `e2e/overlay_upper_e2e_test.go`, `scripts/pjdfstest`. |

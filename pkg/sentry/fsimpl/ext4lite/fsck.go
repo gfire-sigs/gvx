@@ -112,6 +112,9 @@ func (n *node) loadDirTolerantLocked(parent uint32) (repaired bool) {
 	return repaired
 }
 
+// fsckLite checks and repairs the tree, and it builds the bitmaps again from
+// the blocks that the inodes own. ownedBlocks in large_plan.go finds the same
+// owners without a repair.
 func (v *volume) fsckLite() error {
 	if v.readOnly {
 		return corrupt("the volume was not unmounted cleanly and cannot be repaired in a read-only mount")

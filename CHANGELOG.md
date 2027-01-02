@@ -2,6 +2,12 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [Unreleased]
+
+- A failed write to the host file of a named volume no longer loses metadata that only the journal holds, when a later flush or the unmount clears the journal.
+- A flush of a named volume with many fragmented files, a compaction, and the cleanup of many unlinked files now stay within the size of the journal more often.
+- A crash during or after a very large change to a named volume, such as the allocation or the delete of a file above about 8 GiB, no longer leaves a volume that does not mount or that has wrong block accounting. A writable mount also frees the blocks that such a crash leaves marked as used.
+
 ## [v0.46.10032026123100] - 2027-01-01
 
 This release tracks gVisor `release-20261231.0`.

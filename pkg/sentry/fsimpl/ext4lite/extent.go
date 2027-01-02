@@ -514,11 +514,16 @@ func (n *node) setExtentsLocked(list []extent) error {
 }
 
 // setExtentsPolicyLocked is setExtentsLocked with an explicit block-allocation
-// policy for new extent tree blocks.
+// policy for new extent tree blocks. With allocReuseHeld it also returns
+// errSpaceHeld when the tree and the other dirty nodes need two flushes.
 func (n *node) setExtentsPolicyLocked(list []extent, policy allocPolicy) error {
 	alloc := func(goal uint64) (uint64, error) {
 		blk, _, err := n.v.allocBlocksPolicy(goal, 1, policy)
 		return blk, err
+	}
+	if policy == allocReuseHeld && n.v.treeNeedsFlush(n, (len(list)+leafExtents-1)/leafExtents) {
+		// The caller flushes the volume and tries again with allocGrowHeld.
+		return errSpaceHeld
 	}
 	u, err := n.prepareTreeLocked(list, keepAll, alloc)
 	if err != nil {
