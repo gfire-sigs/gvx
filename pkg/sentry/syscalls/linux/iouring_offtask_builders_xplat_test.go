@@ -364,7 +364,7 @@ var offTaskBuilders = map[uint8]offTaskOpBuilder{
 	},
 	linux.IORING_OP_FIXED_FD_INSTALL: func(c *offTaskCell) ([][]rawIOUringSQE, error) {
 		slot := uint32(offTaskFixedInstall + c.idx)
-		// runKind clears the slot. The file kind alone decides both
+		// runBatch clears the slot. The file kind alone decides both
 		// results. Linux refuses some files in a fixed table with EBADF,
 		// so the slot stays empty and the opcode fails with EBADF.
 		// Any other file must fill the slot, and the opcode installs it as

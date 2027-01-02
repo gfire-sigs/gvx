@@ -160,6 +160,22 @@ func TestE2ELiburingConformance(t *testing.T) {
 	if os.Getenv("GVX_E2E_LIBURING") != "1" {
 		t.Skip("liburing conformance gate is opt-in (set GVX_E2E_LIBURING=1)")
 	}
+	filter, err := parseLiburingTestFilter(os.Getenv("GVX_E2E_LIBURING_TESTS"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	version := cmp.Or(strings.TrimSpace(os.Getenv("GVX_E2E_LIBURING_VERSION")), defaultLiburingVersion)
+	prof, err := loadLiburingProfile(liburingTestdata(), version, hostArch(), strings.TrimSpace(os.Getenv("GVX_E2E_LIBURING_SHA256")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prof.tests != nil {
+		if err := validateLiburingTestFilter(prof.tests, filter); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Logf("liburing %s: %d patches, %d tests, %d expectations", version, len(prof.patches), len(prof.tests), len(prof.expect))
+
 	// An explicit request must not end in a skip.
 	ready := false
 	t.Run("prerequisites", func(t *testing.T) {
@@ -171,16 +187,9 @@ func TestE2ELiburingConformance(t *testing.T) {
 		t.Fatal("GVX_E2E_LIBURING=1 needs a reachable registry and a working backend; the prerequisites subtest names the missing one")
 	}
 
-	version := cmp.Or(strings.TrimSpace(os.Getenv("GVX_E2E_LIBURING_VERSION")), defaultLiburingVersion)
-	prof, err := loadLiburingProfile(liburingTestdata(), version, hostArch(), strings.TrimSpace(os.Getenv("GVX_E2E_LIBURING_SHA256")))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Logf("liburing %s: %d patches, %d tests, %d expectations", version, len(prof.patches), len(prof.tests), len(prof.expect))
-
 	plat := autoPlatform()
 	buildDir, built := buildLiburingTests(t, plat, prof, liburingCacheDir(t, version))
-	selected, err := selectLiburingTests(built, parseLiburingTestFilter(os.Getenv("GVX_E2E_LIBURING_TESTS")))
+	selected, err := selectLiburingTests(built, filter)
 	if err != nil {
 		t.Fatal(err)
 	}

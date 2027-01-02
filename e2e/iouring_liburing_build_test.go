@@ -69,11 +69,12 @@ for p in /workspace/patches/*.patch; do
   patched=$((patched + 1))
 done
 echo "patched_tests=$patched"
+export MAKEFLAGS=-j2
 ./configure --use-libc
-make -j"$(nproc)" -C src
+make -C src
 log=/workspace/build-test.log
 rc=0
-make -j"$(nproc)" -k -C test >"$log" 2>&1 || rc=$?
+make -k -C test >"$log" 2>&1 || rc=$?
 echo "make -k -C test exit=$rc" >>"$log"
 for p in /workspace/patches/*"$suffix".patch; do
   [ -e "$p" ] || continue
@@ -162,15 +163,21 @@ func liburingBuildKey(stamp string) string {
 	return hex.EncodeToString(sum[:8])
 }
 
+// liburingBuildRecord binds the build stamp to the sorted inventory from
+// the successful build. NUL separates fields without ambiguity in filenames.
+func liburingBuildRecord(stamp string, tests []string) string {
+	return stamp + "\x00" + strings.Join(tests, "\x00")
+}
+
 // liburingPublishedBuild reports the binaries of a complete published build
 // in dir, or false when dir holds no build that matches stamp and prof.
 func liburingPublishedBuild(dir, stamp string, prof liburingProfile) ([]string, bool) {
 	got, err := os.ReadFile(filepath.Join(dir, ".built"))
-	if err != nil || string(got) != stamp {
+	if err != nil {
 		return nil, false
 	}
 	tests, err := listLiburingBinaries(filepath.Join(dir, "bin"))
-	if err != nil || len(tests) == 0 {
+	if err != nil || len(tests) == 0 || string(got) != liburingBuildRecord(stamp, tests) {
 		return nil, false
 	}
 	if missing, extra := prof.buildMismatch(tests); len(missing) > 0 || len(extra) > 0 {
@@ -185,7 +192,11 @@ func liburingPublishedBuild(dir, stamp string, prof liburingProfile) ([]string, 
 // that does not match, it leaves buildDir alone and returns staging with
 // private set, so the caller runs from its own tree. It never moves or
 // removes buildDir.
-func publishLiburingBuild(staging, buildDir, stamp string, prof liburingProfile, tests []string) (dir string, built []string, private bool) {
+func publishLiburingBuild(t *testing.T, staging, buildDir, stamp string, prof liburingProfile, tests []string) (dir string, built []string, private bool) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(staging, ".built"), []byte(liburingBuildRecord(stamp, tests)), 0o644); err != nil {
+		t.Fatalf("record liburing build inventory: %v", err)
+	}
 	if err := os.Rename(staging, buildDir); err == nil {
 		return buildDir, tests, false
 	}
@@ -233,10 +244,7 @@ func buildLiburingTests(t *testing.T, plat gvx.PlatformType, prof liburingProfil
 	if err := makeLiburingBuildPortable(staging); err != nil {
 		t.Fatalf("prepare liburing build for publication: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(staging, ".built"), []byte(stamp), 0o644); err != nil {
-		t.Fatalf("write build stamp: %v", err)
-	}
-	dir, tests, private := publishLiburingBuild(staging, buildDir, stamp, prof, tests)
+	dir, tests, private := publishLiburingBuild(t, staging, buildDir, stamp, prof, tests)
 	if private {
 		keep = true
 		t.Cleanup(func() { _ = os.RemoveAll(staging) })
@@ -265,11 +273,17 @@ func makeLiburingBuildPortable(dir string) error {
 			return err
 		}
 	}
-	metadata, err := filepath.Glob(filepath.Join(dir, hostfs.MetaFileName+"*"))
-	for _, name := range metadata {
-		err = errors.Join(err, os.Remove(name))
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
 	}
-	return err
+	var errs []error
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), hostfs.MetaFileName) {
+			errs = append(errs, os.Remove(filepath.Join(dir, entry.Name())))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // stageLiburingBuild creates a private build directory below base that holds

@@ -14,10 +14,10 @@
 
 package linux
 
-// This file holds the off-task execution matrix. It runs every opcode that
-// the engine registers against every file kind that the test sandbox can
-// produce, in every execution mode, and requires that each SQE completes
-// exactly once with a non-negative result or a Linux errno. A Sentry panic
+// This file holds the off-task execution matrix. It runs fileless opcodes once
+// per mode and runs other opcodes against the file kinds that the test sandbox
+// can produce. Each SQE must complete exactly once with a non-negative result
+// or a Linux errno. A Sentry panic
 // kills the test binary, and a request that ignores cancellation fails the
 // test after a bound. See docs/components/io-uring.md, Section 12.6.
 
@@ -67,9 +67,14 @@ type offTaskMode struct {
 // combinedModes is the number of modes with a combined value.
 const combinedModes = 3
 
-// runs reports whether the mode runs the kind with index i.
-func (m offTaskMode) runs(i int, kind offTaskKind) bool {
-	return !sync.RaceEnabled || m.combined == 0 || !kind.shared || i%combinedModes == m.combined-1
+// runBatches runs the fileless batch in every mode, then samples file kinds.
+func (m offTaskMode) runBatches(kinds []offTaskKind, race bool, run func(offTaskKind)) {
+	run(offTaskKind{name: "fileless"})
+	for i, kind := range kinds {
+		if !race || m.combined == 0 || !kind.shared || i%combinedModes == m.combined-1 {
+			run(kind)
+		}
+	}
 }
 
 // offTaskModes lists the execution modes. "inline" is the on-task control.
@@ -130,9 +135,10 @@ type matrixFile struct {
 	socket *[3]int32
 }
 
-// offTaskKind produces instances of one file kind.
+// offTaskKind describes a batch and produces its files, if any.
 type offTaskKind struct {
 	name string
+	// open is nil for the fileless batch.
 	open func(e *offTaskEnv, task *kernel.Task) (matrixFile, error)
 	// shared marks an existing path that every instance opens. Another cell
 	// of the batch can change its contents.
@@ -380,8 +386,9 @@ func checkCQEResult(res int32) error {
 	return nil
 }
 
-// runKind runs one batch: one fresh instance of kind per chain, every opcode.
-func (e *offTaskEnv) runKind(t *testing.T, kind offTaskKind) {
+// runBatch runs either the fileless opcodes or the opcodes for a file kind,
+// with a fresh file for each chain that uses one.
+func (e *offTaskEnv) runBatch(t *testing.T, kind offTaskKind) {
 	t.Helper()
 	e.h.run(t, func(task *kernel.Task) error {
 		e.batch++
@@ -403,11 +410,11 @@ func (e *offTaskEnv) runKind(t *testing.T, kind offTaskKind) {
 	})
 }
 
-// buildChains appends the chains of every opcode in ops to chains.
-// Opcodes that do not use the file run on the first kind only.
+// buildChains appends the chains of each opcode in ops that uses this batch.
 func (e *offTaskEnv) buildChains(task *kernel.Task, kind offTaskKind, ops []uint8, chains []*offTaskChain) ([]*offTaskChain, error) {
+	fileless := kind.open == nil
 	for _, op := range ops {
-		if offTaskFilelessOps[op] && e.batch > 1 {
+		if offTaskFilelessOps[op] != fileless {
 			continue
 		}
 		var err error
@@ -419,7 +426,7 @@ func (e *offTaskEnv) buildChains(task *kernel.Task, kind offTaskKind, ops []uint
 }
 
 // appendOpChains appends every variant of op to chains. Each variant has its
-// own cell and its own instance of kind.
+// own cell and, when applicable, its own instance of kind.
 func (e *offTaskEnv) appendOpChains(task *kernel.Task, kind offTaskKind, op uint8, chains []*offTaskChain) ([]*offTaskChain, error) {
 	build, ok := offTaskBuilders[op]
 	if !ok {
@@ -430,14 +437,18 @@ func (e *offTaskEnv) appendOpChains(task *kernel.Task, kind offTaskKind, op uint
 		if idx >= offTaskMaxChains {
 			return nil, fmt.Errorf("the batch needs more than %d chains", offTaskMaxChains)
 		}
-		f, err := kind.open(e, task)
-		if err != nil {
-			return nil, fmt.Errorf("open: %w", err)
-		}
+		f := matrixFile{fd: -1}
 		opath := false
-		if file := task.GetFile(f.fd); file != nil {
-			opath = file.StatusFlags()&linux.O_PATH != 0
-			file.DecRef(task)
+		if kind.open != nil {
+			var err error
+			f, err = kind.open(e, task)
+			if err != nil {
+				return nil, fmt.Errorf("open: %w", err)
+			}
+			if file := task.GetFile(f.fd); file != nil {
+				opath = file.StatusFlags()&linux.O_PATH != 0
+				file.DecRef(task)
+			}
 		}
 		c := &offTaskCell{env: e, task: task, idx: idx, base: e.slab + hostarch.Addr(idx*cellSize), f: f}
 		if err := c.fill(); err != nil {
@@ -885,6 +896,60 @@ func filterOffTaskKinds(t *testing.T, kinds []offTaskKind, expr string) []offTas
 	return out
 }
 
+func TestIOUringOffTaskMatrixBatchSelection(t *testing.T) {
+	kinds := []offTaskKind{
+		pathKind("dev/full", "/dev/full", false, ""),
+		pathKind("dev/null", "/dev/null", false, ""),
+		pathKind("dev/zero", "/dev/zero", false, ""),
+	}
+	for _, tc := range []struct {
+		name, filter string
+		race         bool
+		want         []string
+		sampled      map[string][]string
+	}{
+		{
+			name: "filtered-race-pair", filter: "^dev/(null|zero)$", race: true,
+			want: []string{"dev/null", "dev/zero"},
+			sampled: map[string][]string{
+				"sqpoll-async":      {"dev/null"},
+				"link-async":        {"dev/zero"},
+				"personality-async": nil,
+			},
+		},
+		{
+			name: "filtered-race-single", filter: "^dev/null$", race: true,
+			want: []string{"dev/null"},
+			sampled: map[string][]string{
+				"link-async":        nil,
+				"personality-async": nil,
+			},
+		},
+		{
+			name: "filtered-non-race", filter: "^dev/null$",
+			want: []string{"dev/null"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			filtered := filterOffTaskKinds(t, kinds, tc.filter)
+			for _, mode := range offTaskModes {
+				var got []string
+				mode.runBatches(filtered, tc.race, func(kind offTaskKind) {
+					got = append(got, kind.name)
+				})
+				want := tc.want
+				if sampled, ok := tc.sampled[mode.name]; ok {
+					want = sampled
+				}
+				want = append([]string{"fileless"}, want...)
+				if !slices.Equal(got, want) {
+					t.Errorf("mode %s: batches %v, want %v", mode.name, got, want)
+				}
+			}
+		})
+	}
+}
+
 // TestIOUringOffTaskMatrixBuilderCoverage fails when the engine registers an
 // opcode without an SQE builder, so the matrix cannot skip it silently.
 func TestIOUringOffTaskMatrixBuilderCoverage(t *testing.T) {
@@ -935,9 +1000,9 @@ func (e *offTaskEnv) writeDump(t *testing.T, dir string) {
 	}
 }
 
-// TestIOUringOffTaskMatrix runs every registered opcode against every file
-// kind in every execution mode. It then compares the results of each mode with
-// the inline mode, and those of the inline mode with direct system calls.
+// TestIOUringOffTaskMatrix runs fileless and file-dependent opcodes in each
+// execution mode. It compares each mode with the inline mode, and the inline
+// mode with direct system calls.
 func TestIOUringOffTaskMatrix(t *testing.T) {
 	t.Parallel()
 	envs := make([]*offTaskEnv, len(offTaskModes))
@@ -967,12 +1032,10 @@ func runOffTaskMode(t *testing.T, mode offTaskMode) *offTaskEnv {
 	if re := os.Getenv("GVX_IOURING_MATRIX_KINDS"); re != "" {
 		kinds = filterOffTaskKinds(t, kinds, re)
 	}
-	for i, kind := range kinds {
-		if mode.runs(i, kind) {
-			e.runKind(t, kind)
-		}
-	}
-	t.Logf("mode %s: %d opcodes x %d kinds: %d cells, %d SQEs, %d cancelled, %v",
+	mode.runBatches(kinds, sync.RaceEnabled, func(kind offTaskKind) {
+		e.runBatch(t, kind)
+	})
+	t.Logf("mode %s: %d opcodes across %d batches: %d cells, %d SQEs, %d cancelled, %v",
 		mode.name, len(e.ops), e.batch, e.stats.cells, e.stats.sqes, e.stats.timeout, time.Since(start).Round(time.Millisecond))
 	return e
 }

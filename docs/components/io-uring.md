@@ -1210,7 +1210,7 @@ The tables below record each item moved between "implement" and "refuse", and ea
 
 ## 12. Test Strategy
 
-A guest program or liburing produces the data that crosses the syscall boundary. Building fixtures from the engine's own layout would let a matching mistake on both sides pass unnoticed. This section lists the test layers, the guest probe, the benchmarks, and the liburing gate (Section 12.4).
+A guest program or liburing produces the data that crosses the syscall boundary. Building fixtures from the engine's own layout would let a matching mistake on both sides pass unnoticed. Sections 12.4 and 12.5 cover liburing. Section 12.6 describes the off-task matrix.
 
 ### 12.1 Test Layers
 
@@ -1431,6 +1431,84 @@ The table maps liburing 2.9 programs to the milestone that they cover. Every pro
 | M10b | `fallocate`, `fadvise`, `madvise`, `splice`, `truncate` |
 | M11 | `msg-ring`, `futex`, `waitid` |
 | M12 | `sq-poll-kthread`, `sq-poll-share`, `sqpoll-sleep`, `sqpoll-exec` |
+
+### 12.6 Off-Task Matrix
+
+`TestIOUringOffTaskMatrix` runs every registered opcode against every file kind that the test kernel can produce, in every execution mode. Off-task paths include SQPOLL, workers, task work, linked successors, and personalities. The matrix proves that each path tolerates a nil task and a fail-closed `workerContext`.
+
+| Axis | Source | Size on `darwin/arm64` |
+| :--- | :--- | ---: |
+| Opcode | `IORING_REGISTER_PROBE` on a live ring. `TestIOUringOffTaskMatrixBuilderCoverage` fails when an opcode has no entry in `offTaskBuilders`. | 61 opcodes |
+| File kind | `socket(2)` probes over every family, type, and candidate protocol. Directory walks of `/proc`, `/proc/[pid]`, `/sys`, `/dev`, cgroup2, `bpf`, and `binder`. The list in `offTaskStaticKinds`, and the host-backed kinds in `iouring_offtask_hostfs_xplat_test.go`. | 518 kinds |
+| Mode | `offTaskModes`: inline, `IOSQE_ASYNC`, SQPOLL, SQPOLL with `IOSQE_ASYNC`, a linked chain with `IOSQE_ASYNC`, a linked chain under SQPOLL, and a registered personality with `IOSQE_ASYNC`. | 7 modes |
+
+Each mode boots its own kernel and runs as a parallel subtest. Opcodes that use neither a file nor a path run once in a separate `fileless` batch. This gives every mode the same comparison key even when the race detector samples different file kinds.
+
+The race detector multiplies the cost of a run. With `-race`, each file of a directory walk therefore runs in one of the modes `sqpoll-async`, `link-async`, and `personality-async`, in rotation. These modes combine properties that the other four modes cover alone. Each of the three then executes 13,262 cells. Every other kind, and every run without `-race`, uses all seven modes.
+
+#### Cell Contract
+
+Each cell opens a fresh instance of its kind, submits its SQE chain, and obeys the rules below.
+
+| Rule | Failure Condition |
+| :--- | :--- |
+| One terminal CQE per SQE | A missing, duplicated, or unexpected `user_data`. `user_data` carries the batch, so a CQE of an earlier batch fails. |
+| Correct setup | A setup step fails, or a CQE that setup did not submit arrives. Each batch clears the fixed-file slots, so no cell reads a file from an earlier batch. |
+| Independent inputs | Each cell owns its buffer groups and its xattr name, so its result does not depend on the order of other cells. |
+| Linux-plausible result | A negative result below `-133`, the largest Linux errno. |
+| Same result as inline | A result that differs from the inline mode without an entry in `offTaskModeDifferences`. |
+| Same result as the system call | An inline result of a path or file opcode that differs from the direct system call on the task, without an entry in `offTaskDirectDifferences`. |
+| Required result | A cell that names its result gets another. `FIXED_FD_INSTALL` requires `EBADF` for an `io_uring` file and `EPERM` under a personality. |
+| No Sentry panic | Any panic in the engine, an opcode, or a filesystem. |
+| Bounded completion | A request that ignores `ASYNC_CANCEL` with `CANCEL_ANY` and `CANCEL_ALL` for 5 seconds. |
+| No wait for deterministic opcodes | An opcode in `offTaskDeterministicOps` (`NOP`, `CLOSE`, `FILES_UPDATE`, and others that never wait) has no CQE after 10 seconds, although its predecessors completed. |
+
+A batch is idle when the kernel has consumed every SQE, no worker runs, every deterministic opcode completed, and two reaps of 5 ms return no CQE. One cell opens a FIFO without a writer; its worker must wait in the open instead. The test then cancels the requests that still wait, and `ECANCELED` is a valid result for them. `FUTEX_WAIT`, `FUTEX_WAITV`, and `WAITID` always end this way, as do reads, receives, and polls on kinds that never become ready.
+
+The `LINK_TIMEOUT` cell races a 1 ms timer against a `POLL_ADD`. `checkLinkTimeouts` accepts only the pairs of results that Linux can post. A kind that is not ready must post `ECANCELED` and `ETIME`.
+
+The harness releases the host resources of a test kernel when the test ends. `TestIOUringHarnessReleasesHostResources` verifies that no TCP processor, workspace loop, or host directory survives.
+
+#### Result Comparison
+
+`compareOffTaskModes` runs after every mode has ended. It compares each result with the same cell of the inline mode. Path opcodes run on a worker in the inline mode too, so this comparison cannot show a fault that every worker has. The inline mode therefore also calls the equivalent system call on the task for these opcodes and compares the results.
+
+On the host-backed kinds, `offTaskDirectTransferOps` adds the read and write opcodes to this comparison. These kinds are the slot files and directories of `hostfs`, `ext4lite`, `rpcfs`, `erofs`, and the overlay on `erofs`. `SPLICE` and `TEE` have no system call reference. A fault that every path of these two opcodes shares stays invisible here.
+
+The comparison ignores the number of a new descriptor. For a read from an existing path that several cells open, it compares only whether the read returned data.
+
+Each allowed difference names its opcodes and its reason. It names modes, kinds, and results where they limit the difference. The comparison needs the inline mode, so a run without this mode skips it. A full run fails when an entry matches no cell, so the lists cannot keep a stale entry.
+
+#### Registry Guards
+
+`internal/offtaskreg/registry.txt` lists every covered filesystem type, device, socket provider, and netlink protocol. The guards below fail when a registration is missing from the list or a fixture drifts. They read `vfs.FilesystemTypes`, `socket.ProviderTypes`, and `netlink.Protocols`.
+
+| Guard | Location | Failure Condition |
+| :--- | :--- | :--- |
+| `TestIOUringOffTaskMatrixSocketGuard` | `iouring_offtask_sockets_xplat_test.go` | A protocol below 256, or its byte-swapped form, finds a socket implementation that the candidate protocols miss. A family at or above `offTaskAFMax` that succeeds also fails it. |
+| `TestIOUringOffTaskMatrixRegistries` | `iouring_offtask_registry_xplat_test.go` | The registrations of the matrix kernel differ from the list. |
+| `TestOffTaskMatrixCoversKernelVFS` | `pkg/gvx/offtask_matrix_coverage_test.go` | `pkg/gvx` registers an entry that the list lacks, with or without `Config.AndroidDevices`. `TestOffTaskMatrixGapsDetectsUnlistedRegistration` proves that an unlisted filesystem type, device, provider, or protocol fails it. |
+| `TestOffTaskMatrixEROFSFixture` | `pkg/oci/offtask_fixture_test.go` | `testdata/offtask_slots.erofs.gz` differs from the output of `oci.CompileTarToEROFS`. |
+
+A line with the prefix `inert` names a registration that never creates a file in a `gvx` kernel. The matrix does not build it.
+
+#### Exclusions
+
+The matrix skips directory entries that it cannot open and `/proc` entries of other processes. It also skips entries below the walk depth: 4 for `/proc`, 3 for `/sys`, 2 for `/dev`, `binder`, and `/proc/[pid]`, and 1 for cgroup2 and `bpf`. `/dev/net/tun` is present only when the netstack supports it. The matrix does not cover `/dev/console` and the devices behind descriptors 0 to 2. `pkg/gvx` registers them for each sandbox, after the registrations that the guard reads. `IORING_REGISTER_PROBE` does not report refused opcodes (Section 11.7), so the matrix omits them.
+
+#### Extending the Matrix
+
+Follow these steps to extend the matrix or to diagnose a divergence.
+
+1. Add a builder to `offTaskBuilders` for each new opcode. The coverage test names any opcode that lacks one.
+2. Add a kind to `offTaskStaticKinds` for each new anonymous file type.
+3. Register a new filesystem type or device in `registerOffTaskFilesystems`, or in `registerOffTaskAndroid` for an Android device.
+4. Add the entry that a failed guard prints to `internal/offtaskreg/registry.txt`.
+5. Add protocols to `offTaskCandidateProtocols` when the socket guard reports a missing implementation.
+6. Set `GVX_IOURING_MATRIX_DUMP` to a directory to write one `<mode>.tsv` result table per mode.
+7. Read the cells that a failed comparison prints. Fix the engine, or add an entry with the Linux reason to `offTaskModeDifferences` or `offTaskDirectDifferences`.
+8. Set `GVX_IOURING_MATRIX_KINDS` to a regular expression to run only the matching kinds.
+9. Run `GVX_UPDATE_OFFTASK_FIXTURE=1 go test ./pkg/oci -run TestOffTaskMatrixEROFSFixture` after a change to the EROFS compiler.
 
 ---
 

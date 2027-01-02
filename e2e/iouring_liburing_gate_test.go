@@ -313,14 +313,35 @@ func TestLiburingTimeout(t *testing.T) {
 
 func TestLiburingTestSelection(t *testing.T) {
 	built := []string{"link", "nop", "poll"}
-	if got, err := selectLiburingTests(built, parseLiburingTestFilter(" ")); err != nil || !slices.Equal(got, built) {
-		t.Errorf("empty filter selects %v, %v; want all", got, err)
+	for _, tc := range []struct {
+		raw  string
+		want []string
+	}{
+		{"", built},
+		{" \t\n", built},
+		{"poll.t, link, link.t", []string{"link", "poll"}},
+		{"link,typo", nil},
+	} {
+		filter, err := parseLiburingTestFilter(tc.raw)
+		if err != nil {
+			t.Fatalf("parseLiburingTestFilter(%q): %v", tc.raw, err)
+		}
+		got, err := selectLiburingTests(built, filter)
+		if tc.want == nil {
+			if err == nil {
+				t.Errorf("filter %q selects %v, want an unknown-name error", tc.raw, got)
+			}
+		} else if err != nil || !slices.Equal(got, tc.want) {
+			t.Errorf("filter %q selects %v, %v; want %v", tc.raw, got, err, tc.want)
+		}
 	}
-	if got, err := selectLiburingTests(built, parseLiburingTestFilter("poll.t, link")); err != nil || !slices.Equal(got, []string{"link", "poll"}) {
-		t.Errorf("filter selects %v, %v; want [link poll]", got, err)
-	}
-	if got, err := selectLiburingTests(built, parseLiburingTestFilter("link,typo")); err == nil {
-		t.Errorf("unknown name selects %v, want an error", got)
+}
+
+func TestLiburingMalformedTestFilter(t *testing.T) {
+	for _, raw := range []string{".t", ",", " , , ", ",nop", "nop,", "nop,,link", "nop,.t", "../nop", `bin\nop.t`, "no p", "nop*"} {
+		if got, err := parseLiburingTestFilter(raw); err == nil {
+			t.Errorf("parseLiburingTestFilter(%q) = %v, want an error", raw, got)
+		}
 	}
 }
 
@@ -341,7 +362,7 @@ func TestLiburingBuildMismatch(t *testing.T) {
 }
 
 // writeLiburingBuild writes a build directory with the named test binaries.
-func writeLiburingBuild(t *testing.T, dir, stamp string, names ...string) {
+func writeLiburingBuild(t *testing.T, dir string, names ...string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Join(dir, "bin"), 0o755); err != nil {
 		t.Fatal(err)
@@ -350,9 +371,6 @@ func writeLiburingBuild(t *testing.T, dir, stamp string, names ...string) {
 		if err := os.WriteFile(filepath.Join(dir, "bin", n+".t"), []byte("x"), 0o755); err != nil {
 			t.Fatal(err)
 		}
-	}
-	if err := os.WriteFile(filepath.Join(dir, ".built"), []byte(stamp), 0o644); err != nil {
-		t.Fatal(err)
 	}
 }
 
@@ -367,8 +385,8 @@ func TestLiburingPublishBuild(t *testing.T) {
 	// The first build is published by rename. The second gate reuses it.
 	for _, name := range []string{".staging-a", ".staging-b"} {
 		staging := filepath.Join(base, name)
-		writeLiburingBuild(t, staging, stamp, prof.tests...)
-		if dir, _, private := publishLiburingBuild(staging, key, stamp, prof, prof.tests); dir != key || private {
+		writeLiburingBuild(t, staging, prof.tests...)
+		if dir, _, private := publishLiburingBuild(t, staging, key, stamp, prof, prof.tests); dir != key || private {
 			t.Fatalf("%s: dir=%s private=%v, want %s published", name, dir, private, key)
 		}
 		if _, ok := liburingPublishedBuild(key, stamp, prof); !ok {
@@ -378,12 +396,15 @@ func TestLiburingPublishBuild(t *testing.T) {
 
 	// A stale build stays in place; this run uses its private tree.
 	stale, staging := filepath.Join(base, "stale"), filepath.Join(base, ".staging-c")
-	writeLiburingBuild(t, stale, oldStamp, "link")
-	writeLiburingBuild(t, staging, stamp, prof.tests...)
-	if dir, _, private := publishLiburingBuild(staging, stale, stamp, prof, prof.tests); dir != staging || !private {
+	writeLiburingBuild(t, stale, prof.tests...)
+	if err := os.WriteFile(filepath.Join(stale, ".built"), []byte(liburingBuildRecord(oldStamp, prof.tests)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeLiburingBuild(t, staging, prof.tests...)
+	if dir, _, private := publishLiburingBuild(t, staging, stale, stamp, prof, prof.tests); dir != staging || !private {
 		t.Errorf("stale key: dir=%s private=%v, want private %s", dir, private, staging)
 	}
-	if got, err := os.ReadFile(filepath.Join(stale, ".built")); err != nil || string(got) != oldStamp {
+	if got, err := os.ReadFile(filepath.Join(stale, ".built")); err != nil || string(got) != liburingBuildRecord(oldStamp, prof.tests) {
 		t.Errorf("stale key changed: %q %v", got, err)
 	}
 	if _, err := os.Stat(filepath.Join(staging, "bin", "nop.t")); err != nil {
@@ -391,12 +412,54 @@ func TestLiburingPublishBuild(t *testing.T) {
 	}
 }
 
+func TestLiburingPublishedUnlistedBuildInventory(t *testing.T) {
+	prof := liburingProfile{version: "99.0"}
+	stamp := liburingBuildStamp(prof)
+	tests := []string{"link", "nop"}
+	base := t.TempDir()
+	staging, key := filepath.Join(base, ".staging-a"), filepath.Join(base, "key")
+	writeLiburingBuild(t, staging, tests...)
+	if dir, _, private := publishLiburingBuild(t, staging, key, stamp, prof, tests); dir != key || private {
+		t.Fatalf("dir=%s private=%v, want %s published", dir, private, key)
+	}
+
+	restored := filepath.Join(base, "restored")
+	if err := os.CopyFS(restored, os.DirFS(key)); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := liburingPublishedBuild(restored, stamp, prof); !ok || !slices.Equal(got, tests) {
+		t.Fatalf("restored build = %v, %v; want %v", got, ok, tests)
+	}
+
+	// A missing binary and a replacement with the same total count must
+	// both invalidate the cache, even though this release has no profile list.
+	link := filepath.Join(restored, "bin", "link.t")
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := liburingPublishedBuild(restored, stamp, prof); ok {
+		t.Errorf("restored build with one missing binary was accepted: %v", got)
+	}
+	writeLiburingBuild(t, restored, "poll")
+	if got, ok := liburingPublishedBuild(restored, stamp, prof); ok {
+		t.Errorf("restored build with a replaced binary was accepted: %v", got)
+	}
+}
+
 // TestLiburingPortableBuild checks that the host files of a build carry the
 // modes themselves and that no metadata of other inodes survives a copy.
 func TestLiburingPortableBuild(t *testing.T) {
-	build := filepath.Join(t.TempDir(), "build")
-	writeLiburingBuild(t, build, "stamp", "nop")
-	for _, name := range []string{"lib/liburing.so.2", "tools/ps", ".gvx_meta", ".gvx_meta.lock"} {
+	for _, name := range []string{"build", "build[cache]", "build["} {
+		t.Run(name, func(t *testing.T) {
+			testLiburingPortableBuild(t, filepath.Join(t.TempDir(), name))
+		})
+	}
+}
+
+func testLiburingPortableBuild(t *testing.T, build string) {
+	t.Helper()
+	writeLiburingBuild(t, build, "nop")
+	for _, name := range []string{"lib/liburing.so.2", "tools/ps", ".gvx_meta", ".gvx_meta.lock", "build-test.log"} {
 		name = filepath.Join(build, filepath.FromSlash(name))
 		if err := os.MkdirAll(filepath.Dir(name), 0o700); err != nil {
 			t.Fatal(err)
@@ -431,8 +494,13 @@ func TestLiburingPortableBuild(t *testing.T) {
 	if err := os.CopyFS(restored, os.DirFS(build)); err != nil {
 		t.Fatal(err)
 	}
-	if left, err := filepath.Glob(filepath.Join(restored, ".gvx_meta*")); err != nil || len(left) != 0 {
-		t.Errorf("metadata in the copy: %v, %v", left, err)
+	for _, name := range []string{".gvx_meta", ".gvx_meta.lock"} {
+		if _, err := os.Stat(filepath.Join(restored, name)); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("metadata %s in the copy: want not-exist, got %v", name, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(restored, "build-test.log")); err != nil {
+		t.Errorf("build log was not preserved: %v", err)
 	}
 	// The umask of the host can clear the group and other bits of the copy.
 	checkModes(restored, 0o700)
@@ -454,7 +522,7 @@ func TestLiburingRemoveStaleStaging(t *testing.T) {
 	old := now.Add(-liburingStagingAge - time.Hour)
 	for name, modTime := range map[string]time.Time{".staging-old": old, ".staging-new": now, "published": old} {
 		dir := filepath.Join(base, name)
-		writeLiburingBuild(t, dir, "stamp", "nop")
+		writeLiburingBuild(t, dir, "nop")
 		if err := os.Chtimes(dir, modTime, modTime); err != nil {
 			t.Fatal(err)
 		}

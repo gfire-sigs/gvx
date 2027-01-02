@@ -18,6 +18,7 @@ package e2e
 
 import (
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -147,16 +148,30 @@ func (p liburingProfile) judgePass(run liburingRun) (liburingOutcome, string) {
 	return liburingPass, ""
 }
 
+var liburingTestNamePattern = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$`)
+
 // parseLiburingTestFilter parses a comma-separated GVX_E2E_LIBURING_TESTS
-// value. It accepts "nop" and "nop.t".
-func parseLiburingTestFilter(raw string) []string {
+// value. It accepts "nop" and "nop.t"; a blank value selects all tests.
+func parseLiburingTestFilter(raw string) ([]string, error) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
 	var names []string
 	for part := range strings.SplitSeq(raw, ",") {
-		if name := strings.TrimSuffix(strings.TrimSpace(part), ".t"); name != "" {
-			names = append(names, name)
+		name := strings.TrimSuffix(strings.TrimSpace(part), ".t")
+		if !liburingTestNamePattern.MatchString(name) {
+			return nil, fmt.Errorf("GVX_E2E_LIBURING_TESTS has an invalid test name %q", strings.TrimSpace(part))
 		}
+		names = append(names, name)
 	}
-	return names
+	return names, nil
+}
+
+func validateLiburingTestFilter(available, filter []string) error {
+	if unknown := missingLiburingTests(available, filter); len(unknown) > 0 {
+		return fmt.Errorf("GVX_E2E_LIBURING_TESTS names tests that this release does not build: %v", unknown)
+	}
+	return nil
 }
 
 // selectLiburingTests returns the built tests that filter names, or every
@@ -165,8 +180,8 @@ func selectLiburingTests(built, filter []string) ([]string, error) {
 	if len(filter) == 0 {
 		return built, nil
 	}
-	if unknown := missingLiburingTests(built, filter); len(unknown) > 0 {
-		return nil, fmt.Errorf("GVX_E2E_LIBURING_TESTS names tests that this release does not build: %v", unknown)
+	if err := validateLiburingTestFilter(built, filter); err != nil {
+		return nil, err
 	}
 	return slices.DeleteFunc(slices.Clone(built), func(name string) bool { return !slices.Contains(filter, name) }), nil
 }
