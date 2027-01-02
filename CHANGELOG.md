@@ -4,9 +4,10 @@ This file records the observable changes of each `gvx` release. The release work
 
 ## [Unreleased]
 
-- A failed write to the host file of a named volume no longer loses metadata that only the journal holds, when a later flush or the unmount clears the journal.
-- A flush of a named volume with many fragmented files, a compaction, and the cleanup of many unlinked files now stay within the size of the journal more often.
-- A crash during or after a very large change to a named volume, such as the allocation or the delete of a file above about 8 GiB, no longer leaves a volume that does not mount or that has wrong block accounting. A writable mount also frees the blocks that such a crash leaves marked as used.
+**Back up important named volumes before upgrading.** Earlier versions could lose files or fail to mount a volume after a crash during a large allocation or deletion. This could happen with a single file larger than about 8 GiB. The fix prevents new damage but cannot recover files already overwritten.
+
+- `ext4lite` keeps the journal until the corresponding metadata reaches disk. Large commits update the allocation bitmaps in stages so a crash cannot leave the filesystem pointing to blocks marked free. If a repair is interrupted, the next writable mount can retry it.
+- After a guest truncates a file on a named volume or host share, accessing a private mapping beyond the last page raises `SIGBUS` instead of returning stale data. Inserting or collapsing a file range on a volume also invalidates private copies of the moved pages.
 
 ## [v0.46.10032026123100] - 2027-01-01
 

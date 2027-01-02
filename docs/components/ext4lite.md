@@ -60,9 +60,11 @@ A commit that changes many groups, such as the delete of a file above about 8 Gi
 2. Commit inodes, extent blocks, directories, inode bitmaps, and the superblock in one transaction.
 3. Commit the final bitmaps and free counts. Only then can the freed blocks be reused.
 
-A crash between the steps keeps the old or the new tree and can leave unused blocks marked as used. The bitmaps then count fewer free blocks than the superblock. A writable mount detects this and frees every block that no allocated inode owns. The second step must fit into the journal. If one file alone changes more than about 1,000 extent blocks (about 340,000 extents) at once, each later flush of the volume fails, and `fsync` returns an error. The volume keeps its last committed state.
+A crash between steps can leave unused blocks marked as used. If the bitmaps count fewer free blocks than the superblock, a writable mount checks which blocks still have owners before reclaiming space. When `fsckLite` repairs a journaled volume, it keeps the error flag on disk until the repaired tree commits. A second crash then triggers another repair or replays the completed one.
 
-`fsync`, `fdatasync`, `sync`, and `O_SYNC`/`O_DSYNC` flush immediately; a background worker commits every 5 seconds, and an operation commits first when 96 nodes or 512 extent blocks are dirty. A change that gives a file 32 or more extent blocks first waits for a flush when the dirty extent blocks of all files would exceed 512. A commit takes every dirty node of the volume, so calls that wait for the flush of another call share the next host flush. Legacy unjournaled images upgrade at writable mount when group `0` has 1,024 free blocks, or else use ordered writes and `fsckLite`.
+The second step must fit in one transaction. A change to a very fragmented file may return `ENOSPC` even with free data blocks if the extent tree alone needs more journal space than the volume provides. An oversized transaction fails rather than publishing a partial tree.
+
+`fsync`, `fdatasync`, `sync`, and `O_SYNC`/`O_DSYNC` flush immediately. A background worker commits every 5 seconds. With the default journal, a write first triggers a flush at 96 dirty nodes or 512 dirty extent blocks. Access times and unlinked files awaiting final cleanup can span several batches. Legacy images without a journal upgrade on a writable mount when group `0` has 1,024 free blocks. Otherwise they use ordered writes and `fsckLite`.
 
 ### 2.4 Shared Locks, Overlays, Block Statistics, and Validation
 
