@@ -39,6 +39,7 @@ import (
 type recordingSpace struct {
 	mu          sync.Mutex
 	invalidated []hostarch.AddrRange
+	private     bool // the last invalidation covered private copies
 
 	// onInvalidate runs inside Invalidate, before the call returns. Tests use
 	// it to observe the state of the file cache at that moment.
@@ -47,6 +48,7 @@ type recordingSpace struct {
 
 func (s *recordingSpace) Invalidate(ar hostarch.AddrRange, opts memmap.InvalidateOpts) {
 	s.mu.Lock()
+	s.private = opts.InvalidatePrivate
 	s.invalidated = append(s.invalidated, ar)
 	hook := s.onInvalidate
 	s.mu.Unlock()
@@ -693,6 +695,40 @@ func TestTruncateInvalidatesBeforeItReleasesChunkMemory(t *testing.T) {
 		t.Errorf("released %d chunks after truncating to half a chunk, want 2", got)
 	}
 	mp.remove()
+}
+
+// TestFileChangesRemovePrivateCopies covers pages that a private write copied
+// together with the written page. After a change that moves or removes the bytes
+// of the file, the copies from the start of the change on must go.
+func TestFileChangesRemovePrivateCopies(t *testing.T) {
+	const size = 4 * blockSize
+	for _, tc := range []struct {
+		name   string
+		change func(e *env, fd *vfs.FileDescription) error
+	}{
+		{"truncate", func(e *env, fd *vfs.FileDescription) error {
+			return fd.SetStat(e.ctx, vfs.SetStatOptions{Stat: linux.Statx{Mask: linux.STATX_SIZE, Size: blockSize}})
+		}},
+		{"collapse", func(e *env, fd *vfs.FileDescription) error { return e.allocate(fd, collapse, blockSize, blockSize) }},
+		{"insert", func(e *env, fd *vfs.FileDescription) error { return e.allocate(fd, insert, blockSize, blockSize) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			fd := e.fileWith("f", blocksPattern(1, 4))
+			mp := e.mapFile(fd, size, false)
+			defer mp.remove()
+			mp.read(0, size)
+			if err := tc.change(e, fd); err != nil {
+				t.Fatal(err)
+			}
+			mp.ms.mu.Lock()
+			defer mp.ms.mu.Unlock()
+			want := hostarch.AddrRange{Start: mp.ar.Start + blockSize, End: mp.ar.End}
+			if got := mp.ms.invalidated; len(got) != 1 || got[0] != want || !mp.ms.private {
+				t.Errorf("invalidated %v, private copies %t; want %v with private copies", got, mp.ms.private, want)
+			}
+		})
+	}
 }
 
 func TestChunkMemoryTranslationsSpanChunks(t *testing.T) {

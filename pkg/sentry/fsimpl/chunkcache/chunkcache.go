@@ -585,9 +585,11 @@ func (c *Cache) ShrinkLocked(size uint64) []*Chunk {
 }
 
 // InvalidateShrink invalidates mappings beyond size and releases dropped chunks.
+// It also removes private copies of pages beyond size. A copy can hold pages
+// that the guest never wrote, and an access beyond the end must fail.
 func (c *Cache) InvalidateShrink(size uint64, dropped []*Chunk) {
 	if pgend, ok := hostarch.PageRoundUp(size); ok {
-		c.Mappings.Invalidate(memmap.MappableRange{Start: pgend, End: math.MaxUint64}, memmap.InvalidateOpts{})
+		c.Mappings.Invalidate(memmap.MappableRange{Start: pgend, End: math.MaxUint64}, memmap.InvalidateOpts{InvalidatePrivate: true})
 	}
 	for _, ch := range dropped {
 		ch.Release()
@@ -604,8 +606,8 @@ func (c *Cache) InvalidateShrink(size uint64, dropped []*Chunk) {
 // A chunk that starts at or after start is dropped. The chunk that straddles
 // start stays, because mappings of its lower pages still use it: the call
 // clears its bytes from start on and loads them again from the backend. Then the
-// mappings from the page of start on are invalidated, and they load the new
-// bytes at their next access. When change fails, the cache keeps its chunks.
+// mappings from the page of start on are invalidated together with their private
+// copies, as on Linux, and they load the new bytes at their next access. When change fails, the cache keeps its chunks.
 func (c *Cache) ShiftFrom(start uint64, change func() error) error {
 	if !c.Active.Load() {
 		return change()
@@ -639,7 +641,7 @@ func (c *Cache) ShiftFrom(start uint64, change func() error) error {
 	}
 	c.DataMu.Unlock()
 	pgstart := hostarch.PageRoundDown(start)
-	c.Mappings.Invalidate(memmap.MappableRange{Start: pgstart, End: math.MaxUint64}, memmap.InvalidateOpts{})
+	c.Mappings.Invalidate(memmap.MappableRange{Start: pgstart, End: math.MaxUint64}, memmap.InvalidateOpts{InvalidatePrivate: true})
 	for _, ch := range dropped {
 		ch.Release()
 	}
