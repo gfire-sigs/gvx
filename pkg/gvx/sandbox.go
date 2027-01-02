@@ -38,6 +38,7 @@ import (
 	"z.gfire.dev/gvx/pkg/gvx/tuning"
 	"z.gfire.dev/gvx/pkg/hostlockdown"
 	"z.gfire.dev/gvx/pkg/netbackend"
+	"z.gfire.dev/gvx/pkg/netbackend/cable"
 	"z.gfire.dev/gvx/pkg/oci"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/ext4lite"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/hostfs"
@@ -94,6 +95,7 @@ type Sandbox struct {
 	natForwarder              *netbackend.NATForwarder
 	portForwarder             *netbackend.PortForwarder
 	bandwidth                 *netbackend.BandwidthShaper
+	cable                     *cable.Cable
 	natPolicy                 *netbackend.NATPolicy
 	guestTCP                  netbackend.GuestTCPDialer
 	wgEndpoint                *netbackend.WireGuardEndpoint

@@ -32,7 +32,7 @@ func init() {
 	register(command{
 		name:    "update",
 		summary: "Update live resource limits, NAT settings, or mutable tunables of a running sandbox.",
-		usage:   []string{"rungvx update -S <socket>|-n <name> [-m SIZE] [--cpus N] [--cpu-quota USEC] [--cpu-period USEC] [--pids-limit N] [--isolate-lan=BOOL] [--net-tx-bps BPS] [--net-rx-bps BPS] [--tune KEY=VAL]..."},
+		usage:   []string{"rungvx update -S <socket>|-n <name> [-m SIZE] [--cpus N] [--cpu-quota USEC] [--cpu-period USEC] [--pids-limit N] [--isolate-lan=BOOL] [--net-tx-bps BPS] [--net-rx-bps BPS] [--eth0-tx-bps BPS] [--eth0-rx-bps BPS] [--eth0-delay DURATION] [--tune KEY=VAL]..."},
 		run: func(ctx context.Context, args []string, streams cliIO) int {
 			return updateSubcommand(ctx, args, streams.stdout, streams.stderr)
 		},
@@ -48,6 +48,7 @@ func updateSubcommand(ctx context.Context, args []string, stdout, stderr io.Writ
 	var forceMemory, isolateLAN bool
 	var cpuPeriod int64
 	var netTXBPS, netRXBPS uint64
+	var link gvx.Eth0Link
 	var tunePairs listFlag
 
 	registerAlias([]string{"m", "memory"}, func(n string) {
@@ -60,6 +61,7 @@ func updateSubcommand(ctx context.Context, args []string, stdout, stderr io.Writ
 	fs.StringVar(&pidsLimit, "pids-limit", "", "Maximum guest processes/tasks (0 or -1 for unlimited)")
 	fs.BoolVar(&isolateLAN, "isolate-lan", false, "Block RFC1918 and loopback LAN destinations in NAT mode")
 	registerNetworkBandwidthFlags(fs, &netTXBPS, &netRXBPS)
+	registerEth0Flags(fs, &link)
 	fs.Var(&tunePairs, "tune", "Update a mutable host-side tunable (KEY=VALUE, repeatable)")
 	registerAlias([]string{"f", "format"}, func(n string) {
 		fs.StringVar(&format, n, "", "Format applied snapshot using table, json, or a Go template")
@@ -149,6 +151,22 @@ func updateSubcommand(ctx context.Context, args []string, stdout, stderr io.Writ
 		req.NetRXBPS = &netRXBPS
 		changed = true
 	}
+	if err := link.Validate(); err != nil {
+		return controlUsageError(stderr, cmdName, "%v", err)
+	}
+	if flagVisited(fs, "eth0-tx-bps") {
+		req.Eth0TXBPS = &link.TXBPS
+		changed = true
+	}
+	if flagVisited(fs, "eth0-rx-bps") {
+		req.Eth0RXBPS = &link.RXBPS
+		changed = true
+	}
+	if flagVisited(fs, "eth0-delay") {
+		us := link.Delay.Microseconds()
+		req.Eth0DelayUSec = &us
+		changed = true
+	}
 	if len(tunePairs) > 0 {
 		req.Tuning = make(map[string]string, len(tunePairs))
 		for _, pair := range tunePairs {
@@ -190,6 +208,9 @@ func updateSubcommand(ctx context.Context, args []string, stdout, stderr io.Writ
 			_, _ = fmt.Fprintf(tw, "Network TX:\t%s\n", formatBandwidth(snap.NetTXBPS))
 			_, _ = fmt.Fprintf(tw, "Network RX:\t%s\n", formatBandwidth(snap.NetRXBPS))
 		}
+		if client.HasFeature(control.FeatureEth0Link) {
+			_, _ = fmt.Fprintf(tw, "Link of eth0:\t%s\n", formatEth0Link(snap))
+		}
 		return tw.Flush()
 	})
 	if usageErr != nil {
@@ -206,6 +227,11 @@ func formatLimitBytes(n int64) string {
 		return "unlimited"
 	}
 	return humanBytes(uint64(n))
+}
+
+// formatEth0Link describes the simulated link at eth0.
+func formatEth0Link(s control.ResourceSnapshot) string {
+	return fmt.Sprintf("TX %s, RX %s, delay %v", formatBandwidth(s.Eth0TXBPS), formatBandwidth(s.Eth0RXBPS), time.Duration(s.Eth0DelayUSec)*time.Microsecond)
 }
 
 func formatBandwidth(bps uint64) string {

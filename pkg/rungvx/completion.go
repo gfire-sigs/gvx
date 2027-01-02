@@ -193,7 +193,7 @@ _rungvx_completions() {
             ;;
         update)
             if [[ "${cur}" == -* ]]; then
-                COMPREPLY=( $(compgen -W "-S --control-socket -n --name --token --token-file --timeout -m --memory --force-memory --cpus --cpu-quota --cpu-period --pids-limit --isolate-lan --net-tx-bps --net-rx-bps --tune -f --format --help" -- "${cur}") )
+                COMPREPLY=( $(compgen -W "-S --control-socket -n --name --token --token-file --timeout -m --memory --force-memory --cpus --cpu-quota --cpu-period --pids-limit --isolate-lan --net-tx-bps --net-rx-bps --eth0-tx-bps --eth0-rx-bps --eth0-delay --tune -f --format --help" -- "${cur}") )
                 return 0
             fi
             ;;
@@ -419,7 +419,10 @@ _rungv() {
         update)
             _arguments \
                 '--net-tx-bps[Limit NAT traffic from guest to host]:bps:' \
-                '--net-rx-bps[Limit NAT traffic from host to guest]:bps:'
+                '--net-rx-bps[Limit NAT traffic from host to guest]:bps:' \
+                '--eth0-tx-bps[Set the speed of eth0 from the guest]:bps:' \
+                '--eth0-rx-bps[Set the speed of eth0 to the guest]:bps:' \
+                '--eth0-delay[Add time to each round trip through eth0]:duration:'
             ;;
     esac
 }
@@ -487,6 +490,9 @@ complete -c rungvx -n "__fish_seen_subcommand_from sandbox; and not __fish_seen_
 complete -c rungvx -n "__fish_seen_subcommand_from completion" -a "bash zsh fish powershell"
 complete -c rungvx -n "__fish_seen_subcommand_from run restore resume update" -l net-tx-bps -r -d "Limit NAT traffic from guest to host"
 complete -c rungvx -n "__fish_seen_subcommand_from run restore resume update" -l net-rx-bps -r -d "Limit NAT traffic from host to guest"
+complete -c rungvx -n "__fish_seen_subcommand_from update" -l eth0-tx-bps -r -d "Set the speed of eth0 from the guest"
+complete -c rungvx -n "__fish_seen_subcommand_from update" -l eth0-rx-bps -r -d "Set the speed of eth0 to the guest"
+complete -c rungvx -n "__fish_seen_subcommand_from update" -l eth0-delay -r -d "Add time to each round trip through eth0"
 complete -c rungvx -n "__fish_seen_subcommand_from run restore resume" -l nat-policy-file -rF -d "Read host NAT firewall policy"
 complete -c rungvx -n "__fish_seen_subcommand_from run restore resume volume system info mount" -o volume-dir -r -a "(__fish_complete_directories)" -d "Named volume directory"
 `
@@ -508,7 +514,8 @@ Register-ArgumentCompleter -Native -CommandName rungvx -ScriptBlock {
     $sub = $tokens[1]
     if ($sub -in @('run','restore','resume','update') -and $wordToComplete -like '-*') {
         $flags = @('--net-tx-bps','--net-rx-bps')
-        if ($sub -ne 'update') { $flags += '--nat-policy-file'; $flags += '-cache-dir'; $flags += '-volume-dir' }
+        if ($sub -eq 'update') { $flags += '--eth0-tx-bps'; $flags += '--eth0-rx-bps'; $flags += '--eth0-delay' }
+        else { $flags += '--nat-policy-file'; $flags += '-cache-dir'; $flags += '-volume-dir' }
         $flags | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
             [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterName', $_)
         }

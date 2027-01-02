@@ -2,6 +2,12 @@
 
 This file records the observable changes of each `gvx` release. The release workflow `.github/workflows/release.yml` publishes the section of a tag as its release notes. A tag with a hyphen, such as `v0.1.0-rc.1`, publishes a pre-release.
 
+## [Unreleased]
+
+- `-net=nat,eth0-tx-bps=N,eth0-rx-bps=N,eth0-delay=DURATION` (and `Config.Eth0Link`) simulates a slow link at guest `eth0`, such as a mobile network. The delay adds up to `10s` to each round trip. Published ports keep their speed, which is the difference from `tx-bps` and `rx-bps`.
+- `rungvx update` changes the link on a running sandbox with `--eth0-tx-bps`, `--eth0-rx-bps`, and `--eth0-delay`. The control protocol has the new feature `eth0_link` with the fields `eth0_tx_bps`, `eth0_rx_bps`, and `eth0_delay_usec`.
+- `-net=nat,capture=FILE` (and `Config.Eth0Capture`) records the packets of guest `eth0` in the `pcap` format, up to `1 GiB`. The record has no packets of published ports, and `rungvx` prints a warning when it ends early.
+
 ## [v0.46.10042026123100] - 2027-01-02
 
 **Resume saved containers and back up important volumes before upgrading.** Older full checkpoints won't load, even without `io_uring`. The named-volume format is unchanged.

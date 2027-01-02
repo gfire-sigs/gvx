@@ -213,7 +213,7 @@ func (s *Sandbox) ServeControl(ctx context.Context) error {
 	ln := s.controlListener()
 	locked := s.lockdown.Applied
 	cfg := s.cfg
-	hasBandwidth := s.bandwidth != nil
+	hasBandwidth, hasCable := s.bandwidth != nil, s.cable != nil
 	s.mu.Unlock()
 	if ln == nil {
 		return fmt.Errorf("%w: Config.ControlListener is nil", ErrInvalidConfig)
@@ -222,6 +222,9 @@ func (s *Sandbox) ServeControl(ctx context.Context) error {
 	features := []string{control.FeatureRPCFSRootAttrs}
 	if hasBandwidth {
 		features = append(features, control.FeatureNetQoS)
+	}
+	if hasCable {
+		features = append(features, control.FeatureEth0Link)
 	}
 	srv := control.NewServer(lockedControlListener{Listener: ln, locked: locked}, control.ServerConfig{
 		SandboxID:        cmp.Or(cfg.Name, "gvx-default"),

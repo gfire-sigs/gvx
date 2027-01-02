@@ -196,6 +196,32 @@ func (l *gatedPausableLink) WritePackets(pkts stack.PacketBufferList) (int, tcpi
 	return l.LinkEndpoint.WritePackets(pkts)
 }
 
+// inputGate is a gate that also stops the packets from the guest. They need it
+// when they wait in a cable, because natLinkEndpoint stops only new packets.
+type inputGate struct{ *gatedPausableLink }
+
+func (l inputGate) Attach(d stack.NetworkDispatcher) {
+	if d != nil {
+		d = gatedDispatcher{d, l.gatedPausableLink}
+	}
+	l.gatedPausableLink.Attach(d)
+}
+
+type gatedDispatcher struct {
+	stack.NetworkDispatcher
+	link *gatedPausableLink
+}
+
+func (d gatedDispatcher) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, pkt *stack.PacketBuffer) {
+	if !d.link.gate.TryRLock() {
+		return
+	}
+	defer d.link.gate.RUnlock() // +checklocksforce: TryRLock succeeds on this path.
+	if !d.link.closed.Load() && !d.link.paused.Load() {
+		d.NetworkDispatcher.DeliverNetworkPacket(protocol, pkt)
+	}
+}
+
 func (l *gatedPausableLink) drain() {
 	l.gate.Lock()
 	l.drainCount++

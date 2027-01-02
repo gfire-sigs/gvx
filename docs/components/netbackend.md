@@ -65,6 +65,10 @@ In `-net=nat` mode, guest `eth0` attaches via an in-memory `pipe` link to a prom
 
 Each sandbox owns one transmit and one receive token bucket (`--net-tx-bps`, `--net-rx-bps`; 256 KiB burst per direction) shared across NAT, DNS, and tunnels. Stream relays throttle while full packet queues drop, and bucket state stays excluded from checkpoints.
 
+The package `cable` sits between the peer stack and the `pipe` link, so it simulates a slow link at `eth0` and has no effect on published ports. Each direction has a speed (`eth0-tx-bps`, `eth0-rx-bps`), and each packet leaves after the packets before it. `eth0-delay` delays only the packets for the guest, so each round trip takes the delay one time. The package also writes the packets of both directions in the `pcap` format (`capture=FILE`).
+
+`Cable.Connect` puts the waiting packets of both directions in front of the pause gate. The gate drops a packet that leaves while a checkpoint saves the guest stack, and TCP sends it again. A checkpoint records neither the link nor the capture.
+
 An immutable host NAT firewall policy (`--nat-policy-file`, `.json`/`.yaml`/`.yml`; 64 KiB max; 1,024 rules per direction) filters IPv4 and IPv6 traffic outside the guest. `net.policy_set` replaces the active policy and drops newly denied relays. Protected checkpoints require a policy file on restore. `-isolate-lan` overrides `allow` except for prefixes in `Config.IsolateLANAllow`, and NAT dials to the sandbox's TCP control listener fail.
 
 ### 2.4 Track B: WireGuard (`-net=wg`) and In-Guest Overlay Primitives
@@ -108,6 +112,7 @@ Consult [`../compatibility.md`](../compatibility.md) for host-wide limits; the i
 | `pkg/netbackend/` (`nat_forwarder.go`, `dns_stub.go`, `udp_sessions.go`, `tcp_dial_answer*.go`, `udp_sendbuf*.go`, `stack_options.go`) | Track A NAT relay, DNS stub listeners, UDP table, Linux dial-error synthesis, macOS send-buffer raise. |
 | `pkg/netbackend/` (`port_forwarder.go`, `dynamic_forwarder.go`, `dynamic_control.go`, `guest_tcp_dialer.go`, `dns_relay.go`, `dns_servers_*.go`) | Static `-p`, `--auto-publish`, runtime `port add/rm`, guest TCP dials that a checkpoint drains, DNS relay and resolver discovery. |
 | `pkg/netbackend/` (`bandwidth.go`, `nat_bandwidth_packets.go`, `nat_policy.go`, `nat_policy_packets.go`) | Per-sandbox token buckets and immutable host NAT firewall policy. |
+| `pkg/netbackend/cable/` | Speed, delay, and packet capture between guest `eth0` and the NAT. |
 | `pkg/netbackend/` (`wireguard_endpoint.go`, `wireguard_bind.go`, `wireguard_tun.go`) & `pkg/tcpip/link/wgtun/` | Track B `-net=wg` tunnel and shared `wireguard-go` link endpoint. |
 | `pkg/netbackend/` (`packet_link.go`, `packet_link_sock_*.go`, `extra_link.go`) | Track C `NetModeLink` bridge and extra L3 packet-link NICs alongside NAT `eth0`. |
 | `pkg/tcpip/link/vxlan/`, `pkg/ipset/`, `pkg/sentry/socket/netlink/genetlink/` | Guest VXLAN device, IP sets, Generic Netlink router, and in-guest WireGuard family. |

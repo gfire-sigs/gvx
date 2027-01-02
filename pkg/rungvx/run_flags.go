@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"z.gfire.dev/gvx/internal/kvspec"
 	"z.gfire.dev/gvx/pkg/gvx"
@@ -113,6 +114,8 @@ type networkSpec struct {
 	txBPSSet      bool
 	rxBPS         uint64
 	rxBPSSet      bool
+	eth0          gvx.Eth0Link
+	captureFile   string
 }
 
 // parseNetworkSpec maps a CLI -net / --network value to a gvx network mode and
@@ -156,10 +159,12 @@ func parseNetworkSpec(v string) (networkSpec, error) {
 }
 
 // parseNATNetworkOptions validates options for
-// -net=nat[,isolate-lan[=BOOL]][,policy=FILE][,tx-bps=N][,rx-bps=N].
+// -net=nat[,isolate-lan[=BOOL]][,policy=FILE][,tx-bps=N][,rx-bps=N]
+// [,eth0-tx-bps=N][,eth0-rx-bps=N][,eth0-delay=DURATION][,capture=FILE].
 func parseNATNetworkOptions(fields []kvspec.Field) (networkSpec, error) {
 	spec := networkSpec{mode: gvx.NetModeNAT}
 	var seenPolicy bool
+	seen := map[string]bool{}
 	for _, field := range fields {
 		key := strings.ToLower(field.Key)
 		switch key {
@@ -216,11 +221,47 @@ func parseNATNetworkOptions(fields []kvspec.Field) (networkSpec, error) {
 				spec.rxBPS = bps
 				spec.rxBPSSet = true
 			}
+		case "eth0-tx-bps", "eth0-rx-bps", "eth0-delay", "capture":
+			raw, err := natOptionValue(field, seen[key])
+			if err != nil {
+				return networkSpec{}, err
+			}
+			seen[key] = true
+			form := "a non-negative integer"
+			switch key {
+			case "eth0-tx-bps":
+				spec.eth0.TXBPS, err = strconv.ParseUint(raw, 10, 64)
+			case "eth0-rx-bps":
+				spec.eth0.RXBPS, err = strconv.ParseUint(raw, 10, 64)
+			case "eth0-delay":
+				form = "a duration such as 150ms"
+				spec.eth0.Delay, err = time.ParseDuration(raw)
+			case "capture":
+				spec.captureFile = raw
+			}
+			if err != nil {
+				return networkSpec{}, fmt.Errorf("invalid nat network option %s=%q: want %s", key, raw, form)
+			}
 		default:
 			return networkSpec{}, fmt.Errorf("unknown nat network option %q", key)
 		}
 	}
 	return spec, nil
+}
+
+// natOptionValue returns the value of an option that needs one and that occurs one time.
+func natOptionValue(field kvspec.Field, seen bool) (string, error) {
+	key := strings.ToLower(field.Key)
+	switch raw := strings.TrimSpace(field.Value); {
+	case !field.HasValue:
+		return "", fmt.Errorf("nat network option %q must use key=value syntax", key)
+	case seen:
+		return "", fmt.Errorf("duplicate nat network option %q", key)
+	case raw == "":
+		return "", fmt.Errorf("nat network option %q must not be empty", key)
+	default:
+		return raw, nil
+	}
 }
 
 // parseWireGuardNetworkOptions validates options for -net=wg[,conf=FILE].
@@ -408,7 +449,7 @@ func (f *sandboxFlagValues) registerPlatformAndNetFlags(fs *flag.FlagSet, defs f
 		fs.StringVar(&f.cpuProfile, "cpu-profile", string(gvx.CPUProfileHost), "CPU features that the guest sees: host, portable, x86-64-v2 or x86-64-v3 (amd64), armv8.0, armv8.1, or armv8.2 (arm64)")
 	}
 	registerAlias([]string{"net", "network"}, func(n string) {
-		fs.StringVar(&f.net, n, defs.netDefault, "Network backend: nat[,isolate-lan,policy=FILE,tx-bps=N,rx-bps=N] (or bridge), wg[,conf=FILE], none, or link,layer=l3,socket=PATH")
+		fs.StringVar(&f.net, n, defs.netDefault, "Network backend: nat[,isolate-lan,policy=FILE,tx-bps=N,rx-bps=N,eth0-tx-bps=N,eth0-rx-bps=N,eth0-delay=DURATION,capture=FILE] (or bridge), wg[,conf=FILE], none, or link,layer=l3,socket=PATH")
 	})
 	fs.BoolVar(&f.isolateLAN, "isolate-lan", false, "Deprecated (may be removed in a future release; use -net=nat,isolate-lan): block RFC1918 and loopback LAN destinations in NAT mode")
 	fs.Uint64Var(&f.netTXBPS, "net-tx-bps", 0, "Deprecated (may be removed in a future release; use -net=nat,tx-bps=N): NAT bandwidth from guest to host in bits per second (0 for unlimited)")
@@ -437,6 +478,31 @@ func (f *sandboxFlagValues) registerPlatformAndNetFlags(fs *flag.FlagSet, defs f
 func registerNetworkBandwidthFlags(fs *flag.FlagSet, tx, rx *uint64) {
 	fs.Uint64Var(tx, "net-tx-bps", 0, "NAT bandwidth from guest to host in bits per second (0 for unlimited)")
 	fs.Uint64Var(rx, "net-rx-bps", 0, "NAT bandwidth from host to guest in bits per second (0 for unlimited)")
+}
+
+// captureFile replaces the file at path at the first write. This is before the
+// lockdown, when the network of the sandbox starts. So a command that fails
+// earlier keeps the capture of an earlier run. The file stays open until the end
+// of the program.
+type captureFile struct {
+	path string
+	file *os.File
+}
+
+func (c *captureFile) Write(b []byte) (n int, err error) {
+	if c.file == nil {
+		if c.file, err = os.OpenFile(c.path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600); err != nil {
+			return 0, err
+		}
+	}
+	return c.file.Write(b)
+}
+
+// registerEth0Flags adds the flags that change the simulated link at eth0.
+func registerEth0Flags(fs *flag.FlagSet, link *gvx.Eth0Link) {
+	fs.Uint64Var(&link.TXBPS, "eth0-tx-bps", 0, "Speed of eth0 from the guest in bits per second; published ports keep their speed (0 for unlimited)")
+	fs.Uint64Var(&link.RXBPS, "eth0-rx-bps", 0, "Speed of eth0 to the guest in bits per second; published ports keep their speed (0 for unlimited)")
+	fs.DurationVar(&link.Delay, "eth0-delay", 0, "Time added to each round trip through eth0 (e.g. 150ms; 0 for none)")
 }
 
 func (f *sandboxFlagValues) registerTargetAndMountFlags(fs *flag.FlagSet) {
@@ -967,6 +1033,13 @@ func (f *sandboxFlagValues) buildBaseConfig(fs *flag.FlagSet, stdin io.Reader, s
 	}
 	if err := control.ValidateDisableList(cfg.ControlDisable); err != nil {
 		return gvx.Config{}, false, "", fmt.Errorf("--control-disable: %w", err)
+	}
+	cfg.Eth0Link = netSpec.eth0
+	if err := cfg.Eth0Link.Validate(); err != nil {
+		return gvx.Config{}, false, "", err
+	}
+	if netSpec.captureFile != "" {
+		cfg.Eth0Capture = &captureFile{path: netSpec.captureFile}
 	}
 	return cfg, backend == gvx.PlatformAuto, netSpec.linkSocket, nil
 }

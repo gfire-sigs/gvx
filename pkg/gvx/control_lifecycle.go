@@ -29,6 +29,7 @@ import (
 	"z.gfire.dev/gvx/pkg/gvx/control"
 	"z.gfire.dev/gvx/pkg/gvx/tuning"
 	"z.gfire.dev/gvx/pkg/netbackend"
+	"z.gfire.dev/gvx/pkg/netbackend/cable"
 	"z.gfire.dev/gvx/pkg/sentry/fsimpl/cgroup2fs"
 	"z.gfire.dev/gvx/pkg/sentry/iouring"
 	"z.gfire.dev/gvx/pkg/sentry/kernel"
@@ -432,7 +433,10 @@ func (s *Sandbox) applyResourceUpdate(k *kernel.Kernel, req control.ResourceUpda
 	if updateQoS && s.bandwidth == nil {
 		return control.NewError(control.CodeUnsupported, "NAT bandwidth shaping is unavailable for this sandbox")
 	}
-	if req.IsolateLAN != nil || updateQoS {
+	if req.HasEth0Link() && s.cable == nil {
+		return control.NewError(control.CodeUnsupported, "limits of eth0 require -net=nat")
+	}
+	if req.IsolateLAN != nil || updateQoS || req.HasEth0Link() {
 		if !hasCap(control.CapResourceNetwork) {
 			return control.NewError(control.CodeForbiddenByPolicy, "network policy updates are disabled by policy")
 		}
@@ -450,6 +454,24 @@ func (s *Sandbox) applyResourceUpdate(k *kernel.Kernel, req control.ResourceUpda
 			rates.RXBPS = *req.NetRXBPS
 		}
 		if err := rates.Validate(); err != nil {
+			return control.NewError(control.CodeInvalidArgument, err.Error())
+		}
+	}
+
+	var link Eth0Link
+	if req.HasEth0Link() {
+		link = s.cable.Link()
+		if req.Eth0TXBPS != nil {
+			link.TXBPS = *req.Eth0TXBPS
+		}
+		if req.Eth0RXBPS != nil {
+			link.RXBPS = *req.Eth0RXBPS
+		}
+		if us := req.Eth0DelayUSec; us != nil {
+			// A value outside the limits must not overflow. Validate then refuses it.
+			link.Delay = time.Duration(min(max(*us, -1), cable.MaxDelay.Microseconds()+1)) * time.Microsecond
+		}
+		if err := link.Validate(); err != nil {
 			return control.NewError(control.CodeInvalidArgument, err.Error())
 		}
 	}
@@ -596,6 +618,18 @@ func (s *Sandbox) applyResourceUpdate(k *kernel.Kernel, req control.ResourceUpda
 			attrs["net_rx_bps"] = strconv.FormatUint(rates.RXBPS, 10)
 		}
 	}
+	if req.HasEth0Link() {
+		s.cable.SetLink(link)
+		if req.Eth0TXBPS != nil {
+			attrs["eth0_tx_bps"] = strconv.FormatUint(link.TXBPS, 10)
+		}
+		if req.Eth0RXBPS != nil {
+			attrs["eth0_rx_bps"] = strconv.FormatUint(link.RXBPS, 10)
+		}
+		if req.Eth0DelayUSec != nil {
+			attrs["eth0_delay_usec"] = strconv.FormatInt(link.Delay.Microseconds(), 10)
+		}
+	}
 
 	s.emitEvent("resource", "update", attrs)
 	return nil
@@ -614,6 +648,7 @@ func (s *Sandbox) snapshotResources(k *kernel.Kernel) control.ResourceSnapshot {
 	if s.bandwidth != nil {
 		rates = s.bandwidth.Rates()
 	}
+	link := s.cable.Link()
 	var quotaUS, periodUS int64
 	if k != nil {
 		q, p, limited := k.SandboxCPULimit()
@@ -649,6 +684,9 @@ func (s *Sandbox) snapshotResources(k *kernel.Kernel) control.ResourceSnapshot {
 		IsolateLAN:    isolateLAN,
 		NetTXBPS:      rates.TXBPS,
 		NetRXBPS:      rates.RXBPS,
+		Eth0TXBPS:     link.TXBPS,
+		Eth0RXBPS:     link.RXBPS,
+		Eth0DelayUSec: link.Delay.Microseconds(),
 		Tuning:        overrides,
 	}
 }

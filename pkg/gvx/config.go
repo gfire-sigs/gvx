@@ -40,6 +40,7 @@ import (
 	"z.gfire.dev/gvx/pkg/gvx/tuning"
 	"z.gfire.dev/gvx/pkg/hostarch"
 	"z.gfire.dev/gvx/pkg/netbackend"
+	"z.gfire.dev/gvx/pkg/netbackend/cable"
 	"z.gfire.dev/gvx/pkg/oci"
 )
 
@@ -70,6 +71,9 @@ type NetworkMode string
 
 // NetMode is an alias for NetworkMode.
 type NetMode = NetworkMode
+
+// Eth0Link holds the speeds and the delay of the simulated link at eth0.
+type Eth0Link = cable.Link
 
 const (
 	// NetModeNAT selects Track A: L4 Go net NAT and inbound port forwarding.
@@ -360,6 +364,19 @@ type Config struct {
 	// NetworkBandwidth limits guest transmit and receive in NAT mode. A zero
 	// rate leaves that direction unlimited.
 	NetworkBandwidth netbackend.BandwidthRates
+
+	// Eth0Link simulates a slow link at eth0 in NAT mode. Published ports,
+	// ExtraLinks, and a DNSStubAddrs entry on the loopback interface do not use
+	// eth0, so they keep their speed.
+	Eth0Link Eth0Link
+
+	// Eth0Capture gets the packets of eth0 in the pcap format in NAT mode. It has
+	// no packets of the ways that Eth0Link names. The caller closes it after
+	// Sandbox.Close. Write must not block, because the network waits for it. A
+	// failure of Write ends the record with a line in Warnings, and the network
+	// goes on.
+	// The lockdown denies new host files, so open a file before New or Restore.
+	Eth0Capture io.Writer
 
 	// NetworkPolicy supplies the initial host policy for NAT. A nil policy
 	// leaves the firewall off until a control client installs a policy.
@@ -1039,6 +1056,12 @@ func (c *Config) normalizeWithMode(hasManifestLayers bool) error {
 	}
 	if c.NetworkMode != NetModeNAT && c.NetworkBandwidth != (netbackend.BandwidthRates{}) {
 		return fmt.Errorf("%w: network bandwidth limits require -net=nat", ErrInvalidConfig)
+	}
+	if err := c.Eth0Link.Validate(); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidConfig, err)
+	}
+	if c.NetworkMode != NetModeNAT && (c.Eth0Link != (Eth0Link{}) || c.Eth0Capture != nil) {
+		return fmt.Errorf("%w: limits and a capture of eth0 require -net=nat", ErrInvalidConfig)
 	}
 	if c.TCPEgressFilter != nil && c.NetworkMode != NetModeNAT {
 		return fmt.Errorf("%w: TCPEgressFilter requires network mode %q", ErrInvalidConfig, NetModeNAT)
