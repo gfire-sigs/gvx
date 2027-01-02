@@ -15,7 +15,12 @@
 package android
 
 import (
+	"cmp"
+	"errors"
+	"os"
+	"os/exec"
 	"path"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -57,6 +62,12 @@ func TestActionCommands(t *testing.T) {
 	battery := func(level int, name string) []Command {
 		return SetBattery(level, find(t, Charges[:], name, func(c Charge) string { return c.Name }))
 	}
+	network := func(name string) []Command {
+		return find(t, Networks[:], name, func(n Network) string { return n.Name }).Commands()
+	}
+	heat := func(name string) []Command {
+		return find(t, Heats[:], name, func(h Heat) string { return h.Name }).Commands()
+	}
 	one := func(argv []string) []Command { return []Command{{Argv: argv}} }
 	const hex = "[0-9a-f][0-9a-f][0-9a-f][0-9a-f]"
 	for _, tt := range []struct {
@@ -95,6 +106,10 @@ func TestActionCommands(t *testing.T) {
 			"cmd location providers set-test-provider-enabled network true",
 			"cmd location providers set-test-provider-location network --location 37.500000,-127.250000",
 		}},
+		{"move", MoveLocation(37.5, -127.25), []string{
+			"cmd location providers set-test-provider-location gps --location 37.500000,-127.250000",
+			"cmd location providers set-test-provider-location network --location 37.500000,-127.250000",
+		}},
 		{"clear the location", ClearLocation(), []string{
 			"cmd location providers remove-test-provider gps ?",
 			"cmd location providers remove-test-provider network ?",
@@ -109,6 +124,17 @@ func TestActionCommands(t *testing.T) {
 			"cmd battery set level 100", "cmd battery set status 5", "cmd battery set ac 1", "cmd battery set present 1",
 		}},
 		{"reset the battery", ResetBattery(), []string{"cmd battery reset"}},
+		{"no heat", heat("None"), []string{"cmd thermalservice override-status 0"}},
+		{"light heat", heat("Light"), []string{"cmd thermalservice override-status 1"}},
+		{"moderate heat", heat("Moderate"), []string{"cmd thermalservice override-status 2"}},
+		{"severe heat", heat("Severe"), []string{"cmd thermalservice override-status 3"}},
+		{"critical heat", heat("Critical"), []string{"cmd thermalservice override-status 4"}},
+		{"emergency", heat("Emergency"), []string{"cmd thermalservice override-status 5"}},
+		{"reset the heat", ResetHeat(), []string{"cmd thermalservice reset"}},
+		{"full speed", network("Full speed"), []string{"ip link set eth0 up", "cmd connectivity airplane-mode disable"}},
+		{"slow network", network("GSM"), []string{"ip link set eth0 up", "cmd connectivity airplane-mode disable"}},
+		{"airplane mode", network("Airplane mode"), []string{"cmd connectivity airplane-mode enable", "ip link set eth0 down"}},
+		{"bug report", one(ReportCommand()), []string{"bugreportz -p"}},
 	} {
 		if got := lines(tt.got); !slices.Equal(got, tt.want) {
 			t.Errorf("%s: the commands are %q, want %q", tt.name, got, tt.want)
@@ -178,6 +204,49 @@ func TestRecordingFile(t *testing.T) {
 		if got, err := path.Match(pattern, name); got != want || err != nil {
 			t.Errorf("the pattern %q finds %q: %v, %v; want %v", pattern, name, got, err, want)
 		}
+	}
+}
+
+func TestParseReport(t *testing.T) {
+	for _, tt := range []struct{ name, out, want, message string }{
+		{"good", "BEGIN:/a/b.zip\nPROGRESS:7/5000\r\nOK:/a/b c.zip\r\n", "/a/b c.zip", ""},
+		{"a reason", "BEGIN:/a/b.zip\nFAIL:Device or \x1bresource busy\n", "", "Device or resource busy"},
+		{"cut", "BEGIN:/a/b.zip\nPROGRESS:7/5000\n", "", "the guest gave no bug report"},
+		{"no path", "OK:b.zip\n", "", "the guest gave no bug report"},
+		{"another file", "OK:/a/b.txt\n", "", "the guest gave no bug report"},
+		{"empty", "", "", "the guest gave no bug report"},
+	} {
+		got, err := ParseReport(tt.out)
+		if message := cmp.Or(err, errors.New("")).Error(); got != tt.want || message != tt.message {
+			t.Errorf("%s: ParseReport gives %q and the message %q, want %q and %q", tt.name, got, message, tt.want, tt.message)
+		}
+	}
+}
+
+// The command removes the bug report and the log of its making, and no other file. The names have
+// characters that a shell reads.
+func TestRemoveReport(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("this computer has no sh")
+	}
+	dir := t.TempDir()
+	for _, name := range []string{"a $(x) b.zip", "a $(x) b-dumpstate_log-12.txt", "a $(x) b-2-dumpstate_log-12.txt", "a.zip"} {
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	argv := RemoveReportCommand(filepath.ToSlash(dir) + "/a $(x) b.zip")
+	cmd := exec.Command(sh, argv[1:]...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	list, err := os.ReadDir(dir)
+	if err != nil || len(list) != 2 || list[0].Name() != "a $(x) b-2-dumpstate_log-12.txt" || list[1].Name() != "a.zip" {
+		t.Errorf("the files after the command are %v (%v)", list, err)
+	}
+	if err := exec.Command(sh, argv[1:]...).Run(); err == nil {
+		t.Error("the command gives no error for a file that does not exist")
 	}
 }
 

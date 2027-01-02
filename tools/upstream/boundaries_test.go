@@ -50,7 +50,7 @@ func TestBoundaryAllowListsFollowSpecTable(t *testing.T) {
 		},
 		{
 			name: "isolated viewer module imports graphics and own subpackages without root runtime", file: "cmd/gvx-viewer/app.go",
-			imports: []string{"github.com/ironpark/ggfx", "github.com/ironpark/ggui/wdfx", "github.com/ironpark/ggwd", "github.com/ironpark/ggwd/native", "github.com/ironpark/ggwd/renderer", "golang.org/x/sys/windows", "golang.org/x/sys/windows/registry", m + "cmd/gvx-viewer/ctrl", m + "cmd/gvx-viewer/rfb", m + "cmd/gvx-viewer/screen"},
+			imports: []string{"github.com/ebitengine/oto/v3", "github.com/ironpark/ggfx", "github.com/ironpark/ggui/wdfx", "github.com/ironpark/ggwd", "github.com/ironpark/ggwd/native", "github.com/ironpark/ggwd/renderer", "golang.org/x/sys/windows", "golang.org/x/sys/windows/registry", m + "cmd/gvx-viewer/ctrl", m + "cmd/gvx-viewer/rfb", m + "cmd/gvx-viewer/screen"},
 			bad:     []string{m + "pkg/gvx", m + "pkg/gvx/control", m + "pkg/sentry/kernel", m + "internal/gvxshim", m + "cmd/rungvx", m + "ext/extensions/gpu", m + "runsc/boot"},
 		},
 		{

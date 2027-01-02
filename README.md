@@ -324,10 +324,10 @@ The standalone viewer has [separate notices](cmd/gvx-viewer/THIRD_PARTY_LICENSES
 
 | SPDX identifier | Viewer dependencies |
 | :--- | :--- |
-| `Apache-2.0` | `github.com/ebitengine/hideconsole` v1.0.0, `github.com/ebitengine/purego` v0.11.3, `github.com/ironpark/ggui` v0.35.3 |
+| `Apache-2.0` | `github.com/ebitengine/hideconsole` v1.0.0, `github.com/ebitengine/oto/v3` v3.5.1, `github.com/ebitengine/purego` v0.11.3, `github.com/ironpark/ggui` v0.35.3 |
 | `Apache-2.0 AND BSD-3-Clause AND MIT AND Zlib` | `github.com/ironpark/ggfx` v0.15.1, `github.com/ironpark/ggwd` v0.11.1 |
 | `BSD-3-Clause` | `golang.org/x/sync` v0.25.0, `golang.org/x/sys` v0.51.0 |
-| `MIT` | `github.com/gogpu/naga` v0.22.8 |
+| `MIT` | `github.com/gogpu/naga` v0.22.8, `github.com/jfreymuth/pulse` v0.1.3 |
 | `OFL-1.1` | `B612` bundled |
 
 </details>

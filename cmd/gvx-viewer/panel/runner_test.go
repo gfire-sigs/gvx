@@ -70,6 +70,45 @@ func TestStateOfGuest(t *testing.T) {
 	}
 }
 
+// Without the speed of the network, the commands of the guest do not run. A refusal of one capability
+// keeps the other actions.
+func TestNetworkRefused(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newServer()
+		s.refused = ctrl.CapNetwork
+		b := start(t, s)
+		b.SetNetwork(android.Networks[1])
+		b.wait(0)
+		b.requests()
+		b.status("Network: ctrl: the socket does not allow resource.network: the policy of the socket refuses it", "")
+		b.allOn()
+
+		// The airplane mode needs no such right, and so does its end.
+		b.SetNetwork(android.Networks[len(android.Networks)-1])
+		b.wait(0)
+		b.requests(airplaneCall+"enable", linkCall+"down")
+		b.SetNetwork(android.Networks[0])
+		b.wait(0)
+		b.requests(linkCall+"up", airplaneCall+"disable")
+		b.status("Network: done", "")
+	})
+}
+
+// A version of gvx that cannot make the network slow answers, so the other actions stay on.
+func TestNetworkOldVersion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newServer()
+		s.network = ctrl.ErrOldVersion
+		s.commands["getprop"] = func(p *process) (int, string) { p.sleep(200 * time.Millisecond); p.write("1\n"); return 0, "" }
+		b := start(t, s)
+		b.wait(time.Second)
+		b.SetNetwork(android.Networks[1])
+		b.wait(0)
+		b.status("Network: "+ctrl.ErrOldVersion.Error(), "")
+		b.allOn()
+	})
+}
+
 // The panel reads the state each second until Android is ready, and then no more. The
 // first good answer starts the removal of the old recordings, one time only.
 func TestStateReads(t *testing.T) {
@@ -400,6 +439,8 @@ func TestCloseDuringDial(t *testing.T) {
 	}{
 		{"screenshot", (*Runner).Screenshot},
 		{"record", (*Runner).Record},
+		{"route", func(r *Runner) { r.PlayRoute(track(0), 1) }},
+		{"bug report", (*Runner).Report},
 		{"pause", (*Runner).Sandbox},
 	} {
 		t.Run(press.name, func(t *testing.T) {
@@ -556,7 +597,7 @@ func TestPauseWithoutReply(t *testing.T) {
 		b := start(t, s)
 		b.Sandbox()
 		b.wait(29 * time.Second)
-		b.only(true, "the request runs", ControlSandbox, ControlRecord)
+		b.only(true, "the request runs", ControlSandbox, ControlRecord, ControlRoute)
 		b.wait(time.Second)
 		b.status("Pause: no answer in 30 s", "Paused")
 		b.only(false, "the sandbox is paused", ControlSandbox)
@@ -615,8 +656,8 @@ func TestClearAgain(t *testing.T) {
 	})
 }
 
-// A recording cannot start while the request of the pause runs, because the panel would then
-// pause its own recording.
+// A recording or a route cannot start while the request of the pause runs, because the panel would
+// then pause its own work.
 func TestRecordDuringPause(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := newServer()
@@ -624,7 +665,7 @@ func TestRecordDuringPause(t *testing.T) {
 		b := start(t, s)
 		b.Sandbox()
 		b.wait(100 * time.Millisecond)
-		b.only(true, "the request runs", ControlSandbox, ControlRecord)
+		b.only(true, "the request runs", ControlSandbox, ControlRecord, ControlRoute)
 		b.Record()
 		b.wait(time.Second)
 		b.requests(pauseCall)

@@ -21,9 +21,11 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"z.gfire.dev/gvx/cmd/gvx-viewer/android"
+	"z.gfire.dev/gvx/cmd/gvx-viewer/device"
 	"z.gfire.dev/gvx/cmd/gvx-viewer/panel"
 )
 
@@ -117,10 +119,29 @@ func (a *app) closeControls() {
 // panelCommand is the first argument of the program that starts the control panel.
 const panelCommand = "panel"
 
-// startPanel starts this program again as the control panel. It is the production value
-// of startFunc. Ctrl+C in the terminal of the viewer does not reach the panel, so the
+// panels are the control panels that run. The zero value is ready for use.
+type panels struct{ sync.WaitGroup }
+
+// waitFor waits until no panel runs, for at most limit. It reports whether no panel runs. A panel can need
+// this time to save a recording.
+func (p *panels) waitFor(limit time.Duration) bool {
+	ended := make(chan struct{})
+	go func() {
+		p.Wait()
+		close(ended)
+	}()
+	select {
+	case <-ended:
+		return true
+	case <-time.After(limit):
+		return false
+	}
+}
+
+// start starts this program again as the control panel. It is the production value of
+// startFunc. Ctrl+C in the terminal of the viewer does not reach the panel, so the
 // panel can save a recording and continue the sandbox.
-func startPanel(args []string, stderr io.Writer, failed func(reason string)) (io.Closer, error) {
+func (p *panels) start(args []string, stderr io.Writer, failed func(reason string)) (io.Closer, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return nil, fmt.Errorf("start the control panel: %w", err)
@@ -130,7 +151,7 @@ func startPanel(args []string, stderr io.Writer, failed func(reason string)) (io
 	if err != nil {
 		return nil, fmt.Errorf("start the control panel: %w", err)
 	}
-	cmd.SysProcAttr = ownSession()
+	cmd.SysProcAttr = device.OwnSession()
 	reason := ""
 	cmd.Stderr = &lineWriter{line: func(line string) {
 		fmt.Fprintln(stderr, line)
@@ -141,7 +162,7 @@ func startPanel(args []string, stderr io.Writer, failed func(reason string)) (io
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("start the control panel: %w", err)
 	}
-	go func() {
+	p.Go(func() {
 		err := cmd.Wait() // it also waits for the last line of the text
 		if err == nil {
 			return
@@ -150,6 +171,6 @@ func startPanel(args []string, stderr io.Writer, failed func(reason string)) (io
 			reason = "the control panel ended: " + err.Error()
 		}
 		failed(reason)
-	}()
+	})
 	return input, nil
 }

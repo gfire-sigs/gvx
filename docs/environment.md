@@ -50,6 +50,8 @@ These variables configure or trace a running sandbox.
 | `GVX_GPU_ALLOW_LANDLOCK_V4` | `1` or `true` accepts `--gpus` under a host lockdown with Landlock ABI v4, which lacks `IOCTL_DEV`, and warns on each run that nvproxy's ioctls can also reach device nodes inside mounted host directories. Needs `--gpus`. | Empty: Landlock ABI v5 or later is required | `ext/extensions/nvproxy/driver.go`, `ext/extensions/nvproxy/plugin.go` |
 | `GVX_GPU_RENDERER` | Path to `gvx-gpu-renderer`; restricts lookup to this path when set. | `gvx-gpu-renderer/bin/gvx-gpu-renderer` beside `rungvx`, then `../libexec/gvx-gpu-renderer/bin/gvx-gpu-renderer` | `ext/extensions/gpu/client/options.go`, `ext/extensions/gpu/client/locate.go`, `ext/e2e/gate_gpu_test.go`, `ext/e2e/gate_gpu_webglcts_test.go`, `ext/extensions/gpu/client/gpurendertest/gpurendertest.go`, `ext/extensions/gpu/plugin_darwin_test.go`, `cmd/gvx-viewer/gate/android.sh` |
 | `GVX_GPU_RENDER_NODE` | Linux only (not Android): the host DRM render node that `gvx-gpu-renderer` opens through EGL/GBM and virglrenderer. The worker opens one real render node (DRM major 226, render minor 128+), rejecting card nodes; see [component limits](components/gpu-extension.md#3-component-limits) for EGL/GBM admission. The Go client passes the operator value through the worker's scrubbed environment and supplies the default when unset. This selects the GPU node; `GVX_GPU_RENDERER` selects the worker binary. The Sentry never opens the node and receives no host device grant. | `/dev/dri/renderD128` | `ext/extensions/gpu/client/options.go`, `ext/extensions/gpu/client/driverenv_linux.go` |
+| `GVX_RUNGVX` | Path to the `rungvx` executable for `gvx-viewer device` and the `gvx-viewer` Android tests. | `gvx-viewer device`: next to its own executable, then `PATH`. Tests: required. | `cmd/gvx-viewer/gate/android.sh`, `cmd/gvx-viewer/device/sandbox.go` |
+| `GVX_DEVICE_DIR` | Folder for the definitions and other files of `gvx-viewer device`, such as logs. | `gvx/devices` in the user's data folder | `cmd/gvx-viewer/device/device.go` |
 
 ---
 
@@ -125,7 +127,6 @@ These gates run in `ext/e2e/` and pull images of roughly 1 GB. Consult [`compone
 | `GVX_IOURING_PATH_ROOT` | Parent directory for the temporary directories of the `iouringprobe` path tests. | `os.TempDir()` | `internal/acceptprog/iouringprobe/path.go` |
 | `GVX_GATE_PORT` | Host port forwarded to the guest VNC server during viewer tests. | `5901` | `cmd/gvx-viewer/gate/run.sh`, `cmd/gvx-viewer/gate/android.sh` |
 | `GVX_CACHE_DIR` | Image cache passed to `rungvx -cache-dir` by the viewer tests. | Default `rungvx` cache | `cmd/gvx-viewer/gate/run.sh`, `cmd/gvx-viewer/gate/android.sh` |
-| `GVX_RUNGVX` | Path to the `rungvx` executable for `gvx-viewer` Android tests. | Required | `cmd/gvx-viewer/gate/android.sh` |
 
 [`systrap-windows.md`](systrap-windows.md#11-reproduction-procedures) shows the commands that use the two probes.
 

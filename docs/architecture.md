@@ -666,6 +666,10 @@ Linux does not copy the buffer map on `fork`. The Sentry copies the map. Only th
 | `cmd/gvx-viewer/android` | Build guest commands and parse Android responses. |
 | `cmd/gvx-viewer/request` | Bound command output, deadlines and time without progress. |
 | `cmd/gvx-viewer/panel` | Serve the browser controls and run each action on its own connection. |
+| `cmd/gvx-viewer/helper` | Run a small program in Android for sound, clipboard text and the microphone, and exchange messages with it. |
+| `cmd/gvx-viewer/sound` | Play the sound of Android with `oto`, and keep a short reserve for late parts. |
+| `cmd/gvx-viewer/device` | Keep device definitions and start and stop their sandboxes with `rungvx`. |
+| `cmd/gvx-viewer/route` | Read the places and times of a GPX or KML file, up to 32 MB and 200,000 places. |
 | `cmd/gvx-viewer/drop` | Validate dropped files and transfer them one at a time. |
 | `cmd/gvx-viewer` | Draw the frame with `ggfx` in a `ggwd` window via `ggui/wdfx`. Handle input and save snapshots. |
 
@@ -674,6 +678,10 @@ The viewer accepts loopback addresses unless the user sets `-allow-remote`. Clip
 #### Rotation and startup
 
 Android rotates the image inside a fixed-size framebuffer. `-android` applies the reverse rotation when drawing. Input uses the inverse of the transform from the last drawn frame, even if another rotation has arrived since then. Touches that begin in the black border don't reach the guest.
+
+Ctrl+Alt sends the wheel and the left button to the viewer instead of the guest. They scale the picture up to 8 times and move it. Drawing and input share one matrix, so clicks and touches still reach the displayed point. A rotation resets the scale.
+
+`gvx-viewer device` runs `rungvx` as a separate process in its own session, so the sandbox survives a viewer crash and the module doesn't import the runtime. The viewer reads the published ports from the first lines of the log, before the guest can write there. It validates each value of a definition before passing it to `rungvx`. The image defines one device state, so a foldable device gets a file with three states at each start.
 
 The viewer waits up to 180 seconds for the screen server during boot. It polls `sys.boot_completed` once a second and holds back the first touch list until boot completes. Sending it earlier can change the order in which Android registers input devices. Once Android is ready, the viewer starts `logcat` before querying `dumpsys window displays` so it can't miss a rotation between the query and subscription. An event that arrives during the query takes precedence. Closing the command's standard input stops `logcat`; killing the shell alone would leave its child running.
 
@@ -685,9 +693,19 @@ A snapshot doesn't start `logcat`. The viewer queries the rotation after `-snaps
 
 The viewer starts `gvx-viewer panel` once, after the window settles. It waits up to five seconds for an initial rotation if Android is ready. The browser may refuse to move the panel beside the viewer. The panel doesn't follow later window moves.
 
-The panel serves static files on `127.0.0.1` and checks the HTTP `Host`. The browser opens a private local file containing a one-use ticket, keeping the ticket out of the command line. The first view request exchanges it for a bearer key. The panel then removes the file. View updates stream as newline-delimited JSON. Button presses select predefined actions, never arbitrary shell commands. Programs running as the same user and browser extensions with page access are still inside this trust boundary.
+The panel serves static files on `127.0.0.1` and checks the HTTP `Host`. The browser opens a private local file containing a one-use ticket, keeping the ticket out of the command line. The first view request exchanges it for a bearer key. The panel then removes the file. View updates stream as newline-delimited JSON. Button presses select predefined actions, never arbitrary shell commands. A route file arrives in its own request. The host parses it, and only its numbers reach a guest command. Programs running as the same user and browser extensions with page access are still inside this trust boundary.
 
 A page reload has three seconds to reconnect. Closing the viewer closes the panel's standard input. The panel runs in its own process so it can finish saving a recording and resume a sandbox it paused, even if the viewer exits first. If the panel itself crashes, use `rungvx unpause`. Failed recording transfers leave the guest copy available for another attempt. The panel cleans up recordings older than a day at startup.
+
+#### Sound, clipboard and microphone
+
+Android has no commands for these functions, so the viewer embeds `helper.dex`, a small program built from [`Helper.java`](../cmd/gvx-viewer/helper/src/dev/gfire/gvx/viewer/Helper.java). It passes the program in the arguments of `exec.start`, and `app_process` runs it as the user `shell`. That user's package already holds the permissions for the output, the microphone and the clipboard. The shell removes the program's file before the program runs, and the program ends with its input, so nothing stays in the guest. It also ends with the system server of Android, because its listeners don't survive a restart. The viewer then starts it again. The wait before a start doubles from 2 seconds up to a minute, until a program works for a minute. A program with the microphone doesn't start again.
+
+The program records the remote submix, which is Android's own device for its output. While it records, Android plays no sound itself. It sends nothing during silence. For the microphone, it registers an audio policy that connects each recorder with a track of the program. A change of the audio devices breaks such a policy, so the program registers a new one after each gap in the voice.
+
+The browser captures the microphone and sends parts of at most 200 ms to the panel with the bearer key. The panel turns the microphone off when no part arrives for 2 seconds, and the page closes the user's microphone when the audio stops for the same time. The clipboard shares texts of up to 500 KB. Android itself takes about 1 MB, but such a text fills the message buffer of its system server, and other programs of Android then fail.
+
+The viewer treats messages from the guest as untrusted: it limits their size and the number of its errors in the terminal, and a wrong message ends the program.
 
 #### File drops
 
@@ -697,7 +715,7 @@ Import can continue while the sandbox is paused, but installation and placement 
 
 A failed file doesn't stop the rest of the drop unless the connection breaks. Closing the window cancels the transfer and allows up to 4.5 seconds for cleanup. Android can still complete an install if it already received the data. A later drop removes stale temporary files older than a day.
 
-The [viewer gates](../cmd/gvx-viewer/gate/README.md) cover the VNC display, control protocol, rotation, early startup, panel actions and file transfers.
+The [viewer gates](../cmd/gvx-viewer/gate/README.md) cover the VNC display, control protocol, rotation, early startup, panel actions, sound, clipboard text and file transfers.
 
 ---
 

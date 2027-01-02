@@ -18,6 +18,7 @@ import (
 	"errors"
 	"io/fs"
 	"os"
+	"runtime"
 	"testing"
 )
 
@@ -28,6 +29,9 @@ func TestFileErrors(t *testing.T) {
 	out, err := create(dir, "recording-", ".mp4", nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if fi, err := out.f.Stat(); err != nil || runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
+		t.Errorf("the file has the mode %v, want no access for other users; %v", fi.Mode(), err)
 	}
 	if err := out.f.Close(); err != nil {
 		t.Fatal(err)

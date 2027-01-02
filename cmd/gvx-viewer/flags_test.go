@@ -41,6 +41,7 @@ func TestFlags(t *testing.T) {
 		{"defaults", []string{"-connect", testLocal}, config{addr: testLocal, snapshotAfter: 5 * time.Second}},
 		{"allow-remote", []string{"-connect", "192.168.0.2:5901", "-allow-remote"}, config{addr: "192.168.0.2:5901", allowRemote: true, snapshotAfter: 5 * time.Second}},
 		{"clipboard", []string{"-connect", testLocal, "-clipboard"}, config{addr: testLocal, clipboard: true, snapshotAfter: 5 * time.Second}},
+		{"mute", []string{"-connect", testLocal, "-mute"}, config{addr: testLocal, mute: true, snapshotAfter: 5 * time.Second}},
 		{"title", []string{"-connect", testLocal, "-title", "Desk"}, config{addr: testLocal, title: "Desk", snapshotAfter: 5 * time.Second}},
 		{"equals form", []string{"-connect=" + testLocal}, config{addr: testLocal, snapshotAfter: 5 * time.Second}},
 		{"control", []string{"-connect", testLocal, "-control", `C:\run\sandbox.sock`}, config{addr: testLocal, control: `C:\run\sandbox.sock`, snapshotAfter: 5 * time.Second}},
