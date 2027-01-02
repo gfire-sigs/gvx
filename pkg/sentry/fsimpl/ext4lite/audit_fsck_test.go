@@ -16,6 +16,7 @@ package ext4lite
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"testing"
 )
@@ -66,6 +67,150 @@ func auMountLegacy(t *testing.T, img *auPages) (*auResult, []string) {
 		t.Fatalf("image after the repair:\n%s", res)
 	}
 	return res, notes
+}
+
+func TestCrashDuringFragmentedRootRepair(t *testing.T) {
+	f := newAuFile(nil)
+	v, err := mountHostFile(f, VolumeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := mustRoot(t, v)
+	var last uint32
+	var keep string
+	for i := 0; i < 100 && root.size < 6*blockSize; i++ {
+		name := fmt.Sprintf("%0240d", i)
+		n := createChild(t, v, root, name, modeRegular|0o644)
+		if i == 0 {
+			keep = "/" + name
+		}
+		last = n.ino
+		// Separate successive directory blocks by file data.
+		writeAll(t, n, 0, pattern(7, blockSize))
+		v.putNode(n)
+	}
+	if len(root.exts) != 6 || len(root.leaves) != 1 {
+		t.Fatalf("need six root extents in one leaf, got %d extents, %d leaves", len(root.exts), len(root.leaves))
+	}
+	v.putNode(root)
+	if err := v.close(); err != nil {
+		t.Fatal(err)
+	}
+	img := f.snapshot()
+	img.writeAt([]byte{2, 0}, 1024+0x3A)
+	img.writeAt(make([]byte, auISize), auInodeAt(last))
+	recovery := newAuFile(img)
+	_, end := recovery.beginWindow()
+	if _, err := mountHostFile(recovery, VolumeOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	w := end()
+	for i := range len(w.ops) + 1 {
+		res, err := auRecover(t, w.prefix(i))
+		if err != nil {
+			t.Fatalf("after recovery operation %d: %v", i, err)
+		}
+		if !res.OK() || res.Tree[keep] == nil || res.Tree["/"].size != 5*blockSize {
+			t.Fatalf("after operation %d: incomplete root repair: %s", i, res)
+		}
+	}
+}
+
+func TestDeferredRestoreDoesNotPersistRepair(t *testing.T) {
+	f := newAuFile(nil)
+	v, err := mountHostFile(f, VolumeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := mustRoot(t, v)
+	n := createChild(t, v, root, "open", modeRegular|0o644)
+	writeAll(t, n, 0, pattern(2, blockSize))
+	unlinkKeepRef(t, root, "open", n)
+	id, err := v.checkpointForSave()
+	if err != nil || id.lastOrphan != n.ino {
+		t.Fatalf("checkpoint orphan = %d, want %d: %v", id.lastOrphan, n.ino, err)
+	}
+	img := f.snapshot()
+	img.writeAt([]byte{2, 0}, 1024+0x3A)
+	restored := newAuFile(img)
+	got, err := mountHostFile(restored, VolumeOptions{DeferOrphanCleanup: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyIdentity(id, got.openedIdentity); err == nil {
+		t.Fatal("accepted an unclean checkpoint volume")
+	}
+	if err := got.close(); err != nil {
+		t.Fatal(err)
+	}
+	if len(restored.log) != 0 {
+		t.Fatal("rejected restore modified the saved volume")
+	}
+}
+
+func TestRepairStopsOnUnreadableDirectory(t *testing.T) {
+	img, before := auFsckImage(t)
+	for blk, owner := range before.Blocks {
+		if owner != before.Tree["/etc"].ino {
+			continue
+		}
+		f := newAuFile(img)
+		if _, err := mountHostFile(failExtentRead{f, blk}, VolumeOptions{}); !errors.Is(err, errAuInjected) {
+			t.Fatalf("mount with unreadable directory = %v, want injected failure", err)
+		}
+		after, _ := auMountLegacy(t, img)
+		if after.Tree["/etc/hosts"] == nil {
+			t.Fatal("temporary read failure lost a directory entry")
+		}
+		return
+	}
+	t.Fatal("missing directory block")
+}
+
+func TestCrashDuringJournaledBitmapRepair(t *testing.T) {
+	d := newAuDrv(t)
+	d.create("/keep", 9000)
+	d.e.unmount()
+	img := d.f.snapshot()
+	before := auFsck(img, true)
+	if !before.OK() {
+		t.Fatal(before)
+	}
+	file := before.Tree["/keep"]
+	// Mark a live file block free, as on an interrupted bitmap update.
+	var bit uint64
+	for blk, owner := range before.Blocks {
+		if owner == file.ino && (bit == 0 || blk < bit) {
+			bit = blk
+		}
+	}
+	if bit == 0 || bit >= auBPG {
+		t.Fatal("expected an allocated file block in group zero")
+	}
+	var b [1]byte
+	off := int64(2*auBlock + bit/8)
+	img.readAt(b[:], off)
+	b[0] &^= 1 << (bit % 8)
+	img.writeAt(b[:], off)
+	for _, flag := range []byte{0, 2} {
+		// Test both a missing valid bit and an explicit error marker.
+		img.writeAt([]byte{flag, 0}, 1024+0x3A)
+		f := newAuFile(img.clone())
+		_, end := f.beginWindow()
+		if _, err := mountHostFile(f, VolumeOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		for i, crash := range crashImages(end(), auSeed("bitmap-repair"), 2) {
+			res, err := auRecover(t, crash)
+			if err != nil {
+				t.Fatalf("flag %d crash %d: %v", flag, i, err)
+			}
+			if !res.OK() || res.Tree["/keep"] == nil {
+				t.Fatalf("flag %d crash %d: %s", flag, i, res)
+			}
+			wantBytes(t, "repaired file", res.Tree["/keep"].data, file.data)
+		}
+	}
 }
 
 // TestAuditFsckDropsAnEntryForAZeroedInode mimics a crash between the write of a

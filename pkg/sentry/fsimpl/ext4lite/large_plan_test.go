@@ -246,10 +246,19 @@ func (c *largeCase) crashRecovery(t *testing.T, what string, img *auPages, rng *
 	if _, err := mountHostFile(f, VolumeOptions{}); err != nil {
 		t.Fatalf("%s: mount: %v", what, err)
 	}
-	second := crashImages(end(), rng, 1)
-	for range 2 {
-		k := rng.IntN(len(second))
-		c.checkLargeState(t, fmt.Sprintf("%s, then crash %d of the recovery", what, k), second[k], false)
+	w := end()
+	count := 0
+	for _, ep := range w.epochs() {
+		count++
+		if ep[1]-ep[0] >= 2 {
+			count += 3 // prefix, last write alone, one power-loss sample
+		}
+	}
+	a, b := rng.IntN(count), rng.IntN(count)
+	for k, second := range crashImages(w, rng, 1) {
+		if k == a || k == b {
+			c.checkLargeState(t, fmt.Sprintf("%s, then crash %d of the recovery", what, k), second, false)
+		}
 	}
 }
 
@@ -261,7 +270,6 @@ func TestCrashDuringLargeFlush(t *testing.T) {
 	t.Parallel()
 	for _, c := range largeCases {
 		t.Run(c.name, func(t *testing.T) {
-			t.Parallel()
 			f, v, root := c.start(t)
 			c.change(t, v, root)
 			_, end := f.beginWindow()
@@ -311,7 +319,6 @@ func TestHostFailureDuringLargeFlush(t *testing.T) {
 	t.Parallel()
 	for _, c := range largeCases {
 		t.Run(c.name, func(t *testing.T) {
-			t.Parallel()
 			f, v, root := c.start(t)
 			c.change(t, v, root)
 			_, end := f.beginWindow()
@@ -407,10 +414,11 @@ func TestTooLargeTreeFailsWithoutAWrite(t *testing.T) {
 		}
 	}
 	mustSync(t, v)
+	// Allocate before deliberately exceeding the normal admission limit.
+	createLarge(t, v, root, "big", 520)
 	for _, p := range parents {
 		createChild(t, v, p, "new", modeRegular|0o644)
 	}
-	createLarge(t, v, root, "big", 520)
 	_, end := f.beginWindow()
 	if err := v.sync(); !errors.Is(err, errJournalTooBig) {
 		t.Fatalf("sync = %v, want %v", err, errJournalTooBig)
@@ -635,10 +643,24 @@ func TestLargeTreeLeavesOutUnchangedBlocks(t *testing.T) {
 	root := mustRoot(t, v)
 	a := fragmentedFile(t, v, root, "a", 500)
 	b := fragmentedFile(t, v, root, "b", 600)
+	// Construct a combined snapshot directly. Normal write admission now
+	// separates these trees before they reach the large-plan sorter.
 	for _, n := range []*node{a, b} {
-		if _, err := n.writeAtPolicy(pattern(1, blockSize), 0, allocGrowHeld); err != nil {
-			t.Fatal(err)
-		}
+		n.mu.Lock()
+		n.exts[0].uninit = false
+		n.size = blockSize
+		n.dirtyLeaf = true
+		n.markDirtyLocked()
+		n.mu.Unlock()
 	}
 	mustSync(t, v)
+	for _, n := range []*node{a, b} {
+		reloaded, err := v.loadNode(n.ino)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if reloaded.exts[0].uninit || !reloaded.exts[1].uninit {
+			t.Fatalf("wrong initialized extents after commit of inode %d", n.ino)
+		}
+	}
 }

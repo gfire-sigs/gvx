@@ -15,6 +15,7 @@
 package ext4lite
 
 import (
+	"errors"
 	"testing"
 )
 
@@ -43,6 +44,69 @@ func mustSync(t *testing.T, v *volume) {
 	t.Helper()
 	if err := v.sync(); err != nil {
 		t.Fatalf("sync: %v", err)
+	}
+}
+
+func TestResumedReleaseCannotOverwriteNewerBitmap(t *testing.T) {
+	f := newAuFile(nil)
+	v, err := mountHostFile(f, VolumeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := mustRoot(t, v)
+	blk := blockBitmapBlock(0)
+	image := make([]byte, blockSize)
+	f.cur.readAt(image, int64(blk)*blockSize)
+	v.release = &pendingRelease{plan: &flushPlan{}, images: []blockWrite{{blk, image}}}
+	f.failWrite = func(int64, int) error { return errAuInjected }
+	if err := v.sync(); !errors.Is(err, errAuInjected) {
+		t.Fatalf("interrupted release: %v", err)
+	}
+	f.failWrite = nil
+	n := createChild(t, v, root, "later", modeRegular|0o644)
+	want := pattern(17, 9000)
+	writeAll(t, n, 0, want)
+	v.putNode(n)
+	failed := false
+	f.failWrite = func(off int64, _ int) error {
+		if !failed && off == int64(blk)*blockSize {
+			failed = true
+			return errAuInjected
+		}
+		return nil
+	}
+	mustSync(t, v)
+	f.failWrite = nil
+	if !failed {
+		t.Fatal("release did not attempt the bitmap home write")
+	}
+	if err := v.resetLog(); err != nil {
+		t.Fatal(err)
+	}
+	res, err := auRecover(t, f.snapshot())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.OK() || res.Tree["/later"] == nil {
+		t.Fatalf("new allocation lost after log reset: %s", res)
+	}
+	wantBytes(t, "later", res.Tree["/later"].data, want)
+}
+
+func TestJournalRequiresUsableCapacity(t *testing.T) {
+	f := newAuFile(nil)
+	v, err := mountHostFile(f, VolumeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, capacity := range []uint32{1, 2, 3, 15, 16, 17, journalBlocks - 2, journalBlocks - 1} {
+		s := v.j.super
+		s.first = s.maxlen - capacity
+		s.start = s.first
+		_, err := decodeJournalSuper(s.encode(), s.maxlen)
+		if (err == nil) != (capacity == journalBlocks-1) {
+			t.Errorf("journal with %d usable blocks: unexpected error %v", capacity, err)
+		}
 	}
 }
 

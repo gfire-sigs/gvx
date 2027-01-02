@@ -41,6 +41,7 @@ package ext4lite
 
 import (
 	"bytes"
+	"errors"
 	"slices"
 )
 
@@ -94,6 +95,11 @@ func (v *volume) writeLargePlan(plan *flushPlan, barrier bool) error {
 		v.restorePlan(plan)
 		return err
 	}
+	// The tree is durable and will never return to the dirty set, even
+	// if a later bitmap release needs another attempt.
+	v.nodeMu.Lock()
+	v.snapshotTree = 0
+	v.nodeMu.Unlock()
 	v.release = &pendingRelease{plan: plan, images: release}
 	return v.finishRelease()
 }
@@ -140,7 +146,8 @@ func (v *volume) commitLargeTree(plan *flushPlan, barrier bool) ([]blockWrite, e
 // caller must allow a crash between any two of them. It returns the images
 // that are not committed yet.
 func (v *volume) commitInParts(images []blockWrite) ([]blockWrite, error) {
-	limit := int(v.j.logCapacity()/2) - 8
+	// Leave space for descriptors and the commit block.
+	limit := int(v.j.logCapacity() / 2)
 	for len(images) > 0 {
 		part := images[:min(len(images), limit)]
 		if err := v.commitTxn(part, nil, false); err != nil {
@@ -382,7 +389,7 @@ func (o *blockOwners) claimAll(exts []extent, single []uint64) bool {
 // claimInode records the blocks of one inode. The node stays out of the cache.
 // parseInode would also register the shared xattr blocks and refuse an unlinked
 // inode.
-func (o *blockOwners) claimInode(ino uint32, raw []byte) bool {
+func (o *blockOwners) claimInode(ino uint32, raw []byte) (bool, error) {
 	n := &node{
 		v: o.v, ino: ino,
 		mode:    le.Uint16(raw[inMode:]),
@@ -390,14 +397,25 @@ func (o *blockOwners) claimInode(ino uint32, raw []byte) bool {
 		size:    uint64(le.Uint32(raw[inSizeLo:])) | uint64(le.Uint32(raw[inSizeHi:]))<<32,
 		fileACL: uint64(le.Uint32(raw[inFileACLLo:])) | uint64(le.Uint16(raw[inFileACLHi:]))<<32,
 	}
-	if n.mode == 0 || n.hasContent() && n.parseContent(raw) != nil {
-		return false
+	if n.mode == 0 {
+		return false, nil
+	}
+	if n.hasContent() {
+		if err := n.parseContent(raw); err != nil {
+			// A failed read is retryable. Do not publish new free counts
+			// until the ownership scan has read every extent block.
+			var host *linuxerrWrap
+			if errors.As(err, &host) {
+				return false, err
+			}
+			return false, nil
+		}
 	}
 	single := n.treeBlocksLocked()
 	if n.fileACL != 0 {
 		single = append(single, n.fileACL)
 	}
-	return o.claimAll(n.exts, single)
+	return o.claimAll(n.exts, single), nil
 }
 
 // ownedBlocks returns the blocks of each group that the group itself, the
@@ -425,8 +443,8 @@ func (v *volume) ownedBlocks() (owned []bitmap, ok bool, err error) {
 			}
 			tableBlock = blk
 		}
-		if !o.claimInode(ino, table[off:off+inodeSize]) {
-			return nil, false, nil
+		if ok, err := o.claimInode(ino, table[off:off+inodeSize]); !ok {
+			return nil, false, err
 		}
 	}
 	return o.groups, true, nil

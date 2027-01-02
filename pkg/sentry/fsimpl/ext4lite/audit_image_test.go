@@ -157,6 +157,15 @@ type auOp struct {
 func (op *auOp) apply(p *auPages) {
 	switch op.kind {
 	case auWrite:
+		// The log owns immutable bytes and auPages replaces pages on write.
+		// Share complete pages instead of copying a journal for each crash.
+		if op.off%auPage == 0 && len(op.data)%auPage == 0 {
+			for i := 0; i < len(op.data); i += auPage {
+				p.pages[(op.off+int64(i))/auPage] = (*[auPage]byte)(op.data[i:])
+			}
+			p.ensure(op.off + int64(len(op.data)))
+			return
+		}
 		p.writeAt(op.data, op.off)
 	case auEnsure:
 		p.ensure(op.size)

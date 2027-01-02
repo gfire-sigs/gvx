@@ -15,6 +15,7 @@
 package ext4lite
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -64,10 +65,10 @@ type fsckDrop struct {
 // that does not parse with an empty block. An empty first block gets the entries
 // . and .. again. A name that two blocks list stays in the first block. It
 // reports whether it changed anything. The caller holds n.mu for writing.
-func (n *node) loadDirTolerantLocked(parent uint32) (repaired bool) {
+func (n *node) loadDirTolerantLocked(parent uint32) (repaired bool, err error) {
 	d := n.dir
 	if d.loaded {
-		return false
+		return false, nil
 	}
 	nb := n.size / blockSize
 	blocks := make([]*dirBlock, 0, min(nb, n.mappedBlocks()))
@@ -77,11 +78,12 @@ func (n *node) loadDirTolerantLocked(parent uint32) (repaired bool) {
 		names := make(map[string]*dirEntry)
 		var blk *dirBlock
 		if phys, ok := n.physBlock(lb); ok {
-			if _, err := n.v.hf.ReadAt(buf[:], int64(phys)*blockSize); err == nil {
-				if b, perr := n.parseDirBlock(buf[:], lb == 0, names); perr == nil {
-					blk = b
-					repaired = repaired || b.dirty
-				}
+			if _, err := n.v.hf.ReadAt(buf[:], int64(phys)*blockSize); err != nil {
+				return false, hostError(err)
+			}
+			if b, perr := n.parseDirBlock(buf[:], lb == 0, names); perr == nil {
+				blk = b
+				repaired = repaired || b.dirty
 			}
 		}
 		if blk == nil {
@@ -109,7 +111,7 @@ func (n *node) loadDirTolerantLocked(parent uint32) (repaired bool) {
 		blocks = append(blocks, blk)
 	}
 	d.blocks, d.index, d.loaded = blocks, index, true
-	return repaired
+	return repaired, nil
 }
 
 // fsckLite checks and repairs the tree, and it builds the bitmaps again from
@@ -249,7 +251,12 @@ func (v *volume) fsckLite() error {
 		stack = stack[:len(stack)-1]
 		info := seen[dir.ino]
 		dir.mu.Lock()
-		if dir.loadDirTolerantLocked(info.parent) {
+		repaired, err := dir.loadDirTolerantLocked(info.parent)
+		if err != nil {
+			dir.mu.Unlock()
+			return err
+		}
+		if repaired {
 			repairedDirs[dir.ino] = dir
 			v.repairNotes = append(v.repairNotes, fmt.Sprintf("directory inode %d had a damaged block", dir.ino))
 		}
@@ -279,6 +286,10 @@ func (v *volume) fsckLite() error {
 			}
 			n, err := load(e.ino)
 			if err != nil {
+				var host *linuxerrWrap
+				if errors.As(err, &host) {
+					return err
+				}
 				drop(err.Error())
 				continue
 			}
