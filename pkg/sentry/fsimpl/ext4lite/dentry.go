@@ -54,7 +54,7 @@ type inode struct {
 	ino  uint32
 	kind uint16 // node type bits, constant for the life of the inode
 
-	// refs counts the dentries that name this inode. fs.mu protects it.
+	// refs counts dentries and transient write-back references. fs.mu protects it.
 	refs int
 
 	// tmpLinkable is true while the inode has no link, and open(2) created it
@@ -165,7 +165,8 @@ func (i *inode) addLinks(delta int) {
 }
 
 // destroy releases the inode after its last dentry died. The mapped-page cache
-// goes first, and the engine frees the storage when no name remains.
+// goes first. The engine may defer reclaiming an unlinked inode; this path can
+// hold fs.mu and must not wait for a volume flush.
 func (i *inode) destroy(ctx context.Context) {
 	if i.n == nil {
 		_ = i.data.release(false)
@@ -261,14 +262,30 @@ func (d *dentry) decRefLocked(ctx context.Context) {
 func (fs *filesystem) destroyLocked(ctx context.Context, d *dentry) {
 	fs.dentryCount--
 	ino := d.inode
-	ino.refs--
-	if ino.refs == 0 {
-		delete(fs.inodes, ino.ino)
-		ino.destroy(ctx)
-	}
+	fs.putInodeLocked(ctx, ino)
 	if d.parent != nil {
 		d.parent.decRefLocked(ctx)
 	}
+}
+
+// putInodeLocked drops a reference and evicts the inode if it need not retain
+// dirty pages after unmap. syncMapped eventually drains retained pages and
+// drops its own reference.
+func (fs *filesystem) putInodeLocked(ctx context.Context, ino *inode) {
+	ino.refs--
+	if ino.refs != 0 {
+		return
+	}
+	if ino.n != nil && ino.n.retained.Load() {
+		ino.n.mu.RLock()
+		linked := ino.n.links != 0
+		ino.n.mu.RUnlock()
+		if linked {
+			return
+		}
+	}
+	delete(fs.inodes, ino.ino)
+	ino.destroy(ctx)
 }
 
 // InotifyWithParent implements vfs.DentryImpl.InotifyWithParent.

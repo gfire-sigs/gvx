@@ -140,12 +140,19 @@ type volume struct {
 	// no migration runs. Only the holder of v.mu writes it.
 	migOn atomic.Bool
 
-	// nodeMu protects nodes, dirtyNodes, and dirtyTree.
-	nodeMu     sync.Mutex
-	nodes      map[uint32]*node
-	dirtyNodes map[uint32]*node
-	// dirtyTree counts the extent blocks that the dirty nodes write.
-	dirtyTree int
+	// nodeMu protects the node cache, deferred metadata and tree budgets.
+	nodeMu          sync.Mutex
+	nodes           map[uint32]*node
+	dirtyNodes      map[uint32]*node
+	pendingOrphans  map[*node]struct{}
+	drainingOrphans map[*node]struct{}
+	pendingAtimes   map[*node]struct{}
+	drainingAtimes  map[*node]struct{}
+	// A failed snapshot must still fit alongside changes made during I/O.
+	dirtyTree     int
+	reservedTree  int
+	snapshotTree  int
+	mappedWriters int
 }
 
 // blocksCountLocked returns the size of the volume in blocks.
@@ -340,7 +347,8 @@ func openVolume(hf hostFile, opts volumeOptions) (*volume, error) {
 	// A volume with a journal is consistent after a replay. A volume without a
 	// journal, or one that an unknown writer left unclean, needs the repair.
 	unclean := v.state&stateValid == 0 && !recovered
-	if v.state&stateError != 0 || unclean {
+	repair := v.state&stateError != 0 || unclean
+	if repair {
 		if err := v.fsckLite(); err != nil {
 			return nil, err
 		}
@@ -372,8 +380,27 @@ func openVolume(hf hostFile, opts volumeOptions) (*volume, error) {
 		v.deferredOrphanCleanup = true
 		return v, nil
 	}
+	repairJournal := repair && v.j != nil
+	if repairJournal {
+		// An empty log counts as recovery once its session header reaches
+		// disk. Make the repair marker durable first, even for an image
+		// that originally lacked only the valid bit.
+		v.state |= stateError
+		if err := v.writeSuperblockNow(); err != nil {
+			return nil, err
+		}
+	}
 	if err := v.ensureSessionStartedLocked(); err != nil {
 		return nil, err
+	}
+	if repairJournal {
+		// Commit the cleared marker with the repaired tree. In particular,
+		// an extent leaf and its directory inode must change together.
+		v.state &^= stateError
+		v.sbDirty = true
+		if err := v.flushLocked(); err != nil {
+			return nil, err
+		}
 	}
 	// A crash can leave inodes that a guest unlinked and still held open.
 	cleaned, err := v.cleanOrphans()

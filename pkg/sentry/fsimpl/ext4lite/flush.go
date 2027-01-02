@@ -30,6 +30,7 @@ package ext4lite
 import (
 	"cmp"
 	"errors"
+	"maps"
 	"slices"
 )
 
@@ -76,6 +77,8 @@ type flushPlan struct {
 	sbDirty, descDirty, journalInode bool
 	// orphanChanged is true when this plan writes a new orphan chain head.
 	orphanChanged bool
+	orphanLinks   []*node
+	nodeSnapshots map[*node]nodeSnapshot
 }
 
 func (p *flushPlan) empty() bool {
@@ -108,6 +111,8 @@ func (v *volume) markDirty(n *node) {
 		tree = len(n.leaves) + len(n.ixs)
 	}
 	v.nodeMu.Lock()
+	delete(v.pendingAtimes, n)
+	delete(v.drainingAtimes, n)
 	v.dirtyNodes[n.ino] = n
 	v.dirtyTree += tree - n.countedTree
 	n.countedTree = tree
@@ -123,10 +128,6 @@ const maxDirtyNodes = 96
 // maxDirtyTree is the number of changed extent blocks at which a guest operation
 // waits for a flush. It is half of the smallest journal.
 const maxDirtyTree = journalBlocks / 2
-
-// smallTree is the size of an extent tree that never waits for a flush of other
-// nodes.
-const smallTree = 32
 
 // dirtyNodeLimit returns the dirty node threshold for the volume journal.
 func (v *volume) dirtyNodeLimit() int {
@@ -151,21 +152,29 @@ func (v *volume) throttle() error {
 func (v *volume) flushDue() bool {
 	v.nodeMu.Lock()
 	defer v.nodeMu.Unlock()
-	n := len(v.dirtyNodes)
-	return n >= v.dirtyNodeLimit() || (n > 1 && v.dirtyTree >= maxDirtyTree)
+	// A last close deferred during a snapshot can hold the only free
+	// blocks on a full volume. Reclaim them before attempting allocation.
+	return len(v.pendingOrphans) != 0 || len(v.drainingOrphans) != 0 ||
+		len(v.dirtyNodes) >= v.dirtyNodeLimit() || v.dirtyTree >= maxDirtyTree
 }
 
-// treeNeedsFlush reports whether the other dirty nodes must reach the disk
-// before n gets a tree of the given number of blocks. The throttle runs before
-// an operation and cannot see how large the tree of that operation becomes.
-func (v *volume) treeNeedsFlush(n *node, blocks int) bool {
-	if v.j == nil || blocks < smallTree {
-		return false
+// enterWrite closes the interval between the throttle and gate entry.
+// A large reservation made by a concurrent writer must commit before
+// another operation can dirty unrelated metadata.
+func (v *volume) enterWrite() error {
+	for {
+		v.gate.enterOp()
+		v.nodeMu.Lock()
+		full := v.dirtyTree+v.reservedTree >= maxDirtyTree
+		v.nodeMu.Unlock()
+		if !full {
+			return nil
+		}
+		v.gate.exitOp()
+		if err := v.sync(); err != nil {
+			return err
+		}
 	}
-	v.nodeMu.Lock()
-	defer v.nodeMu.Unlock()
-	others := v.dirtyTree - n.countedTree
-	return others > 0 && others+blocks > maxDirtyTree
 }
 
 // sync commits every dirty metadata block and makes the changes before the
@@ -183,13 +192,73 @@ func (v *volume) flushLocked() error {
 	if err := v.writePendingHome(); err != nil {
 		return err
 	}
-	if err := v.finishRelease(); err != nil {
-		return err
+	if v.release != nil {
+		if err := v.finishRelease(); err != nil {
+			return err
+		}
+		// A resumed release can itself leave failed bitmap home writes.
+		// Retrying one after the next plan would undo a newer allocation.
+		if err := v.writePendingHome(); err != nil {
+			return err
+		}
 	}
-	plan, err := v.snapshotPlan()
-	if err != nil {
-		return err
+	v.gate.closeForCopy()
+	// Reads and last-reference drops can queue work outside the gate.
+	// A steady stream of them must not keep this sync running forever.
+	v.nodeMu.Lock()
+	v.drainingAtimes = takeDeferred(v.drainingAtimes, v.pendingAtimes)
+	v.drainingOrphans = takeDeferred(v.drainingOrphans, v.pendingOrphans)
+	v.pendingAtimes, v.pendingOrphans = nil, nil
+	v.nodeMu.Unlock()
+	for {
+		if err := v.admitDeferredMetadata(); err != nil {
+			v.gate.openAfterCopy()
+			return err
+		}
+		plan, err := v.snapshotPlan()
+		more := err == nil && v.hasDeferredMetadata()
+		// If this commit fails, its metadata must fit back in the dirty
+		// set. Don't admit more changes alongside a large snapshot.
+		hold := more || err == nil && plan.retryBlocks() >= maxDirtyTree
+		if !hold {
+			// The normal case still releases the gate before host I/O.
+			v.gate.openAfterCopy()
+		}
+		if err != nil {
+			return err
+		}
+		err = v.commitSnapshot(plan)
+		if hold && (!more || err != nil) {
+			v.gate.openAfterCopy()
+		}
+		if err != nil {
+			return err
+		}
+		if !more {
+			v.reclaimAfterFlushLocked()
+			return nil
+		}
+		if err := v.writePendingHome(); err != nil {
+			v.gate.openAfterCopy()
+			return err
+		}
 	}
+}
+
+func (p *flushPlan) retryBlocks() int {
+	return len(p.leaves) + len(p.inodes) + len(p.dirs) + len(p.groups) + len(p.descs)
+}
+
+// A failed flush can leave work in the previous batch.
+func takeDeferred(batch, pending map[*node]struct{}) map[*node]struct{} {
+	if len(batch) == 0 {
+		return pending
+	}
+	maps.Copy(batch, pending)
+	return batch
+}
+
+func (v *volume) commitSnapshot(plan *flushPlan) error {
 	if plan.empty() {
 		// The log holds the home writes of each committed transaction until
 		// resetLog or endSession flushes them. An empty plan therefore needs
@@ -199,24 +268,20 @@ func (v *volume) flushLocked() error {
 				return err
 			}
 		}
-		v.reclaimAfterFlushLocked()
 		return nil
 	}
 	if v.j != nil {
-		err = v.writePlanJournal(plan)
-	} else {
-		err = v.writePlanDirect(plan)
+		return v.writePlanJournal(plan)
 	}
-	if err == nil {
-		v.reclaimAfterFlushLocked()
-	}
-	return err
+	return v.writePlanDirect(plan)
 }
 
 // flushDirectLocked flushes without the journal. The mount uses it to write a
 // new journal, and the format uses it for the first image.
 func (v *volume) flushDirectLocked() error {
+	v.gate.closeForCopy()
 	plan, err := v.snapshotPlan()
+	v.gate.openAfterCopy()
 	if err != nil {
 		return err
 	}
@@ -240,11 +305,8 @@ func (v *volume) syncData() error {
 	return nil
 }
 
-// snapshotPlan copies the dirty state into block images. The gate is closed
-// while it copies.
+// snapshotPlan copies dirty state into block images with the gate closed.
 func (v *volume) snapshotPlan() (*flushPlan, error) {
-	v.gate.closeForCopy()
-	defer v.gate.openAfterCopy()
 	plan := &flushPlan{}
 
 	v.nodeMu.Lock()
@@ -266,6 +328,9 @@ func (v *volume) snapshotPlan() (*flushPlan, error) {
 	v.mu.Lock()
 	err := v.snapshotAllocLocked(plan)
 	v.mu.Unlock()
+	v.nodeMu.Lock()
+	v.snapshotTree = plan.retryBlocks()
+	v.nodeMu.Unlock()
 	if err != nil {
 		v.restorePlan(plan)
 		return nil, err
@@ -608,6 +673,9 @@ func (v *volume) writePendingHome() error {
 // commitPlan releases the holds that the flush covered. It runs after the
 // plan is durable.
 func (v *volume) commitPlan(p *flushPlan) {
+	v.nodeMu.Lock()
+	v.snapshotTree = 0
+	v.nodeMu.Unlock()
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	clear(v.inflight)
@@ -651,13 +719,16 @@ func (v *volume) commitPlan(p *flushPlan) {
 // restorePlan makes the next flush write again what a failed flush tried.
 func (v *volume) restorePlan(p *flushPlan) {
 	for _, n := range p.nodes {
-		n.markAllDirty()
+		n.restoreSnapshot(p)
 	}
-	if p.orphanChanged {
-		for _, n := range v.orphans {
-			n.markAllDirty()
-		}
+	for _, n := range p.orphanLinks {
+		n.mu.Lock()
+		n.markDirtyLocked()
+		n.mu.Unlock()
 	}
+	v.nodeMu.Lock()
+	v.snapshotTree = 0
+	v.nodeMu.Unlock()
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	clear(v.inflight)

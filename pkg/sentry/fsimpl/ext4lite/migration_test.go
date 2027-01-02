@@ -413,10 +413,12 @@ func TestMigrationReplicatesEveryWriteSite(t *testing.T) {
 				for i := range 6 {
 					writeAll(t, keep, int64(i)<<20, chunk)
 				}
+				v.putNode(drop)
+				v.putNode(keep)
 			},
 			mutate: func(t *testing.T, v *volume, root *node) {
 				unlink(t, v, root, "drop", lookupNode(t, v, root, "drop"))
-				v.destroyUnlinkedNodes()
+				mustSync(t, v)
 				v.flushMu.Lock()
 				defer v.flushMu.Unlock()
 				if err := v.compactLocked(); err != nil {

@@ -26,8 +26,8 @@ import "sync"
 // A change of one field of one node, such as an access time, needs no entry:
 // the node lock orders it with the copy, and either state is consistent. The
 // flush closes the gate, waits until no operation runs, copies the state, and
-// opens the gate again. The disk writes of the flush happen after the gate
-// opens.
+// opens the gate again. A large snapshot or a backlog of deferred metadata
+// keeps the gate closed until the remaining work fits alongside new changes.
 //
 // A plain read-write lock cannot serve here. An operation can call code that
 // also enters the gate, for example when a last reference drops inside an
@@ -47,6 +47,9 @@ type opGate struct {
 	cond *sync.Cond
 	// active counts the entries that did not exit yet.
 	active int
+	// writers counts outer operations only. A fallocate can enter the
+	// gate again to write mapped pages without adding a competing writer.
+	writers int
 	// draining is set while the flush waits for the active entries.
 	draining bool
 	// copying is set while the flush copies the state.
@@ -55,13 +58,14 @@ type opGate struct {
 
 func (g *opGate) init() { g.cond = sync.NewCond(&g.mu) }
 
-// enterOp starts a guest operation. The caller calls exit once.
+// enterOp starts a guest operation. The caller calls exitOp once.
 func (g *opGate) enterOp() {
 	g.mu.Lock()
 	for g.draining || g.copying {
 		g.cond.Wait()
 	}
 	g.active++
+	g.writers++
 	g.mu.Unlock()
 }
 
@@ -76,14 +80,37 @@ func (g *opGate) enterInner() {
 	g.mu.Unlock()
 }
 
+// tryEnterInner is enterInner for a last-reference drop that can defer
+// orphan cleanup instead of waiting while holding a filesystem lock.
+func (g *opGate) tryEnterInner() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.active == 0 && (g.draining || g.copying) {
+		return false
+	}
+	g.active++
+	return true
+}
+
+func (g *opGate) exitOp() {
+	g.mu.Lock()
+	g.writers--
+	g.exitLocked()
+	g.mu.Unlock()
+}
+
 // exit ends an entry.
 func (g *opGate) exit() {
 	g.mu.Lock()
+	g.exitLocked()
+	g.mu.Unlock()
+}
+
+func (g *opGate) exitLocked() {
 	g.active--
 	if g.active == 0 {
 		g.cond.Broadcast()
 	}
-	g.mu.Unlock()
 }
 
 // closeForCopy waits until no entry is active and keeps new entries out. The

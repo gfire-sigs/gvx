@@ -32,9 +32,7 @@ var errNoRoom = errors.New("ext4lite: no free block below the compaction target"
 // shutdownLocked ends a writable mount. The caller holds flushMu.
 func (v *volume) shutdownLocked() error {
 	var errs []error
-	if err := v.destroyUnlinkedNodes(); err != nil {
-		return err
-	}
+	v.queueUnlinkedNodes()
 	if err := v.flushLocked(); err != nil {
 		return err
 	}
@@ -103,30 +101,24 @@ func (v *volume) shutdownLocked() error {
 	return errors.Join(errs...)
 }
 
-// destroyUnlinkedNodes frees the nodes that no directory names. A guest that
-// unlinked a file and kept it open leaves such a node behind.
-//
-// It flushes in between, so that each flush fits into the journal.
-func (v *volume) destroyUnlinkedNodes() error {
+// queueUnlinkedNodes schedules reclamation of the remaining open orphans at
+// unmount. flushLocked processes these and already closed orphans in batches.
+func (v *volume) queueUnlinkedNodes() {
 	v.nodeMu.Lock()
-	var nodes []*node
+	nodes := make([]*node, 0, len(v.nodes))
 	for _, n := range v.nodes {
 		nodes = append(nodes, n)
 	}
 	v.nodeMu.Unlock()
 	for _, n := range nodes {
-		n.mu.Lock()
+		n.mu.RLock()
 		if n.links == 0 && !n.deleted {
-			_ = n.destroyLocked()
+			v.nodeMu.Lock()
+			v.queueOrphanLocked(n)
+			v.nodeMu.Unlock()
 		}
-		n.mu.Unlock()
-		if v.flushDue() {
-			if err := v.flushLocked(); err != nil {
-				return err
-			}
-		}
+		n.mu.RUnlock()
 	}
-	return nil
 }
 
 // compactTarget returns the first group whose blocks move to lower groups, or

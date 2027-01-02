@@ -125,6 +125,7 @@ func (c *fileData) dropForSave() {
 		c.Chunks = nil
 		c.Active.Store(false)
 	}
+	c.ino.n.retained.Store(false)
 	c.DataMu.Unlock()
 	if hadMappings {
 		c.Mappings.InvalidateAll(memmap.InvalidateOpts{})
@@ -137,8 +138,12 @@ func (c *fileData) dropForSave() {
 func (c *fileData) ChunkMemory() chunkcache.ChunkMemory { return c.ino.fs.vol.chunkMemory() }
 func (c *fileData) FileSizeLocked() uint64              { return c.fileSize() }
 func (c *fileData) TranslateError(err error) error      { return toLinuxErr(err) }
-func (c *fileData) DropBackendLocked()                  {}
-func (c *fileData) MayUseHugepages() bool               { return false }
+func (c *fileData) DropBackendLocked() {
+	if c.ino.n != nil {
+		c.ino.n.retained.Store(false)
+	}
+}
+func (c *fileData) MayUseHugepages() bool { return false }
 
 func (c *fileData) CanTranslateLocked(_ bool) error {
 	if c.Chunks == nil {
@@ -168,6 +173,16 @@ func (c *fileData) fileSize() uint64 {
 	return n.size
 }
 
+// RetainWritebackLocked lets unmap keep dirty pages that could not obtain
+// journal space. Unmap cannot flush the journal while holding mapping locks.
+func (c *fileData) RetainWritebackLocked(err error) bool {
+	if err != errTreeBudget {
+		return false
+	}
+	c.ino.n.retained.Store(true)
+	return true
+}
+
 // release drops the cache when the inode dies. A flush takes the write mutex
 // first, as every other write-back does.
 func (c *fileData) release(flush bool) error {
@@ -190,12 +205,42 @@ func (c *fileData) release(flush bool) error {
 // allocation cannot run between the write-back and its size check. The caller
 // holds no lock of the inode.
 func (i *inode) flushMapped(start, end uint64) error {
-	if !i.data.Active.Load() {
+	if err := i.flushMappedOnce(start, end); err != errTreeBudget {
+		return err
+	}
+	// A flush waits for gated writers, which may be waiting for wmu or a
+	// mapping lock. Retry only after dropping them.
+	if err := i.fs.v.sync(); err != nil {
+		return err
+	}
+	return i.flushMappedOnce(start, end)
+}
+
+func (i *inode) flushMappedOnce(start, end uint64) error {
+	c := &i.data
+	if !c.Active.Load() {
 		return nil
 	}
 	i.wmu.Lock()
 	defer i.wmu.Unlock()
-	return i.data.FlushRange(start, end)
+	if !i.n.retained.Load() {
+		return c.FlushRange(start, end)
+	}
+	c.MapsMu.Lock()
+	defer c.MapsMu.Unlock()
+	c.DataMu.Lock()
+	defer c.DataMu.Unlock()
+	// Retained chunks no longer have to overlap a mapping or the caller's
+	// byte range. Drain them before allowing the inode cache to evict them.
+	if err := c.FlushLocked(0, ^uint64(0)); err != nil {
+		return err
+	}
+	if c.Mappings.IsEmpty() {
+		c.DropLocked()
+	} else {
+		i.n.retained.Store(false)
+	}
+	return nil
 }
 
 // FlushLocked writes the dirty chunks that overlap [start, end) to the engine.
@@ -216,11 +261,16 @@ func (c *fileData) FlushLocked(start, end uint64) error {
 	// In file order, the blocks that a hole receives join one extent.
 	slices.Sort(dirty)
 	var errs []error
+	var budgetErr error
 	wrote := false
 	cur := make([]byte, chunkSize)
 	for _, idx := range dirty {
 		ch := c.Chunks[idx]
 		if err := c.writeChunkLocked(ch, idx<<chunkShift, cur, &wrote); err != nil {
+			if err == errTreeBudget {
+				budgetErr = err
+				break
+			}
 			errs = append(errs, err)
 			continue
 		}
@@ -229,7 +279,7 @@ func (c *fileData) FlushLocked(start, end uint64) error {
 	if wrote {
 		c.ino.touchMCtime()
 	}
-	return errors.Join(errs...)
+	return joinCleanup(budgetErr, errors.Join(errs...))
 }
 
 // writeChunkLocked writes the pages of ch whose bytes differ from the file. Its
@@ -275,7 +325,7 @@ func (c *fileData) writeChunkLocked(ch *cacheChunk, base uint64, cur []byte, wro
 					off = start
 					break
 				}
-				return errors.Join(err, readErr)
+				return joinCleanup(err, readErr)
 			}
 			if w == 0 {
 				return readErr // Truncated past the remaining pages.

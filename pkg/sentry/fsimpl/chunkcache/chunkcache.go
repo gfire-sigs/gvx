@@ -605,9 +605,11 @@ func (c *Cache) InvalidateShrink(size uint64, dropped []*Chunk) {
 // write-back of a removed mapping falls between the write-back and the change.
 // A chunk that starts at or after start is dropped. The chunk that straddles
 // start stays, because mappings of its lower pages still use it: the call
-// clears its bytes from start on and loads them again from the backend. Then the
-// mappings from the page of start on are invalidated together with their private
-// copies, as on Linux, and they load the new bytes at their next access. When change fails, the cache keeps its chunks.
+// clears its bytes from start on and loads them again from the backend. As in
+// Linux ext4's collapse and insert paths, invalidation starts at the page
+// boundary at or before start and discards private copies, including the page
+// that straddles an unaligned start. In contrast, shrinking preserves the last
+// partial page. When change fails, the cache keeps its chunks.
 func (c *Cache) ShiftFrom(start uint64, change func() error) error {
 	if !c.Active.Load() {
 		return change()
@@ -735,6 +737,12 @@ func (c *Cache) RemoveMapping(ctx context.Context, ms memmap.MappingSpace, ar ho
 		c.WritableMaps = max(c.WritableMaps-writablePages(ar), 0)
 	}
 	if err := c.backend.FlushLocked(0, math.MaxUint64); err != nil {
+		// A backend may defer a transient failure that cannot be resolved
+		// under the mapping locks. In that case even the last unmap must
+		// leave its dirty chunks available to the next write-back.
+		if b, ok := c.backend.(interface{ RetainWritebackLocked(error) bool }); ok && b.RetainWritebackLocked(err) {
+			return
+		}
 		c.WBErr = errors.Join(c.WBErr, err)
 	}
 	if c.Mappings.IsEmpty() {

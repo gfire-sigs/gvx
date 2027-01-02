@@ -23,8 +23,8 @@ import (
 
 // toLinuxErr converts an error of the engine or of the host file into the plain
 // linuxerr value that a vfs interface method returns. The first Linux error in
-// the chain wins. A wait for held space becomes ENOSPC, and an error without a
-// Linux error becomes EIO, so no host detail reaches the guest.
+// the chain wins. A wait for space in the allocator or journal becomes
+// ENOSPC, and an unrecognized error becomes EIO.
 func toLinuxErr(err error) error {
 	if err == nil {
 		return nil
@@ -33,16 +33,15 @@ func toLinuxErr(err error) error {
 	if errors.As(err, &le) {
 		return le
 	}
-	if errors.Is(err, errSpaceHeld) {
+	if errors.Is(err, errSpaceHeld) || errors.Is(err, errTreeBudget) {
 		return linuxerr.ENOSPC
 	}
 	return linuxerr.EIO
 }
 
-// toWriteOpErr keeps errSpaceHeld distinguishable for retryHeld across
-// concurrent flushes while translating all other engine errors to Linux errors.
+// toWriteOpErr preserves the errors for which the caller can flush and retry.
 func toWriteOpErr(err error) error {
-	if errors.Is(err, errSpaceHeld) {
+	if errors.Is(err, errSpaceHeld) || err == errTreeBudget {
 		return err
 	}
 	return toLinuxErr(err)

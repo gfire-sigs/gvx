@@ -528,7 +528,7 @@ func TestAuditDepthThreeTreeAndCanonicalLevels(t *testing.T) {
 	b2, err2 := n.allocTreeBlock(0)
 	if err0 != nil || err1 != nil || err2 != nil {
 		n.mu.Unlock()
-		d.e.fs.v.gate.exit()
+		d.e.fs.v.gate.exitOp()
 		t.Fatalf("allocTreeBlock: %v %v %v", err0, err1, err2)
 	}
 	n.leaves = []leafBlock{{blk: b0, cnt: len(n.exts)}}
@@ -541,7 +541,7 @@ func TestAuditDepthThreeTreeAndCanonicalLevels(t *testing.T) {
 	n.dirtyLeaf = true
 	n.markDirtyLocked()
 	n.mu.Unlock()
-	d.e.fs.v.gate.exit()
+	d.e.fs.v.gate.exitOp()
 	d.e.unmount()
 
 	img := d.f.snapshot()

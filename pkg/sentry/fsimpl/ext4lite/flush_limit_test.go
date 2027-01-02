@@ -17,6 +17,7 @@ package ext4lite
 import (
 	"errors"
 	"fmt"
+	"iter"
 	"math/rand/v2"
 	"testing"
 )
@@ -38,22 +39,40 @@ func setRuns(t *testing.T, n *node, list []extent) {
 // crashImages returns images that a crash can leave in the window: one at each
 // host flush, and for each epoch images that lack some of its writes. One of them has
 // only the last write of the epoch, which shows a missing flush before it.
-func crashImages(w auWindow, rng *rand.Rand, samples int) []*auPages {
-	var out []*auPages
-	for _, ep := range w.epochs() {
-		out = append(out, w.prefix(ep[1]))
-		if ep[1]-ep[0] < 2 {
-			continue
-		}
-		out = append(out, w.prefix(ep[0]+1+rng.IntN(ep[1]-ep[0]-1)))
-		last := w.prefix(ep[0])
-		w.ops[ep[1]-1].apply(last)
-		out = append(out, last)
-		for s := range samples {
-			out = append(out, w.powerLoss(ep[0], ep[1], rng, []float64{0.5, 0.95}[s%2], s%2 == 0))
+func crashImages(w auWindow, rng *rand.Rand, samples int) iter.Seq2[int, *auPages] {
+	return func(yield func(int, *auPages) bool) {
+		// Retain one durable prefix, not an image per fault point. Each
+		// consumer may remount and mutate the image it receives.
+		base := w.base
+		i := 0
+		for _, ep := range w.epochs() {
+			epoch := auWindow{base: base, ops: w.ops[ep[0]:ep[1]]}
+			n := len(epoch.ops)
+			base = epoch.prefix(n)
+			if !yield(i, base.clone()) {
+				return
+			}
+			i++
+			if n < 2 {
+				continue
+			}
+			if !yield(i, epoch.prefix(1+rng.IntN(n-1))) {
+				return
+			}
+			last := epoch.base.clone()
+			epoch.ops[n-1].apply(last)
+			if !yield(i+1, last) {
+				return
+			}
+			i += 2
+			for s := range samples {
+				if !yield(i, epoch.powerLoss(0, n, rng, [2]float64{0.5, 0.95}[s%2], s%2 == 0)) {
+					return
+				}
+				i++
+			}
 		}
 	}
-	return out
 }
 
 // TestThrottleCountsExtentBlocks changes fragmented files one after another, as
@@ -192,6 +211,73 @@ func fragmentedFile(t *testing.T, v *volume, root *node, name string, leaves uin
 	return n
 }
 
+func TestSingleLargeTreeFlushesBeforeSmallWrite(t *testing.T) {
+	f := newAuFile(nil)
+	v, err := mountHostFile(f, VolumeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := mustRoot(t, v)
+	a := fragmentedFile(t, v, root, "large", 1000)
+	b := fragmentedFile(t, v, root, "small", 30)
+	writeAll(t, a, blockSize, pattern(1, blockSize))
+	if err := v.throttle(); err != nil {
+		t.Fatal(err)
+	}
+	writeAll(t, b, blockSize, pattern(2, blockSize))
+	mustSync(t, v)
+}
+
+type failExtentRead struct {
+	hostFile
+	block uint64
+}
+
+func (f failExtentRead) ReadAt(p []byte, off int64) (int, error) {
+	if off == int64(f.block)*blockSize {
+		return 0, errAuInjected
+	}
+	return f.hostFile.ReadAt(p, off)
+}
+
+func TestLeakRecoveryRetriesExtentRead(t *testing.T) {
+	f := newAuFile(nil)
+	v, err := mountHostFile(f, VolumeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := fragmentedFile(t, v, mustRoot(t, v), "file", 1)
+	leaf := n.leaves[0].blk
+	v.putNode(n)
+	if err := v.close(); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an extra allocation bit left by a staged flush.
+	img := f.snapshot()
+	var buf [blockSize]byte
+	off := int64(blockBitmapBlock(0)) * blockSize
+	img.readAt(buf[:], off)
+	var bits bitmap
+	bits.decode(buf[:])
+	free := bits.firstFree(0, nil)
+	if free >= blocksPerGroup {
+		t.Fatal("missing spare block")
+	}
+	bits.set(free)
+	bits.encode(buf[:])
+	img.writeAt(buf[:], off)
+	if _, err := mountHostFile(failExtentRead{newAuFile(img), leaf}, VolumeOptions{}); !errors.Is(err, errAuInjected) {
+		t.Fatalf("mount with unreadable leaf: got %v, want injected failure", err)
+	}
+	res, err := auRecover(t, img)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.OK() || res.Tree["/file"] == nil {
+		t.Fatalf("recovery after read failure: %s", res)
+	}
+}
+
 // TestTwoLargeTreesNeedTwoFlushes changes every extent block of two files that
 // fit into the journal only one at a time.
 func TestTwoLargeTreesNeedTwoFlushes(t *testing.T) {
@@ -206,8 +292,8 @@ func TestTwoLargeTreesNeedTwoFlushes(t *testing.T) {
 	if err := v.throttle(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.writeAtPolicy(pattern(2, blockSize), blockSize, allocReuseHeld); !errors.Is(err, errSpaceHeld) {
-		t.Fatalf("the write to the second file returned %v, want errSpaceHeld", err)
+	if _, err := b.writeAtPolicy(pattern(2, blockSize), blockSize, allocReuseHeld); !errors.Is(err, errTreeBudget) {
+		t.Fatalf("the write to the second file returned %v, want errTreeBudget", err)
 	}
 	mustSync(t, v)
 	writeAll(t, b, blockSize, pattern(2, blockSize))

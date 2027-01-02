@@ -1390,7 +1390,7 @@ func TestNoAtimeMount(t *testing.T) {
 	dirtyCount := func(e *env) int {
 		e.fs.v.nodeMu.Lock()
 		defer e.fs.v.nodeMu.Unlock()
-		return len(e.fs.v.dirtyNodes)
+		return len(e.fs.v.dirtyNodes) + len(e.fs.v.pendingAtimes) + len(e.fs.v.drainingAtimes)
 	}
 	journalSeq := func(e *env) uint32 {
 		e.fs.v.flushMu.Lock()
