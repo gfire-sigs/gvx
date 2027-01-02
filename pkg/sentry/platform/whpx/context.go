@@ -19,6 +19,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"z.gfire.dev/gvx/pkg/abi/linux"
 	pkgcontext "z.gfire.dev/gvx/pkg/context"
@@ -92,6 +93,14 @@ type Context struct {
 	// waiter is the reusable FIFO queue node for acquireForAS.
 	waiter acquireWaiter
 
+	// use is one of the use constants. It ends when the thread leaves the guest
+	// without an interrupt.
+	use atomic.Int32
+
+	// useTime is the processor time of earlier runs since use is useCounted. It
+	// belongs to Platform.mu.
+	useTime time.Duration
+
 	// parkDirty tells the next Switch that the Sentry changed register state
 	// that lives inside the virtual processor.
 	parkDirty bool
@@ -130,6 +139,17 @@ func (c *Context) NotifyInterrupt() {
 	c.p.mu.Unlock()
 }
 
+// The values of Context.use.
+const (
+	useUnknown int32 = iota // no clock tick found the thread in the guest
+	useCounted              // the Platform counts the processor time
+	useBusy                 // the thread used busyTime
+)
+
+// busy reports whether the thread used much processor time without a return to
+// the Sentry.
+func (c *Context) busy() bool { return c.use.Load() == useBusy }
+
 // affinityVP returns the virtual processor that Switch must use, or the one
 // it prefers. The caller holds Platform.mu.
 func (c *Context) affinityVP() *vcpu {
@@ -139,6 +159,19 @@ func (c *Context) affinityVP() *vcpu {
 		}
 	}
 	return c.lastVP
+}
+
+// residentVP returns the idle processor that holds the floating-point state of c,
+// or nil. A thread that waits for the share of the busy threads can have one, and
+// Switch must use it. The caller holds Platform.mu.
+func (c *Context) residentVP() *vcpu {
+	if fpWhere(c.fpWhere.Load()) != fpOnVP {
+		return nil
+	}
+	if v := c.fpVP.Load(); v != nil && !v.busy {
+		return v
+	}
+	return nil
 }
 
 // evictLocked moves the floating-point state of c out of v. The caller holds
@@ -200,6 +233,9 @@ func (c *Context) Switch(_ pkgcontext.Context, mm platform.MemoryManager, ac *ar
 	defer c.vp.Store(nil)
 
 	r := c.run(v, as, ac)
+	if r.err != platform.ErrContextInterrupt && c.use.Load() != useUnknown {
+		c.use.Store(useUnknown)
+	}
 	return r.sig, r.at, r.err
 }
 
@@ -400,8 +436,16 @@ func (c *Context) loadFP(v *vcpu, ac *arch.Context64) (claimed bool, err error) 
 // Interrupt implements platform.Context.Interrupt.
 func (c *Context) Interrupt() { c.interrupt.NotifyInterrupt() }
 
-// Preempt implements platform.Context.Preempt.
-func (c *Context) Preempt() { c.interrupt.Preempt() }
+// Preempt implements platform.Context.Preempt. It stops the thread only when
+// another thread waits for the processor, or when too many busy threads run.
+func (c *Context) Preempt() {
+	c.p.mu.Lock()
+	yield := c.p.yieldLocked(c)
+	c.p.mu.Unlock()
+	if yield {
+		c.interrupt.Preempt()
+	}
+}
 
 // Release implements platform.Context.Release.
 func (c *Context) Release() {

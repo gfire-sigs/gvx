@@ -314,7 +314,7 @@ func (p *Platform) CheckCounterDrift() {
 // never races with Context.Switch or Context.PullFullState on v.regs or FP state.
 func (p *Platform) tryAcquireIdleVP() *vcpu {
 	p.mu.Lock()
-	if p.closed || p.waitHead != nil {
+	if p.closed || p.queue.head != nil {
 		p.mu.Unlock()
 		return nil
 	}

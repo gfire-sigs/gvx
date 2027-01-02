@@ -150,6 +150,9 @@ const (
 	capCodePhysicalAddressWidth uint32 = 0x0000100A
 	capCodeGicLpiIntIdBits      uint32 = 0x00002011
 
+	// counterSetRuntime selects WHV_PROCESSOR_RUNTIME_COUNTERS.
+	counterSetRuntime = 0
+
 	propCodeProcessorFeatures    uint32 = 0x00001001
 	propCodeLocalApicEmulation   uint32 = 0x00001005
 	propCodeXsaveFeatures        uint32 = 0x00001006

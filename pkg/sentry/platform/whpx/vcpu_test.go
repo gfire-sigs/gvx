@@ -135,9 +135,9 @@ func TestFailedProcessorCreationReturnsTheIndex(t *testing.T) {
 	}()
 	boom := errors.New("create vp boom")
 	fb.vpErr = func(uint32) error { return boom }
-	if _, err := p.acquire(newContext(p)); !errors.Is(err, boom) {
-		t.Fatalf("acquire returned %v", err)
-	}
+	waiter := newContext(p)
+	waits := take(p, waiter)
+	waitForWaiters(t, p, 1)
 	fb.vpErr = nil
 	v, err := p.acquire(newContext(p))
 	if err != nil || v == nil {
@@ -147,6 +147,8 @@ func TestFailedProcessorCreationReturnsTheIndex(t *testing.T) {
 		t.Errorf("%d processors exist, want %d", len(fb.vps), base+1)
 	}
 	p.release(v)
+	taken(t, "the thread after the failed creation", waits)
+	give(p, waiter)
 }
 
 func TestFailedBringUpDeletesTheProcessor(t *testing.T) {
@@ -169,12 +171,14 @@ func TestFailedBringUpDeletesTheProcessor(t *testing.T) {
 	}()
 	boom := errors.New("set registers boom")
 	fb.setErr = func(uint32) error { return boom }
-	if _, err := p.acquire(newContext(p)); !errors.Is(err, boom) {
-		t.Fatalf("acquire returned %v", err)
-	}
+	waiter := newContext(p)
+	waits := take(p, waiter)
+	waitForWaiters(t, p, 1)
 	if len(fb.vps) != base {
 		t.Errorf("a processor that failed bring-up stays in the partition (%d vs %d)", len(fb.vps), base)
 	}
+	p.release(held[0])
+	held[0] = taken(t, "the thread after the failed bring-up", waits)
 }
 
 func TestCloseCancelsRunningProcessorsAndWaits(t *testing.T) {
@@ -513,25 +517,22 @@ func TestAcquireWaiterRetriesIndexAfterFailedCreation(t *testing.T) {
 	}
 
 	unblockFirst()
-	firstDone = true
-	r1 := <-firstRes
-	if r1.v != nil {
-		p.release(r1.v)
-	}
-	if !errors.Is(r1.err, boom) {
-		t.Fatalf("first acquire = (%v, %v), want %v", r1.v, r1.err, boom)
-	}
 	secondDone = true
 	r2 := <-secondRes
-	if r2.v != nil {
-		defer p.release(r2.v)
-	}
 	if r2.err != nil || r2.v == nil {
 		t.Fatalf("second acquire = (%v, %v), want valid vcpu", r2.v, r2.err)
 	}
 	if r2.v.index != uint32(base) {
-		t.Fatalf("retried processor index = %d, want %d", r2.v.index, base)
+		t.Errorf("retried processor index = %d, want %d", r2.v.index, base)
 	}
+	// The thread of the failed creation waits for a processor.
+	p.release(r2.v)
+	firstDone = true
+	r1 := <-firstRes
+	if r1.err != nil || r1.v != r2.v {
+		t.Fatalf("first acquire = (%v, %v), want processor %d", r1.v, r1.err, base)
+	}
+	p.release(r1.v)
 }
 
 func waitForWaiters(t *testing.T, p *Platform, want int) {

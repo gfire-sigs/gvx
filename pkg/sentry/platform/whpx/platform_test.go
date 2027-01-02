@@ -78,7 +78,7 @@ func TestNewPlatformMapsTheKernelRegion(t *testing.T) {
 	requireGuestPageSize(t)
 	fb := newFakeBackend()
 	p := newTestPlatform(t, fb, Options{})
-	if p.ConcurrencyCount() != p.vpCount || p.vpCount < 1 || p.vpCount > maxVPs {
+	if p.ConcurrencyCount() != min(runtime.NumCPU(), p.vpCount) || p.vpCount < 1 || p.vpCount > maxVPs {
 		t.Fatalf("concurrency count is %d for %d processors", p.ConcurrencyCount(), p.vpCount)
 	}
 	if p.MapUnit() != 2<<20 || p.MinUserAddress() != minUserAddr || p.SupportsAddressSpaceIO() {
